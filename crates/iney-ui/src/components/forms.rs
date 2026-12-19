@@ -1,0 +1,507 @@
+//! Accessible form controls: validated fields, text areas, checkboxes, switches, radios, sliders, selects.
+
+use std::rc::Rc;
+
+use iney_core::{
+    AnchorPlacement, Justify, Length, LivePoliteness, NodeId, Role, View, col, popover, row, text,
+    text_input, text_reactive,
+};
+use iney_math::{Color, Edges};
+use iney_platform::Key;
+use iney_reactive::{Signal, create_signal};
+
+use crate::theme::Theme;
+
+pub fn field_input(
+    theme: Theme,
+    label: impl Into<String>,
+    hint: Option<&str>,
+    placeholder: impl Into<String>,
+    value: Signal<String>,
+    validator: impl Fn(&str) -> Option<String> + 'static,
+) -> View {
+    let interacted = create_signal(false);
+    let validator = Rc::new(validator);
+    let validator_err = Rc::clone(&validator);
+    let validator_border = Rc::clone(&validator);
+    let validator_vis = Rc::clone(&validator);
+    let label_str = label.into();
+
+    let mut wrapper = col().w_full().gap(5.0).child(
+        text(label_str.clone())
+            .font_size(13.0)
+            .font_weight(600)
+            .bind_text_color(move || theme.get().text),
+    );
+
+    if let Some(hint_text) = hint {
+        wrapper = wrapper.child(
+            text(hint_text)
+                .font_size(12.0)
+                .bind_text_color(move || theme.get().text_muted),
+        );
+    }
+
+    let input = text_input(placeholder)
+        .w_full()
+        .px(12.0)
+        .py(9.0)
+        .rounded(10.0)
+        .font_size(14.0)
+        .aria_label(label_str)
+        .bind_bg(move || theme.get().surface_elevated)
+        .bind_text_color(move || theme.get().text)
+        .bind_focus_ring(move || theme.get().focus_ring)
+        .bind_style_from(
+            move || {
+                let t = theme.get();
+                let invalid = interacted.get() && validator_border(&value.get()).is_some();
+                if invalid {
+                    (1.5, t.danger)
+                } else {
+                    (t.border_width(), t.border_subtle)
+                }
+            },
+            |(w, c), s| {
+                s.border_width = w;
+                s.border_color = c;
+            },
+        )
+        .on_text_change(move |txt| {
+            interacted.set(true);
+            value.set(txt.to_owned());
+        })
+        .on_submit(move |_| {
+            interacted.set(true);
+        });
+
+    let err_view = text_reactive(move || {
+        if !interacted.get() {
+            return String::new();
+        }
+        validator_err(&value.get()).unwrap_or_default()
+    })
+    .visible_when(move || interacted.get() && validator_vis(&value.get()).is_some())
+    .font_size(12.0)
+    .live(LivePoliteness::Polite)
+    .bind_text_color(move || theme.get().danger);
+
+    wrapper.child(input).child(err_view)
+}
+
+/// Multi-line text area built with persistent label, hint above input, and generous vertical space.
+pub fn text_area(
+    theme: Theme,
+    label: impl Into<String>,
+    hint: Option<&str>,
+    placeholder: impl Into<String>,
+    value: Signal<String>,
+) -> View {
+    let label_str = label.into();
+    let mut wrapper = col().w_full().gap(5.0).child(
+        text(label_str.clone())
+            .font_size(13.0)
+            .font_weight(600)
+            .bind_text_color(move || theme.get().text),
+    );
+    if let Some(hint_text) = hint {
+        wrapper = wrapper.child(
+            text(hint_text)
+                .font_size(12.0)
+                .bind_text_color(move || theme.get().text_muted),
+        );
+    }
+    wrapper.child(
+        text_input(placeholder)
+            .w_full()
+            .min_h(82.0)
+            .px(12.0)
+            .py(10.0)
+            .rounded(10.0)
+            .font_size(14.0)
+            .aria_label(label_str)
+            .bind_bg(move || theme.get().surface_elevated)
+            .bind_text_color(move || theme.get().text)
+            .bind_border(1.0, move || theme.get().border_subtle)
+            .bind_focus_ring(move || theme.get().focus_ring)
+            .on_text_change(move |txt| value.set(txt.to_owned())),
+    )
+}
+
+/// Accessible checkbox with keyboard (`Space`/`Enter`) and pointer toggling.
+pub fn checkbox(theme: Theme, label: impl Into<String>, checked: Signal<bool>) -> View {
+    let label_str = label.into();
+    row()
+        .gap(10.0)
+        .align_center()
+        .py(4.0)
+        .hit_slop(Edges::all(4.0))
+        .role(Role::Checkbox)
+        .aria_label(label_str.clone())
+        .bind_focus_ring(move || theme.get().focus_ring)
+        .on_click(move || checked.update(|v| *v = !*v))
+        .on_key(move |key, _| {
+            if matches!(key, Key::Character(' ') | Key::Enter) {
+                checked.update(|v| *v = !*v);
+                true
+            } else {
+                false
+            }
+        })
+        .child(
+            row()
+                .w(20.0)
+                .h(20.0)
+                .rounded(5.0)
+                .align_center()
+                .justify_center()
+                .bind_bg(move || {
+                    let t = theme.get();
+                    if checked.get() {
+                        t.accent
+                    } else {
+                        t.surface_elevated
+                    }
+                })
+                .bind_style_from(
+                    move || {
+                        let t = theme.get();
+                        if checked.get() {
+                            (1.0, t.accent)
+                        } else {
+                            (t.border_width().max(1.2), t.border)
+                        }
+                    },
+                    |(w, c), s| {
+                        s.border_width = w;
+                        s.border_color = c;
+                    },
+                )
+                .child(
+                    text_reactive(move || {
+                        if checked.get() {
+                            String::from("✓")
+                        } else {
+                            String::new()
+                        }
+                    })
+                    .font_size(13.0)
+                    .font_weight(700)
+                    .bind_text_color(move || theme.get().accent_fg),
+                ),
+        )
+        .child(
+            text(label_str)
+                .font_size(14.0)
+                .bind_text_color(move || theme.get().text),
+        )
+}
+
+/// Accessible toggle switch with high-contrast track and thumb positioning.
+pub fn switch(theme: Theme, label: impl Into<String>, on: Signal<bool>) -> View {
+    let label_str = label.into();
+    row()
+        .gap(10.0)
+        .align_center()
+        .py(4.0)
+        .hit_slop(Edges::all(4.0))
+        .role(Role::Switch)
+        .aria_label(label_str.clone())
+        .bind_focus_ring(move || theme.get().focus_ring)
+        .on_click(move || on.update(|v| *v = !*v))
+        .on_key(move |key, _| {
+            if matches!(key, Key::Character(' ') | Key::Enter) {
+                on.update(|v| *v = !*v);
+                true
+            } else {
+                false
+            }
+        })
+        .child(
+            row()
+                .w(42.0)
+                .h(24.0)
+                .p(3.0)
+                .rounded(12.0)
+                .align_center()
+                .bind_bg(move || {
+                    let t = theme.get();
+                    if on.get() {
+                        t.accent
+                    } else {
+                        t.surface_elevated
+                    }
+                })
+                .bind_style_from(
+                    move || {
+                        let t = theme.get();
+                        let active = on.get();
+                        (
+                            if active { Justify::End } else { Justify::Start },
+                            if active { 1.0 } else { t.border_width() },
+                            if active { t.accent } else { t.border },
+                        )
+                    },
+                    |(j, bw, bc), s| {
+                        s.justify = j;
+                        s.border_width = bw;
+                        s.border_color = bc;
+                    },
+                )
+                .child(row().w(16.0).h(16.0).rounded(8.0).bind_bg(move || {
+                    let t = theme.get();
+                    if on.get() { t.accent_fg } else { t.text }
+                })),
+        )
+        .child(
+            text(label_str)
+                .font_size(14.0)
+                .bind_text_color(move || theme.get().text),
+        )
+}
+
+/// Accessible single-selection radio group.
+pub fn radio_group(theme: Theme, options: &[&str], selected: Signal<usize>) -> View {
+    let mut group = col().gap(6.0);
+    for (idx, opt) in options.iter().enumerate() {
+        let label_str = (*opt).to_owned();
+        group = group.child(
+            row()
+                .gap(10.0)
+                .align_center()
+                .py(4.0)
+                .role(Role::Button)
+                .aria_label(label_str.clone())
+                .bind_focus_ring(move || theme.get().focus_ring)
+                .on_click(move || selected.set(idx))
+                .child(
+                    row()
+                        .w(20.0)
+                        .h(20.0)
+                        .rounded(10.0)
+                        .align_center()
+                        .justify_center()
+                        .bind_bg(move || theme.get().surface_elevated)
+                        .bind_style_from(
+                            move || {
+                                let t = theme.get();
+                                if selected.get() == idx {
+                                    (2.0, t.accent)
+                                } else {
+                                    (t.border_width().max(1.2), t.border)
+                                }
+                            },
+                            |(w, c), s| {
+                                s.border_width = w;
+                                s.border_color = c;
+                            },
+                        )
+                        .child(
+                            row()
+                                .w(10.0)
+                                .h(10.0)
+                                .rounded(5.0)
+                                .visible_when(move || selected.get() == idx)
+                                .bind_bg(move || theme.get().accent),
+                        ),
+                )
+                .child(
+                    text(label_str)
+                        .font_size(14.0)
+                        .bind_text_color(move || theme.get().text),
+                ),
+        );
+    }
+    group
+}
+
+/// Interactive range slider supporting direct pointer click/scrubbing and `ArrowLeft`/`ArrowRight`.
+pub fn slider(
+    theme: Theme,
+    label: impl Into<String>,
+    min: f32,
+    max: f32,
+    step: f32,
+    value: Signal<f32>,
+) -> View {
+    let span = (max - min).max(f32::EPSILON);
+    let label_str = label.into();
+
+    col()
+        .w_full()
+        .gap(6.0)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .align_center()
+                .child(
+                    text(label_str.clone())
+                        .font_size(13.0)
+                        .font_weight(600)
+                        .bind_text_color(move || theme.get().text),
+                )
+                .child(
+                    text_reactive(move || format!("{:.0}", value.get()))
+                        .font_size(12.0)
+                        .font_family("monospace")
+                        .bind_text_color(move || theme.get().text_muted),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .h(26.0)
+                .align_center()
+                .role(Role::Slider)
+                .aria_label(label_str)
+                .focusable(true)
+                .bind_focus_ring(move || theme.get().focus_ring)
+                .on_pointer_down(move |pos, rect| {
+                    let ratio = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+                    let raw = min + ratio * span;
+                    let snapped = if step > 0.0 {
+                        (raw / step).round() * step
+                    } else {
+                        raw
+                    };
+                    value.set(snapped.clamp(min, max));
+                })
+                .on_key(move |key, _| match key {
+                    Key::ArrowLeft | Key::ArrowDown => {
+                        value.update(|v| *v = (*v - step.max(1.0)).clamp(min, max));
+                        true
+                    }
+                    Key::ArrowRight | Key::ArrowUp => {
+                        value.update(|v| *v = (*v + step.max(1.0)).clamp(min, max));
+                        true
+                    }
+                    _ => false,
+                })
+                .child(
+                    row()
+                        .w_full()
+                        .h(8.0)
+                        .rounded(4.0)
+                        .clip()
+                        .bind_bg(move || theme.get().surface_elevated)
+                        .bind_border(1.0, move || theme.get().border_subtle)
+                        .child(
+                            row()
+                                .h_full()
+                                .rounded(4.0)
+                                .bind_width(move || {
+                                    let pct = ((value.get() - min) / span).clamp(0.0, 1.0);
+                                    Length::Percent(pct)
+                                })
+                                .bind_bg(move || theme.get().accent),
+                        ),
+                ),
+        )
+}
+
+/// Accessible Select dropdown with an anchor-positioned auto-flipping popover menu.
+pub fn select(
+    theme: Theme,
+    label: impl Into<String>,
+    options: Vec<String>,
+    selected: Signal<usize>,
+) -> View {
+    let open = create_signal(false);
+    let trigger_id: Signal<Option<NodeId>> = create_signal(None);
+    let label_str = label.into();
+    let opts_display = options.clone();
+
+    let mut menu_box = popover(None, AnchorPlacement::BottomStart, 6.0, true)
+        .visible_when(move || open.get())
+        .bind_anchor_node(trigger_id)
+        .on_dismiss(move || open.set(false))
+        .min_w(200.0)
+        .p(6.0)
+        .gap(2.0)
+        .rounded(12.0)
+        .shadow(18.0, 6.0, Color::BLACK.with_alpha(0.35))
+        .bind_bg(move || theme.get().surface_elevated)
+        .bind_border(1.0, move || theme.get().border);
+
+    let hover = theme.get_untracked().surface_hover;
+    for (idx, opt) in options.into_iter().enumerate() {
+        menu_box = menu_box.child(
+            row()
+                .w_full()
+                .px(10.0)
+                .py(7.0)
+                .rounded(8.0)
+                .justify_between()
+                .align_center()
+                .role(Role::MenuItem)
+                .hover_bg(hover)
+                .on_click(move || {
+                    selected.set(idx);
+                    open.set(false);
+                })
+                .child(
+                    text(opt)
+                        .font_size(13.0)
+                        .bind_text_color(move || theme.get().text),
+                )
+                .child(
+                    text_reactive(move || {
+                        if selected.get() == idx {
+                            String::from("✓")
+                        } else {
+                            String::new()
+                        }
+                    })
+                    .font_size(13.0)
+                    .font_weight(700)
+                    .bind_text_color(move || theme.get().accent),
+                ),
+        );
+    }
+
+    col()
+        .w_full()
+        .gap(5.0)
+        .child(
+            text(label_str.clone())
+                .font_size(13.0)
+                .font_weight(600)
+                .bind_text_color(move || theme.get().text),
+        )
+        .child(
+            row()
+                .capture_id(move |id| trigger_id.set(Some(id)))
+                .w_full()
+                .px(12.0)
+                .py(9.0)
+                .rounded(10.0)
+                .align_center()
+                .justify_between()
+                .role(Role::Button)
+                .aria_label(label_str)
+                .hover_bg(theme.get_untracked().surface_hover)
+                .bind_bg(move || theme.get().surface_elevated)
+                .bind_border(1.0, move || theme.get().border_subtle)
+                .bind_focus_ring(move || theme.get().focus_ring)
+                .on_click(move || open.update(|v| *v = !*v))
+                .child(
+                    text_reactive(move || {
+                        opts_display
+                            .get(selected.get())
+                            .cloned()
+                            .unwrap_or_default()
+                    })
+                    .font_size(14.0)
+                    .bind_text_color(move || theme.get().text),
+                )
+                .child(
+                    text("▾")
+                        .font_size(12.0)
+                        .bind_text_color(move || theme.get().text_muted),
+                ),
+        )
+        .child(menu_box)
+}
+
+// =========================================================================

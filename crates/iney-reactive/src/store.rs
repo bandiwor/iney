@@ -1,0 +1,320 @@
+//! Thread-local generational arena storing signals, effects, and reactive scopes.
+
+use std::any::Any;
+use std::sync::Arc;
+
+use crate::sender::CrossThreadHub;
+use crate::{EffectId, ScopeId, SlotId};
+
+pub(crate) struct SignalSlot {
+    pub(crate) generation: u32,
+    pub(crate) alive: bool,
+    pub(crate) value: Option<Box<dyn Any>>,
+    pub(crate) subscribers: Vec<EffectId>,
+}
+
+pub(crate) struct EffectSlot {
+    pub(crate) generation: u32,
+    pub(crate) alive: bool,
+    pub(crate) depth: u32,
+    pub(crate) dirty: bool,
+    pub(crate) callback: Option<Box<dyn FnMut()>>,
+    pub(crate) dependencies: Vec<SlotId>,
+}
+
+pub(crate) struct ScopeSlot {
+    pub(crate) generation: u32,
+    pub(crate) alive: bool,
+    pub(crate) parent: Option<ScopeId>,
+    pub(crate) children: Vec<ScopeId>,
+    pub(crate) signals: Vec<SlotId>,
+    pub(crate) effects: Vec<EffectId>,
+}
+
+pub(crate) type WakeCallback = Arc<dyn Fn() + Send + Sync>;
+
+pub(crate) struct ReactiveStore {
+    pub(crate) signals: Vec<SignalSlot>,
+    pub(crate) free_signals: Vec<u32>,
+    pub(crate) effects: Vec<EffectSlot>,
+    pub(crate) free_effects: Vec<u32>,
+    pub(crate) scopes: Vec<ScopeSlot>,
+    pub(crate) free_scopes: Vec<u32>,
+    pub(crate) root_scope: ScopeId,
+    pub(crate) current_scope: ScopeId,
+    pub(crate) tracking_stack: Vec<Option<EffectId>>,
+    pub(crate) batch_depth: u32,
+    pub(crate) dirty_effects: Vec<EffectId>,
+    pub(crate) flushing: bool,
+    pub(crate) hub: Arc<CrossThreadHub>,
+    pub(crate) ui_dirty_hook: Option<Box<dyn FnMut()>>,
+}
+
+impl ReactiveStore {
+    pub(crate) fn new() -> Self {
+        let root_id = ScopeId(SlotId {
+            index: 0,
+            generation: 0,
+        });
+        let root_slot = ScopeSlot {
+            generation: 0,
+            alive: true,
+            parent: None,
+            children: Vec::new(),
+            signals: Vec::new(),
+            effects: Vec::new(),
+        };
+        Self {
+            signals: Vec::new(),
+            free_signals: Vec::new(),
+            effects: Vec::new(),
+            free_effects: Vec::new(),
+            scopes: vec![root_slot],
+            free_scopes: Vec::new(),
+            root_scope: root_id,
+            current_scope: root_id,
+            tracking_stack: Vec::new(),
+            batch_depth: 0,
+            dirty_effects: Vec::new(),
+            flushing: false,
+            hub: Arc::new(CrossThreadHub::new()),
+            ui_dirty_hook: None,
+        }
+    }
+
+    pub(crate) fn alloc_signal<T: 'static>(&mut self, value: T) -> SlotId {
+        let id = if let Some(index) = self.free_signals.pop() {
+            let slot = &mut self.signals[index as usize];
+            slot.alive = true;
+            slot.value = Some(Box::new(value));
+            slot.subscribers.clear();
+            SlotId {
+                index,
+                generation: slot.generation,
+            }
+        } else {
+            let index = self.signals.len() as u32;
+            self.signals.push(SignalSlot {
+                generation: 0,
+                alive: true,
+                value: Some(Box::new(value)),
+                subscribers: Vec::new(),
+            });
+            SlotId {
+                index,
+                generation: 0,
+            }
+        };
+        if let Some(scope) = self.scope_mut(self.current_scope) {
+            scope.signals.push(id);
+        }
+        id
+    }
+
+    pub(crate) fn alloc_effect(&mut self, callback: Box<dyn FnMut()>, depth: u32) -> EffectId {
+        let id = if let Some(index) = self.free_effects.pop() {
+            let slot = &mut self.effects[index as usize];
+            slot.alive = true;
+            slot.depth = depth;
+            slot.dirty = false;
+            slot.callback = Some(callback);
+            slot.dependencies.clear();
+            EffectId(SlotId {
+                index,
+                generation: slot.generation,
+            })
+        } else {
+            let index = self.effects.len() as u32;
+            self.effects.push(EffectSlot {
+                generation: 0,
+                alive: true,
+                depth,
+                dirty: false,
+                callback: Some(callback),
+                dependencies: Vec::new(),
+            });
+            EffectId(SlotId {
+                index,
+                generation: 0,
+            })
+        };
+        if let Some(scope) = self.scope_mut(self.current_scope) {
+            scope.effects.push(id);
+        }
+        id
+    }
+
+    pub(crate) fn alloc_scope(&mut self, parent: ScopeId) -> ScopeId {
+        let id = if let Some(index) = self.free_scopes.pop() {
+            let slot = &mut self.scopes[index as usize];
+            slot.alive = true;
+            slot.parent = Some(parent);
+            slot.children.clear();
+            slot.signals.clear();
+            slot.effects.clear();
+            ScopeId(SlotId {
+                index,
+                generation: slot.generation,
+            })
+        } else {
+            let index = self.scopes.len() as u32;
+            self.scopes.push(ScopeSlot {
+                generation: 0,
+                alive: true,
+                parent: Some(parent),
+                children: Vec::new(),
+                signals: Vec::new(),
+                effects: Vec::new(),
+            });
+            ScopeId(SlotId {
+                index,
+                generation: 0,
+            })
+        };
+        if let Some(p) = self.scope_mut(parent) {
+            p.children.push(id);
+        }
+        id
+    }
+
+    pub(crate) fn scope_mut(&mut self, id: ScopeId) -> Option<&mut ScopeSlot> {
+        let slot = self.scopes.get_mut(id.0.index as usize)?;
+        if slot.alive && slot.generation == id.0.generation {
+            Some(slot)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn signal_slot(&self, id: SlotId) -> Option<&SignalSlot> {
+        let slot = self.signals.get(id.index as usize)?;
+        if slot.alive && slot.generation == id.generation {
+            Some(slot)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn signal_slot_mut(&mut self, id: SlotId) -> Option<&mut SignalSlot> {
+        let slot = self.signals.get_mut(id.index as usize)?;
+        if slot.alive && slot.generation == id.generation {
+            Some(slot)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn effect_slot_mut(&mut self, id: EffectId) -> Option<&mut EffectSlot> {
+        let slot = self.effects.get_mut(id.0.index as usize)?;
+        if slot.alive && slot.generation == id.0.generation {
+            Some(slot)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn record_read(&mut self, signal_id: SlotId) {
+        let Some(Some(effect_id)) = self.tracking_stack.last().copied() else {
+            return;
+        };
+        if let Some(sig) = self.signal_slot_mut(signal_id)
+            && !sig.subscribers.contains(&effect_id)
+        {
+            sig.subscribers.push(effect_id);
+        }
+        if let Some(eff) = self.effect_slot_mut(effect_id)
+            && !eff.dependencies.contains(&signal_id)
+        {
+            eff.dependencies.push(signal_id);
+        }
+    }
+
+    pub(crate) fn clear_effect_deps(&mut self, effect_id: EffectId) {
+        let deps = {
+            let Some(eff) = self.effect_slot_mut(effect_id) else {
+                return;
+            };
+            std::mem::take(&mut eff.dependencies)
+        };
+        for sig_id in deps {
+            if let Some(sig) = self.signal_slot_mut(sig_id) {
+                sig.subscribers.retain(|sub| *sub != effect_id);
+            }
+        }
+    }
+
+    pub(crate) fn notify_signal(&mut self, signal_id: SlotId) {
+        let subs = match self.signal_slot(signal_id) {
+            Some(sig) => sig.subscribers.clone(),
+            None => return,
+        };
+        for sub in subs {
+            if let Some(eff) = self.effect_slot_mut(sub)
+                && !eff.dirty
+            {
+                eff.dirty = true;
+                self.dirty_effects.push(sub);
+            }
+        }
+        if let Some(mut hook) = self.ui_dirty_hook.take() {
+            hook();
+            self.ui_dirty_hook = Some(hook);
+        }
+    }
+
+    pub(crate) fn dispose_effect(&mut self, effect_id: EffectId) {
+        self.clear_effect_deps(effect_id);
+        if let Some(eff) = self.effect_slot_mut(effect_id) {
+            eff.alive = false;
+            eff.dirty = false;
+            eff.callback = None;
+            eff.generation = eff.generation.wrapping_add(1);
+            self.free_effects.push(effect_id.0.index);
+        }
+    }
+
+    pub(crate) fn dispose_signal(&mut self, signal_id: SlotId) {
+        if let Some(sig) = self.signal_slot_mut(signal_id) {
+            sig.alive = false;
+            sig.value = None;
+            sig.subscribers.clear();
+            sig.generation = sig.generation.wrapping_add(1);
+            self.free_signals.push(signal_id.index);
+        }
+    }
+
+    pub(crate) fn dispose_scope(&mut self, scope_id: ScopeId) {
+        if scope_id == self.root_scope {
+            return;
+        }
+        let (children, effects, signals, parent) = {
+            let Some(scope) = self.scope_mut(scope_id) else {
+                return;
+            };
+            scope.alive = false;
+            scope.generation = scope.generation.wrapping_add(1);
+            (
+                std::mem::take(&mut scope.children),
+                std::mem::take(&mut scope.effects),
+                std::mem::take(&mut scope.signals),
+                scope.parent.take(),
+            )
+        };
+        self.free_scopes.push(scope_id.0.index);
+
+        for child in children {
+            self.dispose_scope(child);
+        }
+        for eff in effects {
+            self.dispose_effect(eff);
+        }
+        for sig in signals {
+            self.dispose_signal(sig);
+        }
+        if let Some(parent_id) = parent
+            && let Some(p) = self.scope_mut(parent_id)
+        {
+            p.children.retain(|c| *c != scope_id);
+        }
+    }
+}
