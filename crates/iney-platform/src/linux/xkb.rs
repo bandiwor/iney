@@ -242,7 +242,8 @@ impl XkbState {
                 buf.len(),
             )
         };
-        let text = if len > 0 {
+        let mods = self.modifiers();
+        let text = if len > 0 && !mods.ctrl && !mods.alt && !mods.super_key {
             let slice = &buf[..(len as usize).min(buf.len() - 1)];
             std::str::from_utf8(slice)
                 .ok()
@@ -252,8 +253,66 @@ impl XkbState {
             None
         };
 
-        let key = keysym_to_key(sym, text.as_deref());
+        let mut key = keysym_to_key(sym, text.as_deref());
+        // Ensure Ctrl/Alt/Super shortcuts (Ctrl+C, Ctrl+V, Ctrl+X, Ctrl+A, Ctrl+Z, Ctrl+Y)
+        // resolve to canonical Latin letters even when a non-Latin layout (e.g. Russian) is active.
+        if (mods.ctrl || mods.alt || mods.super_key)
+            && !matches!(
+                key,
+                Key::Backspace
+                    | Key::Tab
+                    | Key::Enter
+                    | Key::Escape
+                    | Key::Space
+                    | Key::Delete
+                    | Key::Home
+                    | Key::End
+                    | Key::PageUp
+                    | Key::PageDown
+                    | Key::ArrowLeft
+                    | Key::ArrowRight
+                    | Key::ArrowUp
+                    | Key::ArrowDown
+                    | Key::F(_)
+            )
+            && let Some(latin) = evdev_to_latin_shortcut(evdev_key)
+        {
+            key = Key::Character(latin);
+        }
         (key, text)
+    }
+}
+
+/// Maps physical Linux evdev letter keycodes to canonical lowercase Latin letters for layout-independent shortcuts.
+pub fn evdev_to_latin_shortcut(evdev_key: u32) -> Option<char> {
+    match evdev_key {
+        16 => Some('q'),
+        17 => Some('w'),
+        18 => Some('e'),
+        19 => Some('r'),
+        20 => Some('t'),
+        21 => Some('y'),
+        22 => Some('u'),
+        23 => Some('i'),
+        24 => Some('o'),
+        25 => Some('p'),
+        30 => Some('a'),
+        31 => Some('s'),
+        32 => Some('d'),
+        33 => Some('f'),
+        34 => Some('g'),
+        35 => Some('h'),
+        36 => Some('j'),
+        37 => Some('k'),
+        38 => Some('l'),
+        44 => Some('z'),
+        45 => Some('x'),
+        46 => Some('c'),
+        47 => Some('v'),
+        48 => Some('b'),
+        49 => Some('n'),
+        50 => Some('m'),
+        _ => None,
     }
 }
 
@@ -303,5 +362,21 @@ fn keysym_to_key(sym: u32, text: Option<&str>) -> Key {
                 Key::Unknown(sym)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::evdev_to_latin_shortcut;
+
+    #[test]
+    fn evdev_shortcut_mapping_covers_editing_keys_for_non_latin_layouts() {
+        assert_eq!(evdev_to_latin_shortcut(30), Some('a'));
+        assert_eq!(evdev_to_latin_shortcut(46), Some('c'));
+        assert_eq!(evdev_to_latin_shortcut(47), Some('v'));
+        assert_eq!(evdev_to_latin_shortcut(45), Some('x'));
+        assert_eq!(evdev_to_latin_shortcut(44), Some('z'));
+        assert_eq!(evdev_to_latin_shortcut(21), Some('y'));
+        assert_eq!(evdev_to_latin_shortcut(1), None);
     }
 }

@@ -9,6 +9,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Instant;
 
 use iney_math::{Color, Edges, Point, Rect, Size, Vec2};
 use iney_platform::{CursorShape, DecorationMode, Key, Modifiers, SystemPreferences};
@@ -49,6 +50,7 @@ pub struct Semantics {
     pub description: Option<String>,
     pub focusable: bool,
     pub disabled: bool,
+    pub invalid: bool,
     pub inert: bool,
     pub live: LivePoliteness,
 }
@@ -200,6 +202,8 @@ pub struct SceneNode {
     pub on_click: Option<ClickCallback>,
     pub on_hover: Option<HoverCallback>,
     pub on_pointer_down: Option<PointerRectCallback>,
+    pub on_pointer_move: Option<PointerRectCallback>,
+    pub on_blur: Option<ClickCallback>,
     pub on_right_click: Option<PointCallback>,
     pub on_dismiss: Option<ClickCallback>,
     pub on_text_change: Option<TextCallback>,
@@ -236,6 +240,7 @@ pub enum NodePatch {
     SetAnchorNode(NodeId, Option<NodeId>),
     RebuildVirtualVisible(NodeId),
     SetImage(NodeId, ImageFrame),
+    SetInvalid(NodeId, bool),
 }
 
 impl std::fmt::Debug for NodePatch {
@@ -275,6 +280,7 @@ impl std::fmt::Debug for NodePatch {
                 .field("w", &frame.width)
                 .field("h", &frame.height)
                 .finish(),
+            Self::SetInvalid(id, inv) => f.debug_tuple("SetInvalid").field(id).field(inv).finish(),
         }
     }
 }
@@ -331,8 +337,11 @@ pub struct Scene {
     patches: PatchQueue,
     window_commands: WindowCommandQueue,
 
-    hovered_node: Option<NodeId>,
+    hovered_chain: Vec<NodeId>,
     pressed_node: Option<NodeId>,
+    pressed_chain: Vec<NodeId>,
+    drag_capture_node: Option<NodeId>,
+    last_click: Option<(Instant, NodeId)>,
     focused_node: Option<NodeId>,
     focus_return_stack: Vec<NodeId>,
     keyboard_navigation: bool,
@@ -366,8 +375,11 @@ impl Scene {
             decoration_mode: DecorationMode::ClientSide,
             patches: PatchQueue::new(),
             window_commands: WindowCommandQueue::new(),
-            hovered_node: None,
+            hovered_chain: Vec::new(),
             pressed_node: None,
+            pressed_chain: Vec::new(),
+            drag_capture_node: None,
+            last_click: None,
             focused_node: None,
             focus_return_stack: Vec::new(),
             keyboard_navigation: false,
@@ -482,6 +494,19 @@ impl Scene {
         self.nodes.iter().filter(|n| n.alive).count()
     }
 
+    /// Iterates over all live `(NodeId, &SceneNode)` entries in the flat scene arena.
+    pub fn iter_nodes(&self) -> impl Iterator<Item = (NodeId, &SceneNode)> {
+        self.nodes.iter().enumerate().filter_map(|(i, n)| {
+            n.alive.then_some((
+                NodeId {
+                    index: i as u32,
+                    generation: n.generation,
+                },
+                n,
+            ))
+        })
+    }
+
     pub fn last_dirty_node_count(&self) -> u32 {
         self.dirty_node_count
     }
@@ -526,6 +551,8 @@ impl Scene {
                 on_click: None,
                 on_hover: None,
                 on_pointer_down: None,
+                on_pointer_move: None,
+                on_blur: None,
                 on_right_click: None,
                 on_dismiss: None,
                 on_text_change: None,
@@ -558,6 +585,8 @@ impl Scene {
                 on_click: None,
                 on_hover: None,
                 on_pointer_down: None,
+                on_pointer_move: None,
+                on_blur: None,
                 on_right_click: None,
                 on_dismiss: None,
                 on_text_change: None,
@@ -619,11 +648,16 @@ impl Scene {
             (ch, vslots)
         };
         self.free_list.push(id.index);
-        if self.hovered_node == Some(id) {
-            self.hovered_node = None;
-        }
+        self.hovered_chain.retain(|&n| n != id);
+        self.pressed_chain.retain(|&n| n != id);
         if self.pressed_node == Some(id) {
             self.pressed_node = None;
+        }
+        if self.drag_capture_node == Some(id) {
+            self.drag_capture_node = None;
+        }
+        if self.last_click.is_some_and(|(_, cid)| cid == id) {
+            self.last_click = None;
         }
         if self.focused_node == Some(id) {
             self.focused_node = None;
@@ -805,6 +839,11 @@ impl Scene {
                         *rgba = frame.rgba;
                         *dirty = true;
                         n.dirty.insert(DirtyFlags::PAINT);
+                    }
+                }
+                NodePatch::SetInvalid(id, inv) => {
+                    if let Some(n) = self.node_mut(id) {
+                        n.semantics.invalid = inv;
                     }
                 }
             }

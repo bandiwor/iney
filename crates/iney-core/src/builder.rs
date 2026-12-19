@@ -37,6 +37,8 @@ pub struct View {
     on_click: Option<ClickCallback>,
     on_hover: Option<HoverCallback>,
     on_pointer_down: Option<PointerRectCallback>,
+    on_pointer_move: Option<PointerRectCallback>,
+    on_blur: Option<ClickCallback>,
     on_right_click: Option<PointCallback>,
     on_dismiss: Option<ClickCallback>,
     on_text_change: Option<TextCallback>,
@@ -74,6 +76,8 @@ impl View {
             on_click: None,
             on_hover: None,
             on_pointer_down: None,
+            on_pointer_move: None,
+            on_blur: None,
             on_right_click: None,
             on_dismiss: None,
             on_text_change: None,
@@ -99,6 +103,8 @@ impl View {
             n.on_click = self.on_click;
             n.on_hover = self.on_hover;
             n.on_pointer_down = self.on_pointer_down;
+            n.on_pointer_move = self.on_pointer_move;
+            n.on_blur = self.on_blur;
             n.on_right_click = self.on_right_click;
             n.on_dismiss = self.on_dismiss;
             n.on_text_change = self.on_text_change;
@@ -442,6 +448,14 @@ impl View {
         self
     }
 
+    /// Enables multi-line Enter newlines inside a `text_input` (used by `text_area`).
+    pub fn multiline(mut self, yes: bool) -> Self {
+        if let NodeContent::TextInput { editor, .. } = &mut self.content {
+            editor.multiline = yes;
+        }
+        self
+    }
+
     // ---- Accessibility & Events ----
 
     pub fn role(mut self, role: Role) -> Self {
@@ -487,6 +501,16 @@ impl View {
 
     pub fn on_pointer_down(mut self, f: impl Fn(Point, Rect) + 'static) -> Self {
         self.on_pointer_down = Some(Rc::new(f));
+        self
+    }
+
+    pub fn on_pointer_move(mut self, f: impl Fn(Point, Rect) + 'static) -> Self {
+        self.on_pointer_move = Some(Rc::new(f));
+        self
+    }
+
+    pub fn on_blur(mut self, f: impl Fn() + 'static) -> Self {
+        self.on_blur = Some(Rc::new(f));
         self
     }
 
@@ -635,6 +659,17 @@ impl View {
         self.post_mount.push(Box::new(move |id, patches| {
             create_effect(move || {
                 patches.push(NodePatch::SetOpacity(id, f()));
+            });
+        }));
+        self
+    }
+
+    /// Synchronizes programmatic `aria-invalid` state with visual validation (`:user-invalid`).
+    pub fn bind_invalid(mut self, f: impl Fn() -> bool + 'static) -> Self {
+        self.semantics.invalid = f();
+        self.post_mount.push(Box::new(move |id, patches| {
+            create_effect(move || {
+                patches.push(NodePatch::SetInvalid(id, f()));
             });
         }));
         self

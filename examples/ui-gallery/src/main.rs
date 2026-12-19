@@ -140,7 +140,7 @@ fn build_gallery(telemetry: Signal<PerfTelemetry>, scene: &Scene) -> View {
             .child(field_input(
                 theme,
                 "Work Email",
-                Some("Must contain '@' — validation triggers only after you type."),
+                Some("Must contain '@' — validates after you leave the field or press Enter."),
                 "kira@iney.dev",
                 email,
                 |val| {

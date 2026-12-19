@@ -2,6 +2,7 @@
 
 use std::io::Read;
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::time::{Duration, Instant};
 
 use super::super::wire::MsgBuilder;
 use super::{ObjectKind, WaylandPlatform};
@@ -13,6 +14,13 @@ impl WaylandPlatform {
         else {
             return;
         };
+        if let Some(old_src) = self.clipboard_source_id.take() {
+            let mut destroy = MsgBuilder::new(old_src, 1); // wl_data_source::destroy
+            destroy.finish();
+            self.conn.send_msg(&destroy);
+            self.objects.remove(&old_src);
+        }
+
         let src_id = self.conn.alloc_id();
         self.objects.insert(src_id, ObjectKind::DataSource);
         let mut create = MsgBuilder::new(manager_id, 0); // create_data_source
@@ -52,8 +60,8 @@ impl WaylandPlatform {
             .unwrap_or("text/plain;charset=utf-8");
 
         let mut fds = [0_i32; 2];
-        // SAFETY: creating a pipe pair for Wayland clipboard data transfer.
-        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
+        // SAFETY: creating a non-blocking pipe pair for Wayland clipboard transfer.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } < 0 {
             return None;
         }
         // SAFETY: fds[0] and fds[1] are newly created owned pipe fds.
@@ -70,9 +78,44 @@ impl WaylandPlatform {
         let _ = self.conn.flush();
         drop(write_fd);
 
+        let raw_read = read_fd.as_raw_fd();
         let mut file = std::fs::File::from(read_fd);
-        let mut out = String::new();
-        let _ = file.read_to_string(&mut out);
-        Some(out)
+        let mut out = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        let deadline = Instant::now() + Duration::from_millis(250);
+
+        loop {
+            let rem_ms = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(250) as i32;
+            let mut pfd = libc::pollfd {
+                fd: raw_read,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: polling owned clipboard read fd with bounded timeout.
+            let rc = unsafe { libc::poll(&raw mut pfd, 1, rem_ms) };
+            if rc <= 0 {
+                break;
+            }
+            match file.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    out.extend_from_slice(&chunk[..n]);
+                    if out.len() >= 1_048_576 {
+                        break; // cap at 1 MiB safety limit
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+
+        String::from_utf8(out).ok()
     }
 }

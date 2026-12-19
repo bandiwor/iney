@@ -191,9 +191,9 @@ impl HeadlessApp {
 #[cfg(target_os = "linux")]
 pub mod desktop {
     use super::{
-        Color, CpuRenderer, DisplayList, Duration, Instant, PerfTelemetry, PlatformBackend,
-        PlatformEvent, RenderBackend, Scene, Signal, Size, TextEngine, View, WindowConfig,
-        create_signal, current_rss_mb, drain_cross_thread_updates, set_wake_callback,
+        Color, CpuRenderer, DisplayList, Duration, Instant, Key, Modifiers, PerfTelemetry,
+        PlatformBackend, PlatformEvent, RenderBackend, Scene, Signal, Size, TextEngine, View,
+        WindowConfig, create_signal, current_rss_mb, drain_cross_thread_updates, set_wake_callback,
     };
     use std::io;
 
@@ -203,6 +203,51 @@ pub mod desktop {
     use iney_runtime::{Interest, LocalExecutor, Reactor, Token};
 
     const WAYLAND_TOKEN: Token = Token(1);
+
+    struct HeldKey {
+        key: Key,
+        modifiers: Modifiers,
+        text: Option<String>,
+        next_repeat: Instant,
+    }
+
+    fn is_repeatable_key(key: Key, modifiers: Modifiers) -> bool {
+        match key {
+            Key::Backspace
+            | Key::Delete
+            | Key::ArrowLeft
+            | Key::ArrowRight
+            | Key::ArrowUp
+            | Key::ArrowDown
+            | Key::Home
+            | Key::End
+            | Key::PageUp
+            | Key::PageDown
+            | Key::Space
+            | Key::Enter => !modifiers.alt && !modifiers.super_key,
+            Key::Character(_) => !modifiers.ctrl && !modifiers.alt && !modifiers.super_key,
+            Key::Escape | Key::Tab | Key::F(_) | Key::Unknown(_) => false,
+        }
+    }
+
+    fn keys_match_for_release(held: Key, released: Key) -> bool {
+        if held == released {
+            return true;
+        }
+        match (held, released) {
+            (Key::Character(a), Key::Character(b)) => a.to_lowercase().eq(b.to_lowercase()),
+            _ => false,
+        }
+    }
+
+    fn min_duration(a: Option<Duration>, b: Option<Duration>) -> Option<Duration> {
+        match (a, b) {
+            (Some(x), Some(y)) => Some(x.min(y)),
+            (Some(x), None) => Some(x),
+            (None, Some(y)) => Some(y),
+            (None, None) => None,
+        }
+    }
 
     enum ActiveRenderer {
         VulkanDmabuf {
@@ -318,6 +363,7 @@ pub mod desktop {
         let mut dirty = false;
         let mut pending_resize_commit = false;
         let mut is_maximized = false;
+        let mut held_key: Option<HeldKey> = None;
 
         while running {
             platform.dispatch_events(&mut platform_events)?;
@@ -327,7 +373,11 @@ pub mod desktop {
             for ev in platform_events.drain(..) {
                 match ev {
                     PlatformEvent::CloseRequested { .. } => {
+                        held_key = None;
                         running = false;
+                    }
+                    PlatformEvent::FocusChanged { focused: false, .. } => {
+                        held_key = None;
                     }
                     PlatformEvent::Resized {
                         logical_size,
@@ -356,6 +406,7 @@ pub mod desktop {
                         ..
                     } => {
                         scene.handle_pointer_button(button, pressed, position);
+                        platform.set_cursor(window_id, scene.cursor_shape());
                     }
                     PlatformEvent::Scroll {
                         delta_x, delta_y, ..
@@ -371,7 +422,7 @@ pub mod desktop {
                     } => {
                         let clip = if pressed
                             && modifiers.ctrl
-                            && matches!(key, iney_platform::Key::Character('v' | 'V'))
+                            && matches!(key, Key::Character('v' | 'V'))
                         {
                             platform.clipboard_text()
                         } else {
@@ -380,6 +431,29 @@ pub mod desktop {
                         scene.handle_key(key, pressed, modifiers, text.as_deref(), clip);
                         if let Some(copy_text) = scene.take_clipboard_write() {
                             platform.set_clipboard_text(copy_text);
+                        }
+
+                        if pressed {
+                            let (rate, delay_ms) = platform.key_repeat_info();
+                            if rate > 0 && is_repeatable_key(key, modifiers) {
+                                held_key = Some(HeldKey {
+                                    key,
+                                    modifiers,
+                                    text,
+                                    next_repeat: Instant::now()
+                                        + Duration::from_millis(delay_ms.max(50) as u64),
+                                });
+                            } else if !matches!(key, Key::Unknown(_))
+                                || modifiers.ctrl
+                                || modifiers.alt
+                                || modifiers.super_key
+                            {
+                                held_key = None;
+                            }
+                        } else if let Some(held) = &held_key
+                            && keys_match_for_release(held.key, key)
+                        {
+                            held_key = None;
                         }
                     }
                     PlatformEvent::Ime { event, .. } => {
@@ -397,6 +471,31 @@ pub mod desktop {
                 }
             }
 
+            // Wayland client-side key repeat (driven by `wl_keyboard::repeat_info`).
+            if let Some(held) = &mut held_key {
+                let now = Instant::now();
+                if now >= held.next_repeat {
+                    let (rate, _) = platform.key_repeat_info();
+                    if rate > 0 {
+                        scene.handle_key(
+                            held.key,
+                            true,
+                            held.modifiers,
+                            held.text.as_deref(),
+                            None,
+                        );
+                        if let Some(copy_text) = scene.take_clipboard_write() {
+                            platform.set_clipboard_text(copy_text);
+                        }
+                        let interval = Duration::from_secs_f64(1.0 / f64::from(rate));
+                        held.next_repeat = now + interval;
+                        dirty = true;
+                    } else {
+                        held_key = None;
+                    }
+                }
+            }
+
             // Execute window management commands emitted by CSD titlebars.
             for cmd in scene.take_window_commands() {
                 match cmd {
@@ -411,6 +510,10 @@ pub mod desktop {
                         platform.start_window_resize(window_id, edges);
                     }
                 }
+            }
+
+            if !running {
+                break;
             }
 
             if scene.take_needs_redraw() || max_frames.is_some() {
@@ -605,16 +708,19 @@ pub mod desktop {
                     last_present_instant.and_then(|last| min_dt.checked_sub(last.elapsed()))
                 })
             };
+            let repeat_wait = held_key
+                .as_ref()
+                .map(|h| h.next_repeat.saturating_duration_since(Instant::now()));
+            let base_wait = min_duration(executor.next_timeout(), repeat_wait);
             let timeout = if max_frames.is_some() && configured && !waiting_for_buffer_release {
                 Some(Duration::ZERO)
             } else if dirty && configured && vsync_now && !waiting_for_buffer_release {
-                match (fps_wait_now, executor.next_timeout()) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (Some(a), None) => Some(a),
-                    (None, _) => Some(Duration::ZERO),
+                match fps_wait_now {
+                    Some(fps_dt) => min_duration(Some(fps_dt), base_wait),
+                    None => Some(Duration::ZERO),
                 }
             } else {
-                executor.next_timeout()
+                base_wait
             };
             let _ = reactor.poll(&mut io_events, timeout)?;
         }

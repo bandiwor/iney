@@ -129,6 +129,80 @@ impl ShapedText {
             Rect::new(0.0, 0.0, 1.75, fallback_height)
         }
     }
+
+    /// Computes logical selection highlight rectangles spanning `[start, end)` (single or multi-line).
+    pub fn selection_rects(&self, start: usize, end: usize, fallback_height: f32) -> Vec<Rect> {
+        if start >= end {
+            return Vec::new();
+        }
+        let r0 = self.caret_rect(start, fallback_height);
+        let r1 = self.caret_rect(end, fallback_height);
+        if (r0.y() - r1.y()).abs() < 1.0 {
+            return vec![Rect::new(
+                r0.x().min(r1.x()),
+                r0.y(),
+                (r1.x() - r0.x()).abs().max(4.0),
+                r0.height(),
+            )];
+        }
+        let inv = 1.0 / self.scale_factor;
+        let mut rects = Vec::new();
+        for line in self.layout.lines() {
+            let m = line.metrics();
+            let top = (m.block_min_coord * inv - self.trim_top).max(0.0);
+            let h = (m.line_height * inv).max(fallback_height);
+            if top + h <= r0.y() + 0.5 || top >= r1.y() + r1.height() - 0.5 {
+                continue;
+            }
+            let line_w = (m.advance * inv).max(4.0);
+            if (top - r0.y()).abs() < 1.0 {
+                rects.push(Rect::new(r0.x(), top, (line_w - r0.x()).max(4.0), h));
+            } else if (top - r1.y()).abs() < 1.0 {
+                rects.push(Rect::new(0.0, top, r1.x().max(4.0), h));
+            } else {
+                rects.push(Rect::new(0.0, top, line_w, h));
+            }
+        }
+        if rects.is_empty() {
+            rects.push(Rect::new(
+                r0.x().min(r1.x()),
+                r0.y(),
+                (r1.x() - r0.x()).abs().max(4.0),
+                r0.height(),
+            ));
+        }
+        rects
+    }
+
+    /// Finds the nearest UTF-8 byte boundary in `text` to a logical `local_pos` inside this layout.
+    pub fn hit_byte_index(&self, text: &str, local_pos: Point, fallback_height: f32) -> usize {
+        if text.is_empty() {
+            return 0;
+        }
+        let mut best_idx = 0_usize;
+        let mut best_score = (f32::INFINITY, f32::INFINITY);
+        let candidates = text
+            .char_indices()
+            .map(|(i, _)| i)
+            .chain(std::iter::once(text.len()));
+        for idx in candidates {
+            let r = self.caret_rect(idx, fallback_height);
+            let dy = if local_pos.y < r.top() {
+                r.top() - local_pos.y
+            } else if local_pos.y > r.bottom() {
+                local_pos.y - r.bottom()
+            } else {
+                0.0
+            };
+            let dx = (r.x() - local_pos.x).abs();
+            if dy < best_score.0 - 0.25 || ((dy - best_score.0).abs() <= 0.25 && dx < best_score.1)
+            {
+                best_score = (dy, dx);
+                best_idx = idx;
+            }
+        }
+        best_idx
+    }
 }
 
 /// Shared pure-Rust text engine owning font discovery, layout scratch space, swash scaler,

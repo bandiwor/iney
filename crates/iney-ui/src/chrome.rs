@@ -2,14 +2,15 @@
 //! and automatic SSD respect when compositor enforces server-side decorations).
 
 use iney_core::{Role, View, WindowCommand, WindowCommandQueue, row, text};
-use iney_math::Edges;
-use iney_platform::DecorationMode;
+use iney_math::{Color, Edges};
+use iney_platform::{CursorShape, DecorationMode};
 
 use crate::theme::Theme;
 
 /// Compact CSD titlebar (`44px`, keeping header chrome well under 12% of viewport height).
 ///
-/// - Dragging the empty title region initiates a native window move (`WindowCommand::StartDrag`).
+/// - Dragging the dedicated title/spacer region initiates a native window move
+///   (`WindowCommand::StartDrag`) without intercepting right-side window controls.
 /// - Window controls (`—`, `□`, `×`) automatically hide when `decoration_mode == ServerSide`.
 #[allow(clippy::too_many_arguments)]
 pub fn titlebar(
@@ -45,6 +46,20 @@ pub fn titlebar(
                 })
                 .bind_text_color(move || theme.get().text_muted),
         );
+    }
+
+    let mut drag_region = row()
+        .flex_grow(1.0)
+        .h_full()
+        .gap(12.0)
+        .align_center()
+        .justify_between()
+        .on_pointer_down(move |_, _| {
+            drag_cmds.push(WindowCommand::StartDrag);
+        })
+        .child(left);
+    if let Some(center) = center_slot {
+        drag_region = drag_region.child(center);
     }
 
     let mut controls = row().gap(6.0).align_center();
@@ -83,7 +98,7 @@ pub fn titlebar(
             ));
     }
 
-    let mut bar = row()
+    row()
         .w_full()
         .h(44.0)
         .px(14.0)
@@ -93,15 +108,8 @@ pub fn titlebar(
         .role(Role::Header)
         .bind_bg(move || theme.get().surface)
         .bind_border(1.0, move || theme.get().border_subtle)
-        .on_pointer_down(move |_, _| {
-            drag_cmds.push(WindowCommand::StartDrag);
-        })
-        .child(left);
-
-    if let Some(center) = center_slot {
-        bar = bar.child(center);
-    }
-    bar.child(controls)
+        .child(drag_region)
+        .child(controls)
 }
 
 fn window_ctrl_btn(
@@ -111,10 +119,16 @@ fn window_ctrl_btn(
     is_close: bool,
     on_click: impl Fn() + 'static,
 ) -> View {
+    let t0 = theme.get_untracked();
     let hover = if is_close {
-        theme.get_untracked().danger
+        t0.danger
     } else {
-        theme.get_untracked().surface_hover
+        t0.surface_hover
+    };
+    let active = if is_close {
+        t0.danger.mix_oklab(Color::BLACK, 0.18)
+    } else {
+        t0.surface_active
     };
     row()
         .w(28.0)
@@ -123,9 +137,11 @@ fn window_ctrl_btn(
         .align_center()
         .justify_center()
         .hit_slop(Edges::all(4.0))
+        .cursor(CursorShape::Pointer)
         .role(Role::Button)
         .aria_label(label)
         .hover_bg(hover)
+        .active_bg(active)
         .bind_bg(move || theme.get().surface_elevated)
         .bind_border(1.0, move || theme.get().border_subtle)
         .bind_focus_ring(move || theme.get().focus_ring)

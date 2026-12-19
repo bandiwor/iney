@@ -216,21 +216,21 @@ impl Scene {
                     if let Some(shaped) = cached {
                         if interaction.focused && editor.has_selection() {
                             let sel = editor.selection();
-                            let r0 = shaped.caret_rect(sel.start, tstyle.size * tstyle.line_height);
-                            let r1 = shaped.caret_rect(sel.end, tstyle.size * tstyle.line_height);
-                            let sel_rect = Rect::new(
-                                text_origin.x + r0.x().min(r1.x()),
-                                text_origin.y + r0.y(),
-                                (r1.x() - r0.x()).abs().max(4.0),
-                                r0.height(),
-                            );
-                            list.push(RenderCmd::Quad(Quad {
-                                bounds: sel_rect,
-                                corners: Corners::all(3.0),
-                                fill: Brush::Solid(*selection_color),
-                                border_color: Color::TRANSPARENT,
-                                border_width: 0.0,
-                            }));
+                            let line_h = tstyle.size * tstyle.line_height;
+                            for r in shaped.selection_rects(sel.start, sel.end, line_h) {
+                                list.push(RenderCmd::Quad(Quad {
+                                    bounds: Rect::new(
+                                        text_origin.x + r.x(),
+                                        text_origin.y + r.y(),
+                                        r.width(),
+                                        r.height(),
+                                    ),
+                                    corners: Corners::all(3.0),
+                                    fill: Brush::Solid(*selection_color),
+                                    border_color: Color::TRANSPARENT,
+                                    border_width: 0.0,
+                                }));
+                            }
                         }
                         text_engine.paint(shaped, text_origin, None, list);
                         if interaction.focused {

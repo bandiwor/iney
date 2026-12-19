@@ -93,6 +93,18 @@ impl TextEditor {
         self.caret = self.text.len();
     }
 
+    /// Places the caret at a valid UTF-8 byte boundary (optionally extending selection).
+    pub fn set_caret(&mut self, byte_index: usize, extend_selection: bool) {
+        let mut idx = byte_index.min(self.text.len());
+        while idx > 0 && !self.text.is_char_boundary(idx) {
+            idx -= 1;
+        }
+        self.caret = idx;
+        if !extend_selection {
+            self.anchor = idx;
+        }
+    }
+
     pub fn insert_text(&mut self, s: &str) {
         if s.is_empty() {
             return;
@@ -115,6 +127,11 @@ impl TextEditor {
 
     pub fn set_preedit(&mut self, preedit: Option<String>) {
         self.preedit = preedit.filter(|s| !s.is_empty());
+    }
+
+    /// Returns `true` while an IME composition string is active (guards Enter-to-submit).
+    pub fn is_composing(&self) -> bool {
+        self.preedit.as_deref().is_some_and(|p| !p.is_empty())
     }
 
     pub fn commit_ime(&mut self, text: &str) {

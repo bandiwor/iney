@@ -1,11 +1,13 @@
 //! Hit-testing, pointer/scroll/keyboard/IME routing, top-layer modal trapping, and focus management.
 
+use std::time::{Duration, Instant};
+
 use iney_math::Point;
 use iney_platform::{CursorShape, ImeEvent, Key, Modifiers, MouseButton};
 
 use super::{DirtyFlags, NodeContent, Scene};
-use crate::NodeId;
 use crate::style::{DisplayMode, Overflow, OverlayKind, ScrollDirection};
+use crate::{NodeId, Role};
 
 impl Scene {
     /// Returns the topmost open modal dialog (if any) — when present, the base tree is `inert`.
@@ -97,46 +99,152 @@ impl Scene {
         }
     }
 
+    fn ancestor_chain(&self, start: Option<NodeId>) -> Vec<NodeId> {
+        let mut chain = Vec::new();
+        let mut cur = start;
+        while let Some(id) = cur {
+            chain.push(id);
+            cur = self.node(id).and_then(|n| n.parent);
+        }
+        chain
+    }
+
+    fn resolve_cursor_for_chain(&self, chain: &[NodeId]) -> CursorShape {
+        for &id in chain {
+            let Some(n) = self.node(id) else { continue };
+            if n.semantics.disabled {
+                return CursorShape::NotAllowed;
+            }
+            if n.cursor != CursorShape::Default {
+                return n.cursor;
+            }
+            if matches!(n.content, NodeContent::TextInput { .. }) {
+                return CursorShape::Text;
+            }
+            if n.on_click.is_some()
+                || n.on_pointer_move.is_some()
+                || matches!(
+                    n.semantics.role,
+                    Role::Button
+                        | Role::Link
+                        | Role::Checkbox
+                        | Role::Switch
+                        | Role::Slider
+                        | Role::Tab
+                        | Role::MenuItem
+                )
+            {
+                return CursorShape::Pointer;
+            }
+        }
+        CursorShape::Default
+    }
+
+    fn find_clickable_ancestor(&self, start: Option<NodeId>) -> Option<NodeId> {
+        let mut cur = start;
+        while let Some(id) = cur {
+            if let Some(n) = self.node(id) {
+                if n.semantics.disabled {
+                    return None;
+                }
+                if n.on_click.is_some() {
+                    return Some(id);
+                }
+                cur = n.parent;
+            } else {
+                break;
+            }
+        }
+        None
+    }
+
     pub fn handle_pointer_move(&mut self, pos: Point) {
         self.pointer_pos = pos;
+
+        // Active pointer capture (Slider thumb drag or TextInput mouse-drag selection).
+        if let Some(cap_id) = self.drag_capture_node {
+            let drag = self
+                .node(cap_id)
+                .and_then(|n| n.on_pointer_move.clone().map(|cb| (cb, n.computed_rect)));
+            if let Some((cb, rect)) = drag {
+                cb(pos, rect);
+                self.cursor_shape = CursorShape::Grabbing;
+                self.needs_redraw = true;
+                return;
+            }
+            let text_dragged = if let Some(n) = self.node_mut(cap_id)
+                && let NodeContent::TextInput {
+                    editor,
+                    style: tstyle,
+                    cached,
+                    ..
+                } = &mut n.content
+            {
+                if !editor.display_text().is_empty()
+                    && let Some(shaped) = cached.as_ref()
+                {
+                    let local = Point::new(
+                        pos.x - (n.computed_rect.left() + n.style.padding.left),
+                        pos.y - (n.computed_rect.top() + n.style.padding.top),
+                    );
+                    let idx = shaped.hit_byte_index(
+                        editor.text(),
+                        local,
+                        tstyle.size * tstyle.line_height,
+                    );
+                    editor.set_caret(idx, true);
+                    n.dirty.insert(DirtyFlags::PAINT);
+                }
+                true
+            } else {
+                false
+            };
+            if text_dragged {
+                self.cursor_shape = CursorShape::Text;
+                self.needs_redraw = true;
+                return;
+            }
+            self.drag_capture_node = None;
+        }
+
         let next = self.hit_test(pos);
-        if next != self.hovered_node {
-            let leave_cb = if let Some(prev) = self.hovered_node
-                && let Some(n) = self.node_mut(prev)
-            {
-                n.interaction.hovered = false;
-                n.on_hover.clone()
-            } else {
-                None
-            };
-            let enter_cb = if let Some(cur) = next
-                && let Some(n) = self.node_mut(cur)
-            {
-                n.interaction.hovered = true;
-                n.on_hover.clone()
-            } else {
-                None
-            };
-            self.hovered_node = next;
-            if let Some(cb) = leave_cb {
+        let next_chain = self.ancestor_chain(next);
+
+        if next_chain != self.hovered_chain {
+            let old_chain = std::mem::replace(&mut self.hovered_chain, next_chain);
+            let mut leave_cbs = Vec::new();
+            for &old_id in &old_chain {
+                if !self.hovered_chain.contains(&old_id)
+                    && let Some(n) = self.node_mut(old_id)
+                {
+                    n.interaction.hovered = false;
+                    if let Some(cb) = n.on_hover.clone() {
+                        leave_cbs.push(cb);
+                    }
+                }
+            }
+            let entered: Vec<NodeId> = self
+                .hovered_chain
+                .iter()
+                .copied()
+                .filter(|id| !old_chain.contains(id))
+                .collect();
+            let mut enter_cbs = Vec::new();
+            for new_id in entered {
+                if let Some(n) = self.node_mut(new_id) {
+                    n.interaction.hovered = true;
+                    if let Some(cb) = n.on_hover.clone() {
+                        enter_cbs.push(cb);
+                    }
+                }
+            }
+            for cb in leave_cbs {
                 cb(false);
             }
-            if let Some(cb) = enter_cb {
+            for cb in enter_cbs {
                 cb(true);
             }
-            self.cursor_shape =
-                next.and_then(|id| self.node(id))
-                    .map_or(CursorShape::Default, |n| {
-                        if n.cursor != CursorShape::Default {
-                            n.cursor
-                        } else if matches!(n.content, NodeContent::TextInput { .. }) {
-                            CursorShape::Text
-                        } else if n.on_click.is_some() || n.on_pointer_down.is_some() {
-                            CursorShape::Pointer
-                        } else {
-                            CursorShape::Default
-                        }
-                    });
+            self.cursor_shape = self.resolve_cursor_for_chain(&self.hovered_chain);
             self.needs_redraw = true;
         }
     }
@@ -190,64 +298,152 @@ impl Scene {
 
             if button == MouseButton::Left {
                 self.pressed_node = target;
-                if let Some(tid) = target {
-                    if let Some(n) = self.node_mut(tid) {
+                let chain = self.ancestor_chain(target);
+                for &id in &chain {
+                    if let Some(n) = self.node_mut(id) {
                         n.interaction.pressed = true;
                     }
+                }
+                self.pressed_chain = chain;
+
+                if let Some(tid) = target {
                     // Focus nearest focusable ancestor (or clear focus).
                     let focus_target = self.find_focusable_ancestor(tid);
                     self.set_focus(focus_target, false);
-                    // Invoke nearest `on_pointer_down` handler (e.g. Slider scrub, CSD titlebar drag).
+
+                    // Click inside a TextInput places the caret & starts drag-select; double-click selects all.
+                    if let Some(fid) = focus_target
+                        && self
+                            .node(fid)
+                            .is_some_and(|n| matches!(n.content, NodeContent::TextInput { .. }))
+                    {
+                        let now = Instant::now();
+                        let is_double = self.last_click.is_some_and(|(prev_t, prev_id)| {
+                            prev_id == fid
+                                && now.duration_since(prev_t) <= Duration::from_millis(400)
+                        });
+                        if is_double {
+                            if let Some(n) = self.node_mut(fid)
+                                && let NodeContent::TextInput { editor, .. } = &mut n.content
+                            {
+                                editor.select_all();
+                                n.dirty.insert(DirtyFlags::PAINT);
+                            }
+                            self.last_click = None;
+                        } else {
+                            if let Some(n) = self.node_mut(fid)
+                                && let NodeContent::TextInput {
+                                    editor,
+                                    style: tstyle,
+                                    cached,
+                                    ..
+                                } = &mut n.content
+                            {
+                                let idx = if !editor.display_text().is_empty()
+                                    && let Some(shaped) = cached.as_ref()
+                                {
+                                    let local = Point::new(
+                                        pos.x - (n.computed_rect.left() + n.style.padding.left),
+                                        pos.y - (n.computed_rect.top() + n.style.padding.top),
+                                    );
+                                    shaped.hit_byte_index(
+                                        editor.text(),
+                                        local,
+                                        tstyle.size * tstyle.line_height,
+                                    )
+                                } else {
+                                    0
+                                };
+                                editor.set_caret(idx, false);
+                                n.dirty.insert(DirtyFlags::PAINT);
+                            }
+                            self.drag_capture_node = Some(fid);
+                            self.cursor_shape = CursorShape::Text;
+                            self.last_click = Some((now, fid));
+                        }
+                    } else {
+                        self.last_click = None;
+                    }
+
+                    // Invoke nearest `on_pointer_down` / `on_pointer_move` capture handler
+                    // (e.g. Slider scrub or titlebar drag). STOP bubbling past any interactive
+                    // control (e.g. `×` close button inside a draggable titlebar) so buttons are
+                    // NEVER hijacked by outer drag containers!
                     let mut cur = tid;
                     loop {
-                        let down = self.node(cur).and_then(|n| {
-                            if n.semantics.disabled {
-                                None
-                            } else {
-                                n.on_pointer_down.clone().map(|cb| (cb, n.computed_rect))
-                            }
+                        let action = self.node(cur).map(|n| {
+                            let interactive = n.on_click.is_some()
+                                || matches!(
+                                    n.semantics.role,
+                                    Role::Button
+                                        | Role::TextInput
+                                        | Role::Checkbox
+                                        | Role::Switch
+                                        | Role::Slider
+                                        | Role::Tab
+                                        | Role::MenuItem
+                                );
+                            (
+                                n.semantics.disabled,
+                                interactive,
+                                n.on_pointer_down.clone(),
+                                n.on_pointer_move.is_some(),
+                                n.computed_rect,
+                                n.parent,
+                            )
                         });
-                        if let Some((cb, rect)) = down {
+                        let Some((disabled, interactive, on_down, has_drag, rect, parent)) = action
+                        else {
+                            break;
+                        };
+                        if disabled {
+                            break;
+                        }
+                        if has_drag {
+                            self.drag_capture_node = Some(cur);
+                            self.cursor_shape = CursorShape::Grabbing;
+                        }
+                        if let Some(cb) = on_down {
                             cb(pos, rect);
                             break;
                         }
-                        match self.node(cur).and_then(|n| n.parent) {
+                        if interactive || has_drag {
+                            break;
+                        }
+                        match parent {
                             Some(p) => cur = p,
                             None => break,
                         }
                     }
                 } else {
                     self.set_focus(None, false);
+                    self.last_click = None;
                 }
                 self.needs_redraw = true;
             }
-        } else if button == MouseButton::Left
-            && let Some(prev) = self.pressed_node.take()
-        {
-            if let Some(n) = self.node_mut(prev) {
-                n.interaction.pressed = false;
-            }
-            let release_hit = self.hit_test(pos);
-            if let Some(mut cur) = release_hit {
-                // Bubble click up to nearest clickable ancestor that also contains `prev` or matches.
-                loop {
-                    let cb = self.node(cur).and_then(|n| {
-                        if n.semantics.disabled {
-                            None
-                        } else {
-                            n.on_click.clone()
-                        }
-                    });
-                    if let Some(cb) = cb {
-                        cb();
-                        break;
-                    }
-                    match self.node(cur).and_then(|n| n.parent) {
-                        Some(p) => cur = p,
-                        None => break,
-                    }
+        } else if button == MouseButton::Left {
+            let was_dragging = self.drag_capture_node.take().is_some();
+            let pressed_ids = std::mem::take(&mut self.pressed_chain);
+            for id in pressed_ids {
+                if let Some(n) = self.node_mut(id) {
+                    n.interaction.pressed = false;
                 }
             }
+            if let Some(prev) = self.pressed_node.take()
+                && !was_dragging
+            {
+                let release_hit = self.hit_test(pos);
+                let press_btn = self.find_clickable_ancestor(Some(prev));
+                let release_btn = self.find_clickable_ancestor(release_hit);
+                if let Some(btn_id) = release_btn
+                    && press_btn == Some(btn_id)
+                    && let Some(cb) = self.node(btn_id).and_then(|n| n.on_click.clone())
+                {
+                    cb();
+                }
+            }
+            let cur_chain = self.ancestor_chain(self.hit_test(pos));
+            self.cursor_shape = self.resolve_cursor_for_chain(&cur_chain);
             self.needs_redraw = true;
         }
     }
@@ -317,6 +513,14 @@ impl Scene {
                 self.needs_redraw = true;
                 return;
             }
+            // Modern Web Guidance `prevent-page-scroll-under-modal-dialog`:
+            // contain scroll gestures inside modal dialogs so the background page never scrolls.
+            if self
+                .node(cur)
+                .is_some_and(|n| matches!(n.style.overlay, OverlayKind::ModalDialog { .. }))
+            {
+                return;
+            }
             match self.node(cur).and_then(|n| n.parent) {
                 Some(p) => cur = p,
                 None => break,
@@ -383,12 +587,18 @@ impl Scene {
             {
                 let mut mutated = false;
                 match key {
+                    // IME-safe Enter-to-submit (Modern Web Guidance `ime-safe-enter-submit`):
+                    // never submit while an IME composition string is active.
                     Key::Enter if !modifiers.shift && !editor.multiline => {
-                        submitted_text = Some(editor.text().to_owned());
+                        if !editor.is_composing() {
+                            submitted_text = Some(editor.text().to_owned());
+                        }
                     }
                     Key::Enter => {
-                        editor.insert_text("\n");
-                        mutated = true;
+                        if !editor.is_composing() {
+                            editor.insert_text("\n");
+                            mutated = true;
+                        }
                     }
                     Key::Backspace => {
                         editor.backspace(modifiers.ctrl);
@@ -448,6 +658,8 @@ impl Scene {
                     *cached = None;
                     n.dirty = DirtyFlags::ALL;
                     changed_text = Some(editor.text().to_owned());
+                } else {
+                    n.dirty.insert(DirtyFlags::PAINT);
                 }
             }
 
@@ -525,18 +737,24 @@ impl Scene {
             }
             return;
         }
-        if let Some(prev) = self.focused_node
+        let blur_cb = if let Some(prev) = self.focused_node
             && let Some(n) = self.node_mut(prev)
         {
             n.interaction.focused = false;
             n.interaction.focus_visible = false;
-        }
+            n.on_blur.clone()
+        } else {
+            None
+        };
         self.focused_node = target;
         if let Some(next) = target
             && let Some(n) = self.node_mut(next)
         {
             n.interaction.focused = true;
             n.interaction.focus_visible = focus_visible;
+        }
+        if let Some(cb) = blur_cb {
+            cb();
         }
         self.needs_redraw = true;
     }

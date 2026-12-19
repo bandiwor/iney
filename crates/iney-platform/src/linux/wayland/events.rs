@@ -236,6 +236,15 @@ impl WaylandPlatform {
                 5 => {
                     // selection(offer_id)
                     let offer_id = r.u32().unwrap_or(0);
+                    if let Some(old_offer) = self.active_selection_offer
+                        && old_offer != offer_id
+                    {
+                        let mut destroy = MsgBuilder::new(old_offer, 2); // wl_data_offer::destroy
+                        destroy.finish();
+                        self.conn.send_msg(&destroy);
+                        self.offer_mimes.remove(&old_offer);
+                        self.objects.remove(&old_offer);
+                    }
                     self.active_selection_offer = if offer_id == 0 { None } else { Some(offer_id) };
                 }
                 _ => {}
@@ -257,9 +266,15 @@ impl WaylandPlatform {
                         let mut file = std::fs::File::from(fd);
                         let _ = file.write_all(text.as_bytes());
                     }
-                } else if opcode == 2 && self.clipboard_source_id == Some(obj_id) {
+                } else if opcode == 2 {
                     // cancelled
-                    self.clipboard_source_id = None;
+                    if self.clipboard_source_id == Some(obj_id) {
+                        self.clipboard_source_id = None;
+                    }
+                    let mut destroy = MsgBuilder::new(obj_id, 1); // wl_data_source::destroy
+                    destroy.finish();
+                    self.conn.send_msg(&destroy);
+                    self.objects.remove(&obj_id);
                 }
             }
             ObjectKind::TextInput => self.handle_text_input_event(opcode, &mut r),
@@ -514,6 +529,13 @@ impl WaylandPlatform {
                 let group = r.u32().unwrap_or(0);
                 if let Some(xkb) = &mut self.xkb {
                     xkb.update_modifiers(depressed, latched, locked, group);
+                }
+            }
+            5 => {
+                // repeat_info(rate: int32, delay: int32)
+                if let (Some(rate), Some(delay)) = (r.i32(), r.i32()) {
+                    self.key_repeat_rate = rate.max(0);
+                    self.key_repeat_delay_ms = delay.max(50);
                 }
             }
             _ => {}

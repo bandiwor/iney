@@ -260,4 +260,243 @@ mod tests {
         );
         assert!(rect.left() >= 0.0 && rect.top() >= 0.0);
     }
+
+    #[test]
+    fn hover_cursor_inherits_pointer_over_button_text_and_click_beats_outer_drag() {
+        reset_runtime();
+        let dragged = create_signal(false);
+        let closed = create_signal(false);
+        let btn_id = Rc::new(Cell::new(None));
+        let btn_cap = Rc::clone(&btn_id);
+        let txt_id = Rc::new(Cell::new(None));
+        let txt_cap = Rc::clone(&txt_id);
+
+        let mut app = HeadlessApp::new(400, 120, 1.0, Color::BLACK, move |_, _| {
+            row()
+                .w_full()
+                .h(44.0)
+                .px(12.0)
+                .justify_between()
+                .align_center()
+                .on_pointer_down(move |_, _| dragged.set(true))
+                .child(text("Titlebar"))
+                .child(
+                    row()
+                        .capture_id(move |id| btn_cap.set(Some(id)))
+                        .w(32.0)
+                        .h(32.0)
+                        .align_center()
+                        .justify_center()
+                        .role(Role::Button)
+                        .on_click(move || closed.set(true))
+                        .child(text("×").capture_id(move |id| txt_cap.set(Some(id)))),
+                )
+        });
+        app.render_frame().expect("render");
+
+        let txt_rect = app
+            .scene()
+            .node(txt_id.get().expect("txt"))
+            .expect("txt node")
+            .computed_rect;
+        app.scene_mut().handle_pointer_move(txt_rect.center());
+        assert_eq!(
+            app.scene().cursor_shape(),
+            iney_platform::CursorShape::Pointer,
+            "hovering text inside a button must inherit Pointer cursor"
+        );
+        assert!(
+            app.scene()
+                .node(btn_id.get().expect("btn"))
+                .expect("btn node")
+                .interaction
+                .hovered,
+            "parent button must stay hovered when pointer is over its text child"
+        );
+
+        app.click(txt_rect.center());
+        assert!(closed.get(), "clicking button text must fire on_click");
+        assert!(
+            !dragged.get(),
+            "outer header on_pointer_down must not hijack button press"
+        );
+    }
+
+    #[test]
+    fn slider_drag_capture_continues_outside_vertical_bounds() {
+        reset_runtime();
+        let val = create_signal(0.0_f32);
+        let track_id = Rc::new(Cell::new(None));
+        let track_cap = Rc::clone(&track_id);
+
+        let mut app = HeadlessApp::new(400, 200, 1.0, Color::BLACK, move |_, _| {
+            col().w_full().h_full().p(20.0).child(
+                row()
+                    .capture_id(move |id| track_cap.set(Some(id)))
+                    .w(200.0)
+                    .h(32.0)
+                    .role(Role::Slider)
+                    .on_pointer_down(move |pos, rect| {
+                        let r = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+                        val.set((r * 100.0).round());
+                    })
+                    .on_pointer_move(move |pos, rect| {
+                        let r = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+                        val.set((r * 100.0).round());
+                    }),
+            )
+        });
+        app.render_frame().expect("render");
+
+        let rect = app
+            .scene()
+            .node(track_id.get().expect("track"))
+            .expect("track node")
+            .computed_rect;
+        let start = Point::new(rect.left() + rect.width() * 0.2, rect.center().y);
+        app.scene_mut().handle_pointer_move(start);
+        app.scene_mut()
+            .handle_pointer_button(iney_platform::MouseButton::Left, true, start);
+        assert_eq!(val.get(), 20.0);
+
+        // Drag far below the track horizontally to 80%.
+        let dragged_pos = Point::new(rect.left() + rect.width() * 0.8, rect.bottom() + 90.0);
+        app.scene_mut().handle_pointer_move(dragged_pos);
+        assert_eq!(val.get(), 80.0);
+        assert_eq!(
+            app.scene().cursor_shape(),
+            iney_platform::CursorShape::Grabbing
+        );
+
+        app.scene_mut()
+            .handle_pointer_button(iney_platform::MouseButton::Left, false, dragged_pos);
+        // Subsequent move after release must no longer scrub the slider.
+        app.scene_mut()
+            .handle_pointer_move(Point::new(rect.left() + 10.0, rect.bottom() + 90.0));
+        assert_eq!(val.get(), 80.0);
+    }
+
+    #[test]
+    fn text_input_shortcuts_clipboard_ime_guard_and_blur() {
+        reset_runtime();
+        let current = create_signal(String::new());
+        let submits = create_signal(0_u32);
+        let blurs = create_signal(0_u32);
+        let inp_id = Rc::new(Cell::new(None));
+        let inp_cap = Rc::clone(&inp_id);
+
+        let mut app = HeadlessApp::new(500, 200, 1.0, Color::BLACK, move |_, _| {
+            col().w_full().h_full().p(16.0).child(
+                text_input("Type...")
+                    .capture_id(move |id| inp_cap.set(Some(id)))
+                    .w(300.0)
+                    .h(36.0)
+                    .px(10.0)
+                    .py(8.0)
+                    .on_text_change(move |s| current.set(s.to_owned()))
+                    .on_submit(move |_| submits.update(|n| *n += 1))
+                    .on_blur(move || blurs.update(|n| *n += 1)),
+            )
+        });
+        app.render_frame().expect("render");
+        let rect = app
+            .scene()
+            .node(inp_id.get().expect("inp"))
+            .expect("inp node")
+            .computed_rect;
+        app.click(rect.center());
+        app.type_text("Hello world");
+        assert_eq!(current.get(), "Hello world");
+
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        // Ctrl+A then Ctrl+C
+        app.press_key(Key::Character('a'), ctrl, None);
+        app.press_key(Key::Character('c'), ctrl, None);
+        assert_eq!(
+            app.scene_mut().take_clipboard_write().as_deref(),
+            Some("Hello world")
+        );
+
+        // Ctrl+X cuts entire selection
+        app.press_key(Key::Character('x'), ctrl, None);
+        assert_eq!(current.get(), "");
+        assert_eq!(
+            app.scene_mut().take_clipboard_write().as_deref(),
+            Some("Hello world")
+        );
+
+        // Ctrl+V pastes back
+        app.scene_mut().handle_key(
+            Key::Character('v'),
+            true,
+            ctrl,
+            None,
+            Some(String::from("Pasted!")),
+        );
+        assert_eq!(current.get(), "Pasted!");
+
+        // Ctrl+Z undo & Ctrl+Y redo
+        app.press_key(Key::Character('z'), ctrl, None);
+        assert_eq!(current.get(), "");
+        app.press_key(Key::Character('y'), ctrl, None);
+        assert_eq!(current.get(), "Pasted!");
+
+        // IME composition blocks Enter-to-submit (MWG ime-safe-enter-submit).
+        app.scene_mut()
+            .handle_ime(iney_platform::ImeEvent::Preedit {
+                text: String::from("nihon"),
+                cursor: None,
+            });
+        app.press_key(Key::Enter, Modifiers::default(), None);
+        assert_eq!(submits.get(), 0, "Enter must not submit during IME preedit");
+
+        app.scene_mut()
+            .handle_ime(iney_platform::ImeEvent::Commit(String::from("日本")));
+        app.press_key(Key::Enter, Modifiers::default(), None);
+        assert_eq!(submits.get(), 1);
+
+        // Clicking outside triggers on_blur.
+        app.click(Point::new(450.0, 180.0));
+        assert_eq!(blurs.get(), 1);
+    }
+
+    #[test]
+    fn modal_dialog_blocks_background_scroll() {
+        reset_runtime();
+        let scroll_id = Rc::new(Cell::new(None));
+        let scroll_cap = Rc::clone(&scroll_id);
+
+        let mut app = HeadlessApp::new(500, 300, 1.0, Color::BLACK, move |_, _| {
+            let mut list = scroll_y()
+                .capture_id(move |id| scroll_cap.set(Some(id)))
+                .w_full()
+                .h_full();
+            for i in 0..30 {
+                list = list.child(row().w_full().h(40.0).child(text(format!("Row {i}"))));
+            }
+            col().w_full().h_full().child(list).child(
+                modal_dialog(true, Color::BLACK.with_alpha(0.5))
+                    .w(260.0)
+                    .h(140.0)
+                    .p(16.0)
+                    .bg(Color::WHITE)
+                    .child(text("Dialog")),
+            )
+        });
+        app.render_frame().expect("render");
+        // Scroll directly over the centered modal dialog.
+        app.scroll(Point::new(250.0, 150.0), 40.0);
+        let offset = app
+            .scene()
+            .node(scroll_id.get().expect("scroll"))
+            .expect("scroll node")
+            .scroll_offset;
+        assert_eq!(
+            offset.y, 0.0,
+            "background scroll container must not scroll while modal is open"
+        );
+    }
 }

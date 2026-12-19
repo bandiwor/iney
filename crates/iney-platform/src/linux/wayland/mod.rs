@@ -152,6 +152,8 @@ pub struct WaylandPlatform {
     keyboard_focus: Option<WindowId>,
     touch_focus: HashMap<i32, WindowId>,
     xkb: Option<XkbState>,
+    key_repeat_rate: i32,
+    key_repeat_delay_ms: i32,
 
     // Clipboard state
     active_selection_offer: Option<u32>,
@@ -207,6 +209,8 @@ impl WaylandPlatform {
             keyboard_focus: None,
             touch_focus: HashMap::new(),
             xkb: XkbState::load(),
+            key_repeat_rate: 25,
+            key_repeat_delay_ms: 400,
             active_selection_offer: None,
             offer_mimes: HashMap::new(),
             clipboard_source_id: None,
@@ -280,6 +284,11 @@ impl WaylandPlatform {
     /// Returns `true` if `wp_cursor_shape_manager_v1` is supported by the compositor.
     pub fn supports_cursor_shape(&self) -> bool {
         self.globals.cursor_shape_manager.is_some()
+    }
+
+    /// Returns `(rate_per_sec, delay_ms)` advertised by `wl_keyboard::repeat_info`.
+    pub fn key_repeat_info(&self) -> (i32, i32) {
+        (self.key_repeat_rate, self.key_repeat_delay_ms)
     }
 
     /// Returns `true` if the compositor has sent the initial `xdg_surface::configure` for `window`.

@@ -3,15 +3,18 @@
 use std::rc::Rc;
 
 use iney_core::{
-    AnchorPlacement, Justify, Length, LivePoliteness, NodeId, Role, View, col, popover, row, text,
-    text_input, text_reactive,
+    AnchorPlacement, Justify, Length, LivePoliteness, NodeId, Role, View, col, popover, row, stack,
+    text, text_input, text_reactive,
 };
-use iney_math::{Color, Edges};
-use iney_platform::Key;
+use iney_math::{Color, Edges, Point, Rect};
+use iney_platform::{CursorShape, Key};
 use iney_reactive::{Signal, create_signal};
 
 use crate::theme::Theme;
 
+/// Validated text field following Modern Web Guidance (`:user-invalid` / `:user-valid`):
+/// shows validation errors only after the user blurs or submits a modified field, clears
+/// immediately once corrected, syncs `aria-invalid`, and pairs color with a `⚠` cue.
 pub fn field_input(
     theme: Theme,
     label: impl Into<String>,
@@ -20,11 +23,13 @@ pub fn field_input(
     value: Signal<String>,
     validator: impl Fn(&str) -> Option<String> + 'static,
 ) -> View {
-    let interacted = create_signal(false);
+    let touched = create_signal(false);
+    let committed = create_signal(false);
     let validator = Rc::new(validator);
     let validator_err = Rc::clone(&validator);
     let validator_border = Rc::clone(&validator);
     let validator_vis = Rc::clone(&validator);
+    let validator_invalid = Rc::clone(&validator);
     let label_str = label.into();
 
     let mut wrapper = col().w_full().gap(5.0).child(
@@ -49,15 +54,20 @@ pub fn field_input(
         .rounded(10.0)
         .font_size(14.0)
         .aria_label(label_str)
+        .bind_invalid(move || committed.get() && validator_invalid(&value.get()).is_some())
         .bind_bg(move || theme.get().surface_elevated)
         .bind_text_color(move || theme.get().text)
         .bind_focus_ring(move || theme.get().focus_ring)
         .bind_style_from(
             move || {
                 let t = theme.get();
-                let invalid = interacted.get() && validator_border(&value.get()).is_some();
-                if invalid {
+                let is_committed = committed.get();
+                let is_touched = touched.get();
+                let has_err = validator_border(&value.get()).is_some();
+                if is_committed && has_err {
                     (1.5, t.danger)
+                } else if is_committed && is_touched && !has_err {
+                    (1.5, t.success)
                 } else {
                     (t.border_width(), t.border_subtle)
                 }
@@ -68,20 +78,28 @@ pub fn field_input(
             },
         )
         .on_text_change(move |txt| {
-            interacted.set(true);
+            touched.set(true);
             value.set(txt.to_owned());
         })
+        .on_blur(move || {
+            if touched.get_untracked() {
+                committed.set(true);
+            }
+        })
         .on_submit(move |_| {
-            interacted.set(true);
+            touched.set(true);
+            committed.set(true);
         });
 
     let err_view = text_reactive(move || {
-        if !interacted.get() {
+        if !committed.get() {
             return String::new();
         }
-        validator_err(&value.get()).unwrap_or_default()
+        validator_err(&value.get())
+            .map(|msg| format!("⚠ {msg}"))
+            .unwrap_or_default()
     })
-    .visible_when(move || interacted.get() && validator_vis(&value.get()).is_some())
+    .visible_when(move || committed.get() && validator_vis(&value.get()).is_some())
     .font_size(12.0)
     .live(LivePoliteness::Polite)
     .bind_text_color(move || theme.get().danger);
@@ -113,6 +131,7 @@ pub fn text_area(
     }
     wrapper.child(
         text_input(placeholder)
+            .multiline(true)
             .w_full()
             .min_h(82.0)
             .px(12.0)
@@ -136,12 +155,13 @@ pub fn checkbox(theme: Theme, label: impl Into<String>, checked: Signal<bool>) -
         .align_center()
         .py(4.0)
         .hit_slop(Edges::all(4.0))
+        .cursor(CursorShape::Pointer)
         .role(Role::Checkbox)
         .aria_label(label_str.clone())
         .bind_focus_ring(move || theme.get().focus_ring)
         .on_click(move || checked.update(|v| *v = !*v))
         .on_key(move |key, _| {
-            if matches!(key, Key::Character(' ') | Key::Enter) {
+            if matches!(key, Key::Space | Key::Character(' ') | Key::Enter) {
                 checked.update(|v| *v = !*v);
                 true
             } else {
@@ -205,12 +225,13 @@ pub fn switch(theme: Theme, label: impl Into<String>, on: Signal<bool>) -> View 
         .align_center()
         .py(4.0)
         .hit_slop(Edges::all(4.0))
+        .cursor(CursorShape::Pointer)
         .role(Role::Switch)
         .aria_label(label_str.clone())
         .bind_focus_ring(move || theme.get().focus_ring)
         .on_click(move || on.update(|v| *v = !*v))
         .on_key(move |key, _| {
-            if matches!(key, Key::Character(' ') | Key::Enter) {
+            if matches!(key, Key::Space | Key::Character(' ') | Key::Enter) {
                 on.update(|v| *v = !*v);
                 true
             } else {
@@ -270,6 +291,7 @@ pub fn radio_group(theme: Theme, options: &[&str], selected: Signal<usize>) -> V
                 .gap(10.0)
                 .align_center()
                 .py(4.0)
+                .cursor(CursorShape::Pointer)
                 .role(Role::Button)
                 .aria_label(label_str.clone())
                 .bind_focus_ring(move || theme.get().focus_ring)
@@ -315,7 +337,9 @@ pub fn radio_group(theme: Theme, options: &[&str], selected: Signal<usize>) -> V
     group
 }
 
-/// Interactive range slider supporting direct pointer click/scrubbing and `ArrowLeft`/`ArrowRight`.
+/// Interactive range slider supporting click, continuous hold-and-drag scrubbing (even when the
+/// pointer drifts off-track), visible high-contrast thumb, and full keyboard navigation
+/// (`Arrow*`, `PageUp`/`PageDown`, `Home`/`End`).
 pub fn slider(
     theme: Theme,
     label: impl Into<String>,
@@ -325,11 +349,27 @@ pub fn slider(
     value: Signal<f32>,
 ) -> View {
     let span = (max - min).max(f32::EPSILON);
+    let step_val = if step > 0.0 { step } else { span * 0.01 };
+    let thumb_sz = 20.0_f32;
     let label_str = label.into();
+
+    let scrub = Rc::new(move |pos: Point, rect: Rect| {
+        let track_span = (rect.width() - thumb_sz).max(1.0);
+        let ratio = ((pos.x - (rect.left() + thumb_sz * 0.5)) / track_span).clamp(0.0, 1.0);
+        let raw = min + ratio * span;
+        let snapped = if step > 0.0 {
+            min + ((raw - min) / step).round() * step
+        } else {
+            raw
+        };
+        value.set(snapped.clamp(min, max));
+    });
+    let scrub_down = Rc::clone(&scrub);
+    let scrub_move = scrub;
 
     col()
         .w_full()
-        .gap(6.0)
+        .gap(4.0)
         .child(
             row()
                 .w_full()
@@ -349,31 +389,40 @@ pub fn slider(
                 ),
         )
         .child(
-            row()
+            stack()
                 .w_full()
-                .h(26.0)
-                .align_center()
+                .h(36.0)
+                .justify_center()
+                .cursor(CursorShape::Pointer)
                 .role(Role::Slider)
                 .aria_label(label_str)
                 .focusable(true)
                 .bind_focus_ring(move || theme.get().focus_ring)
-                .on_pointer_down(move |pos, rect| {
-                    let ratio = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
-                    let raw = min + ratio * span;
-                    let snapped = if step > 0.0 {
-                        (raw / step).round() * step
-                    } else {
-                        raw
-                    };
-                    value.set(snapped.clamp(min, max));
-                })
+                .on_pointer_down(move |pos, rect| scrub_down(pos, rect))
+                .on_pointer_move(move |pos, rect| scrub_move(pos, rect))
                 .on_key(move |key, _| match key {
                     Key::ArrowLeft | Key::ArrowDown => {
-                        value.update(|v| *v = (*v - step.max(1.0)).clamp(min, max));
+                        value.update(|v| *v = (*v - step_val).clamp(min, max));
                         true
                     }
                     Key::ArrowRight | Key::ArrowUp => {
-                        value.update(|v| *v = (*v + step.max(1.0)).clamp(min, max));
+                        value.update(|v| *v = (*v + step_val).clamp(min, max));
+                        true
+                    }
+                    Key::PageDown => {
+                        value.update(|v| *v = (*v - step_val * 10.0).clamp(min, max));
+                        true
+                    }
+                    Key::PageUp => {
+                        value.update(|v| *v = (*v + step_val * 10.0).clamp(min, max));
+                        true
+                    }
+                    Key::Home => {
+                        value.set(min);
+                        true
+                    }
+                    Key::End => {
+                        value.set(max);
                         true
                     }
                     _ => false,
@@ -385,7 +434,7 @@ pub fn slider(
                         .rounded(4.0)
                         .clip()
                         .bind_bg(move || theme.get().surface_elevated)
-                        .bind_border(1.0, move || theme.get().border_subtle)
+                        .bind_border(1.0, move || theme.get().border)
                         .child(
                             row()
                                 .h_full()
@@ -396,6 +445,29 @@ pub fn slider(
                                 })
                                 .bind_bg(move || theme.get().accent),
                         ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .h(thumb_sz)
+                        .align_center()
+                        .child(row().h(1.0).bind_style_from(
+                            move || ((value.get() - min) / span).clamp(0.0, 1.0),
+                            |pct, s| s.flex_grow = pct.max(0.0001),
+                        ))
+                        .child(
+                            row()
+                                .w(thumb_sz)
+                                .h(thumb_sz)
+                                .rounded(thumb_sz * 0.5)
+                                .shadow(6.0, 2.0, Color::BLACK.with_alpha(0.32))
+                                .bg(Color::WHITE)
+                                .bind_border(2.5, move || theme.get().accent),
+                        )
+                        .child(row().h(1.0).bind_style_from(
+                            move || 1.0 - ((value.get() - min) / span).clamp(0.0, 1.0),
+                            |rem, s| s.flex_grow = rem.max(0.0001),
+                        )),
                 ),
         )
 }
