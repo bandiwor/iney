@@ -1,6 +1,19 @@
 //! Hybrid 2D/UI/Video GPU renderer (Vulkan 1.3+) and deterministic CPU/headless fallback.
 
+pub mod atlas;
+pub mod cpu;
+pub mod stubs;
+pub mod vector;
+#[cfg(target_os = "linux")]
+pub mod vulkan;
+
 use iney_math::{Color, Corners, Point, Rect, Size, Transform2D};
+
+pub use atlas::{AtlasAlloc, ShelfAtlas};
+pub use cpu::CpuRenderer;
+pub use vector::{PathCmd, VectorPath};
+#[cfg(target_os = "linux")]
+pub use vulkan::{ExportedDmabuf, VulkanRenderer};
 
 /// Identifier for a texture or glyph atlas page managed by `RenderBackend`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
