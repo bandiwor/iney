@@ -21,13 +21,27 @@ impl Scene {
         self.paint_node(root, viewport_clip, text_engine, list, &mut overlays);
 
         for overlay_id in overlays {
-            if let Some(OverlayKind::ModalDialog { scrim, .. }) =
-                self.node(overlay_id).map(|n| n.style.overlay())
-                && scrim.a > 0.001
-            {
-                list.push_solid_quad(viewport_clip, Corners::ZERO, scrim, Color::TRANSPARENT, 0.0);
-            }
-            self.paint_node_unchecked(overlay_id, viewport_clip, text_engine, list);
+            self.paint_overlay(overlay_id, viewport_clip, text_engine, list);
+        }
+    }
+
+    fn paint_overlay(
+        &mut self,
+        overlay_id: NodeId,
+        viewport_clip: Rect,
+        text_engine: &mut TextEngine,
+        list: &mut DisplayList,
+    ) {
+        if let Some(OverlayKind::ModalDialog { scrim, .. }) =
+            self.node(overlay_id).map(|n| n.style.overlay())
+            && scrim.a > 0.001
+        {
+            list.push_solid_quad(viewport_clip, Corners::ZERO, scrim, Color::TRANSPARENT, 0.0);
+        }
+        let mut nested = Vec::new();
+        self.paint_node_inner(overlay_id, viewport_clip, text_engine, list, &mut nested);
+        for nested_id in nested {
+            self.paint_overlay(nested_id, viewport_clip, text_engine, list);
         }
     }
 
@@ -51,17 +65,6 @@ impl Scene {
             return;
         }
         self.paint_node_inner(id, parent_clip, text_engine, list, overlays);
-    }
-
-    fn paint_node_unchecked(
-        &mut self,
-        id: NodeId,
-        parent_clip: Rect,
-        text_engine: &mut TextEngine,
-        list: &mut DisplayList,
-    ) {
-        let mut nested = Vec::new();
-        self.paint_node_inner(id, parent_clip, text_engine, list, &mut nested);
     }
 
     fn paint_node_inner(

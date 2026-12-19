@@ -186,4 +186,186 @@ mod tests {
         app.press_key(Key::Home, Modifiers::default(), None);
         assert_eq!(volume.get(), 0.0);
     }
+
+    #[test]
+    fn nested_menu_and_select_have_compact_width_and_render_submenus() {
+        use iney_core::{HeadlessApp, NodeId, Role, col, row};
+        use iney_reactive::{Signal, create_signal, reset_runtime};
+        use std::rc::Rc;
+
+        reset_runtime();
+        let theme = Theme::new(ThemeTokens::dark(false));
+        let menu_open = create_signal(false);
+        let menu_anchor: Signal<Option<NodeId>> = create_signal(None);
+        let sub_clicked = create_signal(false);
+        let quality = create_signal(0_usize);
+
+        let mut app = HeadlessApp::new(1120, 760, 1.0, theme.get_untracked().bg, move |_, _| {
+            col()
+                .w_full()
+                .h_full()
+                .p(24.0)
+                .gap(16.0)
+                .child(
+                    row().gap(12.0).child(
+                        button(
+                            theme,
+                            "Nested Menu ▾",
+                            ButtonVariant::Secondary,
+                            ButtonSize::Md,
+                            move || menu_open.update(|v| *v = !*v),
+                        )
+                        .capture_id(move |id| menu_anchor.set(Some(id))),
+                    ),
+                )
+                .child(col().w(420.0).child(select(
+                    theme,
+                    "Quality",
+                    vec![
+                        String::from("2160p 60fps AV1"),
+                        String::from("1440p 60fps VP9"),
+                    ],
+                    quality,
+                )))
+                .child(menu(
+                    theme,
+                    menu_anchor,
+                    menu_open,
+                    vec![
+                        MenuEntry::Action {
+                            label: String::from("Copy Theme Tokens"),
+                            shortcut: Some(String::from("Ctrl+C")),
+                            on_select: Rc::new(|| {}),
+                        },
+                        MenuEntry::Submenu {
+                            label: String::from("Export Snapshot"),
+                            items: vec![
+                                MenuEntry::Action {
+                                    label: String::from("PNG (Lossless)"),
+                                    shortcut: None,
+                                    on_select: Rc::new(move || sub_clicked.set(true)),
+                                },
+                                MenuEntry::Action {
+                                    label: String::from("WebP"),
+                                    shortcut: None,
+                                    on_select: Rc::new(|| {}),
+                                },
+                            ],
+                        },
+                    ],
+                ))
+        });
+        app.render_frame().expect("frame 0");
+
+        // 1. Click "Nested Menu ▾" -> root menu opens with compact width (NOT full screen 1096px!).
+        let trigger_id = menu_anchor.get_untracked().expect("menu trigger");
+        let trigger_rect = app.scene().node_rect(trigger_id);
+        app.click(trigger_rect.center());
+        let stats_before_sub = app.render_frame().expect("root menu frame");
+        assert!(menu_open.get(), "root menu must open on trigger click");
+
+        let visible_menus: Vec<NodeId> = app
+            .scene()
+            .iter_nodes()
+            .filter(|(_, n)| n.is_visible() && n.semantics.role == Role::Menu)
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(visible_menus.len(), 1, "only root menu should be open");
+        let root_menu_rect = app.scene().node_rect(visible_menus[0]);
+        assert!(
+            root_menu_rect.width() >= 215.0 && root_menu_rect.width() <= 325.0,
+            "root menu must be compact, got width {}",
+            root_menu_rect.width()
+        );
+
+        // 2. Hover "Export Snapshot ▸" (2nd child of root menu) -> submenu opens & paints!
+        let export_item = app
+            .scene()
+            .node(visible_menus[0])
+            .expect("root menu")
+            .children[1];
+        let export_rect = app.scene().node_rect(export_item);
+        app.scene_mut().handle_pointer_move(export_rect.center());
+        let stats_with_sub = app.render_frame().expect("submenu frame");
+        assert!(
+            stats_with_sub.instances > stats_before_sub.instances,
+            "nested submenu must actually paint instances into DisplayList ({} vs {})",
+            stats_with_sub.instances,
+            stats_before_sub.instances
+        );
+
+        let visible_menus_after: Vec<NodeId> = app
+            .scene()
+            .iter_nodes()
+            .filter(|(_, n)| n.is_visible() && n.semantics.role == Role::Menu)
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(
+            visible_menus_after.len(),
+            2,
+            "both parent menu and nested submenu must be visible"
+        );
+        let sub_menu_id = visible_menus_after
+            .into_iter()
+            .find(|&id| id != visible_menus[0])
+            .expect("sub menu");
+        let sub_rect = app.scene().node_rect(sub_menu_id);
+        assert!(
+            sub_rect.width() >= 215.0 && sub_rect.width() <= 325.0,
+            "submenu must be compact, got width {}",
+            sub_rect.width()
+        );
+        assert!(
+            sub_rect.left() >= root_menu_rect.right() - 2.0,
+            "submenu must sit to the right of parent menu: sub={sub_rect:?}, parent={root_menu_rect:?}"
+        );
+
+        // Save visual snapshot of open nested menu for inspection.
+        let _ = app.save_png(std::env::temp_dir().join("iney-nested-menu-test.png"));
+
+        // 3. Click "PNG (Lossless)" inside submenu -> action fires & closes the entire menu chain!
+        let png_item = app
+            .scene()
+            .node(sub_menu_id)
+            .expect("sub")
+            .children
+            .first()
+            .copied()
+            .expect("first submenu item");
+        let png_rect = app.scene().node_rect(png_item);
+        app.click(png_rect.center());
+        app.render_frame().expect("after submenu click");
+        assert!(sub_clicked.get(), "submenu action must fire on click");
+        assert!(
+            !menu_open.get(),
+            "selecting submenu action must close entire menu chain"
+        );
+
+        // 4. Select dropdown also renders compact (NOT full window width).
+        let select_trigger = app
+            .scene()
+            .iter_nodes()
+            .find(|(_, n)| {
+                n.is_visible()
+                    && n.semantics.role == Role::Button
+                    && n.semantics.label() == Some("Quality")
+            })
+            .map(|(id, _)| id)
+            .expect("select trigger");
+        let sel_trig_rect = app.scene().node_rect(select_trigger);
+        app.click(sel_trig_rect.center());
+        app.render_frame().expect("select open frame");
+        let sel_menu = app
+            .scene()
+            .iter_nodes()
+            .find(|(_, n)| n.is_visible() && n.semantics.role == Role::Menu)
+            .map(|(id, _)| id)
+            .expect("select menu");
+        let sel_menu_rect = app.scene().node_rect(sel_menu);
+        assert!(
+            sel_menu_rect.width() <= 365.0,
+            "select dropdown must not stretch full screen, got width {}",
+            sel_menu_rect.width()
+        );
+    }
 }

@@ -46,6 +46,18 @@ impl Scene {
         text_engine: &mut TextEngine,
         overlays: &mut Vec<NodeId>,
     ) -> Size {
+        self.layout_node_impl(id, constraints, false, false, text_engine, overlays)
+    }
+
+    fn layout_node_impl(
+        &mut self,
+        id: NodeId,
+        constraints: BoxConstraints,
+        intrinsic_w: bool,
+        intrinsic_h: bool,
+        text_engine: &mut TextEngine,
+        overlays: &mut Vec<NodeId>,
+    ) -> Size {
         let Some((visible, overlay_kind, container_query)) = self.node(id).map(|n| {
             (
                 n.is_visible(),
@@ -105,8 +117,18 @@ impl Scene {
             0.0
         };
 
-        let explicit_w = Self::resolve_length(style.width, constraints.max.width);
-        let explicit_h = Self::resolve_length(style.height, constraints.max.height);
+        let explicit_w = if intrinsic_w && matches!(style.width, Length::Fill | Length::Percent(_))
+        {
+            None
+        } else {
+            Self::resolve_length(style.width, constraints.max.width)
+        };
+        let explicit_h = if intrinsic_h && matches!(style.height, Length::Fill | Length::Percent(_))
+        {
+            None
+        } else {
+            Self::resolve_length(style.height, constraints.max.height)
+        };
 
         let min_w = style.min_width().max(min_target).max(constraints.min.width);
         let min_h = style
@@ -180,6 +202,7 @@ impl Scene {
                                     style.overflow,
                                     Overflow::ScrollY | Overflow::ScrollBoth
                                 ),
+                            (min_h - pad_y).max(0.0),
                             style.gap,
                             style.align,
                             Size::new(child_max_w, child_max_h),
@@ -193,6 +216,7 @@ impl Scene {
                     false,
                     w_definite
                         && !matches!(style.overflow, Overflow::ScrollX | Overflow::ScrollBoth),
+                    (min_w - pad_x).max(0.0),
                     style.gap,
                     style.align,
                     Size::new(child_max_w, child_max_h),
@@ -331,6 +355,7 @@ impl Scene {
         children: &[NodeId],
         is_row: bool,
         cross_definite: bool,
+        min_cross_inner: f32,
         gap: f32,
         align: Align,
         inner_max: Size,
@@ -369,16 +394,35 @@ impl Scene {
         };
 
         // Pass 1: measure non-growing children first so remaining space is distributed to `flex_grow`.
+        // When `cross_definite == false` (shrink-to-fit container like a menu/popover), measure
+        // `Length::Fill` children at their intrinsic cross size first so they don't expand the
+        // container to full viewport width, then stretch them to the resolved width below.
         let mut used_main = total_gaps;
         let mut max_cross = 0.0_f32;
         let mut sizes = vec![Size::ZERO; visible_children.len()];
+        let mut needs_cross_stretch: Vec<usize> = Vec::new();
 
         for (i, &cid) in visible_children.iter().enumerate() {
-            let grow = self.node(cid).map_or(0.0, |c| c.style.flex_grow);
+            let (grow, margin, child_fills_cross) =
+                self.node(cid).map_or((0.0, Edges::ZERO, false), |c| {
+                    let cross_len = if is_row {
+                        c.style.height
+                    } else {
+                        c.style.width
+                    };
+                    (
+                        c.style.flex_grow,
+                        c.style.margin(),
+                        matches!(cross_len, Length::Fill | Length::Percent(_)),
+                    )
+                });
             if grow > 0.0 {
                 continue;
             }
-            let margin = self.node(cid).map_or(Edges::ZERO, |c| c.style.margin());
+            let intrinsic_cross = !cross_definite && child_fills_cross;
+            if intrinsic_cross {
+                needs_cross_stretch.push(i);
+            }
             let child_constraints = if is_row {
                 BoxConstraints {
                     min: Size::new(
@@ -414,7 +458,14 @@ impl Scene {
                     ),
                 }
             };
-            let sz = self.layout_node(cid, child_constraints, text_engine, overlays);
+            let sz = self.layout_node_impl(
+                cid,
+                child_constraints,
+                !is_row && intrinsic_cross,
+                is_row && intrinsic_cross,
+                text_engine,
+                overlays,
+            );
             sizes[i] = sz;
             if is_row {
                 used_main += sz.width + margin.horizontal_sum();
@@ -422,6 +473,39 @@ impl Scene {
             } else {
                 used_main += sz.height + margin.vertical_sum();
                 max_cross = max_cross.max(sz.width + margin.horizontal_sum());
+            }
+        }
+
+        // Pass 1.5: in shrink-to-fit containers (`!cross_definite`), stretch `Length::Fill` children
+        // to the container's true resolved cross size (e.g. menu items filling the compact menu box).
+        if !needs_cross_stretch.is_empty() {
+            let resolved_cross = max_cross.max(min_cross_inner).min(cross_limit);
+            for idx in needs_cross_stretch {
+                let cid = visible_children[idx];
+                let margin = self.node(cid).map_or(Edges::ZERO, |c| c.style.margin());
+                let prev = sizes[idx];
+                let child_constraints = if is_row {
+                    let h = (resolved_cross - margin.vertical_sum()).max(0.0);
+                    BoxConstraints {
+                        min: Size::new(prev.width, h),
+                        max: Size::new(prev.width, h),
+                    }
+                } else {
+                    let w = (resolved_cross - margin.horizontal_sum()).max(0.0);
+                    BoxConstraints {
+                        min: Size::new(w, 0.0),
+                        max: Size::new(w, f32::INFINITY),
+                    }
+                };
+                let sz = self.layout_node(cid, child_constraints, text_engine, overlays);
+                if is_row {
+                    used_main += sz.width - prev.width;
+                    max_cross = max_cross.max(sz.height + margin.vertical_sum());
+                } else {
+                    used_main += sz.height - prev.height;
+                    max_cross = max_cross.max(sz.width + margin.horizontal_sum());
+                }
+                sizes[idx] = sz;
             }
         }
 
@@ -1113,23 +1197,42 @@ fn compute_anchor_position(
         AnchorPlacement::RightStart | AnchorPlacement::LeftStart => anchor.top(),
     };
 
-    // Flip vertically if overflowing bottom/top.
-    if y + popup_size.height + margin > viewport.height {
-        let flipped = anchor.top() - popup_size.height - offset;
-        if flipped >= margin {
-            y = flipped;
-        }
-    } else if y < margin {
-        let flipped = anchor.bottom() + offset;
-        if flipped + popup_size.height + margin <= viewport.height {
-            y = flipped;
+    // Flip vertically only for vertical placements (Bottom*/Top*); side menus clamp cleanly.
+    if matches!(
+        placement,
+        AnchorPlacement::BottomStart
+            | AnchorPlacement::BottomEnd
+            | AnchorPlacement::TopStart
+            | AnchorPlacement::TopEnd
+    ) {
+        if y + popup_size.height + margin > viewport.height {
+            let flipped = anchor.top() - popup_size.height - offset;
+            if flipped >= margin {
+                y = flipped;
+            }
+        } else if y < margin {
+            let flipped = anchor.bottom() + offset;
+            if flipped + popup_size.height + margin <= viewport.height {
+                y = flipped;
+            }
         }
     }
 
     // Flip horizontally if overflowing right/left.
     if x + popup_size.width + margin > viewport.width {
-        let flipped = anchor.left() - popup_size.width - offset;
+        let flipped = match placement {
+            AnchorPlacement::RightStart => anchor.left() - popup_size.width - offset,
+            _ => anchor.right() - popup_size.width,
+        };
         if flipped >= margin {
+            x = flipped;
+        }
+    } else if x < margin {
+        let flipped = match placement {
+            AnchorPlacement::LeftStart => anchor.right() + offset,
+            _ => anchor.left(),
+        };
+        if flipped + popup_size.width + margin <= viewport.width {
             x = flipped;
         }
     }

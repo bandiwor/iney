@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use iney_core::{AnchorPlacement, NodeId, Role, View, modal_dialog, popover, row, text};
 use iney_math::{Color, Edges};
-use iney_reactive::{Signal, create_signal};
+use iney_reactive::{Signal, create_effect, create_signal};
 use iney_text::TextWrap;
 
 use crate::theme::Theme;
@@ -146,22 +146,47 @@ pub fn menu(
     open: Signal<bool>,
     entries: Vec<MenuEntry>,
 ) -> View {
-    build_menu_popover(theme, anchor, open, AnchorPlacement::BottomStart, entries)
+    let close_root: Rc<dyn Fn()> = Rc::new(move || open.set(false));
+    build_menu_popover(
+        theme,
+        anchor,
+        open,
+        AnchorPlacement::BottomStart,
+        6.0,
+        Rc::clone(&close_root),
+        &close_root,
+        entries,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_menu_popover(
     theme: Theme,
     anchor: Signal<Option<NodeId>>,
     open: Signal<bool>,
     placement: AnchorPlacement,
+    offset: f32,
+    on_dismiss_self: Rc<dyn Fn()>,
+    close_root: &Rc<dyn Fn()>,
     entries: Vec<MenuEntry>,
 ) -> View {
     let hover = theme.get_untracked().surface_hover;
-    let mut pop = popover(None, placement, 6.0, true)
+    let active_submenu: Signal<Option<usize>> = create_signal(None);
+    create_effect(move || {
+        if !open.get() {
+            active_submenu.set(None);
+        }
+    });
+
+    let mut pop = popover(None, placement, offset, true)
         .visible_when(move || open.get())
         .bind_anchor_node(anchor)
-        .on_dismiss(move || open.set(false))
-        .min_w(210.0)
+        .on_dismiss(move || {
+            active_submenu.set(None);
+            on_dismiss_self();
+        })
+        .min_w(220.0)
+        .max_w(320.0)
         .p(6.0)
         .gap(2.0)
         .rounded(12.0)
@@ -169,7 +194,7 @@ fn build_menu_popover(
         .bind_bg(move || theme.get().surface_elevated)
         .bind_border(1.0, move || theme.get().border);
 
-    for entry in entries {
+    for (idx, entry) in entries.into_iter().enumerate() {
         match entry {
             MenuEntry::Separator => {
                 pop = pop.child(
@@ -185,17 +210,24 @@ fn build_menu_popover(
                 shortcut,
                 on_select,
             } => {
+                let close = Rc::clone(close_root);
                 let mut item = row()
                     .w_full()
                     .px(10.0)
                     .py(7.0)
+                    .gap(18.0)
                     .rounded(8.0)
                     .justify_between()
                     .align_center()
                     .role(Role::MenuItem)
                     .hover_bg(hover)
+                    .on_hover(move |h| {
+                        if h {
+                            active_submenu.set(None);
+                        }
+                    })
                     .on_click(move || {
-                        open.set(false);
+                        close();
                         on_select();
                     })
                     .child(
@@ -216,17 +248,35 @@ fn build_menu_popover(
             MenuEntry::Submenu { label, items } => {
                 let sub_open = create_signal(false);
                 let sub_anchor: Signal<Option<NodeId>> = create_signal(None);
+                create_effect(move || {
+                    sub_open.set(open.get() && active_submenu.get() == Some(idx));
+                });
                 let trigger = row()
                     .capture_id(move |id| sub_anchor.set(Some(id)))
                     .w_full()
                     .px(10.0)
                     .py(7.0)
+                    .gap(16.0)
                     .rounded(8.0)
                     .justify_between()
                     .align_center()
                     .role(Role::MenuItem)
                     .hover_bg(hover)
-                    .on_click(move || sub_open.update(|v| *v = !*v))
+                    .bind_bg(move || {
+                        if active_submenu.get() == Some(idx) {
+                            theme.get().surface_hover
+                        } else {
+                            Color::TRANSPARENT
+                        }
+                    })
+                    .on_hover(move |h| {
+                        if h {
+                            active_submenu.set(Some(idx));
+                        }
+                    })
+                    .on_click(move || {
+                        active_submenu.set(Some(idx));
+                    })
                     .child(
                         text(label)
                             .font_size(13.0)
@@ -237,11 +287,19 @@ fn build_menu_popover(
                             .font_size(12.0)
                             .bind_text_color(move || theme.get().text_muted),
                     );
+                let dismiss_sub: Rc<dyn Fn()> = Rc::new(move || {
+                    if active_submenu.get_untracked() == Some(idx) {
+                        active_submenu.set(None);
+                    }
+                });
                 let sub_pop = build_menu_popover(
                     theme,
                     sub_anchor,
                     sub_open,
                     AnchorPlacement::RightStart,
+                    10.0,
+                    dismiss_sub,
+                    close_root,
                     items,
                 );
                 pop = pop.child(trigger).child(sub_pop);

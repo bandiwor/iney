@@ -89,7 +89,11 @@ pub fn tabs(theme: Theme, labels: &[&str], active: Signal<usize>, panels: Vec<Vi
         );
     }
 
-    col().w_full().gap(14.0).child(tab_bar).child(content_stack)
+    col()
+        .w_full()
+        .gap(14.0)
+        .child(row().w_full().child(tab_bar))
+        .child(content_stack)
 }
 
 /// Collapsible disclosure section (accordion item).

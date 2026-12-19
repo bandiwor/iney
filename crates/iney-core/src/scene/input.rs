@@ -254,25 +254,67 @@ impl Scene {
         self.keyboard_navigation = false;
 
         if pressed {
-            // Light-dismiss check on top-layer overlays when clicking outside them.
+            // Light-dismiss check across the full visible top-layer stack (supports nested menus!):
+            // - Clicking completely outside all overlays dismisses every light-dismiss overlay.
+            // - Clicking inside a parent overlay dismisses only child overlays stacked above it,
+            //   allowing the click to proceed to the parent overlay's menu items.
             let overlays = self.visible_overlays();
-            if let Some(&top_ov) = overlays.last() {
-                let inside_ov = self.hit_test_subtree(top_ov, pos).is_some();
-                if !inside_ov && let Some(n) = self.node(top_ov) {
-                    let light_dismiss = match n.style.overlay() {
-                        OverlayKind::ModalDialog { light_dismiss, .. }
-                        | OverlayKind::Popover { light_dismiss, .. } => light_dismiss,
-                        OverlayKind::None => false,
-                    };
-                    if light_dismiss {
-                        let cb = n.rare.as_deref().and_then(|r| r.on_dismiss.clone());
-                        if let Some(cb) = cb {
-                            cb();
-                        } else if let Some(nm) = self.node_mut(top_ov) {
-                            nm.set_visible(false);
+            if !overlays.is_empty() {
+                let hit_ov_idx = overlays
+                    .iter()
+                    .rposition(|&ov| self.hit_test_subtree(ov, pos).is_some());
+                match hit_ov_idx {
+                    None => {
+                        let mut dismissed_any = false;
+                        for &ov in overlays.iter().rev() {
+                            if let Some(n) = self.node(ov) {
+                                let (light_dismiss, is_modal) = match n.style.overlay() {
+                                    OverlayKind::ModalDialog { light_dismiss, .. } => {
+                                        (light_dismiss, true)
+                                    }
+                                    OverlayKind::Popover { light_dismiss, .. } => {
+                                        (light_dismiss, false)
+                                    }
+                                    OverlayKind::None => (false, false),
+                                };
+                                if light_dismiss {
+                                    let cb = n.rare.as_deref().and_then(|r| r.on_dismiss.clone());
+                                    if let Some(cb) = cb {
+                                        cb();
+                                    } else if let Some(nm) = self.node_mut(ov) {
+                                        nm.set_visible(false);
+                                    }
+                                    dismissed_any = true;
+                                }
+                                if is_modal {
+                                    break;
+                                }
+                            }
                         }
-                        self.needs_redraw = true;
-                        return;
+                        if dismissed_any {
+                            self.needs_redraw = true;
+                            return;
+                        }
+                    }
+                    Some(idx) => {
+                        for &ov in overlays[idx + 1..].iter().rev() {
+                            if let Some(n) = self.node(ov) {
+                                let light_dismiss = match n.style.overlay() {
+                                    OverlayKind::ModalDialog { light_dismiss, .. }
+                                    | OverlayKind::Popover { light_dismiss, .. } => light_dismiss,
+                                    OverlayKind::None => false,
+                                };
+                                if light_dismiss {
+                                    let cb = n.rare.as_deref().and_then(|r| r.on_dismiss.clone());
+                                    if let Some(cb) = cb {
+                                        cb();
+                                    } else if let Some(nm) = self.node_mut(ov) {
+                                        nm.set_visible(false);
+                                    }
+                                    self.needs_redraw = true;
+                                }
+                            }
+                        }
                     }
                 }
             }

@@ -682,4 +682,78 @@ mod tests {
             w.write_image_data(&rgba).expect("png data");
         }
     }
+
+    #[test]
+    fn gallery_nested_menu_opens_and_renders_submenu_compactly() {
+        use iney_core::Role;
+
+        reset_runtime();
+        let mut app = HeadlessApp::new(1120, 760, 1.0, ThemeTokens::dark(false).bg, build_gallery);
+        app.render_frame().expect("frame 0");
+
+        // Switch to Tab 1 ("Overlays & Menus").
+        let tab1 = app
+            .scene()
+            .iter_nodes()
+            .find(|(_, n)| {
+                n.is_visible()
+                    && n.semantics.role == Role::Tab
+                    && n.semantics.label() == Some("Overlays & Menus")
+            })
+            .map(|(id, _)| id)
+            .expect("Overlays & Menus tab");
+        let tab1_rect = app.scene().node_rect(tab1);
+        app.click(tab1_rect.center());
+        app.render_frame().expect("tab 1 frame");
+
+        // Click "Nested Menu ▾" button.
+        let nested_btn = app
+            .scene()
+            .iter_nodes()
+            .find(|(_, n)| {
+                n.is_visible()
+                    && n.semantics.role == Role::Button
+                    && n.semantics.label() == Some("Nested Menu ▾")
+            })
+            .map(|(id, _)| id)
+            .expect("Nested Menu button");
+        let btn_rect = app.scene().node_rect(nested_btn);
+        assert!(btn_rect.width() > 20.0 && btn_rect.height() > 20.0);
+        app.click(btn_rect.center());
+        app.render_frame().expect("nested menu open frame");
+
+        let root_menu = app
+            .scene()
+            .iter_nodes()
+            .find(|(_, n)| n.is_visible() && n.semantics.role == Role::Menu)
+            .map(|(id, _)| id)
+            .expect("root menu popover must open on click");
+        let root_rect = app.scene().node_rect(root_menu);
+        assert!(
+            root_rect.width() >= 215.0 && root_rect.width() <= 325.0,
+            "gallery menu must be compact, got width {}",
+            root_rect.width()
+        );
+        assert!(
+            (root_rect.left() - btn_rect.left()).abs() < 20.0,
+            "menu must align under Nested Menu button: menu={root_rect:?} btn={btn_rect:?}"
+        );
+
+        // Click "Export Snapshot" (2nd item in root menu) to open submenu.
+        let export_item = app.scene().node(root_menu).expect("menu").children[1];
+        let export_rect = app.scene().node_rect(export_item);
+        app.click(export_rect.center());
+        app.render_frame().expect("submenu open frame");
+
+        let visible_menus: Vec<NodeId> = app
+            .scene()
+            .iter_nodes()
+            .filter(|(_, n)| n.is_visible() && n.semantics.role == Role::Menu)
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(visible_menus.len(), 2, "submenu must open cleanly");
+
+        let out_png = std::env::temp_dir().join("iney-gallery-tab1-menu.png");
+        app.save_png(&out_png).expect("save tab1 nested menu png");
+    }
 }
