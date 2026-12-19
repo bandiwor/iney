@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/iney-math",
     "crates/iney-reactive",
+    "crates/iney-i18n",
     "crates/iney-runtime",
     "crates/iney-platform",
     "crates/iney-render",
@@ -47,6 +48,7 @@ too_many_lines = "allow"
 [workspace.dependencies]
 iney-math = { path = "crates/iney-math" }
 iney-reactive = { path = "crates/iney-reactive" }
+iney-i18n = { path = "crates/iney-i18n" }
 iney-runtime = { path = "crates/iney-runtime" }
 iney-platform = { path = "crates/iney-platform" }
 iney-render = { path = "crates/iney-render" }

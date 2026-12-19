@@ -339,6 +339,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "iney-i18n"
+version = "0.1.0"
+dependencies = [
+ "iney-reactive",
+]
+
+[[package]]
 name = "iney-math"
 version = "0.1.0"
 
@@ -439,6 +446,7 @@ name = "iney-ui-gallery"
 version = "0.1.0"
 dependencies = [
  "iney-core",
+ "iney-i18n",
  "iney-math",
  "iney-platform",
  "iney-reactive",

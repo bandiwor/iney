@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 iney-core.workspace = true
+iney-i18n.workspace = true
 iney-math.workspace = true
 iney-platform.workspace = true
 iney-reactive.workspace = true

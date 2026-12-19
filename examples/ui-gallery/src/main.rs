@@ -8,6 +8,7 @@
 //!   `cargo run --release -p iney-ui-gallery`
 
 mod file_picker_demo;
+mod i18n_demo;
 mod motion_tab;
 
 use std::rc::Rc;
@@ -398,7 +399,8 @@ fn build_gallery(telemetry: Signal<PerfTelemetry>, scene: &Scene) -> View {
                             status_loaders_active,
                         )),
                 )),
-        );
+        )
+        .child(i18n_demo::build_i18n_card(theme));
 
     // ---- Tab 3: Spring Motion Playground & Extended Components ----
     let tab_motion_extras =
