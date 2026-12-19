@@ -1,0 +1,708 @@
+//! Ergonomic fluent declarative Rust builder API (`row()`, `col()`, `grid()`, `text()`,
+//! `text_input()`, `virtual_list()`, `modal_dialog()`, `popover()`) with fine-grained
+//! `Signal<T>` reactive bindings and zero proc-macros.
+
+use std::rc::Rc;
+
+use iney_math::{Color, Corners, Edges, Point, Transform2D};
+use iney_platform::{CursorShape, Key, Modifiers};
+use iney_reactive::{ReadSignal, Signal, create_effect};
+use iney_render::Brush;
+use iney_text::{TextAlign, TextEditor, TextStyle, TextWrap};
+
+use crate::scene::{
+    ClickCallback, ContainerStyleFn, KeyCallback, NodeContent, NodePatch, PatchQueue,
+    PointCallback, Scene, ScrollStateCallback, Semantics, TextCallback, VirtualItemBuilder,
+};
+use crate::style::{
+    Align, AnchorPlacement, BackdropBlurStyle, DisplayMode, GridTrack, Justify, Length, Overflow,
+    OverlayKind, ScrollDirection, ShadowStyle, Style,
+};
+use crate::virtual_list::VirtualListState;
+use crate::{LivePoliteness, NodeId, Role};
+
+type PostMountHook = Box<dyn FnOnce(NodeId, PatchQueue)>;
+
+/// Declarative fluent UI element blueprint mounted into a `Scene`.
+pub struct View {
+    style: Style,
+    hover_bg: Option<Brush>,
+    active_bg: Option<Brush>,
+    content: NodeContent,
+    semantics: Semantics,
+    cursor: CursorShape,
+    visible: bool,
+    children: Vec<Self>,
+    on_click: Option<ClickCallback>,
+    on_right_click: Option<PointCallback>,
+    on_dismiss: Option<ClickCallback>,
+    on_text_change: Option<TextCallback>,
+    on_submit: Option<TextCallback>,
+    on_key: Option<KeyCallback>,
+    on_scroll_state: Option<ScrollStateCallback>,
+    container_query: Option<ContainerStyleFn>,
+    post_mount: Vec<PostMountHook>,
+    id_out: Option<Box<dyn FnOnce(NodeId)>>,
+}
+
+impl std::fmt::Debug for View {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("View")
+            .field("display", &self.style.display)
+            .field("children", &self.children.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl View {
+    fn container(display: DisplayMode) -> Self {
+        Self {
+            style: Style {
+                display,
+                ..Style::default()
+            },
+            hover_bg: None,
+            active_bg: None,
+            content: NodeContent::Container,
+            semantics: Semantics::default(),
+            cursor: CursorShape::Default,
+            visible: true,
+            children: Vec::new(),
+            on_click: None,
+            on_right_click: None,
+            on_dismiss: None,
+            on_text_change: None,
+            on_submit: None,
+            on_key: None,
+            on_scroll_state: None,
+            container_query: None,
+            post_mount: Vec::new(),
+            id_out: None,
+        }
+    }
+
+    /// Mounts this declarative tree into `scene`, registering all reactive signal effects.
+    pub fn mount(self, scene: &mut Scene) -> NodeId {
+        let patches = scene.patches();
+        let id = scene.alloc_node(self.style, self.content);
+        if let Some(n) = scene.node_mut(id) {
+            n.visible = self.visible;
+            n.hover_bg = self.hover_bg;
+            n.active_bg = self.active_bg;
+            n.semantics = self.semantics;
+            n.cursor = self.cursor;
+            n.on_click = self.on_click;
+            n.on_right_click = self.on_right_click;
+            n.on_dismiss = self.on_dismiss;
+            n.on_text_change = self.on_text_change;
+            n.on_submit = self.on_submit;
+            n.on_key = self.on_key;
+            n.on_scroll_state = self.on_scroll_state;
+            n.container_query = self.container_query;
+        }
+        if let Some(out) = self.id_out {
+            out(id);
+        }
+        for child in self.children {
+            let cid = child.mount(scene);
+            scene.add_child(id, cid);
+        }
+        for hook in self.post_mount {
+            hook(id, patches.clone());
+        }
+        id
+    }
+
+    /// Captures the allocated `NodeId` upon mount (useful for popover anchoring or imperative scroll).
+    pub fn capture_id(mut self, f: impl FnOnce(NodeId) + 'static) -> Self {
+        self.id_out = Some(Box::new(f));
+        self
+    }
+
+    // ---- Layout & Sizing ----
+
+    pub fn w(mut self, px: f32) -> Self {
+        self.style.width = Length::Px(px);
+        self
+    }
+
+    pub fn h(mut self, px: f32) -> Self {
+        self.style.height = Length::Px(px);
+        self
+    }
+
+    pub fn w_full(mut self) -> Self {
+        self.style.width = Length::Fill;
+        self
+    }
+
+    pub fn h_full(mut self) -> Self {
+        self.style.height = Length::Fill;
+        self
+    }
+
+    pub fn min_w(mut self, px: f32) -> Self {
+        self.style.min_width = px;
+        self
+    }
+
+    pub fn min_h(mut self, px: f32) -> Self {
+        self.style.min_height = px;
+        self
+    }
+
+    pub fn max_w(mut self, px: f32) -> Self {
+        self.style.max_width = px;
+        self
+    }
+
+    pub fn max_h(mut self, px: f32) -> Self {
+        self.style.max_height = px;
+        self
+    }
+
+    pub fn flex_grow(mut self, grow: f32) -> Self {
+        self.style.flex_grow = grow;
+        self
+    }
+
+    pub fn gap(mut self, px: f32) -> Self {
+        self.style.gap = px;
+        self
+    }
+
+    pub fn align(mut self, align: Align) -> Self {
+        self.style.align = align;
+        self
+    }
+
+    pub fn align_center(mut self) -> Self {
+        self.style.align = Align::Center;
+        self
+    }
+
+    pub fn justify(mut self, justify: Justify) -> Self {
+        self.style.justify = justify;
+        self
+    }
+
+    pub fn justify_between(mut self) -> Self {
+        self.style.justify = Justify::SpaceBetween;
+        self
+    }
+
+    pub fn justify_center(mut self) -> Self {
+        self.style.justify = Justify::Center;
+        self
+    }
+
+    pub fn p(mut self, all: f32) -> Self {
+        self.style.padding = Edges::all(all);
+        self
+    }
+
+    pub fn padding(mut self, edges: Edges) -> Self {
+        self.style.padding = edges;
+        self
+    }
+
+    pub fn px(mut self, h: f32) -> Self {
+        self.style.padding.left = h;
+        self.style.padding.right = h;
+        self
+    }
+
+    pub fn py(mut self, v: f32) -> Self {
+        self.style.padding.top = v;
+        self.style.padding.bottom = v;
+        self
+    }
+
+    pub fn margin(mut self, edges: Edges) -> Self {
+        self.style.margin = edges;
+        self
+    }
+
+    pub fn grid_columns(mut self, tracks: Vec<GridTrack>) -> Self {
+        self.style.display = DisplayMode::Grid;
+        self.style.grid_columns = tracks;
+        self
+    }
+
+    /// Responsive `auto-fit` grid (automatically adds/removes columns as container resizes).
+    pub fn grid_auto_fit(mut self, min_col_width: f32) -> Self {
+        self.style.display = DisplayMode::Grid;
+        self.style.grid_auto_fit_min = min_col_width;
+        self
+    }
+
+    pub fn overflow(mut self, overflow: Overflow) -> Self {
+        self.style.overflow = overflow;
+        self
+    }
+
+    pub fn clip(mut self) -> Self {
+        self.style.overflow = Overflow::Clip;
+        self
+    }
+
+    pub fn hit_slop(mut self, edges: Edges) -> Self {
+        self.style.hit_slop = edges;
+        self
+    }
+
+    /// Container query: mutates `style` dynamically based on available inline container width.
+    pub fn container_query(mut self, f: impl Fn(f32, &mut Style) + 'static) -> Self {
+        self.container_query = Some(Rc::new(f));
+        self
+    }
+
+    // ---- Visuals ----
+
+    pub fn bg(mut self, color: Color) -> Self {
+        self.style.background = Some(Brush::Solid(color));
+        self
+    }
+
+    pub fn bg_gradient(
+        mut self,
+        start: Point,
+        end: Point,
+        color_start: Color,
+        color_end: Color,
+    ) -> Self {
+        self.style.background = Some(Brush::LinearGradient {
+            start,
+            end,
+            color_start,
+            color_end,
+        });
+        self
+    }
+
+    pub fn hover_bg(mut self, color: Color) -> Self {
+        self.hover_bg = Some(Brush::Solid(color));
+        self
+    }
+
+    pub fn active_bg(mut self, color: Color) -> Self {
+        self.active_bg = Some(Brush::Solid(color));
+        self
+    }
+
+    pub fn border(mut self, width: f32, color: Color) -> Self {
+        self.style.border_width = width;
+        self.style.border_color = color;
+        self
+    }
+
+    pub fn rounded(mut self, radius: f32) -> Self {
+        self.style.corners = Corners::all(radius);
+        self
+    }
+
+    pub fn corners(mut self, corners: Corners) -> Self {
+        self.style.corners = corners;
+        self
+    }
+
+    pub fn shadow(mut self, blur_radius: f32, offset_y: f32, color: Color) -> Self {
+        self.style.shadow = Some(ShadowStyle {
+            color,
+            blur_radius,
+            spread: 0.0,
+            offset: Point::new(0.0, offset_y),
+        });
+        self
+    }
+
+    pub fn backdrop_blur(mut self, radius: f32, tint: Color) -> Self {
+        self.style.backdrop_blur = Some(BackdropBlurStyle { radius, tint });
+        self
+    }
+
+    pub fn opacity(mut self, alpha: f32) -> Self {
+        self.style.opacity = alpha;
+        self
+    }
+
+    pub fn transform(mut self, t: Transform2D) -> Self {
+        self.style.transform = t;
+        self
+    }
+
+    pub fn focus_ring(mut self, color: Color) -> Self {
+        self.style.focus_ring_color = Some(color);
+        self
+    }
+
+    pub fn cursor(mut self, cursor: CursorShape) -> Self {
+        self.cursor = cursor;
+        self
+    }
+
+    // ---- Text Styling ----
+
+    pub fn font_size(mut self, px: f32) -> Self {
+        match &mut self.content {
+            NodeContent::Text { style, .. } | NodeContent::TextInput { style, .. } => {
+                style.size = px;
+            }
+            _ => {}
+        }
+        self
+    }
+
+    pub fn font_weight(mut self, weight: u16) -> Self {
+        match &mut self.content {
+            NodeContent::Text { style, .. } | NodeContent::TextInput { style, .. } => {
+                style.weight = weight;
+            }
+            _ => {}
+        }
+        self
+    }
+
+    pub fn font_family(mut self, family: impl Into<String>) -> Self {
+        let fam = family.into();
+        match &mut self.content {
+            NodeContent::Text { style, .. } | NodeContent::TextInput { style, .. } => {
+                style.family = fam;
+            }
+            _ => {}
+        }
+        self
+    }
+
+    pub fn text_color(mut self, color: Color) -> Self {
+        match &mut self.content {
+            NodeContent::Text { style, .. } | NodeContent::TextInput { style, .. } => {
+                style.color = color;
+            }
+            _ => {}
+        }
+        self
+    }
+
+    pub fn text_wrap(mut self, wrap: TextWrap) -> Self {
+        if let NodeContent::Text { style, .. } = &mut self.content {
+            style.wrap = wrap;
+        }
+        self
+    }
+
+    pub fn text_align(mut self, align: TextAlign) -> Self {
+        if let NodeContent::Text { style, .. } = &mut self.content {
+            style.align = align;
+        }
+        self
+    }
+
+    pub fn trim_text_box(mut self) -> Self {
+        if let NodeContent::Text { style, .. } = &mut self.content {
+            style.trim_vertical_box = true;
+        }
+        self
+    }
+
+    pub fn input_colors(mut self, placeholder: Color, caret: Color, selection: Color) -> Self {
+        if let NodeContent::TextInput {
+            placeholder_color,
+            caret_color,
+            selection_color,
+            ..
+        } = &mut self.content
+        {
+            *placeholder_color = placeholder;
+            *caret_color = caret;
+            *selection_color = selection;
+        }
+        self
+    }
+
+    // ---- Accessibility & Events ----
+
+    pub fn role(mut self, role: Role) -> Self {
+        self.semantics.role = role;
+        self
+    }
+
+    pub fn aria_label(mut self, label: impl Into<String>) -> Self {
+        self.semantics.label = Some(label.into());
+        self
+    }
+
+    pub fn aria_description(mut self, desc: impl Into<String>) -> Self {
+        self.semantics.description = Some(desc.into());
+        self
+    }
+
+    pub fn live(mut self, politeness: LivePoliteness) -> Self {
+        self.semantics.live = politeness;
+        self
+    }
+
+    pub fn focusable(mut self, yes: bool) -> Self {
+        self.semantics.focusable = yes;
+        self
+    }
+
+    pub fn disabled(mut self, yes: bool) -> Self {
+        self.semantics.disabled = yes;
+        self
+    }
+
+    pub fn on_click(mut self, f: impl Fn() + 'static) -> Self {
+        self.semantics.focusable = true;
+        self.on_click = Some(Rc::new(f));
+        self
+    }
+
+    pub fn on_right_click(mut self, f: impl Fn(Point) + 'static) -> Self {
+        self.on_right_click = Some(Rc::new(f));
+        self
+    }
+
+    pub fn on_dismiss(mut self, f: impl Fn() + 'static) -> Self {
+        self.on_dismiss = Some(Rc::new(f));
+        self
+    }
+
+    pub fn on_text_change(mut self, f: impl Fn(&str) + 'static) -> Self {
+        self.on_text_change = Some(Rc::new(f));
+        self
+    }
+
+    pub fn on_submit(mut self, f: impl Fn(&str) + 'static) -> Self {
+        self.on_submit = Some(Rc::new(f));
+        self
+    }
+
+    pub fn on_key(mut self, f: impl Fn(Key, Modifiers) -> bool + 'static) -> Self {
+        self.on_key = Some(Rc::new(f));
+        self
+    }
+
+    pub fn on_scroll_state(mut self, f: impl Fn(ScrollDirection, f32) + 'static) -> Self {
+        self.on_scroll_state = Some(Rc::new(f));
+        self
+    }
+
+    // ---- Fine-Grained Reactive Bindings ----
+
+    pub fn visible_when(mut self, cond: impl Fn() -> bool + 'static) -> Self {
+        self.visible = cond();
+        self.post_mount.push(Box::new(move |id, patches| {
+            create_effect(move || {
+                patches.push(NodePatch::SetVisible(id, cond()));
+            });
+        }));
+        self
+    }
+
+    pub fn bind_text(mut self, f: impl Fn() -> String + 'static) -> Self {
+        if let NodeContent::Text { text, .. } = &mut self.content {
+            *text = f();
+        }
+        self.post_mount.push(Box::new(move |id, patches| {
+            create_effect(move || {
+                patches.push(NodePatch::SetText(id, f()));
+            });
+        }));
+        self
+    }
+
+    pub fn bind_bg(mut self, f: impl Fn() -> Color + 'static) -> Self {
+        self.style.background = Some(Brush::Solid(f()));
+        self.post_mount.push(Box::new(move |id, patches| {
+            create_effect(move || {
+                patches.push(NodePatch::SetBg(id, Some(Brush::Solid(f()))));
+            });
+        }));
+        self
+    }
+
+    pub fn bind_text_color(mut self, f: impl Fn() -> Color + 'static) -> Self {
+        if let NodeContent::Text { style, .. } = &mut self.content {
+            style.color = f();
+        }
+        self.post_mount.push(Box::new(move |id, patches| {
+            create_effect(move || {
+                patches.push(NodePatch::SetTextColor(id, f()));
+            });
+        }));
+        self
+    }
+
+    pub fn bind_border(mut self, width: f32, f: impl Fn() -> Color + 'static) -> Self {
+        self.style.border_width = width;
+        self.style.border_color = f();
+        self.post_mount.push(Box::new(move |id, patches| {
+            create_effect(move || {
+                patches.push(NodePatch::SetBorder(id, f(), width));
+            });
+        }));
+        self
+    }
+
+    pub fn bind_virtual_count(mut self, count_sig: ReadSignal<usize>) -> Self {
+        if let NodeContent::VirtualList { state, .. } = &mut self.content {
+            state.set_item_count(count_sig.get_untracked(), 600.0);
+        }
+        self.post_mount.push(Box::new(move |id, patches| {
+            create_effect(move || {
+                patches.push(NodePatch::SetVirtualCount(id, count_sig.get()));
+            });
+        }));
+        self
+    }
+
+    pub fn bind_virtual_rebuild<T: Clone + 'static>(mut self, sig: Signal<T>) -> Self {
+        self.post_mount.push(Box::new(move |id, patches| {
+            create_effect(move || {
+                let _ = sig.get();
+                patches.push(NodePatch::RebuildVirtualVisible(id));
+            });
+        }));
+        self
+    }
+
+    pub fn bind_scroll_bottom_signal(mut self, distance_sig: Signal<f32>) -> Self {
+        if let NodeContent::VirtualList {
+            on_scroll_bottom_distance,
+            ..
+        } = &mut self.content
+        {
+            *on_scroll_bottom_distance = Some(Rc::new(move |dist| {
+                distance_sig.set(dist);
+            }));
+        }
+        self
+    }
+
+    pub fn bind_anchor_point(mut self, pt_sig: Signal<Point>) -> Self {
+        self.post_mount.push(Box::new(move |id, patches| {
+            create_effect(move || {
+                patches.push(NodePatch::SetAnchorPoint(id, pt_sig.get()));
+            });
+        }));
+        self
+    }
+
+    // ---- Children ----
+
+    pub fn child(mut self, child: Self) -> Self {
+        self.children.push(child);
+        self
+    }
+
+    pub fn children(mut self, iter: impl IntoIterator<Item = Self>) -> Self {
+        self.children.extend(iter);
+        self
+    }
+}
+
+// =========================================================================
+// Free Constructor Functions (Clean Fluent Rust API — Zero Proc-Macros)
+// =========================================================================
+
+pub fn col() -> View {
+    View::container(DisplayMode::FlexColumn)
+}
+
+pub fn row() -> View {
+    View::container(DisplayMode::FlexRow)
+}
+
+pub fn grid() -> View {
+    View::container(DisplayMode::Grid)
+}
+
+pub fn stack() -> View {
+    View::container(DisplayMode::Stack)
+}
+
+pub fn scroll_y() -> View {
+    col().overflow(Overflow::ScrollY)
+}
+
+pub fn text(content: impl Into<String>) -> View {
+    let mut v = View::container(DisplayMode::FlexColumn);
+    v.content = NodeContent::Text {
+        text: content.into(),
+        style: TextStyle::default(),
+        cached: None,
+        cached_width: -1.0,
+    };
+    v
+}
+
+pub fn text_reactive(f: impl Fn() -> String + 'static) -> View {
+    text("").bind_text(f)
+}
+
+pub fn text_input(placeholder: impl Into<String>) -> View {
+    let mut v = View::container(DisplayMode::FlexRow);
+    v.semantics.role = Role::TextInput;
+    v.semantics.focusable = true;
+    v.cursor = CursorShape::Text;
+    v.content = NodeContent::TextInput {
+        editor: TextEditor::new(""),
+        style: TextStyle::default(),
+        placeholder: placeholder.into(),
+        placeholder_color: Color::oklch(0.62, 0.015, 255.0),
+        caret_color: Color::oklch(0.75, 0.17, 255.0),
+        selection_color: Color::oklch(0.55, 0.18, 255.0).with_alpha(0.4),
+        cached: None,
+    };
+    v
+}
+
+pub fn virtual_list(
+    initial_count: usize,
+    estimated_item_height: f32,
+    reverse_anchor: bool,
+    item_builder: impl Fn(usize) -> View + 'static,
+) -> View {
+    let mut v = View::container(DisplayMode::FlexColumn);
+    v.style.overflow = Overflow::Clip;
+    v.semantics.role = Role::List;
+    v.content = NodeContent::VirtualList {
+        state: VirtualListState::new(initial_count, estimated_item_height, reverse_anchor),
+        builder: Rc::new(item_builder) as VirtualItemBuilder,
+        visible_slots: std::collections::HashMap::new(),
+        last_start_y: 0.0,
+        on_scroll_bottom_distance: None,
+    };
+    v
+}
+
+/// Top-layer modal dialog (dims backdrop, marks underlying tree `inert`, supports light-dismiss).
+pub fn modal_dialog(light_dismiss: bool, scrim: Color) -> View {
+    let mut v = col();
+    v.semantics.role = Role::Dialog;
+    v.style.overlay = OverlayKind::ModalDialog {
+        light_dismiss,
+        scrim,
+    };
+    v
+}
+
+/// Top-layer anchor-positioned popover / context menu (auto-flips at viewport boundaries).
+pub fn popover(
+    anchor: Option<NodeId>,
+    placement: AnchorPlacement,
+    offset: f32,
+    light_dismiss: bool,
+) -> View {
+    let mut v = col();
+    v.semantics.role = Role::Menu;
+    v.style.overlay = OverlayKind::Popover {
+        anchor,
+        anchor_point: None,
+        placement,
+        offset,
+        light_dismiss,
+    };
+    v
+}

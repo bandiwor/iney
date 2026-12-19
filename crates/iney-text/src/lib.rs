@@ -1,6 +1,25 @@
-//! Pure-Rust text shaping, `BiDi`, emoji, glyph atlas, and editing engine (`parley` + `swash`).
+//! Pure-Rust text shaping, `BiDi`, color emoji, glyph atlas caching, and text editing engine
+//! built on `parley` (backed by `harfrust`) + `swash` + `fontique`.
 
-use iney_math::Color;
+pub mod editor;
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+
+use iney_math::{Color, Corners, Point, Rect, Size};
+use iney_render::{
+    DisplayList, PixelFormat, RenderBackend, RenderCmd, ShelfAtlas, TextureId, TexturedQuad,
+};
+use parley::{
+    Alignment, AlignmentOptions, FontContext, FontFamily, FontWeight, Layout, LayoutContext,
+    LineHeight, PositionedLayoutItem, StyleProperty,
+};
+use swash::FontRef;
+use swash::scale::image::Content;
+use swash::scale::{Render, ScaleContext, Source, StrikeWith};
+use swash::zeno::Format;
+
+pub use editor::TextEditor;
 
 /// Line-wrapping strategy mirroring Modern Web Guidance (`text-wrap: balance / pretty`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -49,5 +68,392 @@ impl Default for TextStyle {
             align: TextAlign::Start,
             trim_vertical_box: false,
         }
+    }
+}
+
+/// Parley brush carrying linear RGBA color.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TextBrush(pub Color);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct GlyphKey {
+    font_blob_id: u64,
+    font_index: u32,
+    glyph_id: u16,
+    size_q4: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CachedGlyph {
+    uv: Rect,
+    width: f32,
+    height: f32,
+    offset_x: f32,
+    offset_y: f32,
+    is_color: bool,
+}
+
+/// Cached shaped & broken text layout ready for fast measurement and painting.
+pub struct ShapedText {
+    pub layout: Layout<TextBrush>,
+    pub scale_factor: f32,
+    pub logical_size: Size,
+    pub trim_top: f32,
+}
+
+impl std::fmt::Debug for ShapedText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShapedText")
+            .field("logical_size", &self.logical_size)
+            .field("lines", &self.layout.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ShapedText {
+    /// Computes the logical caret rectangle at `byte_index` (`BiDi`-aware).
+    pub fn caret_rect(&self, byte_index: usize, fallback_height: f32) -> Rect {
+        let inv = 1.0 / self.scale_factor;
+        if let Some((line, x)) = self.layout.primary_caret(byte_index) {
+            let m = line.metrics();
+            let top = m.block_min_coord * inv - self.trim_top;
+            let height = m.line_height * inv;
+            Rect::new(x * inv, top.max(0.0), 1.75, height.max(fallback_height))
+        } else {
+            Rect::new(0.0, 0.0, 1.75, fallback_height)
+        }
+    }
+}
+
+/// Shared pure-Rust text engine owning font discovery, layout scratch space, swash scaler,
+/// and both R8 (grayscale glyph) and RGBA8 (color emoji) shelf atlases.
+pub struct TextEngine {
+    font_cx: FontContext,
+    layout_cx: LayoutContext<TextBrush>,
+    scale_cx: ScaleContext,
+    r8_atlas: ShelfAtlas,
+    rgba_atlas: ShelfAtlas,
+    r8_tex_id: Option<TextureId>,
+    rgba_tex_id: Option<TextureId>,
+    glyph_cache: HashMap<GlyphKey, Option<CachedGlyph>>,
+}
+
+impl std::fmt::Debug for TextEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TextEngine")
+            .field("cached_glyphs", &self.glyph_cache.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for TextEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TextEngine {
+    pub fn new() -> Self {
+        Self {
+            font_cx: FontContext::new(),
+            layout_cx: LayoutContext::new(),
+            scale_cx: ScaleContext::new(),
+            r8_atlas: ShelfAtlas::new(1024, 1024, PixelFormat::R8),
+            rgba_atlas: ShelfAtlas::new(1024, 1024, PixelFormat::Rgba8),
+            r8_tex_id: None,
+            rgba_tex_id: None,
+            glyph_cache: HashMap::with_capacity(512),
+        }
+    }
+
+    /// Uploads dirty glyph atlas pages to the active `RenderBackend` (Vulkan or CPU).
+    pub fn sync_atlases(&mut self, backend: &mut dyn RenderBackend) {
+        if self.r8_atlas.take_dirty() || self.r8_tex_id.is_none() {
+            let id = backend.upload_texture(
+                self.r8_tex_id,
+                self.r8_atlas.width(),
+                self.r8_atlas.height(),
+                PixelFormat::R8,
+                self.r8_atlas.pixels(),
+            );
+            self.r8_tex_id = Some(id);
+        }
+        if self.rgba_atlas.take_dirty() || self.rgba_tex_id.is_none() {
+            let id = backend.upload_texture(
+                self.rgba_tex_id,
+                self.rgba_atlas.width(),
+                self.rgba_atlas.height(),
+                PixelFormat::Rgba8,
+                self.rgba_atlas.pixels(),
+            );
+            self.rgba_tex_id = Some(id);
+        }
+    }
+
+    pub fn r8_texture_id(&self) -> TextureId {
+        self.r8_tex_id.unwrap_or(TextureId(1))
+    }
+
+    pub fn rgba_texture_id(&self) -> TextureId {
+        self.rgba_tex_id.unwrap_or(TextureId(2))
+    }
+
+    /// Shapes, wraps, and aligns `text` at `scale_factor` inside an optional `max_width` (logical px).
+    pub fn shape(
+        &mut self,
+        text: &str,
+        style: &TextStyle,
+        max_width: Option<f32>,
+        scale_factor: f32,
+    ) -> ShapedText {
+        let scale = scale_factor.max(0.5);
+        let mut builder = self
+            .layout_cx
+            .ranged_builder(&mut self.font_cx, text, scale, true);
+
+        let family_str = if style.family.is_empty() {
+            "sans-serif"
+        } else {
+            style.family.as_str()
+        };
+        builder.push_default(StyleProperty::FontFamily(FontFamily::Source(
+            Cow::Borrowed(family_str),
+        )));
+        builder.push_default(StyleProperty::FontSize(style.size));
+        builder.push_default(StyleProperty::FontWeight(FontWeight::new(f32::from(
+            style.weight,
+        ))));
+        builder.push_default(StyleProperty::LineHeight(LineHeight::FontSizeRelative(
+            style.line_height,
+        )));
+        builder.push_default(StyleProperty::Brush(TextBrush(style.color)));
+
+        let mut layout = builder.build(text);
+
+        let align = match style.align {
+            TextAlign::Start => Alignment::Start,
+            TextAlign::Center => Alignment::Center,
+            TextAlign::End => Alignment::End,
+        };
+        layout.set_alignment(align, AlignmentOptions::default());
+
+        let phys_max = match style.wrap {
+            TextWrap::NoWrap => None,
+            _ => max_width
+                .filter(|w| w.is_finite() && *w > 0.0)
+                .map(|w| w * scale),
+        };
+
+        layout.break_all_lines(phys_max);
+
+        // `text-wrap: balance`: tighten width via binary search while preserving line count (<= 4 lines).
+        if style.wrap == TextWrap::Balance
+            && let Some(limit) = phys_max
+            && (2..=4).contains(&layout.len())
+        {
+            let target_lines = layout.len();
+            let mut lo = limit * 0.45;
+            let mut hi = layout.width().min(limit);
+            for _ in 0..7 {
+                let mid = f32::midpoint(lo, hi);
+                layout.break_all_lines(Some(mid));
+                if layout.len() <= target_lines {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            layout.break_all_lines(Some(hi + 0.5));
+        }
+
+        let inv_scale = 1.0 / scale;
+        let trim_top = if style.trim_vertical_box {
+            (style.size * (style.line_height - 1.0) * 0.35).max(0.0)
+        } else {
+            0.0
+        };
+        let logical_w = layout.width() * inv_scale;
+        let logical_h =
+            (layout.height() * inv_scale - trim_top * 2.0).max(style.size * inv_scale.min(1.0));
+
+        ShapedText {
+            layout,
+            scale_factor: scale,
+            logical_size: Size::new(logical_w, logical_h),
+            trim_top,
+        }
+    }
+
+    /// Emits textured glyph quads for `shaped` into `display_list` at logical `origin`.
+    pub fn paint(
+        &mut self,
+        shaped: &ShapedText,
+        origin: Point,
+        color_override: Option<Color>,
+        display_list: &mut DisplayList,
+    ) {
+        let inv_scale = 1.0 / shaped.scale_factor;
+        let r8_tex = self.r8_texture_id();
+        let rgba_tex = self.rgba_texture_id();
+
+        for line in shaped.layout.lines() {
+            for item in line.items() {
+                let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
+                    continue;
+                };
+                let run = glyph_run.run();
+                let font_data = run.font();
+                let font_size = run.font_size();
+                let tint = color_override.unwrap_or(glyph_run.style().brush.0);
+
+                let Some(font_ref) =
+                    FontRef::from_index(font_data.data.as_ref(), font_data.index as usize)
+                else {
+                    continue;
+                };
+                let blob_id = font_data.data.id();
+                let font_index = font_data.index;
+
+                for glyph in glyph_run.positioned_glyphs() {
+                    let key = GlyphKey {
+                        font_blob_id: blob_id,
+                        font_index,
+                        glyph_id: glyph.id as u16,
+                        size_q4: (font_size * 4.0).round() as u32,
+                    };
+
+                    let cached = self.get_or_rasterize_glyph(key, font_ref, font_size);
+                    let Some(cg) = cached else {
+                        continue;
+                    };
+
+                    let gx = origin.x + (glyph.x + cg.offset_x) * inv_scale;
+                    let gy = origin.y - shaped.trim_top + (glyph.y - cg.offset_y) * inv_scale;
+                    let gw = cg.width * inv_scale;
+                    let gh = cg.height * inv_scale;
+
+                    display_list.push(RenderCmd::TexturedQuad(TexturedQuad {
+                        bounds: Rect::new(gx, gy, gw, gh),
+                        uv: cg.uv,
+                        texture: if cg.is_color { rgba_tex } else { r8_tex },
+                        tint: if cg.is_color { Color::WHITE } else { tint },
+                        corners: Corners::ZERO,
+                        is_alpha_mask: !cg.is_color,
+                    }));
+                }
+            }
+        }
+    }
+
+    fn get_or_rasterize_glyph(
+        &mut self,
+        key: GlyphKey,
+        font_ref: FontRef<'_>,
+        font_size: f32,
+    ) -> Option<CachedGlyph> {
+        if let Some(&cached) = self.glyph_cache.get(&key) {
+            return cached;
+        }
+
+        let mut scaler = self
+            .scale_cx
+            .builder(font_ref)
+            .size(font_size)
+            .hint(true)
+            .build();
+
+        let image = Render::new(&[
+            Source::ColorOutline(0),
+            Source::ColorBitmap(StrikeWith::BestFit),
+            Source::Outline,
+        ])
+        .format(Format::Alpha)
+        .render(&mut scaler, key.glyph_id);
+
+        let Some(img) = image else {
+            self.glyph_cache.insert(key, None);
+            return None;
+        };
+        let w = img.placement.width;
+        let h = img.placement.height;
+        if w == 0 || h == 0 {
+            self.glyph_cache.insert(key, None);
+            return None;
+        }
+
+        let is_color = img.content == Content::Color;
+        let alloc = if is_color {
+            let res = self.rgba_atlas.allocate(w, h, &img.data);
+            if res.is_none() {
+                self.rgba_atlas.clear();
+                self.glyph_cache
+                    .retain(|_, v| v.is_none_or(|g| !g.is_color));
+                self.rgba_atlas.allocate(w, h, &img.data)
+            } else {
+                res
+            }
+        } else {
+            let res = self.r8_atlas.allocate(w, h, &img.data);
+            if res.is_none() {
+                self.r8_atlas.clear();
+                self.glyph_cache.retain(|_, v| v.is_none_or(|g| g.is_color));
+                self.r8_atlas.allocate(w, h, &img.data)
+            } else {
+                res
+            }
+        };
+
+        let result = alloc.map(|a| CachedGlyph {
+            uv: a.uv,
+            width: w as f32,
+            height: h as f32,
+            offset_x: img.placement.left as f32,
+            offset_y: img.placement.top as f32,
+            is_color,
+        });
+        self.glyph_cache.insert(key, result);
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iney_render::CpuRenderer;
+
+    #[test]
+    fn text_engine_shapes_latin_cyrillic_rtl_and_renders_to_cpu_backend() {
+        let mut engine = TextEngine::new();
+        let mut cpu = CpuRenderer::new(320, 96, 1.0);
+        let style = TextStyle {
+            size: 18.0,
+            color: Color::WHITE,
+            ..TextStyle::default()
+        };
+
+        let sample = "Привет iney! مرحبا 123";
+        let shaped = engine.shape(sample, &style, Some(300.0), 1.0);
+        assert!(shaped.logical_size.width > 10.0);
+        assert!(shaped.logical_size.height >= 16.0);
+
+        let mut list = DisplayList::default();
+        list.clear(Color::BLACK);
+        engine.paint(&shaped, Point::new(8.0, 12.0), None, &mut list);
+        engine.sync_atlases(&mut cpu);
+        let stats = cpu.render(&list).expect("cpu render text");
+        assert!(stats.instances > 0, "expected glyph instances");
+
+        // Verify non-black pixels were actually rasterized onto the canvas.
+        let lit_pixels = cpu
+            .pixels_rgba8()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[0] > 30 || px[1] > 30 || px[2] > 30)
+            .count();
+        assert!(
+            lit_pixels > 40,
+            "expected visible rasterized text pixels, got {lit_pixels}"
+        );
     }
 }

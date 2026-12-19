@@ -15,3 +15,6 @@ iney-reactive.workspace = true
 iney-render.workspace = true
 iney-runtime.workspace = true
 iney-text.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

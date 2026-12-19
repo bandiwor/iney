@@ -9,5 +9,8 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+fontique.workspace = true
 iney-math.workspace = true
 iney-render.workspace = true
+parley.workspace = true
+swash.workspace = true
