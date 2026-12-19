@@ -352,6 +352,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "iney-dsl-demo"
+version = "0.1.0"
+dependencies = [
+ "iney-core",
+ "iney-dsl",
+ "iney-i18n",
+ "iney-math",
+ "iney-platform",
+ "iney-reactive",
+ "iney-text",
+ "iney-ui",
+]
+
+[[package]]
 name = "iney-i18n"
 version = "0.1.0"
 dependencies = [

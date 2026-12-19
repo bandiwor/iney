@@ -1,0 +1,20 @@
+[package]
+name = "iney-dsl-demo"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+iney-core.workspace = true
+iney-dsl.workspace = true
+iney-i18n.workspace = true
+iney-math.workspace = true
+iney-platform.workspace = true
+iney-reactive.workspace = true
+iney-text.workspace = true
+iney-ui.workspace = true

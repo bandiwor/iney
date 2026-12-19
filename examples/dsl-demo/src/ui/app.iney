@@ -1,0 +1,87 @@
+// Main screen of `iney-dsl-demo` written purely in Sass-style `.iney` syntax.
+// Compiled at build time into zero-cost `iney-core` + `iney-ui` Rust calls.
+col(w = 100%, h = 100%, bg = @theme.get().bg)
+    @view titlebar_view
+
+    scroll_area
+        col(w = 100%, padding = 14px, gap = 12px)
+            // Hero header + live telemetry
+            row(w = 100%, gap = 10px, flex_wrap = true, align = center, justify = between)
+                col(gap = 4px)
+                    row(gap = 8px, align = center)
+                        text(@tr(loc, "hero.title"), font_size = 20px, font_weight = bold, color = @theme.get().text)
+                        badge("Sass .iney DSL", accent = true)
+                        badge("0 B Runtime Overhead", accent = false)
+                    text(@tr(loc, "hero.subtitle"), font_size = 12.5px, color = @theme.get().text_muted)
+
+                row(gap = 6px, align = center)
+                    button("RU", variant = secondary, size = sm, aria_label = "Lang RU", @click = loc.set(LocaleId::new("ru-RU")))
+                    button("EN", variant = secondary, size = sm, aria_label = "Lang EN", @click = loc.set(LocaleId::new("en-US")))
+                    button("Theme", variant = secondary, size = sm, aria_label = "Toggle Theme", @click = theme.toggle_scheme(255.0))
+
+            // 3-column adaptive KPI stat tiles (nested `.iney` component!)
+            grid(w = 100%, auto_fit = 210px, gap = 10px)
+                stat_tile(theme, loc, "stat.tasks", "stat.tasks_hint", #3b82f6, @format!("{}", tasks.get()))
+                stat_tile(theme, loc, "stat.files", "stat.files_hint", #10b981, @format!("{}", attached_count.get()))
+                stat_tile(theme, loc, "stat.frame", "stat.frame_hint", #f59e0b, @format!("{:.1} ms", telemetry.get().frame_ms))
+
+            // Interactive action card showcasing custom nested buttons, images, reactive text, `when`, `for`
+            card(title = "Quick Composer (Sass Nesting + Reactive @Bindings)", gap = 12px)
+                row(w = 100%, gap = 10px, flex_wrap = true, align = center)
+                    button(
+                        "Add Task",
+                        bg = #2563eb,
+                        color = #fff,
+                        padding = (7px, 14px),
+                        rounded = 8px,
+                        aria_label = "Add task button",
+                        @click = tasks.update(|n| *n = (*n + 1).min(99))
+                    )
+                        image(spark_icon, size = 16px, rounded = 4px)
+
+                    button(
+                        "Attach Files...",
+                        variant = secondary,
+                        aria_label = "Attach files button",
+                        @click = picker_open.set(true)
+                    )
+
+                    button(
+                        "Reset",
+                        variant = ghost,
+                        aria_label = "Reset tasks button",
+                        on_click = reset_all
+                    )
+
+                // Live CLDR pluralized status bar (`iney-i18n`)
+                row(w = 100%, padding = (10px, 12px), gap = 10px, rounded = 9px, align = center, bg = @theme.get().surface, border = @(1px, theme.get().border_subtle))
+                    text(@tr_tasks(loc, tasks.get()), font_size = 13.5px, font_weight = 650, color = @theme.get().text)
+                    spacer
+                    text(@attached_summary.get(), font_size = 12px, font_family = "monospace", color = @theme.get().text_muted)
+
+                // Reactive `when` block + zero-alloc `for` loop
+                when tasks.get() >= 3
+                    row(w = 100%, padding = (9px, 12px), gap = 8px, flex_wrap = true, align = center, rounded = 9px, bg = #16a34a24, border = (1px, #22c55e88))
+                        text(@tr(loc, "milestone"), font_size = 12.5px, font_weight = 650, color = @theme.get().success)
+                        for tag in &tags
+                            badge(*tag, accent = false)
+
+                divider("Runtime Preferences")
+                row(w = 100%, gap = 18px, flex_wrap = true, align = center)
+                    checkbox("Auto-save workspace", checked = autosave)
+                    switch("Vulkan DMA-BUF", on = vulkan_on)
+
+                row(w = 100%, gap = 12px, align = center)
+                    col(grow = 1.0)
+                        slider("Completion Target (%)", min = 0, max = 100, step = 5, value = target_pct)
+                    progress_ring(target_ratio)
+
+            // Footer telemetry bar
+            row(w = 100%, padding = (6px, 2px), align = center, justify = between)
+                text(@format!("{} | RAM {:.1} MB | {} draws", telemetry.get().backend, telemetry.get().rss_mb, telemetry.get().draw_calls), font_size = 11px, font_family = "monospace", color = @theme.get().text_muted)
+                row(gap = 6px, align = center)
+                    kbd("Esc")
+                    text(@tr(loc, "footer.hint"), font_size = 11px, color = @theme.get().text_muted)
+
+    // Top-layer flexible file picker wired straight inside the `.iney` tree!
+    @view picker_view

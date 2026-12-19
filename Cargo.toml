@@ -17,6 +17,7 @@ members = [
     "examples/showcase",
     "examples/ui-gallery",
     "examples/media-demo",
+    "examples/dsl-demo",
 ]
 
 [workspace.package]
