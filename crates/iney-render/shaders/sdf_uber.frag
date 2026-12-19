@@ -122,13 +122,18 @@ void main() {
         float shadow = 0.5 - 0.5 * erf_approx(dist / (sigma * 1.41421356));
         color = vec4(inst.color0.rgb * inst.color0.a, inst.color0.a) * clamp(shadow, 0.0, 1.0);
     } else if (kind == 3) {
-        // Grayscale R8 alpha-mask glyph from glyph atlas.
+        // Grayscale R8 alpha-mask glyph from 1:1 nearest-sampled subpixel-baked glyph atlas.
         vec2 local_uv = (v_pixel_pos - inst.bounds.xy) / max(inst.bounds.zw, vec2(1.0));
         if (any(lessThan(local_uv, vec2(0.0))) || any(greaterThan(local_uv, vec2(1.0)))) {
             discard;
         }
         vec2 atlas_uv = inst.uv_rect.xy + local_uv * inst.uv_rect.zw;
         float cov = texture(u_r8_atlas, atlas_uv).r;
+        // Perceptual stem-weight compensation for linear sRGB framebuffer blending:
+        // prevents light text on dark backgrounds from blooming and keeps dark text on light crisp.
+        float lum = dot(inst.color0.rgb, vec3(0.2126, 0.7152, 0.0722));
+        float gamma = mix(0.68, 1.42, clamp(lum, 0.0, 1.0));
+        cov = pow(clamp(cov, 0.0, 1.0), gamma);
         float a = inst.color0.a * cov;
         color = vec4(inst.color0.rgb * a, a);
     } else if (kind == 4) {

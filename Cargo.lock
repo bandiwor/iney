@@ -346,8 +346,10 @@ dependencies = [
  "iney-math",
  "iney-platform",
  "iney-reactive",
+ "iney-render",
  "iney-text",
  "iney-ui",
+ "png",
 ]
 
 [[package]]

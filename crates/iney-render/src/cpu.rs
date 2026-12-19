@@ -397,7 +397,17 @@ impl CpuRenderer {
             return;
         };
         let s = self.scale_factor;
-        let bounds = transform.transform_rect_bbox(quad.bounds).scale(s);
+        let raw_bounds = transform.transform_rect_bbox(quad.bounds).scale(s);
+        let bounds = if quad.is_alpha_mask {
+            Rect::new(
+                raw_bounds.x().round(),
+                raw_bounds.y().round(),
+                raw_bounds.width().round(),
+                raw_bounds.height().round(),
+            )
+        } else {
+            raw_bounds
+        };
         let corners = quad.corners.scale(s).clamp_to_size(bounds.size);
         let visible = bounds.intersection(clip_rect);
         if visible.is_empty() || bounds.width() <= 0.0 || bounds.height() <= 0.0 {
@@ -413,6 +423,13 @@ impl CpuRenderer {
         let center = bounds.center();
         let clip_half = (clip_rect.width() * 0.5, clip_rect.height() * 0.5);
         let clip_center = clip_rect.center();
+
+        let glyph_gamma = if quad.is_alpha_mask || tex.format == PixelFormat::R8 {
+            let lum = quad.tint.relative_luminance();
+            0.68 + (1.42 - 0.68) * lum.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
 
         for py in y0..y1 {
             let fy = (py as f32) + 0.5;
@@ -443,7 +460,8 @@ impl CpuRenderer {
                     .clamp(0, (tex.width as i32) - 1) as usize;
 
                 let premul = if quad.is_alpha_mask || tex.format == PixelFormat::R8 {
-                    let cov = f32::from(tex.pixels[ty * (tex.width as usize) + tx]) / 255.0;
+                    let raw_cov = f32::from(tex.pixels[ty * (tex.width as usize) + tx]) / 255.0;
+                    let cov = raw_cov.powf(glyph_gamma);
                     let a = quad.tint.a * cov * shape_cov * clip_cov * opacity;
                     [quad.tint.r * a, quad.tint.g * a, quad.tint.b * a, a]
                 } else {

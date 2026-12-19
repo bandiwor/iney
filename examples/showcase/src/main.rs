@@ -462,15 +462,96 @@ mod tests {
     fn showcase_renders_100k_chat_and_saves_headless_snapshot() {
         reset_runtime();
         let mut app = HeadlessApp::new(960, 640, 1.0, ThemeTokens::dark(false).bg, build_showcase);
-        let stats = app.render_frame().expect("render showcase");
+        // Frame 1 populates telemetry; Frame 2 renders live metrics in HUD.
+        let _ = app.render_frame().expect("render showcase frame 1");
+        let stats = app.render_frame().expect("render showcase frame 2");
         assert!(stats.instances > 20);
         assert!(
             app.scene().live_node_count() < 150,
             "100k virtual chat must materialize < 150 live nodes, got {}",
             app.scene().live_node_count()
         );
-        let out_png = std::env::temp_dir().join("iney-showcase-snapshot.png");
-        app.save_png(&out_png).expect("write PNG snapshot");
-        assert!(out_png.exists());
+        let dark_png = std::env::temp_dir().join("iney-showcase-dark.png");
+        app.save_png(&dark_png).expect("write dark PNG snapshot");
+        assert!(dark_png.exists());
+
+        // Click "About" button (top-right area) to open top-layer modal dialog.
+        app.click(Point::new(918.0, 29.0));
+        let _ = app.render_frame().expect("render modal frame");
+        let modal_png = std::env::temp_dir().join("iney-showcase-modal.png");
+        app.save_png(&modal_png).expect("write modal PNG snapshot");
+
+        // Dismiss modal with Escape, then click "Light" button to switch to OKLCH Light theme.
+        app.press_key(
+            iney_platform::Key::Escape,
+            iney_platform::Modifiers::default(),
+            None,
+        );
+        let _ = app.render_frame().expect("render post-modal frame");
+        app.click(Point::new(850.0, 29.0));
+        let _ = app.render_frame().expect("render light frame 1");
+        let _ = app.render_frame().expect("render light frame 2");
+        let light_png = std::env::temp_dir().join("iney-showcase-light.png");
+        app.save_png(&light_png).expect("write light PNG snapshot");
+
+        // Stress-scroll up 60 ticks and down 70 ticks (layout every tick, rasterize checkpoints).
+        for step in 0..60 {
+            app.scroll(Point::new(480.0, 320.0), -15.0);
+            if step % 20 == 19 {
+                let _ = app.render_frame().expect("scroll up checkpoint");
+            }
+        }
+        let _ = app.render_frame().expect("scroll up final");
+        assert!(app.scene().live_node_count() > 25);
+        for step in 0..70 {
+            app.scroll(Point::new(480.0, 320.0), 15.0);
+            if step % 20 == 19 {
+                let _ = app.render_frame().expect("scroll down checkpoint");
+            }
+        }
+        let _ = app.render_frame().expect("scroll down final");
+        assert!(app.scene().live_node_count() > 25);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn showcase_vulkan_1_3_live_gpu_text_and_blur_snapshot() {
+        use iney_render::{DisplayList, RenderBackend, VulkanRenderer};
+        use iney_text::TextEngine;
+        reset_runtime();
+
+        let Ok(mut vk) = VulkanRenderer::new(960, 640, 1.0, true) else {
+            return;
+        };
+        let mut scene = Scene::new(Size::new(960.0, 640.0), 1.0);
+        let telemetry = create_signal(PerfTelemetry {
+            backend: "Vulkan 1.3+ DMA-BUF",
+            rss_mb: 46.2,
+            frame_ms: 0.9,
+            fps: 240.0,
+            draw_calls: 4,
+            instances: 700,
+            live_nodes: 73,
+            dirty_nodes: 0,
+        });
+        let root = build_showcase(telemetry, &scene).mount(&mut scene);
+        scene.set_root(root);
+
+        let mut text_engine = TextEngine::new();
+        let mut list = DisplayList::default();
+        scene.layout(&mut text_engine);
+        list.clear(ThemeTokens::dark(false).bg);
+        scene.paint(&mut text_engine, &mut list);
+        text_engine.sync_atlases(&mut vk);
+        vk.render(&list).expect("live vulkan showcase render");
+
+        let rgba = vk.readback_rgba8().expect("readback");
+        let out_png = std::env::temp_dir().join("iney-showcase-vulkan.png");
+        let file = std::fs::File::create(&out_png).expect("create png");
+        let mut enc = png::Encoder::new(std::io::BufWriter::new(file), 960, 640);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut w = enc.write_header().expect("png header");
+        w.write_image_data(&rgba).expect("png data");
     }
 }

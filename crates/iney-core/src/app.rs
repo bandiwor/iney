@@ -413,9 +413,9 @@ pub mod desktop {
                                     platform.destroy_wl_buffer(old_id);
                                 }
                             }
-                            vk.resize(Size::new(pw as f32, ph as f32), scale);
                             *size = (pw, ph);
                         }
+                        vk.resize(Size::new(pw as f32, ph as f32), scale);
                         let cur_slot = *slot;
                         vk.set_active_target(cur_slot);
                         text_engine.sync_atlases(vk);

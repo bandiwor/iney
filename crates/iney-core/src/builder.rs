@@ -671,7 +671,7 @@ pub fn virtual_list(
         state: VirtualListState::new(initial_count, estimated_item_height, reverse_anchor),
         builder: Rc::new(item_builder) as VirtualItemBuilder,
         visible_slots: std::collections::HashMap::new(),
-        last_start_y: 0.0,
+        last_positions: Vec::new(),
         on_scroll_bottom_distance: None,
     };
     v

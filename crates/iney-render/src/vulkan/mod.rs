@@ -24,7 +24,7 @@ use sys::{
     VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
     VK_CULL_MODE_NONE, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_VIEWPORT,
-    VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, VK_FALSE, VK_FILTER_LINEAR,
+    VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, VK_FALSE, VK_FILTER_LINEAR, VK_FILTER_NEAREST,
     VK_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_R8_UNORM, VK_FORMAT_R8G8B8A8_SRGB, VK_FRONT_FACE_CLOCKWISE,
     VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
@@ -39,11 +39,11 @@ use sys::{
     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_POLYGON_MODE_FILL, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
     VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_GRAPHICS_BIT, VK_SAMPLE_COUNT_1_BIT,
     VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_MIPMAP_MODE_LINEAR,
-    VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_VERTEX_BIT, VK_SHARING_MODE_EXCLUSIVE,
-    VK_STRUCTURE_TYPE_APPLICATION_INFO, VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-    VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-    VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-    VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+    VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_VERTEX_BIT,
+    VK_SHARING_MODE_EXCLUSIVE, VK_STRUCTURE_TYPE_APPLICATION_INFO,
+    VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+    VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+    VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
     VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
     VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
     VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
@@ -177,6 +177,7 @@ pub struct VulkanRenderer {
     fence: VkFence,
 
     sampler: VkSampler,
+    glyph_sampler: VkSampler,
     sdf_set_layout: VkDescriptorSetLayout,
     sdf_pipeline_layout: VkPipelineLayout,
     sdf_pipeline: VkPipeline,
@@ -534,6 +535,23 @@ impl VulkanRenderer {
             (fns.create_sampler)(device, &raw const sampler_ci, ptr::null(), &raw mut sampler)
         })?;
 
+        let glyph_sampler_ci = VkSamplerCreateInfo {
+            mag_filter: VK_FILTER_NEAREST,
+            min_filter: VK_FILTER_NEAREST,
+            mipmap_mode: VK_SAMPLER_MIPMAP_MODE_NEAREST,
+            ..sampler_ci
+        };
+        let mut glyph_sampler = 0;
+        // SAFETY: creating 1:1 nearest sampler for crisp subpixel-baked R8 glyph atlas.
+        check("vkCreateSampler(glyph)", unsafe {
+            (fns.create_sampler)(
+                device,
+                &raw const glyph_sampler_ci,
+                ptr::null(),
+                &raw mut glyph_sampler,
+            )
+        })?;
+
         // Descriptor layouts & pipelines.
         let sdf_bindings = [
             VkDescriptorSetLayoutBinding {
@@ -763,6 +781,7 @@ impl VulkanRenderer {
             cmd_buf,
             fence,
             sampler,
+            glyph_sampler,
             sdf_set_layout,
             sdf_pipeline_layout,
             sdf_pipeline,
@@ -950,7 +969,7 @@ impl VulkanRenderer {
             range: self.instance_buf.size,
         };
         let r8_info = VkDescriptorImageInfo {
-            sampler: self.sampler,
+            sampler: self.glyph_sampler,
             image_view: self.r8_atlas_img.view,
             image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
         };
@@ -1223,10 +1242,20 @@ impl VulkanRenderer {
                 }
                 RenderCmd::TexturedQuad(tq) => {
                     let b = transform.transform_rect_bbox(tq.bounds).scale(s);
+                    let (bx, by, bw, bh) = if tq.is_alpha_mask {
+                        (
+                            b.x().round(),
+                            b.y().round(),
+                            b.width().round(),
+                            b.height().round(),
+                        )
+                    } else {
+                        (b.x(), b.y(), b.width(), b.height())
+                    };
                     let c = tq.corners.scale(s).clamp_to_size(b.size);
                     let kind = if tq.is_alpha_mask { 3.0 } else { 4.0 };
                     self.staged_instances.push(GpuInstance {
-                        bounds: [b.x(), b.y(), b.width(), b.height()],
+                        bounds: [bx, by, bw, bh],
                         corners: c.to_array(),
                         clip_rect: clip_arr,
                         clip_corners: clip_c_arr,
@@ -1718,6 +1747,7 @@ impl Drop for VulkanRenderer {
                 self.blur_set_layout,
                 ptr::null(),
             );
+            (self.fns.destroy_sampler)(self.device, self.glyph_sampler, ptr::null());
             (self.fns.destroy_sampler)(self.device, self.sampler, ptr::null());
             (self.fns.destroy_fence)(self.device, self.fence, ptr::null());
             (self.fns.destroy_command_pool)(self.device, self.cmd_pool, ptr::null());

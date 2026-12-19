@@ -94,7 +94,8 @@ pub enum NodeContent {
         builder: VirtualItemBuilder,
         /// Materialized visible slice `(item_index -> NodeId)` — strictly `O(visible)` nodes!
         visible_slots: HashMap<usize, NodeId>,
-        last_start_y: f32,
+        /// Exact `(item_index, y_in_viewport)` placements computed after lazy height measurement.
+        last_positions: Vec<(usize, f32)>,
         on_scroll_bottom_distance: Option<Rc<dyn Fn(f32)>>,
     },
 }
@@ -1219,51 +1220,24 @@ impl Scene {
         text_engine: &mut TextEngine,
         overlays: &mut Vec<NodeId>,
     ) {
-        let (range, start_y, builder, pad, existing_keys) = {
+        let (initial_positions, builder, pad) = {
             let Some(n) = self.node_mut(id) else {
                 return;
             };
             let pad = n.style.padding;
             let vh = (viewport_size.height - pad.vertical_sum()).max(1.0);
-            let NodeContent::VirtualList {
-                state,
-                builder,
-                visible_slots,
-                last_start_y,
-                ..
-            } = &mut n.content
-            else {
+            let NodeContent::VirtualList { state, builder, .. } = &mut n.content else {
                 return;
             };
-            if state.reverse_anchor && state.pinned_to_bottom {
-                state.scroll_to_bottom(vh);
-            } else {
-                state.clamp_scroll(vh);
-            }
-            let (range, start_y) = state.visible_window(vh);
-            *last_start_y = start_y;
-            let keys: Vec<usize> = visible_slots.keys().copied().collect();
-            (range, start_y, Rc::clone(builder), pad, keys)
+            let positions = state.layout_window(vh);
+            (positions, Rc::clone(builder), pad)
         };
 
-        // Recycle items that scrolled outside the visible + overscan window -> O(visible) memory!
-        let mut to_remove = Vec::new();
-        for key in existing_keys {
-            if !range.contains(&key)
-                && let Some(n) = self.node_mut(id)
-                && let NodeContent::VirtualList { visible_slots, .. } = &mut n.content
-                && let Some(cid) = visible_slots.remove(&key)
-            {
-                to_remove.push(cid);
-            }
-        }
-        for cid in to_remove {
-            self.remove_subtree(cid);
-        }
-
-        // Materialize missing visible items and measure them.
+        // Pass 1: mount & measure every item in the initial window.
         let inner_w = (viewport_size.width - pad.horizontal_sum()).max(1.0);
-        for idx in range.clone() {
+        let mut needed: Vec<usize> = initial_positions.iter().map(|&(i, _)| i).collect();
+
+        for &idx in &needed {
             let existing = self.node(id).and_then(|n| {
                 if let NodeContent::VirtualList { visible_slots, .. } = &n.content {
                     visible_slots.get(&idx).copied()
@@ -1303,20 +1277,101 @@ impl Scene {
             }
         }
 
-        // Keep reverse-anchored chat flush with bottom after lazy height updates!
-        if let Some(n) = self.node_mut(id) {
+        // Pass 2: recompute exact positions using true measured heights, and mount any newly exposed
+        // item if real heights were shorter than `estimated_height` (guarantees 100% full viewport!).
+        let final_positions = {
+            let Some(n) = self.node_mut(id) else { return };
             let vh = (viewport_size.height - pad.vertical_sum()).max(1.0);
-            if let NodeContent::VirtualList {
-                state,
-                last_start_y,
-                ..
-            } = &mut n.content
-            {
-                if state.reverse_anchor && state.pinned_to_bottom {
-                    state.scroll_to_bottom(vh);
-                }
-                *last_start_y = start_y;
+            if let NodeContent::VirtualList { state, .. } = &mut n.content {
+                state.layout_window(vh)
+            } else {
+                Vec::new()
             }
+        };
+
+        let mut measured_new = false;
+        for &(idx, _) in &final_positions {
+            let has = self.node(id).is_some_and(|n| {
+                if let NodeContent::VirtualList { visible_slots, .. } = &n.content {
+                    visible_slots.contains_key(&idx)
+                } else {
+                    false
+                }
+            });
+            if !has {
+                let view = builder(idx);
+                let cid = view.mount(self);
+                if let Some(c) = self.node_mut(cid) {
+                    c.parent = Some(id);
+                }
+                if let Some(n) = self.node_mut(id)
+                    && let NodeContent::VirtualList { visible_slots, .. } = &mut n.content
+                {
+                    visible_slots.insert(idx, cid);
+                }
+                let sz = self.layout_node(
+                    cid,
+                    BoxConstraints {
+                        min: Size::new(inner_w, 0.0),
+                        max: Size::new(inner_w, f32::INFINITY),
+                    },
+                    text_engine,
+                    overlays,
+                );
+                if let Some(n) = self.node_mut(id)
+                    && let NodeContent::VirtualList { state, .. } = &mut n.content
+                {
+                    state.record_measured_height(idx, sz.height);
+                }
+                measured_new = true;
+            }
+        }
+
+        let settled_positions = if measured_new {
+            let vh = (viewport_size.height - pad.vertical_sum()).max(1.0);
+            if let Some(n) = self.node_mut(id)
+                && let NodeContent::VirtualList { state, .. } = &mut n.content
+            {
+                state.layout_window(vh)
+            } else {
+                final_positions
+            }
+        } else {
+            final_positions
+        };
+
+        needed.clear();
+        needed.extend(settled_positions.iter().map(|&(i, _)| i));
+
+        // Recycle ALL items outside the settled visible + overscan window (including Pass-1 extras).
+        let current_keys: Vec<usize> = self
+            .node(id)
+            .map(|n| {
+                if let NodeContent::VirtualList { visible_slots, .. } = &n.content {
+                    visible_slots.keys().copied().collect()
+                } else {
+                    Vec::new()
+                }
+            })
+            .unwrap_or_default();
+        let mut to_remove = Vec::new();
+        for key in current_keys {
+            if !needed.contains(&key)
+                && let Some(n) = self.node_mut(id)
+                && let NodeContent::VirtualList { visible_slots, .. } = &mut n.content
+                && let Some(cid) = visible_slots.remove(&key)
+            {
+                to_remove.push(cid);
+            }
+        }
+        for cid in to_remove {
+            self.remove_subtree(cid);
+        }
+
+        if let Some(n) = self.node_mut(id)
+            && let NodeContent::VirtualList { last_positions, .. } = &mut n.content
+        {
+            *last_positions = settled_positions;
         }
     }
 
@@ -1341,30 +1396,28 @@ impl Scene {
         let inner_h = (size.height - style.padding.vertical_sum()).max(0.0);
 
         if is_virtual {
-            let (items, scroll_y, mut cursor_y, gap) = {
+            let placed: Vec<(NodeId, f32)> = {
                 let Some(n) = self.node(id) else { return };
                 let NodeContent::VirtualList {
-                    state,
                     visible_slots,
-                    last_start_y,
+                    last_positions,
                     ..
                 } = &n.content
                 else {
                     return;
                 };
-                let mut pairs: Vec<(usize, NodeId)> =
-                    visible_slots.iter().map(|(&k, &v)| (k, v)).collect();
-                pairs.sort_unstable_by_key(|&(k, _)| k);
-                (pairs, state.scroll_offset, *last_start_y, state.item_gap)
+                last_positions
+                    .iter()
+                    .filter_map(|&(idx, y)| visible_slots.get(&idx).map(|&cid| (cid, y)))
+                    .collect()
             };
-            for (_, cid) in items {
+            for (cid, y) in placed {
                 let csize = self.node(cid).map_or(Size::ZERO, |c| c.computed_rect.size);
                 let item_origin = Point::new(
                     origin.x + style.padding.left,
-                    origin.y + style.padding.top + (cursor_y - scroll_y),
+                    origin.y + style.padding.top + y,
                 );
                 self.position_node(cid, item_origin, csize);
-                cursor_y += csize.height + gap;
             }
             return;
         }
@@ -1810,12 +1863,16 @@ impl Scene {
                     }
                     None
                 }
-                NodeContent::VirtualList { visible_slots, .. } => {
-                    let mut pairs: Vec<(usize, NodeId)> =
-                        visible_slots.iter().map(|(&k, &v)| (k, v)).collect();
-                    pairs.sort_unstable_by_key(|&(k, _)| k);
-                    Some(pairs.into_iter().map(|(_, cid)| cid).collect())
-                }
+                NodeContent::VirtualList {
+                    visible_slots,
+                    last_positions,
+                    ..
+                } => Some(
+                    last_positions
+                        .iter()
+                        .filter_map(|&(idx, _)| visible_slots.get(&idx).copied())
+                        .collect(),
+                ),
             }
         } else {
             None
@@ -2088,7 +2145,7 @@ impl Scene {
                 {
                     state.scroll_by(delta_y * 3.0, vh);
                     dist_val = state.distance_from_bottom(vh);
-                    scroll_y_val = state.scroll_offset;
+                    scroll_y_val = (state.anchor_index as f32) * 74.0 + state.anchor_offset;
                     dist_cb.clone_from(on_scroll_bottom_distance);
                     scroll_cb.clone_from(&n.on_scroll_state);
                     n.last_scroll_dir = dir;

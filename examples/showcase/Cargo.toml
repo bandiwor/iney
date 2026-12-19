@@ -15,3 +15,7 @@ iney-platform.workspace = true
 iney-reactive.workspace = true
 iney-text.workspace = true
 iney-ui.workspace = true
+
+[dev-dependencies]
+iney-render.workspace = true
+png.workspace = true

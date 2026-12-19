@@ -17,7 +17,7 @@ use parley::{
 use swash::FontRef;
 use swash::scale::image::Content;
 use swash::scale::{Render, ScaleContext, Source, StrikeWith};
-use swash::zeno::Format;
+use swash::zeno::{Format, Vector};
 
 pub use editor::TextEditor;
 
@@ -81,6 +81,8 @@ struct GlyphKey {
     font_index: u32,
     glyph_id: u16,
     size_q4: u32,
+    /// Horizontal subpixel phase in `[0, 3]` (0.0, 0.25, 0.50, 0.75 px).
+    subpx_x: u8,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -158,11 +160,11 @@ impl TextEngine {
             font_cx: FontContext::new(),
             layout_cx: LayoutContext::new(),
             scale_cx: ScaleContext::new(),
-            r8_atlas: ShelfAtlas::new(512, 512, PixelFormat::R8),
+            r8_atlas: ShelfAtlas::new(1024, 512, PixelFormat::R8),
             rgba_atlas: ShelfAtlas::new(128, 128, PixelFormat::Rgba8),
             r8_tex_id: None,
             rgba_tex_id: None,
-            glyph_cache: HashMap::with_capacity(256),
+            glyph_cache: HashMap::with_capacity(512),
         }
     }
 
@@ -292,9 +294,12 @@ impl TextEngine {
         color_override: Option<Color>,
         display_list: &mut DisplayList,
     ) {
-        let inv_scale = 1.0 / shaped.scale_factor;
+        let scale = shaped.scale_factor;
+        let inv_scale = 1.0 / scale;
         let r8_tex = self.r8_texture_id();
         let rgba_tex = self.rgba_texture_id();
+        let origin_px_x = origin.x * scale;
+        let origin_px_y = (origin.y - shaped.trim_top) * scale;
 
         for line in shaped.layout.lines() {
             for item in line.items() {
@@ -315,11 +320,18 @@ impl TextEngine {
                 let font_index = font_data.index;
 
                 for glyph in glyph_run.positioned_glyphs() {
+                    let phys_x = origin_px_x + glyph.x;
+                    let phys_y = origin_px_y + glyph.y;
+                    let base_x = phys_x.floor();
+                    let frac_x = phys_x - base_x;
+                    let subpx_x = ((frac_x * 4.0).floor() as u8).min(3);
+
                     let key = GlyphKey {
                         font_blob_id: blob_id,
                         font_index,
                         glyph_id: glyph.id as u16,
                         size_q4: (font_size * 4.0).round() as u32,
+                        subpx_x,
                     };
 
                     let cached = self.get_or_rasterize_glyph(key, font_ref, font_size);
@@ -327,9 +339,9 @@ impl TextEngine {
                         continue;
                     };
 
-                    let gx = origin.x + (glyph.x + cg.offset_x).round() * inv_scale;
-                    let gy =
-                        origin.y - shaped.trim_top + (glyph.y - cg.offset_y).round() * inv_scale;
+                    // Snap final physical pixel position to exact integers so 1:1 atlas texels never blur.
+                    let gx = (base_x + cg.offset_x) * inv_scale;
+                    let gy = (phys_y.round() - cg.offset_y) * inv_scale;
                     let gw = cg.width * inv_scale;
                     let gh = cg.height * inv_scale;
 
@@ -356,19 +368,23 @@ impl TextEngine {
             return cached;
         }
 
+        // Use unhinted outlines matching parley/harfrust advances + baked 4-phase subpixel X offset
+        // for crisp kerning and razor-sharp 1:1 texel alignment without bilinear smudge.
         let mut scaler = self
             .scale_cx
             .builder(font_ref)
             .size(font_size)
-            .hint(true)
+            .hint(false)
             .build();
 
+        let subpx_offset = Vector::new(f32::from(key.subpx_x) * 0.25, 0.0);
         let image = Render::new(&[
             Source::ColorOutline(0),
             Source::ColorBitmap(StrikeWith::BestFit),
             Source::Outline,
         ])
         .format(Format::Alpha)
+        .offset(subpx_offset)
         .render(&mut scaler, key.glyph_id);
 
         let Some(img) = image else {
