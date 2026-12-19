@@ -1,0 +1,70 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/iney-math",
+    "crates/iney-reactive",
+    "crates/iney-runtime",
+    "crates/iney-platform",
+    "crates/iney-render",
+    "crates/iney-text",
+    "crates/iney-core",
+    "crates/iney-ui",
+    "crates/iney-audio",
+    "crates/iney-video",
+    "crates/iney-net",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+license = "MIT OR Apache-2.0"
+authors = ["Kirill"]
+repository = "https://example.invalid/iney"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+cast_possible_truncation = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+return_self_not_must_use = "allow"
+struct_excessive_bools = "allow"
+too_many_lines = "allow"
+
+[workspace.dependencies]
+iney-math = { path = "crates/iney-math" }
+iney-reactive = { path = "crates/iney-reactive" }
+iney-runtime = { path = "crates/iney-runtime" }
+iney-platform = { path = "crates/iney-platform" }
+iney-render = { path = "crates/iney-render" }
+iney-text = { path = "crates/iney-text" }
+iney-core = { path = "crates/iney-core" }
+iney-ui = { path = "crates/iney-ui" }
+iney-audio = { path = "crates/iney-audio" }
+iney-video = { path = "crates/iney-video" }
+iney-net = { path = "crates/iney-net" }
+
+libc = "0.2"
+parley = "0.14"
+swash = "0.2"
+fontique = "0.14"
+png = "0.18"
+symphonia = { version = "0.6", default-features = false, features = ["aac", "flac", "mp3", "ogg", "isomp4", "mkv", "pcm", "vorbis"] }
+rustls = "0.23"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

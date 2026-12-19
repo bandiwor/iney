@@ -1,0 +1,13 @@
+[package]
+name = "iney-render"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+iney-math.workspace = true
+iney-platform.workspace = true

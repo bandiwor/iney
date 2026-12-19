@@ -1,0 +1,16 @@
+[package]
+name = "iney-platform"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+iney-math.workspace = true
+iney-runtime.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

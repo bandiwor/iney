@@ -1,0 +1,16 @@
+[package]
+name = "iney-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+iney-core.workspace = true
+iney-math.workspace = true
+iney-platform.workspace = true
+iney-reactive.workspace = true
+iney-text.workspace = true
