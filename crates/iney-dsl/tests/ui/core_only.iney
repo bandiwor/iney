@@ -1,0 +1,8 @@
+# Pure `iney-core` screen without `iney-ui` or `Theme` (e.g. custom Telegram / YouTube UI)
+col(w = 100%, padding = 12px, gap = 8px, bg = #0f172a, rounded = 10px)
+    row(w = 100%, gap = 6px, align = center)
+        text("Core Only", font_size = 15px, font_weight = 700, color = #fff)
+        spacer
+        row(padding = 5px, rounded = 6px, bg = #2563eb, cursor = pointer, role = button, aria_label = "Core tap", @click = taps.update(|n| *n += 1))
+            text("Tap", font_size = 12px, color = #ffffff)
+    text(@format!("Taps: {}", taps.get()), font_size = 12px, color = #94a3b8)

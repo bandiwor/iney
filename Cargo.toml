@@ -10,6 +10,7 @@ members = [
     "crates/iney-text",
     "crates/iney-core",
     "crates/iney-ui",
+    "crates/iney-dsl",
     "crates/iney-audio",
     "crates/iney-video",
     "crates/iney-net",
@@ -55,6 +56,7 @@ iney-render = { path = "crates/iney-render" }
 iney-text = { path = "crates/iney-text" }
 iney-core = { path = "crates/iney-core" }
 iney-ui = { path = "crates/iney-ui" }
+iney-dsl = { path = "crates/iney-dsl" }
 iney-audio = { path = "crates/iney-audio" }
 iney-video = { path = "crates/iney-video" }
 iney-net = { path = "crates/iney-net" }

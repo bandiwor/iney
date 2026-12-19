@@ -1,0 +1,116 @@
+//! AST types for the Sass-style indentation-based `iney-dsl` language.
+
+use std::fmt;
+
+/// Source location inside a `.iney` file for accurate compile-time diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SpanInfo {
+    pub line: usize,
+    pub col: usize,
+}
+
+/// Compile-time error produced while lexing, parsing, or lowering a `.iney` screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DslError {
+    pub span: SpanInfo,
+    pub message: String,
+}
+
+impl DslError {
+    pub fn new(line: usize, col: usize, message: impl Into<String>) -> Self {
+        Self {
+            span: SpanInfo { line, col },
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for DslError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}: {}", self.span.line, self.span.col, self.message)
+    }
+}
+
+/// Top-level parsed `.iney` document.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DslFile {
+    pub items: Vec<Stmt>,
+}
+
+/// A single statement / node inside an indented block.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Stmt {
+    /// UI widget or custom Rust component (`card(...)`, `button(...)`, `my_widget(...)`).
+    Element(ElementNode),
+    /// Reactive visibility block: `when <cond>` -> `.visible_when(move || <cond>)`.
+    When {
+        cond: String,
+        children: Vec<Self>,
+        span: SpanInfo,
+    },
+    /// Structural compile-time / mount-time conditional (`if <cond>` / `else`).
+    If {
+        cond: String,
+        then_branch: Vec<Self>,
+        else_branch: Vec<Self>,
+        span: SpanInfo,
+    },
+    /// Zero-allocation child loop: `for <pat> in <iter>`.
+    For {
+        pat: String,
+        iter: String,
+        children: Vec<Self>,
+        span: SpanInfo,
+    },
+    /// Raw Rust expression returning a `View`: `@view <expr>`.
+    ViewExpr { code: String, span: SpanInfo },
+}
+
+/// One UI node (`tag(pos_args..., props...)` + indented `children`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ElementNode {
+    pub tag: String,
+    pub pos_args: Vec<ArgExpr>,
+    pub props: Vec<Prop>,
+    pub children: Vec<Stmt>,
+    pub span: SpanInfo,
+}
+
+/// A positional argument passed to a widget (`"Hello"` or `@format!(...)`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ArgExpr {
+    Static(Value),
+    Reactive(String),
+}
+
+/// A named property or event handler inside `(...)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Prop {
+    pub name: String,
+    pub kind: PropKind,
+    pub span: SpanInfo,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PropKind {
+    /// Static value (`padding = 5px`, `color = #fff`, `on_click = save`).
+    Static(Value),
+    /// Reactive expression prefixed with `@` (`color = @theme.get().text`).
+    Reactive(String),
+    /// Short event handler (`@click = count.set(0)` or `@hover(h) = hovered.set(h)`).
+    EventShort { params: Vec<String>, body: String },
+}
+
+/// Typed compile-time value parsed from a static property or positional argument.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    StringLit(String),
+    Px(f64),
+    Percent(f64),
+    Number(f64),
+    HexColor(String),
+    Bool(bool),
+    Ident(String),
+    Tuple(Vec<Self>),
+    RustExpr(String),
+}

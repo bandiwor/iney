@@ -1,0 +1,45 @@
+// Full-featured `.iney` Sass-style screen compiled at compile-time with zero runtime overhead.
+col(w = 100%, h = 100%, padding = 20px, gap = 14px, bg = @theme.get().bg)
+    row(w = 100%, align = center, justify = between)
+        row(gap = 8px, align = center)
+            text("iney-dsl Screen", font_size = 18px, font_weight = bold, color = @theme.get().text)
+            badge("Zero-Cost DSL", accent = true)
+        row(gap = 6px, align = center)
+            kbd("Ctrl+S")
+            custom_pill("Custom Fn", #10b981)
+
+    card(title = "Interactive Controls & Sass Nesting", gap = 12px)
+        row(w = 100%, gap = 10px, flex_wrap = true, align = center)
+            button(
+                "Some text",
+                bg = #2563eb,
+                color = #fff,
+                padding = (7px, 14px),
+                rounded = 8px,
+                aria_label = "Increment button",
+                @click = count.update(|c| *c += 1)
+            )
+                image(icon_frame, size = 16px, rounded = 4px)
+            button("Btn2", variant = secondary, aria_label = "Reset button", on_click = reset)
+            button("Theme", variant = ghost, @click = theme.toggle_scheme(255.0))
+
+        row(w = 100%, padding = (10px, 12px), gap = 10px, rounded = 9px, align = center, bg = @theme.get().surface, border = @(1px, theme.get().border_subtle))
+            text(@format!("Clicks: {}", count.get()), font_size = 14px, font_weight = 700, color = @theme.get().text)
+            spacer
+            text(@i18n.t("status"), font_size = 12px, color = @theme.get().text_muted)
+
+        when count.get() > 0
+            row(w = 100%, padding = 10px, gap = 8px, flex_wrap = true, align = center, rounded = 9px, bg = #16a34a26, border = (1px, #22c55e80))
+                text("Active tags:", font_size = 12px, font_weight = 600, color = #4ade80)
+                for tag in &tags
+                    badge(*tag, accent = false)
+
+        divider("Settings")
+        row(w = 100%, gap = 16px, flex_wrap = true, align = center)
+            checkbox("Enable notifications", checked = notify)
+            switch("Hardware Vulkan", on = hw_accel)
+
+        if show_footer_note
+            text("Compiled to pure static Rust — 0 bytes DSL overhead.", font_size = 11.5px, color = @theme.get().text_muted)
+        else
+            text("Compact mode", font_size = 11.5px, color = @theme.get().text_muted)
