@@ -10,10 +10,13 @@ pub mod theme;
 
 pub use chrome::titlebar;
 pub use components::{
-    ButtonSize, ButtonVariant, MenuEntry, ToastItem, ToastTone, accordion_item, adaptive_split,
-    anchored_popover, badge, button, card, checkbox, dialog, field_input, icon_button, menu,
-    navigation_drawer, progress, progress_ring, radio_group, scroll_area, select, skeleton, slider,
-    spinner, switch, tabs, text_area, toast_banner, toast_layer, with_hover_card, with_tooltip,
+    AvatarStatus, ButtonSize, ButtonVariant, CommandItem, MenuEntry, ToastItem, ToastTone,
+    accordion_item, adaptive_split, alert_banner, anchored_popover, avatar, badge, breadcrumb,
+    button, card, checkbox, chip, command_palette, dialog, divider, field_input, icon_button, kbd,
+    menu, navigation_drawer, number_stepper, pagination, progress, progress_ring, radio_group,
+    rating, scroll_area, search_input, segmented_control, select, skeleton, skeleton_shimmer,
+    slider, spinner, spinner_animated, stat_card, switch, tabs, text_area, toast_banner,
+    toast_layer, with_hover_card, with_tooltip,
 };
 pub use theme::{Theme, ThemeMode, ThemeTokens};
 
@@ -366,6 +369,195 @@ mod tests {
             sel_menu_rect.width() <= 365.0,
             "select dropdown must not stretch full screen, got width {}",
             sel_menu_rect.width()
+        );
+    }
+
+    #[test]
+    fn light_theme_hover_active_and_input_text_colors_update_reactively() {
+        use iney_core::scene::NodeContent;
+        use iney_core::{HeadlessApp, Role, col};
+        use iney_math::Point;
+        use iney_reactive::{create_signal, reset_runtime};
+
+        reset_runtime();
+        iney_core::reset_animations();
+        let theme = Theme::new(ThemeTokens::dark(false));
+        let query = create_signal(String::new());
+
+        let mut app = HeadlessApp::new(640, 360, 1.0, theme.get_untracked().bg, move |_, _| {
+            col()
+                .w_full()
+                .h_full()
+                .p(16.0)
+                .gap(12.0)
+                .bind_bg(move || theme.get().bg)
+                .child(button(
+                    theme,
+                    "Secondary",
+                    ButtonVariant::Secondary,
+                    ButtonSize::Md,
+                    || {},
+                ))
+                .child(search_input(theme, "Search...", query))
+        });
+        app.render_frame().expect("dark frame");
+
+        let sec_id = app
+            .scene()
+            .iter_nodes()
+            .find(|(_, n)| {
+                n.semantics.role == Role::Button && n.semantics.label() == Some("Secondary")
+            })
+            .map(|(id, _)| id)
+            .expect("Secondary button");
+        let input_id = app
+            .scene()
+            .iter_nodes()
+            .find(|(_, n)| n.semantics.role == Role::TextInput)
+            .map(|(id, _)| id)
+            .expect("TextInput");
+
+        let sec_rect = app.scene().node_rect(sec_id);
+        let sample_pt = Point::new(sec_rect.left() + 6.0, sec_rect.top() + 6.0);
+        app.scene_mut().handle_pointer_move(sec_rect.center());
+        app.render_frame().expect("dark hover frame");
+        let dark_px = app
+            .renderer()
+            .pixel_at(sample_pt.x as u32, sample_pt.y as u32);
+        assert!(
+            dark_px[0] < 95 && dark_px[1] < 95 && dark_px[2] < 105,
+            "dark hovered Secondary pixel should be dark, got {dark_px:?}"
+        );
+
+        // Toggle to Light mode while hovering -> pixel becomes bright light cool-gray (NOT dark)!
+        theme.toggle_scheme(255.0);
+        app.render_frame().expect("light hover frame");
+        let light_px = app
+            .renderer()
+            .pixel_at(sample_pt.x as u32, sample_pt.y as u32);
+        assert!(
+            light_px[0] > 205 && light_px[1] > 205 && light_px[2] > 210,
+            "light hovered Secondary pixel must be bright light surface (NOT dark!), got {light_px:?}"
+        );
+
+        let inp_color = match &app.scene().node(input_id).expect("input").content {
+            NodeContent::TextInput(d) => d.style.color,
+            _ => panic!("expected TextInput content"),
+        };
+        assert!(
+            inp_color.relative_luminance() < 0.15,
+            "TextInput text color must switch to dark ink in Light mode, got lum={}",
+            inp_color.relative_luminance()
+        );
+    }
+
+    #[test]
+    fn spring_animations_and_extended_widgets_work_and_settle_to_idle() {
+        use iney_core::{HeadlessApp, Role, col, has_active_animations, reset_animations};
+        use iney_reactive::{create_signal, reset_runtime};
+        use std::rc::Rc;
+
+        reset_runtime();
+        reset_animations();
+        let theme = Theme::new(ThemeTokens::dark(false));
+        let sw = create_signal(false);
+        let seg = create_signal(0_usize);
+        let chip_sel = create_signal(false);
+        let count = create_signal(5_i32);
+        let page = create_signal(1_usize);
+        let stars = create_signal(3_u8);
+        let pal_open = create_signal(false);
+        let cmd_ran = create_signal(false);
+
+        let mut app = HeadlessApp::new(900, 720, 1.0, theme.get_untracked().bg, move |_, _| {
+            col()
+                .w_full()
+                .h_full()
+                .p(16.0)
+                .gap(10.0)
+                .child(switch(theme, "Spring Switch", sw))
+                .child(segmented_control(theme, &["One", "Two", "Three"], seg))
+                .child(chip(theme, "Vulkan", chip_sel, None))
+                .child(number_stepper(theme, "Workers", count, 1, 10, 1))
+                .child(pagination(theme, page, 4))
+                .child(rating(theme, "Score", stars, 5))
+                .child(command_palette(
+                    theme,
+                    pal_open,
+                    vec![CommandItem {
+                        title: String::from("Run Quick Action"),
+                        category: String::from("Actions"),
+                        shortcut: Some(String::from("Ctrl+R")),
+                        on_run: Rc::new(move || cmd_ran.set(true)),
+                    }],
+                ))
+        });
+        app.render_frame().expect("frame 0");
+        assert!(
+            !has_active_animations(),
+            "settled UI must start with zero active animations (0.0% idle CPU)"
+        );
+
+        // Toggle switch -> activates spring -> steps to settlement -> returns to idle.
+        sw.set(true);
+        assert!(
+            has_active_animations(),
+            "toggling switch must trigger spring"
+        );
+        let mut steps = 0;
+        while app.step_animations(1.0 / 60.0) && steps < 240 {
+            steps += 1;
+        }
+        assert!(steps > 3, "spring should animate over multiple frames");
+        assert!(
+            !has_active_animations(),
+            "spring must settle cleanly back to zero idle CPU"
+        );
+
+        // Click Increase value on number_stepper, Page 3 on pagination, and 5 stars on rating.
+        for (label, check_fn) in [
+            (
+                "Increase value",
+                Box::new(move || count.get() == 6) as Box<dyn Fn() -> bool>,
+            ),
+            ("Page 3", Box::new(move || page.get() == 3)),
+            ("5 of 5 stars", Box::new(move || stars.get() == 5)),
+            ("Vulkan", Box::new(move || chip_sel.get())),
+        ] {
+            let id = app
+                .scene()
+                .iter_nodes()
+                .find(|(_, n)| n.is_visible() && n.semantics.label() == Some(label))
+                .map_or_else(|| panic!("missing widget labeled {label}"), |(id, _)| id);
+            let r = app.scene().node_rect(id);
+            app.click(r.center());
+            app.render_frame().expect("click frame");
+            assert!(check_fn(), "widget {label} did not update state on click");
+        }
+
+        // Open command palette and execute command.
+        pal_open.set(true);
+        for _ in 0..45 {
+            app.step_animations(1.0 / 60.0);
+        }
+        app.render_frame().expect("palette frame");
+        let cmd_id = app
+            .scene()
+            .iter_nodes()
+            .find(|(_, n)| {
+                n.is_visible()
+                    && n.semantics.role == Role::MenuItem
+                    && n.semantics.label() == Some("Run Quick Action")
+            })
+            .map(|(id, _)| id)
+            .expect("command palette item");
+        let cmd_rect = app.scene().node_rect(cmd_id);
+        app.click(cmd_rect.center());
+        app.render_frame().expect("after palette click");
+        assert!(cmd_ran.get(), "command item action must execute");
+        assert!(
+            !pal_open.get(),
+            "command palette must auto-close on execute"
         );
     }
 }

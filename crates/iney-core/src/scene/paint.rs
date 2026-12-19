@@ -1,6 +1,6 @@
 //! Scene painting into backend-agnostic `DisplayList` (SDF, shadows, blur, text, images, scrollbars).
 
-use iney_math::{Color, Corners, Edges, Point, Rect};
+use iney_math::{Color, Corners, Edges, Point, Rect, Transform2D};
 use iney_platform::ColorScheme;
 use iney_render::{
     BackdropBlur, BoxShadow, Brush, DisplayList, LinearGradient, Quad, TexturedQuad,
@@ -8,8 +8,8 @@ use iney_render::{
 use iney_text::TextEngine;
 
 use super::{NodeContent, Scene};
-use crate::NodeId;
 use crate::style::{Overflow, OverlayKind};
+use crate::{NodeId, Role};
 
 impl Scene {
     pub fn paint(&mut self, text_engine: &mut TextEngine, list: &mut DisplayList) {
@@ -76,13 +76,22 @@ impl Scene {
         overlays: &mut Vec<NodeId>,
     ) {
         let rect = self.rect_unchecked(id);
-        let Some((style, interaction, hover_bg, active_bg, children)) = self.node(id).map(|n| {
-            let (hbg, abg) = n
-                .rare
-                .as_deref()
-                .map_or((None, None), |r| (r.hover_bg.clone(), r.active_bg.clone()));
-            (n.style.clone(), n.interaction, hbg, abg, n.children.clone())
-        }) else {
+        let Some((style, interaction, role, hover_bg, active_bg, children)) =
+            self.node(id).map(|n| {
+                let (hbg, abg) = n
+                    .rare
+                    .as_deref()
+                    .map_or((None, None), |r| (r.hover_bg.clone(), r.active_bg.clone()));
+                (
+                    n.style.clone(),
+                    n.interaction,
+                    n.semantics.role,
+                    hbg,
+                    abg,
+                    n.children.clone(),
+                )
+            })
+        else {
             return;
         };
 
@@ -94,7 +103,16 @@ impl Scene {
             return;
         }
 
-        let transform = style.transform();
+        // Tactile compositor press-scale for buttons (Modern Web Guidance `natural-interactions`).
+        let mut transform = style.transform();
+        if interaction.pressed()
+            && !self.preferences.reduced_motion
+            && role == Role::Button
+            && rect.width() <= 320.0
+            && rect.height() <= 80.0
+        {
+            transform = transform.then(Transform2D::scale_around(0.97, 0.97, rect.center()));
+        }
         let pushed_transform = !transform.is_identity();
         if pushed_transform {
             list.push_transform(transform);

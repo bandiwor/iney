@@ -17,7 +17,11 @@ pub use builder::{
     View, col, grid, image_canvas, modal_dialog, popover, row, scroll_y, stack, text, text_input,
     text_reactive, virtual_list,
 };
-pub use motion::{ReducedMotionBehavior, SpringConfig, SpringValue};
+pub use motion::{
+    ReducedMotionBehavior, SpringConfig, SpringValue, has_active_animations, reset_animations,
+    tick_animations, use_animation_loop, use_entry_spring, use_spring,
+    use_spring_with_reduced_motion,
+};
 pub use scene::{
     ImageFrame, LiveAnnouncement, NodePatch, PatchQueue, Scene, WindowCommand, WindowCommandQueue,
 };

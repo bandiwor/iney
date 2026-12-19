@@ -2,6 +2,7 @@
 
 use iney_core::{Role, View, row, text};
 use iney_math::{Color, Edges};
+use iney_platform::ColorScheme;
 
 use crate::theme::Theme;
 
@@ -36,28 +37,39 @@ pub fn button(
         ButtonSize::Lg => (18.0, 11.0, 14.0),
     };
     let label_str = label.into();
-    let t0 = theme.get_untracked();
-    let hover = match variant {
-        ButtonVariant::Primary => t0.accent_hover,
-        ButtonVariant::Secondary | ButtonVariant::Ghost => t0.surface_hover,
-        ButtonVariant::Danger => t0.danger.mix_oklab(Color::BLACK, 0.14),
-    };
-    let active = match variant {
-        ButtonVariant::Primary => t0.accent.mix_oklab(Color::BLACK, 0.16),
-        ButtonVariant::Secondary | ButtonVariant::Ghost => t0.surface_active,
-        ButtonVariant::Danger => t0.danger.mix_oklab(Color::BLACK, 0.24),
-    };
+    let radius = theme.get_untracked().radius_md;
 
     row()
         .px(px)
         .py(py)
-        .rounded(t0.radius_md)
+        .rounded(radius)
         .align_center()
         .justify_center()
         .role(Role::Button)
         .aria_label(label_str.clone())
-        .hover_bg(hover)
-        .active_bg(active)
+        .bind_hover_bg(move || {
+            let t = theme.get();
+            match variant {
+                ButtonVariant::Primary => t.accent_hover,
+                ButtonVariant::Secondary | ButtonVariant::Ghost => t.surface_hover,
+                ButtonVariant::Danger => {
+                    let target = if t.scheme == ColorScheme::Light {
+                        Color::BLACK
+                    } else {
+                        Color::WHITE
+                    };
+                    t.danger.mix_oklab(target, 0.12)
+                }
+            }
+        })
+        .bind_active_bg(move || {
+            let t = theme.get();
+            match variant {
+                ButtonVariant::Primary => t.accent.mix_oklab(Color::BLACK, 0.16),
+                ButtonVariant::Secondary | ButtonVariant::Ghost => t.surface_active,
+                ButtonVariant::Danger => t.danger.mix_oklab(Color::BLACK, 0.22),
+            }
+        })
         .bind_bg(move || {
             let t = theme.get();
             match variant {
@@ -105,18 +117,18 @@ pub fn icon_button(
     accessible_label: impl Into<String>,
     on_click: impl Fn() + 'static,
 ) -> View {
-    let t0 = theme.get_untracked();
+    let radius = theme.get_untracked().radius_md;
     row()
         .w(34.0)
         .h(34.0)
-        .rounded(t0.radius_md)
+        .rounded(radius)
         .align_center()
         .justify_center()
         .hit_slop(Edges::all(5.0))
         .role(Role::Button)
         .aria_label(accessible_label)
-        .hover_bg(t0.surface_hover)
-        .active_bg(t0.surface_active)
+        .bind_hover_bg(move || theme.get().surface_hover)
+        .bind_active_bg(move || theme.get().surface_active)
         .bind_bg(move || theme.get().surface_elevated)
         .bind_style_from(
             move || {

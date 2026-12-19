@@ -2,8 +2,11 @@
 
 use std::rc::Rc;
 
-use iney_core::{Role, View, col, modal_dialog, row, text, text_reactive};
-use iney_math::{Color, Edges};
+use iney_core::{
+    Length, ReducedMotionBehavior, Role, SpringConfig, View, col, modal_dialog, row, text,
+    text_reactive, use_entry_spring, use_spring_with_reduced_motion,
+};
+use iney_math::{Color, Edges, Transform2D};
 use iney_platform::Key;
 use iney_reactive::{Signal, create_signal};
 use iney_text::TextWrap;
@@ -24,6 +27,18 @@ pub fn tabs(theme: Theme, labels: &[&str], active: Signal<usize>, panels: Vec<Vi
 
     for (idx, lbl) in labels.iter().enumerate() {
         let lbl_str = (*lbl).to_owned();
+        let initial = if active.get_untracked() == idx {
+            1.0
+        } else {
+            0.0
+        };
+        let indicator = use_spring_with_reduced_motion(
+            initial,
+            SpringConfig::SNAPPY,
+            ReducedMotionBehavior::InstantFinalState,
+            move || theme.get().reduced_motion,
+            move || if active.get() == idx { 1.0 } else { 0.0 },
+        );
         tab_bar = tab_bar.child(
             col()
                 .px(12.0)
@@ -33,6 +48,8 @@ pub fn tabs(theme: Theme, labels: &[&str], active: Signal<usize>, panels: Vec<Vi
                 .align_center()
                 .role(Role::Tab)
                 .aria_label(lbl_str.clone())
+                .bind_hover_bg(move || theme.get().surface_hover)
+                .bind_active_bg(move || theme.get().surface_active)
                 .bind_bg(move || {
                     let t = theme.get();
                     if active.get() == idx {
@@ -67,14 +84,20 @@ pub fn tabs(theme: Theme, labels: &[&str], active: Signal<usize>, panels: Vec<Vi
                             }
                         }),
                 )
-                .child(row().w(24.0).h(2.5).rounded(2.0).bind_bg(move || {
-                    let t = theme.get();
-                    if active.get() == idx {
-                        t.accent
-                    } else {
-                        Color::TRANSPARENT
-                    }
-                })),
+                .child(
+                    row()
+                        .h(2.5)
+                        .rounded(2.0)
+                        .bind_width(move || Length::Px(26.0 * indicator.get().clamp(0.0, 1.0)))
+                        .bind_bg(move || {
+                            let t = theme.get();
+                            if indicator.get() > 0.02 {
+                                t.accent
+                            } else {
+                                Color::TRANSPARENT
+                            }
+                        }),
+                ),
         );
     }
 
@@ -104,6 +127,11 @@ pub fn accordion_item(
     body: View,
 ) -> View {
     let open = create_signal(initially_open);
+    let entry = use_entry_spring(
+        SpringConfig::GENTLE,
+        move || open.get(),
+        move || theme.get().reduced_motion,
+    );
     let title_str = title.into();
     col()
         .w_full()
@@ -120,7 +148,8 @@ pub fn accordion_item(
                 .align_center()
                 .role(Role::Button)
                 .aria_label(title_str.clone())
-                .hover_bg(theme.get_untracked().surface_hover)
+                .bind_hover_bg(move || theme.get().surface_hover)
+                .bind_active_bg(move || theme.get().surface_active)
                 .bind_focus_ring(move || theme.get().focus_ring)
                 .on_click(move || open.update(|v| *v = !*v))
                 .child(
@@ -147,6 +176,15 @@ pub fn accordion_item(
                 .px(14.0)
                 .py(12.0)
                 .visible_when(move || open.get())
+                .bind_opacity(move || 0.15 + 0.85 * entry.get().clamp(0.0, 1.0))
+                .bind_transform(move || {
+                    if theme.get().reduced_motion {
+                        Transform2D::IDENTITY
+                    } else {
+                        let p = entry.get().clamp(0.0, 1.0);
+                        Transform2D::translate(0.0, (1.0 - p) * -6.0)
+                    }
+                })
                 .bind_bg(move || theme.get().surface_elevated)
                 .child(body),
         )
@@ -212,9 +250,27 @@ pub fn navigation_drawer(
     heading: impl Into<String>,
     items: Vec<(String, Rc<dyn Fn()>)>,
 ) -> View {
-    let hover = theme.get_untracked().surface_hover;
+    let entry = use_entry_spring(
+        SpringConfig::POPOVER,
+        move || open.get(),
+        move || theme.get().reduced_motion,
+    );
     let mut drawer = modal_dialog(true, theme.get_untracked().scrim)
         .visible_when(move || open.get())
+        .bind_modal_scrim(move || {
+            let scrim = theme.get().scrim;
+            let p = entry.get().clamp(0.0, 1.0);
+            scrim.with_alpha(scrim.a * (0.25 + 0.75 * p))
+        })
+        .bind_opacity(move || 0.15 + 0.85 * entry.get().clamp(0.0, 1.0))
+        .bind_transform(move || {
+            if theme.get().reduced_motion {
+                Transform2D::IDENTITY
+            } else {
+                let p = entry.get().clamp(0.0, 1.0);
+                Transform2D::translate((1.0 - p) * -28.0, 0.0)
+            }
+        })
         .on_dismiss(move || open.set(false))
         .w(280.0)
         .p(16.0)
@@ -254,7 +310,8 @@ pub fn navigation_drawer(
                 .rounded(9.0)
                 .role(Role::Button)
                 .aria_label(label.clone())
-                .hover_bg(hover)
+                .bind_hover_bg(move || theme.get().surface_hover)
+                .bind_active_bg(move || theme.get().surface_active)
                 .bind_focus_ring(move || theme.get().focus_ring)
                 .on_click(move || {
                     open.set(false);

@@ -2,15 +2,20 @@
 //! into fast, accessible, reactive Rust UI primitives.
 
 pub mod buttons;
+pub mod extras;
 pub mod feedback;
 pub mod forms;
 pub mod navigation;
 pub mod overlays;
 
 pub use buttons::{ButtonSize, ButtonVariant, badge, button, icon_button};
+pub use extras::{
+    AvatarStatus, CommandItem, alert_banner, avatar, breadcrumb, chip, command_palette, divider,
+    kbd, number_stepper, pagination, rating, search_input, segmented_control, stat_card,
+};
 pub use feedback::{
-    ToastItem, ToastTone, progress, progress_ring, scroll_area, skeleton, spinner, toast_banner,
-    toast_layer,
+    ToastItem, ToastTone, progress, progress_ring, scroll_area, skeleton, skeleton_shimmer,
+    spinner, spinner_animated, toast_banner, toast_layer,
 };
 pub use forms::{checkbox, field_input, radio_group, select, slider, switch, text_area};
 pub use navigation::{accordion_item, adaptive_split, card, navigation_drawer, tabs};

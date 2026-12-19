@@ -1,4 +1,10 @@
-//! Compositor-friendly spring physics and reduced-motion-aware animation primitives.
+//! Compositor-friendly spring physics, continuous opt-in loops, and reduced-motion-aware
+//! animation scheduler integrated with the vsync event loop (`0.0%` idle CPU once settled).
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use iney_reactive::{Signal, batch, create_effect, create_signal};
 
 /// Reduced-motion policy aligned with Modern Web Guidance:
 /// either snap cleanly to final state (for spatial transforms) or use a gentle opacity fade.
@@ -18,24 +24,31 @@ pub struct SpringConfig {
 }
 
 impl SpringConfig {
-    /// Snappy micro-interaction (buttons, toggles, tab indicators).
+    /// Snappy micro-interaction (buttons, toggles, segmented pills, tab indicators).
     pub const SNAPPY: Self = Self {
         stiffness: 420.0,
         damping: 32.0,
         mass: 1.0,
     };
 
-    /// Natural popover / drawer disclosure with subtle overshoot.
+    /// Natural popover / drawer disclosure with subtle physical feel.
     pub const POPOVER: Self = Self {
         stiffness: 340.0,
         damping: 26.0,
         mass: 1.0,
     };
 
-    /// Smooth scroll / sheet settle.
+    /// Smooth progress bars, accordions, and sheet settle.
     pub const GENTLE: Self = Self {
         stiffness: 220.0,
         damping: 26.0,
+        mass: 1.0,
+    };
+
+    /// Short fade config used under `prefers-reduced-motion: reduce` (`~100ms`, zero overshoot).
+    pub const REDUCED_FADE: Self = Self {
+        stiffness: 900.0,
+        damping: 60.0,
         mass: 1.0,
     };
 }
@@ -92,9 +105,14 @@ impl SpringValue {
         let dt = dt_secs.clamp(0.0, 0.05);
         let substeps = 4;
         let h = dt / (substeps as f32);
-        let k = self.config.stiffness;
-        let c = self.config.damping;
-        let inv_m = 1.0 / self.config.mass.max(0.01);
+        let cfg = if prefers_reduced_motion {
+            SpringConfig::REDUCED_FADE
+        } else {
+            self.config
+        };
+        let k = cfg.stiffness;
+        let c = cfg.damping;
+        let inv_m = 1.0 / cfg.mass.max(0.01);
 
         for _ in 0..substeps {
             let force = -k * (self.value - self.target) - c * self.velocity;
@@ -113,9 +131,258 @@ impl SpringValue {
     }
 }
 
+struct SpringTrack {
+    spring: SpringValue,
+    output: Signal<f32>,
+    reduced_motion_fn: Option<Rc<dyn Fn() -> bool>>,
+    active: bool,
+}
+
+struct LoopTrack {
+    phase: f32,
+    period_secs: f32,
+    output: Signal<f32>,
+    enabled_fn: Rc<dyn Fn() -> bool>,
+    reduced_motion_fn: Option<Rc<dyn Fn() -> bool>>,
+}
+
+#[derive(Default)]
+struct Animator {
+    springs: Vec<SpringTrack>,
+    loops: Vec<LoopTrack>,
+}
+
+thread_local! {
+    static ANIMATOR: RefCell<Animator> = RefCell::new(Animator::default());
+}
+
+/// Clears all registered animations (call alongside `iney_reactive::reset_runtime()` in tests).
+pub fn reset_animations() {
+    ANIMATOR.with(|a| {
+        let mut anim = a.borrow_mut();
+        anim.springs.clear();
+        anim.loops.clear();
+    });
+}
+
+/// Creates a reactive spring-animated `Signal<f32>` driven automatically by the frame loop.
+/// Settles to exact `target` so idle CPU drops back to `0.0%`.
+pub fn use_spring(
+    initial: f32,
+    config: SpringConfig,
+    behavior: ReducedMotionBehavior,
+    target: impl Fn() -> f32 + 'static,
+) -> Signal<f32> {
+    register_spring(initial, config, behavior, None, target)
+}
+
+/// Like [`use_spring`], also consulting a reactive `reduced_motion` signal (e.g. `theme.get().reduced_motion`).
+pub fn use_spring_with_reduced_motion(
+    initial: f32,
+    config: SpringConfig,
+    behavior: ReducedMotionBehavior,
+    reduced_motion: impl Fn() -> bool + 'static,
+    target: impl Fn() -> f32 + 'static,
+) -> Signal<f32> {
+    register_spring(
+        initial,
+        config,
+        behavior,
+        Some(Rc::new(reduced_motion)),
+        target,
+    )
+}
+
+/// Entry reveal spring (`0.0 -> 1.0`) for popovers, dialogs, drawers, toasts, and disclosures.
+///
+/// - Starts settled at `1.0` if already open on mount, or `0.0` if closed (zero boot CPU).
+/// - Opening animates smoothly `0.0 -> 1.0` with `config` (or crisp `REDUCED_FADE` under reduced motion).
+/// - Closing snaps the hidden spring immediately back to `0.0` so invisible overlays consume zero ticks.
+pub fn use_entry_spring(
+    config: SpringConfig,
+    open: impl Fn() -> bool + 'static,
+    reduced_motion: impl Fn() -> bool + 'static,
+) -> Signal<f32> {
+    let initial = if open() { 1.0 } else { 0.0 };
+    let output = create_signal(initial);
+    let mut spring = SpringValue::new(initial, config);
+    spring.reduced_motion = ReducedMotionBehavior::GentleFade;
+    let reduced_rc: Rc<dyn Fn() -> bool> = Rc::new(reduced_motion);
+
+    let idx = ANIMATOR.with(|a| {
+        let mut anim = a.borrow_mut();
+        let idx = anim.springs.len();
+        anim.springs.push(SpringTrack {
+            spring,
+            output,
+            reduced_motion_fn: Some(Rc::clone(&reduced_rc)),
+            active: false,
+        });
+        idx
+    });
+
+    create_effect(move || {
+        let is_open = open();
+        let reduced = reduced_rc();
+        let snapped = ANIMATOR.with(|a| {
+            let mut anim = a.borrow_mut();
+            let track = anim.springs.get_mut(idx)?;
+            if !is_open {
+                // Hidden: snap cleanly back to 0.0 with zero idle ticks.
+                track.spring.value = 0.0;
+                track.spring.velocity = 0.0;
+                track.spring.target = 0.0;
+                track.active = false;
+                Some(0.0)
+            } else if (track.spring.value - 1.0).abs() < 1e-3 && track.spring.target >= 0.999 {
+                track.active = false;
+                None
+            } else {
+                track.spring.set_target(1.0, reduced);
+                track.active = !track.spring.is_settled();
+                if track.active {
+                    None
+                } else {
+                    Some(track.spring.value)
+                }
+            }
+        });
+        if let Some(val) = snapped {
+            output.set_if_changed(val);
+        }
+    });
+
+    output
+}
+
+fn register_spring(
+    initial: f32,
+    config: SpringConfig,
+    behavior: ReducedMotionBehavior,
+    reduced_motion_fn: Option<Rc<dyn Fn() -> bool>>,
+    target: impl Fn() -> f32 + 'static,
+) -> Signal<f32> {
+    let output = create_signal(initial);
+    let mut spring = SpringValue::new(initial, config);
+    spring.reduced_motion = behavior;
+    let idx = ANIMATOR.with(|a| {
+        let mut anim = a.borrow_mut();
+        let idx = anim.springs.len();
+        anim.springs.push(SpringTrack {
+            spring,
+            output,
+            reduced_motion_fn: reduced_motion_fn.clone(),
+            active: false,
+        });
+        idx
+    });
+
+    create_effect(move || {
+        let next_target = target();
+        let reduced = reduced_motion_fn.as_ref().is_some_and(|f| f());
+        let snapped = ANIMATOR.with(|a| {
+            let mut anim = a.borrow_mut();
+            let track = anim.springs.get_mut(idx)?;
+            track.spring.set_target(next_target, reduced);
+            if track.spring.is_settled() {
+                track.active = false;
+                Some(track.spring.value)
+            } else {
+                track.active = true;
+                None
+            }
+        });
+        if let Some(val) = snapped {
+            output.set_if_changed(val);
+        }
+    });
+
+    output
+}
+
+/// Creates a continuous `0.0..1.0` phase signal for opt-in loading animations (spinners, shimmers).
+///
+/// Only ticks when `active()` returns `true` (keeping idle/hidden views at `0.0%` CPU) and slows
+/// down gently (`5×` slower) under `reduced_motion` per Modern Web Guidance.
+pub fn use_animation_loop(
+    period_secs: f32,
+    active: impl Fn() -> bool + 'static,
+    reduced_motion: impl Fn() -> bool + 'static,
+) -> Signal<f32> {
+    let output = create_signal(0.0_f32);
+    ANIMATOR.with(|a| {
+        a.borrow_mut().loops.push(LoopTrack {
+            phase: 0.0,
+            period_secs: period_secs.max(0.2),
+            output,
+            enabled_fn: Rc::new(active),
+            reduced_motion_fn: Some(Rc::new(reduced_motion)),
+        });
+    });
+    output
+}
+
+/// Returns `true` if any spring is currently unsettled or any continuous loop is active.
+pub fn has_active_animations() -> bool {
+    ANIMATOR.with(|a| {
+        let anim = a.borrow();
+        anim.springs.iter().any(|s| s.active) || anim.loops.iter().any(|l| (l.enabled_fn)())
+    })
+}
+
+/// Steps all active animations by `dt_secs` inside a single glitch-free reactive batch.
+/// Returns `true` if another frame should be scheduled, `false` once everything is settled.
+pub fn tick_animations(dt_secs: f32, global_reduced_motion: bool) -> bool {
+    let dt = dt_secs.clamp(0.0, 0.05);
+    let mut updates: Vec<(Signal<f32>, f32)> = Vec::new();
+    let mut any_running = false;
+
+    ANIMATOR.with(|a| {
+        let mut anim = a.borrow_mut();
+        for track in &mut anim.springs {
+            if !track.active {
+                continue;
+            }
+            let reduced =
+                global_reduced_motion || track.reduced_motion_fn.as_ref().is_some_and(|f| f());
+            let still_moving = track.spring.step(dt, reduced);
+            track.active = still_moving;
+            updates.push((track.output, track.spring.value));
+            if still_moving {
+                any_running = true;
+            }
+        }
+        for lp in &mut anim.loops {
+            if !(lp.enabled_fn)() {
+                continue;
+            }
+            let reduced =
+                global_reduced_motion || lp.reduced_motion_fn.as_ref().is_some_and(|f| f());
+            let period = if reduced {
+                lp.period_secs * 5.0
+            } else {
+                lp.period_secs
+            };
+            lp.phase = (lp.phase + dt / period).fract();
+            updates.push((lp.output, lp.phase));
+            any_running = true;
+        }
+    });
+
+    if !updates.is_empty() {
+        batch(|| {
+            for (sig, val) in updates {
+                sig.set_if_changed(val);
+            }
+        });
+    }
+    any_running
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iney_reactive::reset_runtime;
 
     #[test]
     fn spring_converges_cleanly_and_respects_reduced_motion() {
@@ -132,5 +399,32 @@ mod tests {
         spring.set_target(0.0, true);
         assert!(spring.is_settled());
         assert!((spring.value - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn reactive_animator_ticks_to_settlement_then_goes_idle() {
+        reset_runtime();
+        reset_animations();
+        let target = create_signal(0.0_f32);
+        let animated = use_spring(
+            0.0,
+            SpringConfig::SNAPPY,
+            ReducedMotionBehavior::InstantFinalState,
+            move || target.get(),
+        );
+        assert!(!has_active_animations());
+
+        target.set(1.0);
+        assert!(has_active_animations());
+        assert!(tick_animations(1.0 / 60.0, false));
+        assert!(animated.get_untracked() > 0.01);
+
+        for _ in 0..240 {
+            if !tick_animations(1.0 / 60.0, false) {
+                break;
+            }
+        }
+        assert!(!has_active_animations(), "animator must idle once settled");
+        assert!((animated.get_untracked() - 1.0).abs() < 1e-3);
     }
 }

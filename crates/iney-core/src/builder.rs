@@ -531,6 +531,54 @@ impl View {
         self
     }
 
+    /// Reactively updates hover background color (tracks Light/Dark/Hue theme switches cleanly).
+    pub fn bind_hover_bg(mut self, f: impl Fn() -> Color + 'static) -> Self {
+        self.rare_mut().hover_bg = Some(Brush::Solid(f()));
+        self.post_mount.push(Box::new(move |id, patches| {
+            create_effect(move || {
+                patches.push(NodePatch::SetHoverBg(id, Some(Brush::Solid(f()))));
+            });
+        }));
+        self
+    }
+
+    /// Reactively updates active/pressed background color (tracks Light/Dark/Hue theme switches).
+    pub fn bind_active_bg(mut self, f: impl Fn() -> Color + 'static) -> Self {
+        self.rare_mut().active_bg = Some(Brush::Solid(f()));
+        self.post_mount.push(Box::new(move |id, patches| {
+            create_effect(move || {
+                patches.push(NodePatch::SetActiveBg(id, Some(Brush::Solid(f()))));
+            });
+        }));
+        self
+    }
+
+    /// Reactively updates 2D compositor transform (zero-relayout GPU animations).
+    pub fn bind_transform(mut self, f: impl Fn() -> Transform2D + 'static) -> Self {
+        self.style.extras_mut().transform = f();
+        self.post_mount.push(Box::new(move |id, patches| {
+            create_effect(move || {
+                patches.push(NodePatch::SetTransform(id, f()));
+            });
+        }));
+        self
+    }
+
+    /// Reactively updates the backdrop scrim color of a `modal_dialog`.
+    pub fn bind_modal_scrim(mut self, f: impl Fn() -> Color + 'static) -> Self {
+        if matches!(self.style.overlay(), OverlayKind::ModalDialog { .. })
+            && let OverlayKind::ModalDialog { scrim, .. } = &mut self.style.extras_mut().overlay
+        {
+            *scrim = f();
+        }
+        self.post_mount.push(Box::new(move |id, patches| {
+            create_effect(move || {
+                patches.push(NodePatch::SetModalScrim(id, f()));
+            });
+        }));
+        self
+    }
+
     pub fn bind_text_color(mut self, f: impl Fn() -> Color + 'static) -> Self {
         if let NodeContent::Text(d) = &mut self.content {
             d.style.color = f();

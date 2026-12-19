@@ -3,10 +3,11 @@
 use std::rc::Rc;
 
 use iney_core::{
-    AnchorPlacement, Justify, Length, LivePoliteness, NodeId, Role, View, col, popover, row, stack,
-    text, text_input, text_reactive,
+    AnchorPlacement, Length, LivePoliteness, NodeId, ReducedMotionBehavior, Role, SpringConfig,
+    View, col, popover, row, stack, text, text_input, text_reactive, use_entry_spring,
+    use_spring_with_reduced_motion,
 };
-use iney_math::{Color, Edges, Point, Rect};
+use iney_math::{Color, Edges, Point, Rect, Transform2D};
 use iney_platform::{CursorShape, Key};
 use iney_reactive::{Signal, create_signal};
 
@@ -147,9 +148,17 @@ pub fn text_area(
     )
 }
 
-/// Accessible checkbox with keyboard (`Space`/`Enter`) and pointer toggling.
+/// Accessible checkbox with keyboard (`Space`/`Enter`), pointer toggling, and smooth `OKLab` fill transition.
 pub fn checkbox(theme: Theme, label: impl Into<String>, checked: Signal<bool>) -> View {
     let label_str = label.into();
+    let initial = if checked.get_untracked() { 1.0 } else { 0.0 };
+    let progress = use_spring_with_reduced_motion(
+        initial,
+        SpringConfig::SNAPPY,
+        ReducedMotionBehavior::GentleFade,
+        move || theme.get().reduced_motion,
+        move || if checked.get() { 1.0 } else { 0.0 },
+    );
     row()
         .gap(10.0)
         .align_center()
@@ -177,20 +186,19 @@ pub fn checkbox(theme: Theme, label: impl Into<String>, checked: Signal<bool>) -
                 .justify_center()
                 .bind_bg(move || {
                     let t = theme.get();
-                    if checked.get() {
-                        t.accent
-                    } else {
-                        t.surface_elevated
-                    }
+                    t.surface_elevated
+                        .mix_oklab(t.accent, progress.get().clamp(0.0, 1.0))
                 })
                 .bind_style_from(
                     move || {
                         let t = theme.get();
-                        if checked.get() {
-                            (1.0, t.accent)
+                        let p = progress.get().clamp(0.0, 1.0);
+                        let w = if p > 0.5 {
+                            1.0
                         } else {
-                            (t.border_width().max(1.2), t.border)
-                        }
+                            t.border_width().max(1.2)
+                        };
+                        (w, t.border.mix_oklab(t.accent, p))
                     },
                     |(w, c), s| {
                         s.border_width = w;
@@ -199,7 +207,7 @@ pub fn checkbox(theme: Theme, label: impl Into<String>, checked: Signal<bool>) -
                 )
                 .child(
                     text_reactive(move || {
-                        if checked.get() {
+                        if checked.get() || progress.get() > 0.25 {
                             String::from("✓")
                         } else {
                             String::new()
@@ -207,6 +215,7 @@ pub fn checkbox(theme: Theme, label: impl Into<String>, checked: Signal<bool>) -
                     })
                     .font_size(13.0)
                     .font_weight(700)
+                    .bind_opacity(move || progress.get().clamp(0.0, 1.0))
                     .bind_text_color(move || theme.get().accent_fg),
                 ),
         )
@@ -217,9 +226,17 @@ pub fn checkbox(theme: Theme, label: impl Into<String>, checked: Signal<bool>) -
         )
 }
 
-/// Accessible toggle switch with high-contrast track and thumb positioning.
+/// Accessible toggle switch with spring-animated thumb sliding and perceptual `OKLab` color blend.
 pub fn switch(theme: Theme, label: impl Into<String>, on: Signal<bool>) -> View {
     let label_str = label.into();
+    let initial = if on.get_untracked() { 1.0 } else { 0.0 };
+    let pos = use_spring_with_reduced_motion(
+        initial,
+        SpringConfig::SNAPPY,
+        ReducedMotionBehavior::InstantFinalState,
+        move || theme.get().reduced_motion,
+        move || if on.get() { 1.0 } else { 0.0 },
+    );
     row()
         .gap(10.0)
         .align_center()
@@ -247,32 +264,33 @@ pub fn switch(theme: Theme, label: impl Into<String>, on: Signal<bool>) -> View 
                 .align_center()
                 .bind_bg(move || {
                     let t = theme.get();
-                    if on.get() {
-                        t.accent
-                    } else {
-                        t.surface_elevated
-                    }
+                    t.surface_elevated
+                        .mix_oklab(t.accent, pos.get().clamp(0.0, 1.0))
                 })
                 .bind_style_from(
                     move || {
                         let t = theme.get();
-                        let active = on.get();
-                        (
-                            if active { Justify::End } else { Justify::Start },
-                            if active { 1.0 } else { t.border_width() },
-                            if active { t.accent } else { t.border },
-                        )
+                        let p = pos.get().clamp(0.0, 1.0);
+                        let bw = if p > 0.5 { 1.0 } else { t.border_width() };
+                        (bw, t.border.mix_oklab(t.accent, p))
                     },
-                    |(j, bw, bc), s| {
-                        s.justify = j;
+                    |(bw, bc), s| {
                         s.border_width = bw;
                         s.border_color = bc;
                     },
                 )
+                .child(row().h(1.0).bind_style_from(
+                    move || pos.get().clamp(0.0, 1.0),
+                    |p, s| s.flex_grow = p.max(0.0001),
+                ))
                 .child(row().w(16.0).h(16.0).rounded(8.0).bind_bg(move || {
                     let t = theme.get();
-                    if on.get() { t.accent_fg } else { t.text }
-                })),
+                    t.text.mix_oklab(t.accent_fg, pos.get().clamp(0.0, 1.0))
+                }))
+                .child(row().h(1.0).bind_style_from(
+                    move || 1.0 - pos.get().clamp(0.0, 1.0),
+                    |rem, s| s.flex_grow = rem.max(0.0001),
+                )),
         )
         .child(
             text(label_str)
@@ -483,6 +501,11 @@ pub fn select(
     let trigger_id: Signal<Option<NodeId>> = create_signal(None);
     let label_str = label.into();
     let opts_display = options.clone();
+    let entry = use_entry_spring(
+        SpringConfig::POPOVER,
+        move || open.get(),
+        move || theme.get().reduced_motion,
+    );
 
     let mut menu_box = popover(None, AnchorPlacement::BottomStart, 6.0, true)
         .visible_when(move || open.get())
@@ -494,10 +517,18 @@ pub fn select(
         .gap(2.0)
         .rounded(12.0)
         .shadow(18.0, 6.0, Color::BLACK.with_alpha(0.35))
+        .bind_opacity(move || 0.15 + 0.85 * entry.get().clamp(0.0, 1.0))
+        .bind_transform(move || {
+            if theme.get().reduced_motion {
+                Transform2D::IDENTITY
+            } else {
+                let p = entry.get().clamp(0.0, 1.0);
+                Transform2D::translate(0.0, (1.0 - p) * -6.0)
+            }
+        })
         .bind_bg(move || theme.get().surface_elevated)
         .bind_border(1.0, move || theme.get().border);
 
-    let hover = theme.get_untracked().surface_hover;
     for (idx, opt) in options.into_iter().enumerate() {
         menu_box = menu_box.child(
             row()
@@ -509,7 +540,8 @@ pub fn select(
                 .justify_between()
                 .align_center()
                 .role(Role::MenuItem)
-                .hover_bg(hover)
+                .bind_hover_bg(move || theme.get().surface_hover)
+                .bind_active_bg(move || theme.get().surface_active)
                 .on_click(move || {
                     selected.set(idx);
                     open.set(false);
@@ -554,7 +586,8 @@ pub fn select(
                 .justify_between()
                 .role(Role::Button)
                 .aria_label(label_str)
-                .hover_bg(theme.get_untracked().surface_hover)
+                .bind_hover_bg(move || theme.get().surface_hover)
+                .bind_active_bg(move || theme.get().surface_active)
                 .bind_bg(move || theme.get().surface_elevated)
                 .bind_border(1.0, move || theme.get().border_subtle)
                 .bind_focus_ring(move || theme.get().focus_ring)

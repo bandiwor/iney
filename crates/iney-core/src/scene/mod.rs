@@ -12,7 +12,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
-use iney_math::{Color, Edges, Point, Rect, Size, Vec2};
+use iney_math::{Color, Edges, Point, Rect, Size, Transform2D, Vec2};
 use iney_platform::{CursorShape, DecorationMode, Key, Modifiers, SystemPreferences};
 use iney_render::{AtlasAlloc, Brush, TextureId};
 use iney_text::{ShapedText, TextEditor, TextStyle};
@@ -513,8 +513,12 @@ pub enum NodePatch {
     SetText(NodeId, String),
     SetTextColor(NodeId, Color),
     SetBg(NodeId, Option<Brush>),
+    SetHoverBg(NodeId, Option<Brush>),
+    SetActiveBg(NodeId, Option<Brush>),
     SetBorder(NodeId, Color, f32),
     SetOpacity(NodeId, f32),
+    SetTransform(NodeId, Transform2D),
+    SetModalScrim(NodeId, Color),
     SetVirtualCount(NodeId, usize),
     ScrollVirtualToBottom(NodeId),
     ClearTextInput(NodeId),
@@ -533,6 +537,8 @@ impl std::fmt::Debug for NodePatch {
             Self::SetText(id, s) => f.debug_tuple("SetText").field(id).field(s).finish(),
             Self::SetTextColor(id, c) => f.debug_tuple("SetTextColor").field(id).field(c).finish(),
             Self::SetBg(id, b) => f.debug_tuple("SetBg").field(id).field(b).finish(),
+            Self::SetHoverBg(id, b) => f.debug_tuple("SetHoverBg").field(id).field(b).finish(),
+            Self::SetActiveBg(id, b) => f.debug_tuple("SetActiveBg").field(id).field(b).finish(),
             Self::SetBorder(id, c, w) => f
                 .debug_tuple("SetBorder")
                 .field(id)
@@ -540,6 +546,10 @@ impl std::fmt::Debug for NodePatch {
                 .field(w)
                 .finish(),
             Self::SetOpacity(id, a) => f.debug_tuple("SetOpacity").field(id).field(a).finish(),
+            Self::SetTransform(id, t) => f.debug_tuple("SetTransform").field(id).field(t).finish(),
+            Self::SetModalScrim(id, c) => {
+                f.debug_tuple("SetModalScrim").field(id).field(c).finish()
+            }
             Self::SetVirtualCount(id, n) => {
                 f.debug_tuple("SetVirtualCount").field(id).field(n).finish()
             }
@@ -994,28 +1004,55 @@ impl Scene {
                     }
                 }
                 NodePatch::SetText(id, next) => {
-                    if let Some(n) = self.node_mut(id)
-                        && let NodeContent::Text(data) = &mut n.content
-                        && data.text != next
-                    {
-                        data.text = next;
-                        data.cached = None;
-                        data.cached_width = -1.0;
-                        n.dirty = DirtyFlags::ALL;
+                    if let Some(n) = self.node_mut(id) {
+                        match &mut n.content {
+                            NodeContent::Text(data) if data.text != next => {
+                                data.text = next;
+                                data.cached = None;
+                                data.cached_width = -1.0;
+                                n.dirty = DirtyFlags::ALL;
+                            }
+                            NodeContent::TextInput(data) if data.editor.text() != next => {
+                                data.editor.set_text(next);
+                                data.cached = None;
+                                n.dirty = DirtyFlags::ALL;
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 NodePatch::SetTextColor(id, color) => {
-                    if let Some(n) = self.node_mut(id)
-                        && let NodeContent::Text(data) = &mut n.content
-                    {
-                        data.style.color = color;
-                        data.cached = None;
-                        n.dirty.insert(DirtyFlags::PAINT);
+                    if let Some(n) = self.node_mut(id) {
+                        match &mut n.content {
+                            NodeContent::Text(data) => {
+                                data.style.color = color;
+                                data.cached = None;
+                                n.dirty.insert(DirtyFlags::PAINT);
+                            }
+                            NodeContent::TextInput(data) => {
+                                data.style.color = color;
+                                data.cached = None;
+                                n.dirty.insert(DirtyFlags::PAINT);
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 NodePatch::SetBg(id, bg) => {
                     if let Some(n) = self.node_mut(id) {
                         n.style.set_background(bg);
+                        n.dirty.insert(DirtyFlags::PAINT);
+                    }
+                }
+                NodePatch::SetHoverBg(id, bg) => {
+                    if let Some(n) = self.node_mut(id) {
+                        n.rare_mut().hover_bg = bg;
+                        n.dirty.insert(DirtyFlags::PAINT);
+                    }
+                }
+                NodePatch::SetActiveBg(id, bg) => {
+                    if let Some(n) = self.node_mut(id) {
+                        n.rare_mut().active_bg = bg;
                         n.dirty.insert(DirtyFlags::PAINT);
                     }
                 }
@@ -1029,6 +1066,22 @@ impl Scene {
                 NodePatch::SetOpacity(id, opacity) => {
                     if let Some(n) = self.node_mut(id) {
                         n.style.opacity = opacity;
+                        n.dirty.insert(DirtyFlags::PAINT);
+                    }
+                }
+                NodePatch::SetTransform(id, transform) => {
+                    if let Some(n) = self.node_mut(id) {
+                        n.style.extras_mut().transform = transform;
+                        n.dirty.insert(DirtyFlags::PAINT);
+                    }
+                }
+                NodePatch::SetModalScrim(id, next_scrim) => {
+                    if let Some(n) = self.node_mut(id)
+                        && matches!(n.style.overlay(), OverlayKind::ModalDialog { .. })
+                        && let OverlayKind::ModalDialog { scrim, .. } =
+                            &mut n.style.extras_mut().overlay
+                    {
+                        *scrim = next_scrim;
                         n.dirty.insert(DirtyFlags::PAINT);
                     }
                 }

@@ -2,8 +2,11 @@
 
 use std::rc::Rc;
 
-use iney_core::{AnchorPlacement, NodeId, Role, View, modal_dialog, popover, row, text};
-use iney_math::{Color, Edges};
+use iney_core::{
+    AnchorPlacement, NodeId, Role, SpringConfig, View, modal_dialog, popover, row, text,
+    use_entry_spring,
+};
+use iney_math::{Color, Edges, Transform2D};
 use iney_reactive::{Signal, create_effect, create_signal};
 use iney_text::TextWrap;
 
@@ -16,8 +19,27 @@ pub fn dialog(
     body: View,
     footer: View,
 ) -> View {
+    let entry = use_entry_spring(
+        SpringConfig::POPOVER,
+        move || open.get(),
+        move || theme.get().reduced_motion,
+    );
     modal_dialog(true, theme.get_untracked().scrim)
         .visible_when(move || open.get())
+        .bind_modal_scrim(move || {
+            let scrim = theme.get().scrim;
+            let p = entry.get().clamp(0.0, 1.0);
+            scrim.with_alpha(scrim.a * (0.25 + 0.75 * p))
+        })
+        .bind_opacity(move || 0.15 + 0.85 * entry.get().clamp(0.0, 1.0))
+        .bind_transform(move || {
+            if theme.get().reduced_motion {
+                Transform2D::IDENTITY
+            } else {
+                let p = entry.get().clamp(0.0, 1.0);
+                Transform2D::translate(0.0, (1.0 - p) * 14.0)
+            }
+        })
         .on_dismiss(move || open.set(false))
         .w(440.0)
         .max_w(520.0)
@@ -46,9 +68,23 @@ pub fn anchored_popover(
     placement: AnchorPlacement,
     content: View,
 ) -> View {
+    let entry = use_entry_spring(
+        SpringConfig::POPOVER,
+        move || open.get(),
+        move || theme.get().reduced_motion,
+    );
     popover(None, placement, 6.0, true)
         .visible_when(move || open.get())
         .bind_anchor_node(anchor)
+        .bind_opacity(move || 0.15 + 0.85 * entry.get().clamp(0.0, 1.0))
+        .bind_transform(move || {
+            if theme.get().reduced_motion {
+                Transform2D::IDENTITY
+            } else {
+                let p = entry.get().clamp(0.0, 1.0);
+                Transform2D::translate(0.0, (1.0 - p) * -6.0)
+            }
+        })
         .on_dismiss(move || open.set(false))
         .p(12.0)
         .rounded(12.0)
@@ -62,6 +98,11 @@ pub fn anchored_popover(
 pub fn with_tooltip(theme: Theme, trigger: View, tip_text: impl Into<String>) -> View {
     let hovered = create_signal(false);
     let anchor_id: Signal<Option<NodeId>> = create_signal(None);
+    let entry = use_entry_spring(
+        SpringConfig::SNAPPY,
+        move || hovered.get(),
+        move || theme.get().reduced_motion,
+    );
     row()
         .child(
             trigger
@@ -72,6 +113,15 @@ pub fn with_tooltip(theme: Theme, trigger: View, tip_text: impl Into<String>) ->
             popover(None, AnchorPlacement::TopStart, 6.0, false)
                 .visible_when(move || hovered.get())
                 .bind_anchor_node(anchor_id)
+                .bind_opacity(move || 0.15 + 0.85 * entry.get().clamp(0.0, 1.0))
+                .bind_transform(move || {
+                    if theme.get().reduced_motion {
+                        Transform2D::IDENTITY
+                    } else {
+                        let p = entry.get().clamp(0.0, 1.0);
+                        Transform2D::translate(0.0, (1.0 - p) * 4.0)
+                    }
+                })
                 .px(10.0)
                 .py(6.0)
                 .rounded(8.0)
@@ -91,6 +141,11 @@ pub fn with_tooltip(theme: Theme, trigger: View, tip_text: impl Into<String>) ->
 pub fn with_hover_card(theme: Theme, trigger: View, card_content: View) -> View {
     let hovered = create_signal(false);
     let anchor_id: Signal<Option<NodeId>> = create_signal(None);
+    let entry = use_entry_spring(
+        SpringConfig::POPOVER,
+        move || hovered.get(),
+        move || theme.get().reduced_motion,
+    );
     row()
         .child(
             trigger
@@ -101,6 +156,15 @@ pub fn with_hover_card(theme: Theme, trigger: View, card_content: View) -> View 
             popover(None, AnchorPlacement::BottomStart, 8.0, false)
                 .visible_when(move || hovered.get())
                 .bind_anchor_node(anchor_id)
+                .bind_opacity(move || 0.15 + 0.85 * entry.get().clamp(0.0, 1.0))
+                .bind_transform(move || {
+                    if theme.get().reduced_motion {
+                        Transform2D::IDENTITY
+                    } else {
+                        let p = entry.get().clamp(0.0, 1.0);
+                        Transform2D::translate(0.0, (1.0 - p) * -6.0)
+                    }
+                })
                 .w(260.0)
                 .p(14.0)
                 .rounded(12.0)
@@ -170,17 +234,38 @@ fn build_menu_popover(
     close_root: &Rc<dyn Fn()>,
     entries: Vec<MenuEntry>,
 ) -> View {
-    let hover = theme.get_untracked().surface_hover;
     let active_submenu: Signal<Option<usize>> = create_signal(None);
     create_effect(move || {
         if !open.get() {
             active_submenu.set(None);
         }
     });
+    let entry = use_entry_spring(
+        SpringConfig::POPOVER,
+        move || open.get(),
+        move || theme.get().reduced_motion,
+    );
+    let is_submenu = matches!(
+        placement,
+        AnchorPlacement::RightStart | AnchorPlacement::LeftStart
+    );
 
     let mut pop = popover(None, placement, offset, true)
         .visible_when(move || open.get())
         .bind_anchor_node(anchor)
+        .bind_opacity(move || 0.15 + 0.85 * entry.get().clamp(0.0, 1.0))
+        .bind_transform(move || {
+            if theme.get().reduced_motion {
+                Transform2D::IDENTITY
+            } else {
+                let p = entry.get().clamp(0.0, 1.0);
+                if is_submenu {
+                    Transform2D::translate((1.0 - p) * -8.0, 0.0)
+                } else {
+                    Transform2D::translate(0.0, (1.0 - p) * -6.0)
+                }
+            }
+        })
         .on_dismiss(move || {
             active_submenu.set(None);
             on_dismiss_self();
@@ -220,7 +305,8 @@ fn build_menu_popover(
                     .justify_between()
                     .align_center()
                     .role(Role::MenuItem)
-                    .hover_bg(hover)
+                    .bind_hover_bg(move || theme.get().surface_hover)
+                    .bind_active_bg(move || theme.get().surface_active)
                     .on_hover(move |h| {
                         if h {
                             active_submenu.set(None);
@@ -261,7 +347,8 @@ fn build_menu_popover(
                     .justify_between()
                     .align_center()
                     .role(Role::MenuItem)
-                    .hover_bg(hover)
+                    .bind_hover_bg(move || theme.get().surface_hover)
+                    .bind_active_bg(move || theme.get().surface_active)
                     .bind_bg(move || {
                         if active_submenu.get() == Some(idx) {
                             theme.get().surface_hover

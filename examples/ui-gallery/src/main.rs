@@ -7,6 +7,8 @@
 //! Run live:
 //!   `cargo run --release -p iney-ui-gallery`
 
+mod motion_tab;
+
 use std::rc::Rc;
 
 use iney_core::{
@@ -15,13 +17,13 @@ use iney_core::{
 };
 use iney_math::Size;
 use iney_platform::{ColorScheme, WindowConfig};
-use iney_reactive::{Signal, create_signal};
+use iney_reactive::{Signal, create_effect, create_signal};
 use iney_ui::{
-    ButtonSize, ButtonVariant, MenuEntry, Theme, ThemeTokens, ToastItem, ToastTone, accordion_item,
-    adaptive_split, anchored_popover, badge, button, card, checkbox, dialog, field_input,
-    icon_button, menu, navigation_drawer, progress, progress_ring, radio_group, scroll_area,
-    select, skeleton, slider, spinner, switch, tabs, text_area, titlebar, toast_banner,
-    toast_layer, with_hover_card, with_tooltip,
+    ButtonSize, ButtonVariant, CommandItem, MenuEntry, Theme, ThemeTokens, ToastItem, ToastTone,
+    accordion_item, adaptive_split, anchored_popover, badge, button, card, checkbox,
+    command_palette, dialog, field_input, icon_button, menu, navigation_drawer, progress,
+    progress_ring, radio_group, scroll_area, select, skeleton_shimmer, slider, spinner_animated,
+    switch, tabs, text_area, titlebar, toast_banner, toast_layer, with_hover_card, with_tooltip,
 };
 
 fn build_gallery(telemetry: Signal<PerfTelemetry>, scene: &Scene) -> View {
@@ -32,12 +34,18 @@ fn build_gallery(telemetry: Signal<PerfTelemetry>, scene: &Scene) -> View {
     let active_tab = create_signal(0_usize);
     let drawer_open = create_signal(false);
     let dialog_open = create_signal(false);
+    let palette_open = create_signal(false);
     let popover_open = create_signal(false);
     let popover_anchor: Signal<Option<NodeId>> = create_signal(None);
     let menu_open = create_signal(false);
     let menu_anchor: Signal<Option<NodeId>> = create_signal(None);
     let toast_seq = create_signal(0_u64);
     let active_toast: Signal<Option<ToastItem>> = create_signal(None);
+    let status_anim_playing = create_signal(true);
+    let status_loaders_active = create_signal(false);
+    create_effect(move || {
+        status_loaders_active.set(status_anim_playing.get() && active_tab.get() == 2);
+    });
 
     let email = create_signal(String::new());
     let bio = create_signal(String::new());
@@ -47,7 +55,7 @@ fn build_gallery(telemetry: Signal<PerfTelemetry>, scene: &Scene) -> View {
     let volume = create_signal(72.0_f32);
     let quality = create_signal(1_usize);
 
-    let push_toast = Rc::new(move |msg: &str, tone: ToastTone| {
+    let push_toast: motion_tab::ToastFn = Rc::new(move |msg: &str, tone: ToastTone| {
         let next = toast_seq.get_untracked() + 1;
         toast_seq.set(next);
         active_toast.set(Some(ToastItem {
@@ -329,25 +337,74 @@ fn build_gallery(telemetry: Signal<PerfTelemetry>, scene: &Scene) -> View {
                 ))
                 .child(card(
                     theme,
-                    Some("Loading States (Reduced-Motion Safe)"),
+                    Some("Loading States (Animated & Pauseable)"),
                     col()
                         .w_full()
                         .gap(10.0)
-                        .child(spinner(theme, "Syncing unread chats over TLS 1.3..."))
-                        .child(skeleton(theme, Length::Percent(0.85), 14.0, 6.0))
-                        .child(skeleton(theme, Length::Percent(0.62), 14.0, 6.0))
-                        .child(skeleton(theme, Length::Percent(0.45), 14.0, 6.0)),
+                        .child(
+                            row()
+                                .w_full()
+                                .justify_between()
+                                .align_center()
+                                .child(spinner_animated(
+                                    theme,
+                                    "Syncing unread chats over TLS 1.3...",
+                                    status_loaders_active,
+                                ))
+                                .child(button(
+                                    theme,
+                                    "Pause / Play",
+                                    ButtonVariant::Secondary,
+                                    ButtonSize::Sm,
+                                    move || status_anim_playing.update(|v| *v = !*v),
+                                )),
+                        )
+                        .child(skeleton_shimmer(
+                            theme,
+                            Length::Percent(0.85),
+                            14.0,
+                            6.0,
+                            status_loaders_active,
+                        ))
+                        .child(skeleton_shimmer(
+                            theme,
+                            Length::Percent(0.62),
+                            14.0,
+                            6.0,
+                            status_loaders_active,
+                        ))
+                        .child(skeleton_shimmer(
+                            theme,
+                            Length::Percent(0.45),
+                            14.0,
+                            6.0,
+                            status_loaders_active,
+                        )),
                 )),
         );
 
+    // ---- Tab 3: Spring Motion Playground & Extended Components ----
+    let tab_motion_extras =
+        motion_tab::build_motion_and_extras_tab(theme, active_tab, palette_open, &push_toast);
+
     // ---- Accent Hue & Accessibility Toolbar ----
-    let theme_toolbar = row().gap(6.0).align_center().child(button(
-        theme,
-        "Theme",
-        ButtonVariant::Secondary,
-        ButtonSize::Sm,
-        move || theme.toggle_scheme(hue.get_untracked()),
-    ));
+    let theme_toolbar = row()
+        .gap(6.0)
+        .align_center()
+        .child(button(
+            theme,
+            "Palette",
+            ButtonVariant::Ghost,
+            ButtonSize::Sm,
+            move || palette_open.set(true),
+        ))
+        .child(button(
+            theme,
+            "Theme",
+            ButtonVariant::Secondary,
+            ButtonSize::Sm,
+            move || theme.toggle_scheme(hue.get_untracked()),
+        ));
 
     let quick_controls = row()
         .w_full()
@@ -364,9 +421,10 @@ fn build_gallery(telemetry: Signal<PerfTelemetry>, scene: &Scene) -> View {
                     ColorScheme::Light => "Light",
                 };
                 let hc = if cur.high_contrast { " HC" } else { "" };
+                let rm = if cur.reduced_motion { " RM" } else { "" };
                 format!(
-                    "{} | {}{} | RAM {:.1} MB | {:.1} ms | {} draws",
-                    t.backend, scheme, hc, t.rss_mb, t.frame_ms, t.draw_calls
+                    "{} | {}{}{} | RAM {:.1} MB | {:.1} ms | {} draws",
+                    t.backend, scheme, hc, rm, t.rss_mb, t.frame_ms, t.draw_calls
                 )
             })
             .font_size(11.0)
@@ -376,7 +434,15 @@ fn build_gallery(telemetry: Signal<PerfTelemetry>, scene: &Scene) -> View {
         .child(
             row()
                 .gap(6.0)
+                .flex_wrap()
                 .align_center()
+                .child(button(
+                    theme,
+                    "Reduced Motion",
+                    ButtonVariant::Secondary,
+                    ButtonSize::Sm,
+                    move || theme.update(|t| t.reduced_motion = !t.reduced_motion),
+                ))
                 .child(button(
                     theme,
                     "High Contrast",
@@ -401,6 +467,10 @@ fn build_gallery(telemetry: Signal<PerfTelemetry>, scene: &Scene) -> View {
                     },
                 )),
         );
+
+    let toast_palette_theme = Rc::clone(&push_toast);
+    let toast_palette_hue = Rc::clone(&push_toast);
+    let toast_palette_rm = Rc::clone(&push_toast);
 
     let main_col = col()
         .w_full()
@@ -431,9 +501,10 @@ fn build_gallery(telemetry: Signal<PerfTelemetry>, scene: &Scene) -> View {
                                 "Controls & Forms",
                                 "Overlays & Menus",
                                 "Adaptive & Status",
+                                "Motion & Extras",
                             ],
                             active_tab,
-                            vec![tab_controls, tab_overlays, tab_adaptive],
+                            vec![tab_controls, tab_overlays, tab_adaptive, tab_motion_extras],
                         )),
                 )),
         )
@@ -545,6 +616,62 @@ fn build_gallery(telemetry: Signal<PerfTelemetry>, scene: &Scene) -> View {
                     String::from("Adaptive & Status"),
                     Rc::new(move || active_tab.set(2)),
                 ),
+                (
+                    String::from("Motion & Extras"),
+                    Rc::new(move || active_tab.set(3)),
+                ),
+            ],
+        ))
+        .child(command_palette(
+            theme,
+            palette_open,
+            vec![
+                CommandItem {
+                    title: String::from("Switch Light / Dark Theme"),
+                    category: String::from("Appearance"),
+                    shortcut: Some(String::from("Alt+T")),
+                    on_run: Rc::new(move || {
+                        theme.toggle_scheme(hue.get_untracked());
+                        toast_palette_theme("Switched color scheme", ToastTone::Info);
+                    }),
+                },
+                CommandItem {
+                    title: String::from("Cycle OKLCH Accent Hue"),
+                    category: String::from("Appearance"),
+                    shortcut: Some(String::from("Alt+H")),
+                    on_run: Rc::new(move || {
+                        let next = match hue.get_untracked() as u32 {
+                            255 => 165.0,
+                            165 => 350.0,
+                            350 => 45.0,
+                            _ => 255.0,
+                        };
+                        hue.set(next);
+                        theme.set_accent_hue(next);
+                        toast_palette_hue("Updated OKLCH accent hue", ToastTone::Success);
+                    }),
+                },
+                CommandItem {
+                    title: String::from("Toggle Reduced Motion"),
+                    category: String::from("Accessibility"),
+                    shortcut: None,
+                    on_run: Rc::new(move || {
+                        theme.update(|t| t.reduced_motion = !t.reduced_motion);
+                        toast_palette_rm("Toggled reduced motion preference", ToastTone::Info);
+                    }),
+                },
+                CommandItem {
+                    title: String::from("Jump to Motion & Extras"),
+                    category: String::from("Navigation"),
+                    shortcut: Some(String::from("4")),
+                    on_run: Rc::new(move || active_tab.set(3)),
+                },
+                CommandItem {
+                    title: String::from("Open Modal Dialog"),
+                    category: String::from("Overlays"),
+                    shortcut: None,
+                    on_run: Rc::new(move || dialog_open.set(true)),
+                },
             ],
         ));
 
@@ -755,5 +882,96 @@ mod tests {
 
         let out_png = std::env::temp_dir().join("iney-gallery-tab1-menu.png");
         app.save_png(&out_png).expect("save tab1 nested menu png");
+    }
+
+    #[test]
+    fn gallery_light_hover_motion_tab_and_command_palette_render_cleanly() {
+        use iney_core::{Role, reset_animations};
+
+        reset_runtime();
+        reset_animations();
+        let mut app = HeadlessApp::new(1120, 760, 1.0, ThemeTokens::dark(false).bg, build_gallery);
+        app.render_frame().expect("frame 0");
+
+        // 1. Toggle Light Theme by clicking the "Theme" button.
+        let theme_btn = app
+            .scene()
+            .iter_nodes()
+            .find(|(_, n)| {
+                n.is_visible()
+                    && n.semantics.role == Role::Button
+                    && n.semantics.label() == Some("Theme")
+            })
+            .map(|(id, _)| id)
+            .expect("Theme button");
+        let theme_rect = app.scene().node_rect(theme_btn);
+        app.click(theme_rect.center());
+        app.render_frame().expect("light frame");
+
+        // Hover directly over the "Secondary" button in Light mode and save snapshot!
+        let sec_btn = app
+            .scene()
+            .iter_nodes()
+            .find(|(_, n)| {
+                n.is_visible()
+                    && n.semantics.role == Role::Button
+                    && n.semantics.label() == Some("Secondary")
+            })
+            .map(|(id, _)| id)
+            .expect("Secondary button");
+        let sec_rect = app.scene().node_rect(sec_btn);
+        app.scene_mut().handle_pointer_move(sec_rect.center());
+        app.render_frame().expect("light hover frame");
+        app.save_png(std::env::temp_dir().join("iney-gallery-light-hover.png"))
+            .expect("save light hover png");
+
+        // 2. Switch to Tab 3 ("Motion & Extras") in Light mode and step springs to settle.
+        let tab3 = app
+            .scene()
+            .iter_nodes()
+            .find(|(_, n)| {
+                n.is_visible()
+                    && n.semantics.role == Role::Tab
+                    && n.semantics.label() == Some("Motion & Extras")
+            })
+            .map(|(id, _)| id)
+            .expect("Motion & Extras tab");
+        let tab3_rect = app.scene().node_rect(tab3);
+        app.click(tab3_rect.center());
+        for _ in 0..30 {
+            app.step_animations(1.0 / 60.0);
+        }
+        app.render_frame().expect("motion tab light frame");
+        app.save_png(std::env::temp_dir().join("iney-gallery-motion-light.png"))
+            .expect("save motion light png");
+
+        // 3. Switch back to Dark Theme and save Tab 3 snapshot.
+        app.click(theme_rect.center());
+        for _ in 0..10 {
+            app.step_animations(1.0 / 60.0);
+        }
+        app.render_frame().expect("motion tab dark frame");
+        app.save_png(std::env::temp_dir().join("iney-gallery-motion-dark.png"))
+            .expect("save motion dark png");
+
+        // 4. Open Command Palette and let entry spring settle.
+        let palette_btn = app
+            .scene()
+            .iter_nodes()
+            .find(|(_, n)| {
+                n.is_visible()
+                    && n.semantics.role == Role::Button
+                    && n.semantics.label() == Some("Command Palette")
+            })
+            .map(|(id, _)| id)
+            .expect("Command Palette button");
+        let pal_rect = app.scene().node_rect(palette_btn);
+        app.click(pal_rect.center());
+        for _ in 0..45 {
+            app.step_animations(1.0 / 60.0);
+        }
+        app.render_frame().expect("command palette frame");
+        app.save_png(std::env::temp_dir().join("iney-gallery-palette.png"))
+            .expect("save palette png");
     }
 }

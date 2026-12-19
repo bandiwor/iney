@@ -115,6 +115,11 @@ impl HeadlessApp {
         self.scene.set_preferences(prefs);
     }
 
+    /// Advances active spring and loop animations by `dt_secs` (for deterministic tests).
+    pub fn step_animations(&mut self, dt_secs: f32) -> bool {
+        crate::motion::tick_animations(dt_secs, self.scene.preferences().reduced_motion)
+    }
+
     pub fn render_frame(&mut self) -> io::Result<FrameStats> {
         let start = Instant::now();
         drain_cross_thread_updates();
@@ -364,6 +369,7 @@ pub mod desktop {
         let mut pending_resize_commit = false;
         let mut is_maximized = false;
         let mut held_key: Option<HeldKey> = None;
+        let mut last_anim_tick: Option<Instant> = None;
 
         while running {
             platform.dispatch_events(&mut platform_events)?;
@@ -519,6 +525,11 @@ pub mod desktop {
             if scene.take_needs_redraw() || max_frames.is_some() {
                 dirty = true;
             }
+            if crate::motion::has_active_animations() {
+                dirty = true;
+            } else {
+                last_anim_tick = None;
+            }
 
             // Sync IME state with text input focus.
             let ime_focused = scene.is_text_input_focused();
@@ -579,7 +590,23 @@ pub mod desktop {
 
                 if let Some(cur_slot) = free_dmabuf_slot {
                     let frame_start = Instant::now();
-                    dirty = false;
+                    if crate::motion::has_active_animations() {
+                        let dt = last_anim_tick.map_or(1.0 / 60.0, |prev| {
+                            frame_start
+                                .duration_since(prev)
+                                .as_secs_f32()
+                                .clamp(0.001, 0.05)
+                        });
+                        last_anim_tick = Some(frame_start);
+                        let still_animating =
+                            crate::motion::tick_animations(dt, scene.preferences().reduced_motion);
+                        dirty = still_animating;
+                        if !still_animating {
+                            last_anim_tick = None;
+                        }
+                    } else {
+                        dirty = false;
+                    }
                     pending_resize_commit = false;
 
                     scene.layout(&mut text_engine);
