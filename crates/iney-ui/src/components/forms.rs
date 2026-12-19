@@ -189,22 +189,10 @@ pub fn checkbox(theme: Theme, label: impl Into<String>, checked: Signal<bool>) -
                     t.surface_elevated
                         .mix_oklab(t.accent, progress.get().clamp(0.0, 1.0))
                 })
-                .bind_style_from(
-                    move || {
-                        let t = theme.get();
-                        let p = progress.get().clamp(0.0, 1.0);
-                        let w = if p > 0.5 {
-                            1.0
-                        } else {
-                            t.border_width().max(1.2)
-                        };
-                        (w, t.border.mix_oklab(t.accent, p))
-                    },
-                    |(w, c), s| {
-                        s.border_width = w;
-                        s.border_color = c;
-                    },
-                )
+                .bind_border(1.2, move || {
+                    let t = theme.get();
+                    t.border.mix_oklab(t.accent, progress.get().clamp(0.0, 1.0))
+                })
                 .child(
                     text_reactive(move || {
                         if checked.get() || progress.get() > 0.25 {
@@ -213,8 +201,9 @@ pub fn checkbox(theme: Theme, label: impl Into<String>, checked: Signal<bool>) -
                             String::new()
                         }
                     })
-                    .font_size(13.0)
+                    .font_size(12.5)
                     .font_weight(700)
+                    .trim_text_box()
                     .bind_opacity(move || progress.get().clamp(0.0, 1.0))
                     .bind_text_color(move || theme.get().accent_fg),
                 ),
@@ -257,9 +246,9 @@ pub fn switch(theme: Theme, label: impl Into<String>, on: Signal<bool>) -> View 
         })
         .child(
             row()
-                .w(42.0)
+                .w(44.0)
                 .h(24.0)
-                .p(3.0)
+                .px(4.0)
                 .rounded(12.0)
                 .align_center()
                 .bind_bg(move || {
@@ -267,30 +256,23 @@ pub fn switch(theme: Theme, label: impl Into<String>, on: Signal<bool>) -> View 
                     t.surface_elevated
                         .mix_oklab(t.accent, pos.get().clamp(0.0, 1.0))
                 })
-                .bind_style_from(
-                    move || {
-                        let t = theme.get();
-                        let p = pos.get().clamp(0.0, 1.0);
-                        let bw = if p > 0.5 { 1.0 } else { t.border_width() };
-                        (bw, t.border.mix_oklab(t.accent, p))
-                    },
-                    |(bw, bc), s| {
-                        s.border_width = bw;
-                        s.border_color = bc;
-                    },
-                )
-                .child(row().h(1.0).bind_style_from(
-                    move || pos.get().clamp(0.0, 1.0),
-                    |p, s| s.flex_grow = p.max(0.0001),
-                ))
-                .child(row().w(16.0).h(16.0).rounded(8.0).bind_bg(move || {
+                .bind_border(1.0, move || {
                     let t = theme.get();
-                    t.text.mix_oklab(t.accent_fg, pos.get().clamp(0.0, 1.0))
-                }))
-                .child(row().h(1.0).bind_style_from(
-                    move || 1.0 - pos.get().clamp(0.0, 1.0),
-                    |rem, s| s.flex_grow = rem.max(0.0001),
-                )),
+                    t.border.mix_oklab(t.accent, pos.get().clamp(0.0, 1.0))
+                })
+                .child(
+                    row()
+                        .w(16.0)
+                        .h(16.0)
+                        .rounded(8.0)
+                        .bind_bg(move || {
+                            let t = theme.get();
+                            t.text.mix_oklab(t.accent_fg, pos.get().clamp(0.0, 1.0))
+                        })
+                        .bind_transform(move || {
+                            Transform2D::translate(pos.get().clamp(0.0, 1.0) * 20.0, 0.0)
+                        }),
+                ),
         )
         .child(
             text(label_str)
@@ -517,13 +499,13 @@ pub fn select(
         .gap(2.0)
         .rounded(12.0)
         .shadow(18.0, 6.0, Color::BLACK.with_alpha(0.35))
-        .bind_opacity(move || 0.15 + 0.85 * entry.get().clamp(0.0, 1.0))
+        .bind_opacity(move || 0.88 + 0.12 * entry.get().clamp(0.0, 1.0))
         .bind_transform(move || {
             if theme.get().reduced_motion {
                 Transform2D::IDENTITY
             } else {
                 let p = entry.get().clamp(0.0, 1.0);
-                Transform2D::translate(0.0, (1.0 - p) * -6.0)
+                Transform2D::translate(0.0, (1.0 - p) * -3.0)
             }
         })
         .bind_bg(move || theme.get().surface_elevated)
@@ -604,7 +586,8 @@ pub fn select(
                 )
                 .child(
                     text("▾")
-                        .font_size(12.0)
+                        .font_size(14.0)
+                        .trim_text_box()
                         .bind_text_color(move || theme.get().text_muted),
                 ),
         )

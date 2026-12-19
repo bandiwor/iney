@@ -283,6 +283,7 @@ pub struct TextInputData {
     pub caret_color: Color,
     pub selection_color: Color,
     pub cached: Option<ShapedText>,
+    pub cached_width: f32,
 }
 
 /// Out-of-line virtualized list payload (`O(visible)` materialized items).
@@ -645,6 +646,7 @@ pub struct Scene {
     dirty_node_count: u32,
     announcements: Vec<LiveAnnouncement>,
     needs_redraw: bool,
+    pub(super) layout_dirty: bool,
     pending_clipboard_write: Option<String>,
 }
 
@@ -684,6 +686,7 @@ impl Scene {
             dirty_node_count: 0,
             announcements: Vec::new(),
             needs_redraw: true,
+            layout_dirty: true,
             pending_clipboard_write: None,
         }
     }
@@ -717,6 +720,7 @@ impl Scene {
 
     pub fn set_root(&mut self, root: NodeId) {
         self.root = Some(root);
+        self.layout_dirty = true;
         self.needs_redraw = true;
     }
 
@@ -922,11 +926,13 @@ impl Scene {
             p.children.push(child);
             p.dirty.insert(DirtyFlags::LAYOUT);
         }
+        self.layout_dirty = true;
         self.needs_redraw = true;
     }
 
     /// Recursively frees `id` and all its descendants back into the arena freelist.
     pub fn remove_subtree(&mut self, id: NodeId) {
+        self.layout_dirty = true;
         let (children, virtual_slots) = {
             let Some(n) = self.node_mut(id) else {
                 return;
@@ -971,6 +977,7 @@ impl Scene {
                 n.dirty = DirtyFlags::ALL;
             }
         }
+        self.layout_dirty = true;
         self.needs_redraw = true;
     }
 
@@ -991,6 +998,7 @@ impl Scene {
                     {
                         n.set_visible(vis);
                         n.dirty = DirtyFlags::ALL;
+                        self.layout_dirty = true;
                         if was_modal {
                             if vis {
                                 if let Some(prev) = self.focused_node {
@@ -1011,11 +1019,14 @@ impl Scene {
                                 data.cached = None;
                                 data.cached_width = -1.0;
                                 n.dirty = DirtyFlags::ALL;
+                                self.layout_dirty = true;
                             }
                             NodeContent::TextInput(data) if data.editor.text() != next => {
                                 data.editor.set_text(next);
                                 data.cached = None;
+                                data.cached_width = -1.0;
                                 n.dirty = DirtyFlags::ALL;
+                                self.layout_dirty = true;
                             }
                             _ => {}
                         }
@@ -1026,12 +1037,10 @@ impl Scene {
                         match &mut n.content {
                             NodeContent::Text(data) => {
                                 data.style.color = color;
-                                data.cached = None;
                                 n.dirty.insert(DirtyFlags::PAINT);
                             }
                             NodeContent::TextInput(data) => {
                                 data.style.color = color;
-                                data.cached = None;
                                 n.dirty.insert(DirtyFlags::PAINT);
                             }
                             _ => {}
@@ -1092,6 +1101,7 @@ impl Scene {
                             vl.state.set_item_count(item_count, vh);
                         }
                         n.dirty = DirtyFlags::ALL;
+                        self.layout_dirty = true;
                     }
                 }
                 NodePatch::ScrollVirtualToBottom(id) => {
@@ -1104,6 +1114,7 @@ impl Scene {
                             }
                         }
                         n.dirty = DirtyFlags::ALL;
+                        self.layout_dirty = true;
                     }
                 }
                 NodePatch::ClearTextInput(id) => {
@@ -1112,13 +1123,16 @@ impl Scene {
                     {
                         data.editor.clear();
                         data.cached = None;
+                        data.cached_width = -1.0;
                         n.dirty = DirtyFlags::ALL;
+                        self.layout_dirty = true;
                     }
                 }
                 NodePatch::SetStyleFn(id, f) => {
                     if let Some(n) = self.node_mut(id) {
                         f(&mut n.style);
                         n.dirty = DirtyFlags::ALL;
+                        self.layout_dirty = true;
                     }
                 }
                 NodePatch::SetAnchorPoint(id, pt) => {
@@ -1129,6 +1143,7 @@ impl Scene {
                     {
                         *anchor_point = Some(pt);
                         n.dirty = DirtyFlags::ALL;
+                        self.layout_dirty = true;
                     }
                 }
                 NodePatch::SetAnchorNode(id, target) => {
@@ -1139,6 +1154,7 @@ impl Scene {
                     {
                         *anchor = target;
                         n.dirty = DirtyFlags::ALL;
+                        self.layout_dirty = true;
                     }
                 }
                 NodePatch::RebuildVirtualVisible(id) => {
@@ -1154,6 +1170,7 @@ impl Scene {
                     }
                     if let Some(n) = self.node_mut(id) {
                         n.dirty = DirtyFlags::ALL;
+                        self.layout_dirty = true;
                     }
                 }
                 NodePatch::SetImage(id, frame) => {

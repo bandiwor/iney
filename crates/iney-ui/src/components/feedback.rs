@@ -37,13 +37,13 @@ pub fn toast_banner(theme: Theme, current: Signal<Option<ToastItem>>) -> View {
     );
     row()
         .visible_when(move || current.get().is_some())
-        .bind_opacity(move || 0.15 + 0.85 * entry.get().clamp(0.0, 1.0))
+        .bind_opacity(move || 0.82 + 0.18 * entry.get().clamp(0.0, 1.0))
         .bind_transform(move || {
             if theme.get().reduced_motion {
                 Transform2D::IDENTITY
             } else {
                 let p = entry.get().clamp(0.0, 1.0);
-                Transform2D::translate(0.0, (1.0 - p) * 16.0)
+                Transform2D::translate(0.0, (1.0 - p) * 10.0)
             }
         })
         .px(14.0)
@@ -186,7 +186,7 @@ pub fn skeleton_shimmer(
             return t.surface_hover;
         }
         let wave = 0.5 - 0.5 * (phase.get() * TAU).cos();
-        let peak = t.surface_hover.mix_oklab(t.accent, 0.14);
+        let peak = t.surface_hover.mix_oklab(t.accent, 0.07);
         t.surface_elevated.mix_oklab(peak, wave)
     })
 }
@@ -226,15 +226,29 @@ pub fn spinner(theme: Theme, label: impl Into<String>) -> View {
         )
 }
 
-/// Pure-SDF orbiting spinner driven by `use_animation_loop` only while `active` is `true`
-/// (`0.0%` CPU when paused; automatically slows `5×` under `reduced_motion`).
+/// Pure-SDF 3-dot staggered loading indicator driven by `use_animation_loop` only while `active`
+/// is `true` (`0.0%` CPU when paused; automatically slows `5×` under `reduced_motion`).
 pub fn spinner_animated(theme: Theme, label: impl Into<String>, active: Signal<bool>) -> View {
     let label_str = label.into();
     let phase = use_animation_loop(
-        1.1,
+        1.35,
         move || active.get(),
         move || theme.get().reduced_motion,
     );
+    let make_dot = move |offset: f32| {
+        row()
+            .w(6.0)
+            .h(6.0)
+            .rounded(3.0)
+            .bind_bg(move || theme.get().accent)
+            .bind_opacity(move || {
+                if !active.get() {
+                    return 0.45;
+                }
+                let wave = 0.5 - 0.5 * ((phase.get() + offset) * TAU).cos();
+                0.28 + 0.72 * wave
+            })
+    };
     row()
         .gap(8.0)
         .align_center()
@@ -242,23 +256,11 @@ pub fn spinner_animated(theme: Theme, label: impl Into<String>, active: Signal<b
         .aria_label(label_str.clone())
         .child(
             row()
-                .w(20.0)
-                .h(20.0)
-                .rounded(10.0)
+                .gap(4.0)
                 .align_center()
-                .justify_center()
-                .bind_border(2.0, move || theme.get().border_subtle)
-                .child(
-                    row()
-                        .w(6.0)
-                        .h(6.0)
-                        .rounded(3.0)
-                        .bind_bg(move || theme.get().accent)
-                        .bind_transform(move || {
-                            let angle = phase.get() * TAU;
-                            Transform2D::translate(6.5 * angle.cos(), 6.5 * angle.sin())
-                        }),
-                ),
+                .child(make_dot(0.0))
+                .child(make_dot(0.66))
+                .child(make_dot(0.33)),
         )
         .child(
             text(label_str)

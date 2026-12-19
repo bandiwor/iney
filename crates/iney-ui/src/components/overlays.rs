@@ -29,15 +29,15 @@ pub fn dialog(
         .bind_modal_scrim(move || {
             let scrim = theme.get().scrim;
             let p = entry.get().clamp(0.0, 1.0);
-            scrim.with_alpha(scrim.a * (0.25 + 0.75 * p))
+            scrim.with_alpha(scrim.a * (0.65 + 0.35 * p))
         })
-        .bind_opacity(move || 0.15 + 0.85 * entry.get().clamp(0.0, 1.0))
+        .bind_opacity(move || 0.82 + 0.18 * entry.get().clamp(0.0, 1.0))
         .bind_transform(move || {
             if theme.get().reduced_motion {
                 Transform2D::IDENTITY
             } else {
                 let p = entry.get().clamp(0.0, 1.0);
-                Transform2D::translate(0.0, (1.0 - p) * 14.0)
+                Transform2D::translate(0.0, (1.0 - p) * 6.0)
             }
         })
         .on_dismiss(move || open.set(false))
@@ -76,13 +76,13 @@ pub fn anchored_popover(
     popover(None, placement, 6.0, true)
         .visible_when(move || open.get())
         .bind_anchor_node(anchor)
-        .bind_opacity(move || 0.15 + 0.85 * entry.get().clamp(0.0, 1.0))
+        .bind_opacity(move || 0.88 + 0.12 * entry.get().clamp(0.0, 1.0))
         .bind_transform(move || {
             if theme.get().reduced_motion {
                 Transform2D::IDENTITY
             } else {
                 let p = entry.get().clamp(0.0, 1.0);
-                Transform2D::translate(0.0, (1.0 - p) * -6.0)
+                Transform2D::translate(0.0, (1.0 - p) * -3.0)
             }
         })
         .on_dismiss(move || open.set(false))
@@ -113,15 +113,7 @@ pub fn with_tooltip(theme: Theme, trigger: View, tip_text: impl Into<String>) ->
             popover(None, AnchorPlacement::TopStart, 6.0, false)
                 .visible_when(move || hovered.get())
                 .bind_anchor_node(anchor_id)
-                .bind_opacity(move || 0.15 + 0.85 * entry.get().clamp(0.0, 1.0))
-                .bind_transform(move || {
-                    if theme.get().reduced_motion {
-                        Transform2D::IDENTITY
-                    } else {
-                        let p = entry.get().clamp(0.0, 1.0);
-                        Transform2D::translate(0.0, (1.0 - p) * 4.0)
-                    }
-                })
+                .bind_opacity(move || 0.88 + 0.12 * entry.get().clamp(0.0, 1.0))
                 .px(10.0)
                 .py(6.0)
                 .rounded(8.0)
@@ -156,15 +148,7 @@ pub fn with_hover_card(theme: Theme, trigger: View, card_content: View) -> View 
             popover(None, AnchorPlacement::BottomStart, 8.0, false)
                 .visible_when(move || hovered.get())
                 .bind_anchor_node(anchor_id)
-                .bind_opacity(move || 0.15 + 0.85 * entry.get().clamp(0.0, 1.0))
-                .bind_transform(move || {
-                    if theme.get().reduced_motion {
-                        Transform2D::IDENTITY
-                    } else {
-                        let p = entry.get().clamp(0.0, 1.0);
-                        Transform2D::translate(0.0, (1.0 - p) * -6.0)
-                    }
-                })
+                .bind_opacity(move || 0.88 + 0.12 * entry.get().clamp(0.0, 1.0))
                 .w(260.0)
                 .p(14.0)
                 .rounded(12.0)
@@ -253,16 +237,16 @@ fn build_menu_popover(
     let mut pop = popover(None, placement, offset, true)
         .visible_when(move || open.get())
         .bind_anchor_node(anchor)
-        .bind_opacity(move || 0.15 + 0.85 * entry.get().clamp(0.0, 1.0))
+        .bind_opacity(move || 0.88 + 0.12 * entry.get().clamp(0.0, 1.0))
         .bind_transform(move || {
             if theme.get().reduced_motion {
                 Transform2D::IDENTITY
             } else {
                 let p = entry.get().clamp(0.0, 1.0);
                 if is_submenu {
-                    Transform2D::translate((1.0 - p) * -8.0, 0.0)
+                    Transform2D::translate((1.0 - p) * -3.0, 0.0)
                 } else {
-                    Transform2D::translate(0.0, (1.0 - p) * -6.0)
+                    Transform2D::translate(0.0, (1.0 - p) * -3.0)
                 }
             }
         })

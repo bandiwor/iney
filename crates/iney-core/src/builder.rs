@@ -812,6 +812,7 @@ pub fn text_input(placeholder: impl Into<String>) -> View {
         caret_color: Color::oklch(0.75, 0.17, 255.0),
         selection_color: Color::oklch(0.55, 0.18, 255.0).with_alpha(0.4),
         cached: None,
+        cached_width: -1.0,
     }));
     v
 }

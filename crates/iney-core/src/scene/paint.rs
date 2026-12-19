@@ -1,6 +1,6 @@
 //! Scene painting into backend-agnostic `DisplayList` (SDF, shadows, blur, text, images, scrollbars).
 
-use iney_math::{Color, Corners, Edges, Point, Rect, Transform2D};
+use iney_math::{Color, Corners, Edges, Point, Rect};
 use iney_platform::ColorScheme;
 use iney_render::{
     BackdropBlur, BoxShadow, Brush, DisplayList, LinearGradient, Quad, TexturedQuad,
@@ -8,8 +8,8 @@ use iney_render::{
 use iney_text::TextEngine;
 
 use super::{NodeContent, Scene};
+use crate::NodeId;
 use crate::style::{Overflow, OverlayKind};
-use crate::{NodeId, Role};
 
 impl Scene {
     pub fn paint(&mut self, text_engine: &mut TextEngine, list: &mut DisplayList) {
@@ -76,177 +76,178 @@ impl Scene {
         overlays: &mut Vec<NodeId>,
     ) {
         let rect = self.rect_unchecked(id);
-        let Some((style, interaction, role, hover_bg, active_bg, children)) =
-            self.node(id).map(|n| {
-                let (hbg, abg) = n
-                    .rare
-                    .as_deref()
-                    .map_or((None, None), |r| (r.hover_bg.clone(), r.active_bg.clone()));
-                (
-                    n.style.clone(),
-                    n.interaction,
-                    n.semantics.role,
-                    hbg,
-                    abg,
-                    n.children.clone(),
-                )
-            })
-        else {
-            return;
-        };
+        let prefs = self.preferences;
 
-        let shadow = style.shadow();
-        if rect.is_empty() || style.opacity <= 0.001 {
-            return;
-        }
-        if !rect.intersects(parent_clip) && shadow.is_none() {
-            return;
-        }
+        // Paint the node itself under a single mutable borrow: zero `Style` or `children` clones!
+        let (
+            clips,
+            pushed_opacity,
+            pushed_transform,
+            overflow,
+            child_clip,
+            child_count,
+            virtual_children,
+        ) = {
+            let Some(n) = self.node_mut(id) else {
+                return;
+            };
+            let style = &n.style;
+            let shadow = style.shadow();
+            if rect.is_empty() || style.opacity <= 0.001 {
+                return;
+            }
+            if !rect.intersects(parent_clip) && shadow.is_none() {
+                return;
+            }
 
-        // Tactile compositor press-scale for buttons (Modern Web Guidance `natural-interactions`).
-        let mut transform = style.transform();
-        if interaction.pressed()
-            && !self.preferences.reduced_motion
-            && role == Role::Button
-            && rect.width() <= 320.0
-            && rect.height() <= 80.0
-        {
-            transform = transform.then(Transform2D::scale_around(0.97, 0.97, rect.center()));
-        }
-        let pushed_transform = !transform.is_identity();
-        if pushed_transform {
-            list.push_transform(transform);
-        }
-        let pushed_opacity = style.opacity < 0.999;
-        if pushed_opacity {
-            list.push_opacity(style.opacity);
-        }
+            let transform = style.transform();
+            let pushed_transform = !transform.is_identity();
+            if pushed_transform {
+                list.push_transform(transform);
+            }
+            let pushed_opacity = style.opacity < 0.999;
+            if pushed_opacity {
+                list.push_opacity(style.opacity);
+            }
 
-        // 1. Shadow (drawn outside element clip).
-        if let Some(sh) = shadow
-            && !self.preferences.high_contrast
-        {
-            list.push_shadow(BoxShadow {
-                bounds: rect,
-                corners: style.corners,
-                color: sh.color,
-                blur_radius: sh.blur_radius,
-                spread: sh.spread,
-                offset: sh.offset,
-            });
-        }
-
-        // 2. Bounded Dual-Kawase backdrop blur (glassmorphism).
-        if let Some(blur) = style.backdrop_blur() {
-            list.push_backdrop_blur(BackdropBlur {
-                bounds: rect,
-                corners: style.corners,
-                radius: blur.radius,
-                tint: blur.tint,
-            });
-        }
-
-        // 3. Background & border (compositing hover / active states cleanly).
-        let effective_border_w = if self.preferences.high_contrast && shadow.is_some() {
-            style.border_width.max(1.5)
-        } else {
-            style.border_width
-        };
-
-        let override_bg = if interaction.pressed() && active_bg.is_some() {
-            active_bg
-        } else if interaction.hovered() && hover_bg.is_some() {
-            hover_bg
-        } else {
-            None
-        };
-
-        if let Some(brush) = override_bg {
-            list.push_quad(Quad {
-                bounds: rect,
-                corners: style.corners,
-                fill: brush,
-                border_color: style.border_color,
-                border_width: effective_border_w,
-            });
-        } else if style.has_bg() {
-            if let Some(grad) = style.bg_gradient() {
-                list.push_quad(Quad {
+            // 1. Shadow (drawn outside element clip).
+            if let Some(sh) = shadow
+                && !prefs.high_contrast
+            {
+                list.push_shadow(BoxShadow {
                     bounds: rect,
                     corners: style.corners,
-                    fill: Brush::LinearGradient(Box::new(grad)),
-                    border_color: style.border_color,
-                    border_width: effective_border_w,
+                    color: sh.color,
+                    blur_radius: sh.blur_radius,
+                    spread: sh.spread,
+                    offset: sh.offset,
                 });
+            }
+
+            // 2. Bounded Dual-Kawase backdrop blur (glassmorphism).
+            if let Some(blur) = style.backdrop_blur() {
+                list.push_backdrop_blur(BackdropBlur {
+                    bounds: rect,
+                    corners: style.corners,
+                    radius: blur.radius,
+                    tint: blur.tint,
+                });
+            }
+
+            // 3. Background & border (compositing hover / active states cleanly).
+            let effective_border_w = if prefs.high_contrast && shadow.is_some() {
+                style.border_width.max(1.5)
             } else {
+                style.border_width
+            };
+
+            let interaction = n.interaction;
+            let override_bg = n.rare.as_deref().and_then(|r| {
+                if interaction.pressed() && r.active_bg.is_some() {
+                    r.active_bg.as_ref()
+                } else if interaction.hovered() && r.hover_bg.is_some() {
+                    r.hover_bg.as_ref()
+                } else {
+                    None
+                }
+            });
+
+            if let Some(brush) = override_bg {
+                match brush {
+                    Brush::Solid(c) => list.push_solid_quad(
+                        rect,
+                        style.corners,
+                        *c,
+                        style.border_color,
+                        effective_border_w,
+                    ),
+                    Brush::LinearGradient(g) => list.push_quad(Quad {
+                        bounds: rect,
+                        corners: style.corners,
+                        fill: Brush::LinearGradient(g.clone()),
+                        border_color: style.border_color,
+                        border_width: effective_border_w,
+                    }),
+                }
+            } else if style.has_bg() {
+                if let Some(grad) = style.bg_gradient() {
+                    list.push_quad(Quad {
+                        bounds: rect,
+                        corners: style.corners,
+                        fill: Brush::LinearGradient(Box::new(grad)),
+                        border_color: style.border_color,
+                        border_width: effective_border_w,
+                    });
+                } else {
+                    list.push_solid_quad(
+                        rect,
+                        style.corners,
+                        style.bg_color,
+                        style.border_color,
+                        effective_border_w,
+                    );
+                }
+            } else if effective_border_w > 0.01 {
                 list.push_solid_quad(
                     rect,
                     style.corners,
-                    style.bg_color,
+                    Color::TRANSPARENT,
                     style.border_color,
                     effective_border_w,
                 );
             }
-        } else if effective_border_w > 0.01 {
-            list.push_solid_quad(
-                rect,
-                style.corners,
-                Color::TRANSPARENT,
-                style.border_color,
-                effective_border_w,
+
+            // 4. Focus-visible ring (WCAG 2.4.7 / 1.4.11: distinct from click focus, outside clip!).
+            if interaction.focus_visible() {
+                let ring_color =
+                    style
+                        .focus_ring_color()
+                        .unwrap_or_else(|| match prefs.color_scheme {
+                            ColorScheme::Dark => Color::oklch(0.78, 0.16, 235.0),
+                            ColorScheme::Light => Color::oklch(0.45, 0.22, 255.0),
+                        });
+                let ring_rect = rect.outset(Edges::all(3.0));
+                list.push_solid_quad(
+                    ring_rect,
+                    Corners::new(
+                        style.corners.top_left + 3.0,
+                        style.corners.top_right + 3.0,
+                        style.corners.bottom_right + 3.0,
+                        style.corners.bottom_left + 3.0,
+                    ),
+                    Color::TRANSPARENT,
+                    ring_color,
+                    2.0,
+                );
+            }
+
+            // 5. Clip overflow containers and paint leaf content.
+            let overflow = style.overflow;
+            let clips = overflow != Overflow::Visible;
+            let child_clip = if clips {
+                list.push_clip(rect, style.corners);
+                parent_clip.intersection(rect)
+            } else {
+                parent_clip
+            };
+
+            let text_origin = Point::new(
+                rect.left() + style.padding.left,
+                rect.top() + style.padding.top,
             );
-        }
+            let corners = style.corners;
 
-        // 4. Focus-visible ring (WCAG 2.4.7 / 1.4.11: distinct from click focus, outside clip!).
-        if interaction.focus_visible() {
-            let ring_color =
-                style
-                    .focus_ring_color()
-                    .unwrap_or_else(|| match self.preferences.color_scheme {
-                        ColorScheme::Dark => Color::oklch(0.78, 0.16, 235.0),
-                        ColorScheme::Light => Color::oklch(0.45, 0.22, 255.0),
-                    });
-            let ring_rect = rect.outset(Edges::all(3.0));
-            list.push_solid_quad(
-                ring_rect,
-                Corners::new(
-                    style.corners.top_left + 3.0,
-                    style.corners.top_right + 3.0,
-                    style.corners.bottom_right + 3.0,
-                    style.corners.bottom_left + 3.0,
-                ),
-                Color::TRANSPARENT,
-                ring_color,
-                2.0,
-            );
-        }
-
-        // 5. Clip overflow containers and paint content/children.
-        let clips = style.overflow != Overflow::Visible;
-        let child_clip = if clips {
-            list.push_clip(rect, style.corners);
-            parent_clip.intersection(rect)
-        } else {
-            parent_clip
-        };
-
-        let text_origin = Point::new(
-            rect.left() + style.padding.left,
-            rect.top() + style.padding.top,
-        );
-
-        // Paint leaf content or virtual list items.
-        let virtual_children: Option<Vec<NodeId>> = if let Some(n) = self.node_mut(id) {
-            match &mut n.content {
+            let virtual_children: Option<Vec<NodeId>> = match &mut n.content {
                 NodeContent::Container => None,
                 NodeContent::Text(data) => {
                     if let Some(shaped) = &data.cached {
-                        text_engine.paint(shaped, text_origin, None, list);
+                        text_engine.paint(shaped, text_origin, Some(data.style.color), list);
                     }
                     None
                 }
                 NodeContent::TextInput(data) => {
                     if let Some(shaped) = &data.cached {
+                        let is_empty = data.editor.display_text().is_empty();
                         if interaction.focused() && data.editor.has_selection() {
                             let sel = data.editor.selection();
                             let line_h = data.style.size * data.style.line_height;
@@ -265,11 +266,21 @@ impl Scene {
                                 );
                             }
                         }
-                        text_engine.paint(shaped, text_origin, None, list);
+                        let paint_origin = if is_empty && interaction.focused() {
+                            Point::new(text_origin.x + 4.0, text_origin.y)
+                        } else {
+                            text_origin
+                        };
+                        let ink = if is_empty {
+                            data.placeholder_color
+                        } else {
+                            data.style.color
+                        };
+                        text_engine.paint(shaped, paint_origin, Some(ink), list);
                         if interaction.focused() {
                             let line_h = data.style.size * data.style.line_height;
-                            let caret = if data.editor.display_text().is_empty() {
-                                Rect::new(0.0, 0.0, 2.0, line_h)
+                            let caret = if is_empty {
+                                Rect::new(0.0, 0.0, 1.75, line_h)
                             } else {
                                 shaped.caret_rect(data.editor.caret(), line_h)
                             };
@@ -277,7 +288,7 @@ impl Scene {
                                 Rect::new(
                                     text_origin.x + caret.x(),
                                     text_origin.y + caret.y(),
-                                    2.0,
+                                    1.75,
                                     caret.height(),
                                 ),
                                 Corners::all(1.0),
@@ -308,15 +319,23 @@ impl Scene {
                             uv: alloc.uv,
                             texture: tex_id,
                             tint: Color::WHITE,
-                            corners: style.corners,
+                            corners,
                             is_alpha_mask: false,
                         });
                     }
                     None
                 }
-            }
-        } else {
-            None
+            };
+
+            (
+                clips,
+                pushed_opacity,
+                pushed_transform,
+                overflow,
+                child_clip,
+                n.children.len(),
+                virtual_children,
+            )
         };
 
         if let Some(vchildren) = virtual_children {
@@ -324,13 +343,16 @@ impl Scene {
                 self.paint_node(cid, child_clip, text_engine, list, overlays);
             }
         } else {
-            for cid in children {
+            for i in 0..child_count {
+                let Some(cid) = self.node(id).and_then(|n| n.children.get(i).copied()) else {
+                    break;
+                };
                 self.paint_node(cid, child_clip, text_engine, list, overlays);
             }
         }
 
         // Scroll shadows + WCAG-contrast overlay scrollbar thumb for scrollable containers.
-        if matches!(style.overflow, Overflow::ScrollY | Overflow::ScrollBoth)
+        if matches!(overflow, Overflow::ScrollY | Overflow::ScrollBoth)
             && let Some(n) = self.node(id)
         {
             let content_h = n.scroll_content_size().height;

@@ -152,6 +152,7 @@ fn window_ctrl_btn(
             text(glyph)
                 .font_size(13.0)
                 .font_weight(600)
+                .trim_text_box()
                 .bind_text_color(move || {
                     let t = theme.get();
                     if is_close && hovered.get() {

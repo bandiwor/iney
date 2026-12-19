@@ -554,6 +554,7 @@ impl Scene {
                 cb(dir, scroll_y_val);
             }
             if handled {
+                self.layout_dirty = true;
                 self.needs_redraw = true;
                 return;
             }
@@ -704,11 +705,15 @@ impl Scene {
                 }
                 if mutated {
                     data.cached = None;
+                    data.cached_width = -1.0;
                     n.dirty = DirtyFlags::ALL;
                     changed_text = Some(data.editor.text().to_owned());
                 } else {
                     n.dirty.insert(DirtyFlags::PAINT);
                 }
+            }
+            if changed_text.is_some() {
+                self.layout_dirty = true;
             }
 
             if let Some(clip) = copy_out {
@@ -750,6 +755,7 @@ impl Scene {
             return;
         };
         let mut changed_text = None;
+        let mut needs_layout = false;
         if let Some(n) = self.node_mut(fid)
             && let NodeContent::TextInput(data) = &mut n.content
         {
@@ -757,21 +763,30 @@ impl Scene {
                 ImeEvent::Preedit { text, .. } => {
                     data.editor.set_preedit(Some(text));
                     data.cached = None;
+                    data.cached_width = -1.0;
                     n.dirty = DirtyFlags::ALL;
+                    needs_layout = true;
                 }
                 ImeEvent::Commit(text) => {
                     data.editor.commit_ime(&text);
                     data.cached = None;
+                    data.cached_width = -1.0;
                     n.dirty = DirtyFlags::ALL;
+                    needs_layout = true;
                     changed_text = Some(data.editor.text().to_owned());
                 }
                 ImeEvent::Disabled => {
                     data.editor.set_preedit(None);
                     data.cached = None;
+                    data.cached_width = -1.0;
+                    needs_layout = true;
                 }
                 ImeEvent::Enabled => {}
             }
             self.needs_redraw = true;
+        }
+        if needs_layout {
+            self.layout_dirty = true;
         }
         if let Some(txt) = changed_text
             && let Some(cb) = self

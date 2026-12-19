@@ -148,7 +148,7 @@ pub fn build_motion_and_extras_tab(
                     .child(switch(theme, "Spring-animated toggle thumb", spring_switch))
                     .child(spinner_animated(
                         theme,
-                        "Orbiting SDF loader",
+                        "Calm 3-dot SDF loader",
                         loaders_active,
                     ))
                     .child(
@@ -212,7 +212,7 @@ pub fn build_motion_and_extras_tab(
                             .visible_when(move || chip_removable_visible.get())
                             .child(chip(
                                 theme,
-                                "Dismissible Tag",
+                                "Removable",
                                 chip_removable_selected,
                                 Some(Rc::new(move || chip_removable_visible.set(false))),
                             )),

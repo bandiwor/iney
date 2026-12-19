@@ -945,14 +945,22 @@ mod tests {
         app.save_png(std::env::temp_dir().join("iney-gallery-motion-light.png"))
             .expect("save motion light png");
 
-        // 3. Switch back to Dark Theme and save Tab 3 snapshot.
+        // 3. Switch back to Dark Theme and save Tab 3 snapshot (top + scrolled bottom).
         app.click(theme_rect.center());
         for _ in 0..10 {
             app.step_animations(1.0 / 60.0);
         }
-        app.render_frame().expect("motion tab dark frame");
+        let stats_top = app.render_frame().expect("motion tab dark frame");
         app.save_png(std::env::temp_dir().join("iney-gallery-motion-dark.png"))
             .expect("save motion dark png");
+
+        // Scroll Tab 3 down to visually inspect number_stepper, star rating, and alert banners!
+        app.scroll(Point::new(560.0, 500.0), 140.0);
+        app.render_frame().expect("motion tab scrolled frame");
+        app.save_png(std::env::temp_dir().join("iney-gallery-motion-scrolled.png"))
+            .expect("save motion scrolled png");
+        app.scroll(Point::new(560.0, 500.0), -140.0);
+        app.render_frame().expect("motion tab restored");
 
         // 4. Open Command Palette and let entry spring settle.
         let palette_btn = app
@@ -973,5 +981,7 @@ mod tests {
         app.render_frame().expect("command palette frame");
         app.save_png(std::env::temp_dir().join("iney-gallery-palette.png"))
             .expect("save palette png");
+
+        assert!(stats_top.instances > 40);
     }
 }

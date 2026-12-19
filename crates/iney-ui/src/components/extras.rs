@@ -95,6 +95,7 @@ pub fn segmented_control(theme: Theme, options: &[&str], selected: Signal<usize>
                     text(label)
                         .font_size(12.5)
                         .font_weight(600)
+                        .trim_text_box()
                         .bind_text_color(move || {
                             let t = theme.get();
                             t.text_muted
@@ -166,24 +167,31 @@ pub fn chip(
             .visible_when(move || selected.get())
             .font_size(11.5)
             .font_weight(700)
+            .trim_text_box()
             .bind_text_color(move || theme.get().accent),
         )
         .child(
             text(label_str)
                 .font_size(12.5)
                 .font_weight(600)
+                .trim_text_box()
                 .bind_text_color(move || {
                     let t = theme.get();
-                    t.text.mix_oklab(t.accent, sel_p.get().clamp(0.0, 1.0))
+                    let sel_ink = if t.scheme == ColorScheme::Light {
+                        t.accent
+                    } else {
+                        t.text
+                    };
+                    t.text.mix_oklab(sel_ink, sel_p.get().clamp(0.0, 1.0))
                 }),
         );
 
     if let Some(remove_cb) = on_remove {
         pill = pill.child(
             row()
-                .w(16.0)
-                .h(16.0)
-                .rounded(8.0)
+                .w(18.0)
+                .h(18.0)
+                .rounded(9.0)
                 .align_center()
                 .justify_center()
                 .cursor(CursorShape::Pointer)
@@ -193,8 +201,9 @@ pub fn chip(
                 .on_click(move || remove_cb())
                 .child(
                     text("×")
-                        .font_size(11.0)
+                        .font_size(12.0)
                         .font_weight(700)
+                        .trim_text_box()
                         .bind_text_color(move || theme.get().text_muted),
                 ),
         );
@@ -203,23 +212,39 @@ pub fn chip(
     pill
 }
 
-/// Compact search input with `⌕` prefix, controlled reactive value, and clear (`×`) button.
+/// Compact search input with crisp pure-SDF lens icon, controlled reactive value, and clear (`×`).
 pub fn search_input(theme: Theme, placeholder: impl Into<String>, query: Signal<String>) -> View {
     let ph = placeholder.into();
+    let lens_icon = stack()
+        .w(15.0)
+        .h(15.0)
+        .align(Align::Start)
+        .justify(Justify::Start)
+        .child(
+            row()
+                .w(11.0)
+                .h(11.0)
+                .rounded(5.5)
+                .bind_border(1.6, move || theme.get().text_muted),
+        )
+        .child(
+            row()
+                .w(4.5)
+                .h(2.0)
+                .rounded(1.0)
+                .bind_bg(move || theme.get().text_muted)
+                .transform(Transform2D::translate(9.5, 10.5)),
+        );
     row()
         .w_full()
         .px(11.0)
-        .py(7.0)
-        .gap(8.0)
+        .py(8.0)
+        .gap(9.0)
         .rounded(10.0)
         .align_center()
         .bind_bg(move || theme.get().surface_elevated)
         .bind_border(1.0, move || theme.get().border_subtle)
-        .child(
-            text("⌕")
-                .font_size(14.0)
-                .bind_text_color(move || theme.get().text_muted),
-        )
+        .child(lens_icon)
         .child(
             text_input(ph)
                 .flex_grow(1.0)
@@ -246,8 +271,9 @@ pub fn search_input(theme: Theme, placeholder: impl Into<String>, query: Signal<
                 .on_click(move || query.set(String::new()))
                 .child(
                     text("×")
-                        .font_size(12.0)
+                        .font_size(12.5)
                         .font_weight(700)
+                        .trim_text_box()
                         .bind_text_color(move || theme.get().text_muted),
                 ),
         )
@@ -313,6 +339,7 @@ pub fn number_stepper(
                             text("−")
                                 .font_size(14.0)
                                 .font_weight(700)
+                                .trim_text_box()
                                 .bind_text_color(move || theme.get().text),
                         ),
                 )
@@ -322,6 +349,7 @@ pub fn number_stepper(
                             .font_size(13.0)
                             .font_weight(700)
                             .font_family("monospace")
+                            .trim_text_box()
                             .bind_text_color(move || theme.get().text),
                     ),
                 )
@@ -345,6 +373,7 @@ pub fn number_stepper(
                             text("+")
                                 .font_size(14.0)
                                 .font_weight(700)
+                                .trim_text_box()
                                 .bind_text_color(move || theme.get().text),
                         ),
                 ),
@@ -395,6 +424,7 @@ pub fn avatar(
                     text(initials)
                         .font_size((sz * 0.36).clamp(10.0, 20.0))
                         .font_weight(700)
+                        .trim_text_box()
                         .bind_text_color(move || {
                             if theme.get().scheme == ColorScheme::Light {
                                 Color::WHITE
@@ -411,6 +441,7 @@ pub fn avatar(
                 .w(dot_sz)
                 .h(dot_sz)
                 .rounded(dot_sz * 0.5)
+                .transform(Transform2D::translate(-1.5, -1.5))
                 .bind_bg(move || {
                     let t = theme.get();
                     match st {
@@ -495,17 +526,21 @@ pub fn alert_banner(
                                 ToastTone::Danger => t.danger,
                             }
                         })
-                        .child(text(icon).font_size(12.5).font_weight(700).bind_text_color(
-                            move || {
-                                let t = theme.get();
-                                match tone {
-                                    ToastTone::Info => t.accent_fg,
-                                    ToastTone::Success => t.success_fg,
-                                    ToastTone::Warning => Color::oklch(0.14, 0.01, 75.0),
-                                    ToastTone::Danger => t.danger_fg,
-                                }
-                            },
-                        )),
+                        .child(
+                            text(icon)
+                                .font_size(12.5)
+                                .font_weight(700)
+                                .trim_text_box()
+                                .bind_text_color(move || {
+                                    let t = theme.get();
+                                    match tone {
+                                        ToastTone::Info => t.accent_fg,
+                                        ToastTone::Success => t.success_fg,
+                                        ToastTone::Warning => Color::oklch(0.14, 0.01, 75.0),
+                                        ToastTone::Danger => t.danger_fg,
+                                    }
+                                }),
+                        ),
                 )
                 .child(
                     col()
@@ -533,7 +568,7 @@ pub fn alert_banner(
         );
         banner = banner
             .visible_when(move || open_sig.get())
-            .bind_opacity(move || 0.15 + 0.85 * entry.get().clamp(0.0, 1.0))
+            .bind_opacity(move || 0.85 + 0.15 * entry.get().clamp(0.0, 1.0))
             .child(icon_button(theme, "×", "Dismiss alert", move || {
                 open_sig.set(false);
             }));
@@ -613,6 +648,7 @@ pub fn pagination(theme: Theme, page: Signal<usize>, total_pages: usize) -> View
                 text("‹")
                     .font_size(14.0)
                     .font_weight(700)
+                    .trim_text_box()
                     .bind_text_color(move || theme.get().text),
             ),
     );
@@ -666,6 +702,7 @@ pub fn pagination(theme: Theme, page: Signal<usize>, total_pages: usize) -> View
                         .font_size(12.5)
                         .font_weight(650)
                         .font_family("monospace")
+                        .trim_text_box()
                         .bind_text_color(move || {
                             let t = theme.get();
                             t.text
@@ -696,6 +733,7 @@ pub fn pagination(theme: Theme, page: Signal<usize>, total_pages: usize) -> View
                 text("›")
                     .font_size(14.0)
                     .font_weight(700)
+                    .trim_text_box()
                     .bind_text_color(move || theme.get().text),
             ),
     );
@@ -743,6 +781,7 @@ pub fn rating(theme: Theme, label: impl Into<String>, value: Signal<u8>, max: u8
                         }
                     })
                     .font_size(17.0)
+                    .trim_text_box()
                     .bind_text_color(move || {
                         let t = theme.get();
                         if value.get() >= idx {
@@ -822,6 +861,7 @@ pub fn kbd(theme: Theme, keys: impl Into<String>) -> View {
                 .font_size(11.0)
                 .font_weight(650)
                 .font_family("monospace")
+                .trim_text_box()
                 .bind_text_color(move || theme.get().text),
         )
 }
@@ -1000,15 +1040,15 @@ pub fn command_palette(theme: Theme, open: Signal<bool>, commands: Vec<CommandIt
         .bind_modal_scrim(move || {
             let scrim = theme.get().scrim;
             let p = entry.get().clamp(0.0, 1.0);
-            scrim.with_alpha(scrim.a * (0.25 + 0.75 * p))
+            scrim.with_alpha(scrim.a * (0.65 + 0.35 * p))
         })
-        .bind_opacity(move || 0.15 + 0.85 * entry.get().clamp(0.0, 1.0))
+        .bind_opacity(move || 0.82 + 0.18 * entry.get().clamp(0.0, 1.0))
         .bind_transform(move || {
             if theme.get().reduced_motion {
                 Transform2D::IDENTITY
             } else {
                 let p = entry.get().clamp(0.0, 1.0);
-                Transform2D::translate(0.0, (1.0 - p) * -12.0)
+                Transform2D::translate(0.0, (1.0 - p) * -6.0)
             }
         })
         .on_dismiss(move || open.set(false))

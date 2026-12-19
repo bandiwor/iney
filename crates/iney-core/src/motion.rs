@@ -24,28 +24,28 @@ pub struct SpringConfig {
 }
 
 impl SpringConfig {
-    /// Snappy micro-interaction (buttons, toggles, segmented pills, tab indicators).
+    /// Critically damped micro-interaction (`~135ms`, zero overshoot/kink: switches, chips, tabs).
     pub const SNAPPY: Self = Self {
-        stiffness: 420.0,
-        damping: 32.0,
+        stiffness: 520.0,
+        damping: 45.6,
         mass: 1.0,
     };
 
-    /// Natural popover / drawer disclosure with subtle physical feel.
+    /// Critically damped overlay/popover/dialog disclosure (`~145ms`, crisp deceleration).
     pub const POPOVER: Self = Self {
-        stiffness: 340.0,
-        damping: 26.0,
+        stiffness: 480.0,
+        damping: 43.8,
         mass: 1.0,
     };
 
-    /// Smooth progress bars, accordions, and sheet settle.
+    /// Critically damped smooth progress bar and disclosure settle (`~200ms`).
     pub const GENTLE: Self = Self {
-        stiffness: 220.0,
-        damping: 26.0,
+        stiffness: 300.0,
+        damping: 34.6,
         mass: 1.0,
     };
 
-    /// Short fade config used under `prefers-reduced-motion: reduce` (`~100ms`, zero overshoot).
+    /// Short fade config used under `prefers-reduced-motion: reduce` (`~85ms`, zero overshoot).
     pub const REDUCED_FADE: Self = Self {
         stiffness: 900.0,
         damping: 60.0,
@@ -84,7 +84,7 @@ impl SpringValue {
     }
 
     pub fn is_settled(&self) -> bool {
-        (self.target - self.value).abs() < 1e-3 && self.velocity.abs() < 1e-3
+        (self.target - self.value).abs() < 2e-3 && self.velocity.abs() < 5e-3
     }
 
     /// Advances the spring by `dt_secs` using clamped fixed substeps for stability.

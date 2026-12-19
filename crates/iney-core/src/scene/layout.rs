@@ -13,12 +13,17 @@ use crate::style::{
 use crate::{BoxConstraints, NodeId};
 
 impl Scene {
-    /// Runs full layout over the scene graph and top-layer overlays.
+    /// Runs layout over the scene graph and top-layer overlays, skipping the entire tree walk
+    /// when only paint-stage properties (hover color, opacity, transform) changed.
     pub fn layout(&mut self, text_engine: &mut TextEngine) {
         self.apply_patches();
+        if !self.layout_dirty {
+            return;
+        }
         let Some(root) = self.root else {
             return;
         };
+        self.layout_dirty = false;
         let root_constraints = BoxConstraints::tight(self.viewport);
         let mut overlays = Vec::new();
         let size = self.layout_node(root, root_constraints, text_engine, &mut overlays);
@@ -325,28 +330,44 @@ impl Scene {
             return Size::ZERO;
         };
 
-        let display = data.editor.display_text();
-        let mut effective = data.style.clone();
-        effective.size *= text_scale;
-        let (content, color) = if display.is_empty() {
-            (data.placeholder.as_str(), data.placeholder_color)
+        let min_h = data.style.size * text_scale * data.style.line_height;
+        let needs_reshape = data.cached.is_none()
+            || (data.editor.multiline && (data.cached_width - max_width).abs() > 0.5)
+            || data
+                .cached
+                .as_ref()
+                .is_some_and(|c| (c.scale_factor - scale).abs() > 1e-3);
+        if needs_reshape {
+            let display = data.editor.display_text();
+            let mut effective = data.style.clone();
+            effective.size *= text_scale;
+            let (content, color) = if display.is_empty() {
+                (data.placeholder.as_str(), data.placeholder_color)
+            } else {
+                (display.as_str(), effective.color)
+            };
+            effective.color = color;
+            let opt_max = if max_width.is_finite() && data.editor.multiline {
+                Some(max_width)
+            } else {
+                None
+            };
+            let shaped = text_engine.shape(content, &effective, opt_max, scale);
+            let sz = Size::new(
+                shaped.logical_size.width.max(120.0),
+                shaped.logical_size.height.max(min_h),
+            );
+            data.cached = Some(shaped);
+            data.cached_width = max_width;
+            sz
         } else {
-            (display.as_str(), effective.color)
-        };
-        effective.color = color;
-        let opt_max = if max_width.is_finite() && data.editor.multiline {
-            Some(max_width)
-        } else {
-            None
-        };
-        let shaped = text_engine.shape(content, &effective, opt_max, scale);
-        let min_h = effective.size * effective.line_height;
-        let sz = Size::new(
-            shaped.logical_size.width.max(120.0),
-            shaped.logical_size.height.max(min_h),
-        );
-        data.cached = Some(shaped);
-        sz
+            data.cached.as_ref().map_or(Size::new(120.0, min_h), |c| {
+                Size::new(
+                    c.logical_size.width.max(120.0),
+                    c.logical_size.height.max(min_h),
+                )
+            })
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -922,28 +943,66 @@ impl Scene {
 
         match style.display {
             DisplayMode::FlexRow if style.flex_wrap() => {
-                let mut cursor_x = 0.0_f32;
-                let mut cursor_y = 0.0_f32;
-                let mut line_h = 0.0_f32;
+                // Partition children into wrapped lines (flat storage, zero nested Vecs) so each
+                // line honors both `justify` and `align`.
+                let mut items: Vec<(NodeId, Size, Edges)> = Vec::with_capacity(flow_children.len());
+                let mut lines: Vec<(usize, usize, f32, f32)> = Vec::new();
+                let mut line_start = 0_usize;
+                let mut cur_w = 0.0_f32;
+                let mut cur_h = 0.0_f32;
+
                 for cid in flow_children {
                     let csize = self.rect_unchecked(cid).size;
                     let cmargin = self.node(cid).map_or(Edges::ZERO, |c| c.style.margin());
                     let item_w = csize.width + cmargin.horizontal_sum();
                     let item_h = csize.height + cmargin.vertical_sum();
-                    if cursor_x > 0.0 && cursor_x + style.gap + item_w > inner_w + 0.5 {
-                        cursor_x = 0.0;
-                        cursor_y += line_h + style.gap;
-                        line_h = 0.0;
-                    } else if cursor_x > 0.0 {
-                        cursor_x += style.gap;
+                    if items.len() > line_start && cur_w + style.gap + item_w > inner_w + 0.5 {
+                        lines.push((line_start, items.len(), cur_w, cur_h));
+                        line_start = items.len();
+                        cur_w = item_w;
+                        cur_h = item_h;
+                    } else {
+                        if items.len() > line_start {
+                            cur_w += style.gap;
+                        }
+                        cur_w += item_w;
+                        cur_h = cur_h.max(item_h);
                     }
-                    let pt = Point::new(
-                        content_origin.x + cursor_x + cmargin.left,
-                        content_origin.y + cursor_y + cmargin.top,
-                    );
-                    cursor_x += item_w;
-                    line_h = line_h.max(item_h);
-                    self.position_node(cid, pt, csize);
+                    items.push((cid, csize, cmargin));
+                }
+                if items.len() > line_start {
+                    lines.push((line_start, items.len(), cur_w, cur_h));
+                }
+
+                let mut cursor_y = 0.0_f32;
+                for (start, end, line_w, line_h) in lines {
+                    let count = end - start;
+                    let free = (inner_w - line_w).max(0.0);
+                    let (mut cursor_x, between_gap) = match style.justify {
+                        Justify::Center => (free * 0.5, style.gap),
+                        Justify::End => (free, style.gap),
+                        Justify::SpaceBetween if count > 1 => {
+                            (0.0, style.gap + free / ((count - 1) as f32))
+                        }
+                        Justify::Start | Justify::SpaceBetween => (0.0, style.gap),
+                    };
+                    for &(cid, csize, cmargin) in &items[start..end] {
+                        let cross_avail = (line_h - cmargin.vertical_sum()).max(0.0);
+                        let cy = match style.align {
+                            Align::Start | Align::Stretch => cmargin.top,
+                            Align::Center => {
+                                cmargin.top + (cross_avail - csize.height).max(0.0) * 0.5
+                            }
+                            Align::End => cmargin.top + (cross_avail - csize.height).max(0.0),
+                        };
+                        let pt = Point::new(
+                            content_origin.x + cursor_x + cmargin.left,
+                            content_origin.y + cursor_y + cy,
+                        );
+                        cursor_x += csize.width + cmargin.horizontal_sum() + between_gap;
+                        self.position_node(cid, pt, csize);
+                    }
+                    cursor_y += line_h + style.gap;
                 }
             }
             DisplayMode::FlexRow | DisplayMode::FlexColumn => {

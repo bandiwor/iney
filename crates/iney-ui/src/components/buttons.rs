@@ -146,6 +146,7 @@ pub fn icon_button(
             text(icon_glyph)
                 .font_size(14.0)
                 .font_weight(600)
+                .trim_text_box()
                 .bind_text_color(move || theme.get().text),
         )
 }
