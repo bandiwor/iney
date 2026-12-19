@@ -1,0 +1,527 @@
+//! Reactive state controller for [`super::file_dialog`]: navigation history, filtering,
+//! single/multi selection (files, folders, mixed, save), sorting, search, and folder creation.
+
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use iney_reactive::{Signal, batch, create_signal};
+
+use super::model::{
+    FileDialogConfig, FileDialogResult, FileEntry, FileFilter, FileSelectionMode, FileSortKey,
+    QuickPlace, SortOrder, discover_quick_places, glob_matches, scan_directory, sort_entries,
+};
+
+const DOUBLE_CLICK_MS: u64 = 400;
+
+/// Reactive controller driving the file dialog UI (fully testable headlessly in isolation).
+#[derive(Clone)]
+pub struct FileDialogState {
+    pub config: Signal<FileDialogConfig>,
+    pub current_dir: Signal<PathBuf>,
+    pub raw_entries: Signal<Vec<FileEntry>>,
+    pub filtered_entries: Signal<Vec<FileEntry>>,
+    pub filtered_count: Signal<usize>,
+    pub list_revision: Signal<u64>,
+    pub selected: Signal<Vec<PathBuf>>,
+    pub focused_index: Signal<Option<usize>>,
+    pub active_filter_idx: Signal<usize>,
+    pub search_query: Signal<String>,
+    pub show_hidden: Signal<bool>,
+    pub sort_key: Signal<FileSortKey>,
+    pub sort_order: Signal<SortOrder>,
+    pub save_filename: Signal<String>,
+    pub new_folder_open: Signal<bool>,
+    pub new_folder_name: Signal<String>,
+    pub error_message: Signal<Option<String>>,
+    pub quick_places: Signal<Vec<QuickPlace>>,
+    pub history_back_len: Signal<usize>,
+    pub history_fwd_len: Signal<usize>,
+
+    history_back: Rc<RefCell<Vec<PathBuf>>>,
+    history_fwd: Rc<RefCell<Vec<PathBuf>>>,
+    last_click: Rc<RefCell<Option<(PathBuf, Instant)>>>,
+}
+
+impl std::fmt::Debug for FileDialogState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileDialogState")
+            .field("current_dir", &self.current_dir.get_untracked())
+            .field("filtered_count", &self.filtered_count.get_untracked())
+            .field("selected_count", &self.selected.get_untracked().len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl FileDialogState {
+    pub fn new(config_sig: Signal<FileDialogConfig>) -> Self {
+        let cfg = config_sig.get_untracked();
+        let initial_dir = cfg.resolved_initial_dir();
+        let places = discover_quick_places(&cfg.custom_places);
+        let filters = cfg.resolved_filters();
+        let init_filter = cfg
+            .initial_filter_index
+            .min(filters.len().saturating_sub(1));
+
+        let state = Self {
+            config: config_sig,
+            current_dir: create_signal(initial_dir),
+            raw_entries: create_signal(Vec::new()),
+            filtered_entries: create_signal(Vec::new()),
+            filtered_count: create_signal(0_usize),
+            list_revision: create_signal(0_u64),
+            selected: create_signal(Vec::new()),
+            focused_index: create_signal(None),
+            active_filter_idx: create_signal(init_filter),
+            search_query: create_signal(String::new()),
+            show_hidden: create_signal(cfg.show_hidden),
+            sort_key: create_signal(FileSortKey::Name),
+            sort_order: create_signal(SortOrder::Asc),
+            save_filename: create_signal(cfg.default_file_name),
+            new_folder_open: create_signal(false),
+            new_folder_name: create_signal(String::new()),
+            error_message: create_signal(None),
+            quick_places: create_signal(places),
+            history_back_len: create_signal(0_usize),
+            history_fwd_len: create_signal(0_usize),
+            history_back: Rc::new(RefCell::new(Vec::new())),
+            history_fwd: Rc::new(RefCell::new(Vec::new())),
+            last_click: Rc::new(RefCell::new(None)),
+        };
+        state.reload_current_dir();
+        state
+    }
+
+    /// Re-initializes dialog state from current `config` (called each time the dialog opens).
+    pub fn reset_from_config(&self) {
+        let cfg = self.config.get_untracked();
+        let dir = cfg.resolved_initial_dir();
+        let filters = cfg.resolved_filters();
+        let init_filter = cfg
+            .initial_filter_index
+            .min(filters.len().saturating_sub(1));
+        let places = discover_quick_places(&cfg.custom_places);
+
+        self.history_back.borrow_mut().clear();
+        self.history_fwd.borrow_mut().clear();
+        *self.last_click.borrow_mut() = None;
+
+        batch(|| {
+            self.current_dir.set(dir);
+            self.selected.set(Vec::new());
+            self.focused_index.set(None);
+            self.active_filter_idx.set(init_filter);
+            self.search_query.set(String::new());
+            self.show_hidden.set(cfg.show_hidden);
+            self.save_filename.set(cfg.default_file_name.clone());
+            self.new_folder_open.set(false);
+            self.new_folder_name.set(String::new());
+            self.error_message.set(None);
+            self.quick_places.set(places);
+            self.history_back_len.set(0);
+            self.history_fwd_len.set(0);
+        });
+        self.reload_current_dir();
+    }
+
+    pub fn active_filter(&self) -> FileFilter {
+        let cfg = self.config.get_untracked();
+        let filters = cfg.resolved_filters();
+        let idx = self
+            .active_filter_idx
+            .get_untracked()
+            .min(filters.len().saturating_sub(1));
+        filters.into_iter().nth(idx).unwrap_or_else(FileFilter::all)
+    }
+
+    /// Scans `current_dir` from disk and applies active filters, search query, and sorting.
+    pub fn reload_current_dir(&self) {
+        let dir = self.current_dir.get_untracked();
+        match scan_directory(&dir) {
+            Ok(entries) => {
+                self.error_message.set(None);
+                self.raw_entries.set(entries);
+                self.recompute_filtered();
+            }
+            Err(err) => {
+                self.error_message.set(Some(err));
+                self.raw_entries.set(Vec::new());
+                self.recompute_filtered();
+            }
+        }
+    }
+
+    /// Re-filters and re-sorts already-scanned entries in memory without hitting the filesystem.
+    pub fn recompute_filtered(&self) {
+        let cfg = self.config.get_untracked();
+        let mode = cfg.mode;
+        let filter = self.active_filter();
+        let show_hidden = self.show_hidden.get_untracked();
+        let query = self.search_query.get_untracked();
+        let query_trimmed = query.trim();
+        let query_is_glob = query_trimmed.contains('*') || query_trimmed.contains('?');
+        let query_lc = query_trimmed.to_lowercase();
+        let sort_key = self.sort_key.get_untracked();
+        let sort_order = self.sort_order.get_untracked();
+
+        let mut list: Vec<FileEntry> = self
+            .raw_entries
+            .get_untracked()
+            .into_iter()
+            .filter(|entry| {
+                if !show_hidden && entry.is_hidden {
+                    return false;
+                }
+                // Live search box matches both substring and `*`/`?` glob expressions.
+                if !query_trimmed.is_empty() {
+                    let matched = if query_is_glob {
+                        glob_matches(query_trimmed, &entry.name, false)
+                    } else {
+                        entry.name.to_lowercase().contains(&query_lc)
+                    };
+                    if !matched {
+                        return false;
+                    }
+                }
+                if mode.is_folder_only() {
+                    // Folder picker focuses exclusively on directories (filtering folders if rules apply).
+                    return entry.is_dir && filter.matches(entry);
+                }
+                if entry.is_dir {
+                    // Directories stay visible in file & mixed modes so users can always navigate!
+                    return true;
+                }
+                filter.matches(entry)
+            })
+            .collect();
+
+        sort_entries(&mut list, sort_key, sort_order);
+        let count = list.len();
+        batch(|| {
+            self.filtered_entries.set(list);
+            self.filtered_count.set(count);
+            self.focused_index.set((count > 0).then_some(0));
+            self.list_revision.update(|r| *r = r.wrapping_add(1));
+        });
+    }
+
+    /// Navigates into `target_dir`, recording back history and clearing forward history.
+    pub fn navigate_to(&self, target_dir: PathBuf) {
+        if !target_dir.is_dir() {
+            self.error_message
+                .set(Some(format!("Not a folder: {}", target_dir.display())));
+            return;
+        }
+        let prev = self.current_dir.get_untracked();
+        if prev == target_dir {
+            self.reload_current_dir();
+            return;
+        }
+        {
+            let mut back = self.history_back.borrow_mut();
+            back.push(prev);
+            self.history_back_len.set(back.len());
+        }
+        {
+            self.history_fwd.borrow_mut().clear();
+            self.history_fwd_len.set(0);
+        }
+        *self.last_click.borrow_mut() = None;
+
+        // In single-selection modes, clear selection when moving to another directory;
+        // in multi-selection modes, preserve selections so users can pick across folders!
+        let mode = self.config.get_untracked().mode;
+        batch(|| {
+            if !mode.allows_multiple() {
+                self.selected.set(Vec::new());
+            }
+            self.search_query.set(String::new());
+            self.new_folder_open.set(false);
+            self.current_dir.set(target_dir);
+        });
+        self.reload_current_dir();
+    }
+
+    pub fn go_up(&self) {
+        let cur = self.current_dir.get_untracked();
+        if let Some(parent) = cur.parent()
+            && parent != cur
+        {
+            self.navigate_to(parent.to_path_buf());
+        }
+    }
+
+    pub fn go_back(&self) {
+        let next = self.history_back.borrow_mut().pop();
+        if let Some(dir) = next {
+            let cur = self.current_dir.get_untracked();
+            self.history_fwd.borrow_mut().push(cur);
+            self.history_back_len.set(self.history_back.borrow().len());
+            self.history_fwd_len.set(self.history_fwd.borrow().len());
+            self.current_dir.set(dir);
+            self.reload_current_dir();
+        }
+    }
+
+    pub fn go_forward(&self) {
+        let next = self.history_fwd.borrow_mut().pop();
+        if let Some(dir) = next {
+            let cur = self.current_dir.get_untracked();
+            self.history_back.borrow_mut().push(cur);
+            self.history_back_len.set(self.history_back.borrow().len());
+            self.history_fwd_len.set(self.history_fwd.borrow().len());
+            self.current_dir.set(dir);
+            self.reload_current_dir();
+        }
+    }
+
+    pub fn set_sort(&self, key: FileSortKey) {
+        if self.sort_key.get_untracked() == key {
+            self.sort_order.update(|o| *o = o.toggle());
+        } else {
+            self.sort_key.set(key);
+            self.sort_order.set(SortOrder::Asc);
+        }
+        self.recompute_filtered();
+    }
+
+    pub fn set_filter_index(&self, idx: usize) {
+        self.active_filter_idx.set(idx);
+        self.recompute_filtered();
+    }
+
+    pub fn toggle_hidden(&self) {
+        self.show_hidden.update(|v| *v = !*v);
+        self.recompute_filtered();
+    }
+
+    /// Returns whether `entry` is eligible to be selected in the active `FileSelectionMode`.
+    pub fn is_selectable(&self, entry: &FileEntry) -> bool {
+        let mode = self.config.get_untracked().mode;
+        if entry.is_dir {
+            mode.allows_folders()
+        } else {
+            mode.allows_files()
+        }
+    }
+
+    pub fn is_path_selected(&self, path: &Path) -> bool {
+        self.selected.get().iter().any(|p| p == path)
+    }
+
+    pub fn toggle_path_selection(&self, entry: &FileEntry) {
+        if !self.is_selectable(entry) {
+            return;
+        }
+        let mode = self.config.get_untracked().mode;
+        if mode == FileSelectionMode::SaveFile {
+            if !entry.is_dir {
+                self.save_filename.set(entry.name.clone());
+                self.selected.set(vec![entry.path.clone()]);
+            }
+            return;
+        }
+        if mode.allows_multiple() {
+            self.selected.update(|sel| {
+                if let Some(pos) = sel.iter().position(|p| p == &entry.path) {
+                    sel.remove(pos);
+                } else {
+                    sel.push(entry.path.clone());
+                }
+            });
+        } else {
+            self.selected.set(vec![entry.path.clone()]);
+        }
+    }
+
+    /// Handles a row click with built-in double-click detection:
+    /// - Double-click on a folder navigates inside.
+    /// - Double-click on a selectable file in single-file mode returns `Some(result)` to confirm immediately.
+    /// - Single-click selects/toggles selectable items, or opens folders when in file-only modes.
+    pub fn handle_row_click(&self, index: usize) -> Option<FileDialogResult> {
+        let entries = self.filtered_entries.get_untracked();
+        let entry = entries.get(index)?.clone();
+        self.focused_index.set(Some(index));
+
+        let now = Instant::now();
+        let is_double = {
+            let mut last = self.last_click.borrow_mut();
+            let hit = last.as_ref().is_some_and(|(p, t)| {
+                p == &entry.path && now.duration_since(*t) <= Duration::from_millis(DOUBLE_CLICK_MS)
+            });
+            *last = Some((entry.path.clone(), now));
+            hit
+        };
+
+        let mode = self.config.get_untracked().mode;
+        if is_double {
+            *self.last_click.borrow_mut() = None;
+            if entry.is_dir {
+                self.navigate_to(entry.path);
+                return None;
+            }
+            if mode == FileSelectionMode::SingleFile {
+                self.selected.set(vec![entry.path]);
+                return self.try_confirm();
+            }
+            if mode == FileSelectionMode::SaveFile {
+                self.save_filename.set(entry.name);
+                return self.try_confirm();
+            }
+        }
+
+        if entry.is_dir && !mode.allows_folders() {
+            // In file-only modes, single-clicking a folder navigates smoothly without friction.
+            self.navigate_to(entry.path);
+            return None;
+        }
+
+        self.toggle_path_selection(&entry);
+        None
+    }
+
+    /// Selects every eligible item currently visible in the directory listing (multi-select modes only).
+    pub fn select_all_visible(&self) {
+        let mode = self.config.get_untracked().mode;
+        if !mode.allows_multiple() {
+            return;
+        }
+        let entries = self.filtered_entries.get_untracked();
+        self.selected.update(|sel| {
+            for entry in &entries {
+                let ok = if entry.is_dir {
+                    mode.allows_folders()
+                } else {
+                    mode.allows_files()
+                };
+                if ok && !sel.contains(&entry.path) {
+                    sel.push(entry.path.clone());
+                }
+            }
+        });
+    }
+
+    pub fn clear_selection(&self) {
+        self.selected.set(Vec::new());
+    }
+
+    pub fn remove_selected(&self, path: &Path) {
+        self.selected.update(|sel| sel.retain(|p| p != path));
+    }
+
+    /// Creates a new subdirectory inside `current_dir`, refreshes, and selects it if folders are selectable.
+    pub fn create_new_folder(&self) -> Result<PathBuf, String> {
+        let raw = self.new_folder_name.get_untracked();
+        let name = raw.trim();
+        if name.is_empty() {
+            let msg = String::from("Folder name cannot be empty.");
+            self.error_message.set(Some(msg.clone()));
+            return Err(msg);
+        }
+        if name.contains('/') || name.contains('\\') || name == "." || name == ".." {
+            let msg = String::from("Folder name cannot contain path separators.");
+            self.error_message.set(Some(msg.clone()));
+            return Err(msg);
+        }
+        let target = self.current_dir.get_untracked().join(name);
+        std::fs::create_dir(&target)
+            .map_err(|e| format!("Failed to create folder '{name}': {e}"))?;
+        self.new_folder_open.set(false);
+        self.new_folder_name.set(String::new());
+        self.error_message.set(None);
+        self.reload_current_dir();
+        if self.config.get_untracked().mode.allows_folders() {
+            self.selected.set(vec![target.clone()]);
+        }
+        Ok(target)
+    }
+
+    /// Resolves the target save path when in `SaveFile` mode (auto-appending active extension if omitted).
+    pub fn resolved_save_path(&self) -> Option<PathBuf> {
+        let raw = self.save_filename.get();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let mut path = self.current_dir.get().join(trimmed);
+        if path.extension().is_none()
+            && let Some(ext) = self.active_filter().primary_extension()
+        {
+            path.set_extension(ext);
+        }
+        Some(path)
+    }
+
+    /// Returns `true` if confirming right now produces a valid non-empty selection.
+    pub fn can_confirm(&self) -> bool {
+        let mode = self.config.get().mode;
+        match mode {
+            FileSelectionMode::SaveFile => self.resolved_save_path().is_some(),
+            FileSelectionMode::SingleFolder => true, // picks selected folder OR current directory
+            FileSelectionMode::SingleFile
+            | FileSelectionMode::MultipleFiles
+            | FileSelectionMode::MultipleFolders
+            | FileSelectionMode::FilesAndFolders => !self.selected.get().is_empty(),
+        }
+    }
+
+    /// Validates and builds [`FileDialogResult::Selected`] if current selection is valid.
+    pub fn try_confirm(&self) -> Option<FileDialogResult> {
+        let mode = self.config.get_untracked().mode;
+        match mode {
+            FileSelectionMode::SaveFile => {
+                let target = self.resolved_save_path()?;
+                if target.is_dir() {
+                    self.error_message
+                        .set(Some(String::from("Target path is an existing folder.")));
+                    return None;
+                }
+                Some(FileDialogResult::Selected(vec![target]))
+            }
+            FileSelectionMode::SingleFolder => {
+                let sel = self.selected.get_untracked();
+                let picked = sel
+                    .into_iter()
+                    .find(|p| p.is_dir())
+                    .unwrap_or_else(|| self.current_dir.get_untracked());
+                Some(FileDialogResult::Selected(vec![picked]))
+            }
+            _ => {
+                let sel = self.selected.get_untracked();
+                if sel.is_empty() {
+                    None
+                } else {
+                    Some(FileDialogResult::Selected(sel))
+                }
+            }
+        }
+    }
+
+    /// Returns path breadcrumb segments `(label, full_path)` from filesystem root down to `current_dir`.
+    pub fn breadcrumb_segments(&self) -> Vec<(String, PathBuf)> {
+        let cur = self.current_dir.get();
+        let mut chain: Vec<PathBuf> = cur.ancestors().map(Path::to_path_buf).collect();
+        chain.reverse();
+        let mut out: Vec<(String, PathBuf)> = chain
+            .into_iter()
+            .map(|p| {
+                let lbl = p.file_name().map_or_else(
+                    || p.to_string_lossy().into_owned(),
+                    |n| n.to_string_lossy().into_owned(),
+                );
+                (lbl, p)
+            })
+            .collect();
+        if out.len() > 5 {
+            let root = out[0].clone();
+            let tail = out.split_off(out.len() - 4);
+            let mut compact = Vec::with_capacity(5);
+            compact.push(root);
+            compact.extend(tail);
+            compact
+        } else {
+            out
+        }
+    }
+}

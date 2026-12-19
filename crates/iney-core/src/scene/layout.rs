@@ -135,18 +135,25 @@ impl Scene {
             Self::resolve_length(style.height, constraints.max.height)
         };
 
-        let min_w = style.min_width().max(min_target).max(constraints.min.width);
+        let min_w = style
+            .min_width()
+            .max(min_target)
+            .max(constraints.min.width)
+            .min(constraints.max.width);
         let min_h = style
             .min_height()
             .max(min_target)
-            .max(constraints.min.height);
+            .max(constraints.min.height)
+            .min(constraints.max.height);
         let max_w = explicit_w
             .unwrap_or(constraints.max.width)
             .min(style.max_width())
+            .min(constraints.max.width)
             .max(min_w);
         let max_h = explicit_h
             .unwrap_or(constraints.max.height)
             .min(style.max_height())
+            .min(constraints.max.height)
             .max(min_h);
 
         let pad_x = style.padding.horizontal_sum();
@@ -542,10 +549,14 @@ impl Scene {
                 if grow <= 0.0 {
                     continue;
                 }
-                let margin = self.node(cid).map_or(Edges::ZERO, |c| c.style.margin());
+                let (margin, c_max_w, c_max_h) = self
+                    .node(cid)
+                    .map_or((Edges::ZERO, f32::INFINITY, f32::INFINITY), |c| {
+                        (c.style.margin(), c.style.max_width(), c.style.max_height())
+                    });
                 let share = remaining * (grow / total_grow);
                 let child_constraints = if is_row {
-                    let w = (share - margin.horizontal_sum()).max(0.0);
+                    let w = (share - margin.horizontal_sum()).max(0.0).min(c_max_w);
                     let h_min =
                         if align == Align::Stretch && cross_definite && cross_limit.is_finite() {
                             (cross_limit - margin.vertical_sum()).max(0.0)
@@ -557,7 +568,7 @@ impl Scene {
                         max: Size::new(w, (cross_limit - margin.vertical_sum()).max(0.0)),
                     }
                 } else {
-                    let h = (share - margin.vertical_sum()).max(0.0);
+                    let h = (share - margin.vertical_sum()).max(0.0).min(c_max_h);
                     let w_min =
                         if align == Align::Stretch && cross_definite && cross_limit.is_finite() {
                             (cross_limit - margin.horizontal_sum()).max(0.0)

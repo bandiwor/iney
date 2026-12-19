@@ -1161,6 +1161,10 @@ impl Scene {
                     let old_slots: Vec<NodeId> = if let Some(n) = self.node_mut(id)
                         && let NodeContent::VirtualList(vl) = &mut n.content
                     {
+                        if !vl.state.reverse_anchor {
+                            vl.state.anchor_index = 0;
+                            vl.state.anchor_offset = 0.0;
+                        }
                         vl.visible_slots.drain().map(|(_, cid)| cid).collect()
                     } else {
                         Vec::new()

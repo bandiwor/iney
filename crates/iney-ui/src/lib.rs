@@ -10,9 +10,11 @@ pub mod theme;
 
 pub use chrome::titlebar;
 pub use components::{
-    AvatarStatus, ButtonSize, ButtonVariant, CommandItem, MenuEntry, ToastItem, ToastTone,
-    accordion_item, adaptive_split, alert_banner, anchored_popover, avatar, badge, breadcrumb,
-    button, card, checkbox, chip, command_palette, dialog, divider, field_input, icon_button, kbd,
+    AvatarStatus, ButtonSize, ButtonVariant, CommandItem, FileDialogConfig, FileDialogResult,
+    FileDialogState, FileEntry, FileFilter, FilePredicate, FileSelectionMode, FileSortKey,
+    MenuEntry, QuickPlace, SortOrder, ToastItem, ToastTone, accordion_item, adaptive_split,
+    alert_banner, anchored_popover, avatar, badge, breadcrumb, button, card, checkbox, chip,
+    command_palette, dialog, divider, field_input, file_dialog, glob_matches, icon_button, kbd,
     menu, navigation_drawer, number_stepper, pagination, progress, progress_ring, radio_group,
     rating, scroll_area, search_input, segmented_control, select, skeleton, skeleton_shimmer,
     slider, spinner, spinner_animated, stat_card, switch, tabs, text_area, toast_banner,

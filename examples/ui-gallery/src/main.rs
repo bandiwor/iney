@@ -7,6 +7,7 @@
 //! Run live:
 //!   `cargo run --release -p iney-ui-gallery`
 
+mod file_picker_demo;
 mod motion_tab;
 
 use std::rc::Rc;
@@ -19,11 +20,12 @@ use iney_math::Size;
 use iney_platform::{ColorScheme, WindowConfig};
 use iney_reactive::{Signal, create_effect, create_signal};
 use iney_ui::{
-    ButtonSize, ButtonVariant, CommandItem, MenuEntry, Theme, ThemeTokens, ToastItem, ToastTone,
-    accordion_item, adaptive_split, anchored_popover, badge, button, card, checkbox,
-    command_palette, dialog, field_input, icon_button, menu, navigation_drawer, progress,
-    progress_ring, radio_group, scroll_area, select, skeleton_shimmer, slider, spinner_animated,
-    switch, tabs, text_area, titlebar, toast_banner, toast_layer, with_hover_card, with_tooltip,
+    ButtonSize, ButtonVariant, CommandItem, FileDialogResult, MenuEntry, Theme, ThemeTokens,
+    ToastItem, ToastTone, accordion_item, adaptive_split, anchored_popover, badge, button, card,
+    checkbox, command_palette, dialog, field_input, file_dialog, icon_button, menu,
+    navigation_drawer, progress, progress_ring, radio_group, scroll_area, select, skeleton_shimmer,
+    slider, spinner_animated, switch, tabs, text_area, titlebar, toast_banner, toast_layer,
+    with_hover_card, with_tooltip,
 };
 
 fn build_gallery(telemetry: Signal<PerfTelemetry>, scene: &Scene) -> View {
@@ -34,6 +36,10 @@ fn build_gallery(telemetry: Signal<PerfTelemetry>, scene: &Scene) -> View {
     let active_tab = create_signal(0_usize);
     let drawer_open = create_signal(false);
     let dialog_open = create_signal(false);
+    let file_dialog_open = create_signal(false);
+    let file_dialog_cfg = create_signal(file_picker_demo::default_picker_config());
+    let last_file_result =
+        create_signal(String::from("Nothing selected yet — click any mode above."));
     let palette_open = create_signal(false);
     let popover_open = create_signal(false);
     let popover_anchor: Signal<Option<NodeId>> = create_signal(None);
@@ -69,6 +75,7 @@ fn build_gallery(telemetry: Signal<PerfTelemetry>, scene: &Scene) -> View {
     let toast_danger = Rc::clone(&push_toast);
     let toast_menu_copy = Rc::clone(&push_toast);
     let toast_menu_export = Rc::clone(&push_toast);
+    let toast_file_picker = Rc::clone(&push_toast);
 
     // ---- Tab 0: Controls & Forms ----
     let buttons_card = card(
@@ -223,9 +230,17 @@ fn build_gallery(telemetry: Signal<PerfTelemetry>, scene: &Scene) -> View {
         .child(adaptive_split(14.0, forms_card, toggles_card));
 
     // ---- Tab 1: Overlays, Menus & Disclosure ----
+    let file_picker_card = file_picker_demo::build_file_picker_card(
+        theme,
+        file_dialog_cfg,
+        file_dialog_open,
+        last_file_result,
+    );
+
     let tab_overlays = col()
         .w_full()
         .gap(14.0)
+        .child(file_picker_card)
         .child(card(
             theme,
             Some("Top-Layer Dialogs, Anchor Popovers, HoverCard & Nested Menus"),
@@ -674,7 +689,43 @@ fn build_gallery(telemetry: Signal<PerfTelemetry>, scene: &Scene) -> View {
                     shortcut: None,
                     on_run: Rc::new(move || dialog_open.set(true)),
                 },
+                CommandItem {
+                    title: String::from("Open File & Folder Picker"),
+                    category: String::from("Files"),
+                    shortcut: Some(String::from("Ctrl+O")),
+                    on_run: Rc::new(move || {
+                        file_dialog_cfg.set(file_picker_demo::default_picker_config());
+                        file_dialog_open.set(true);
+                    }),
+                },
             ],
+        ))
+        .child(file_dialog(
+            theme,
+            file_dialog_cfg,
+            file_dialog_open,
+            move |result| match result {
+                FileDialogResult::Selected(paths) => {
+                    let formatted = paths
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let count = paths.len();
+                    last_file_result.set(format!("Selected ({count}):\n{formatted}"));
+                    toast_file_picker(
+                        &format!(
+                            "Selected {count} {}",
+                            if count == 1 { "item" } else { "items" }
+                        ),
+                        ToastTone::Success,
+                    );
+                }
+                FileDialogResult::Cancelled => {
+                    last_file_result.set(String::from("Cancelled"));
+                    toast_file_picker("File selection cancelled", ToastTone::Info);
+                }
+            },
         ));
 
     toast_layer(main_col, toast_banner(theme, active_toast))
