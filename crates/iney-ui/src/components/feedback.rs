@@ -73,6 +73,7 @@ pub fn toast_banner(theme: Theme, current: Signal<Option<ToastItem>>) -> View {
         )
         .child(
             text_reactive(move || current.get().map_or_else(String::new, |item| item.message))
+                .flex_grow(1.0)
                 .font_size(13.0)
                 .bind_text_color(move || theme.get().text),
         )

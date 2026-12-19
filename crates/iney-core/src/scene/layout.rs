@@ -667,7 +667,17 @@ impl Scene {
         } else {
             800.0
         };
-        let col_widths = resolve_grid_columns(columns, auto_fit_min, gap, avail_w);
+        let visible_count = children
+            .iter()
+            .filter(|&&cid| {
+                self.node(cid).is_some_and(|c| {
+                    c.is_visible()
+                        && c.style.display != DisplayMode::None
+                        && matches!(c.style.overlay(), OverlayKind::None)
+                })
+            })
+            .count();
+        let col_widths = resolve_grid_columns(columns, auto_fit_min, gap, avail_w, visible_count);
         let col_count = col_widths.len().max(1);
 
         let mut total_h = 0.0_f32;
@@ -1076,6 +1086,7 @@ impl Scene {
                     style.grid_auto_fit_min(),
                     style.gap,
                     inner_w,
+                    flow_children.len(),
                 );
                 let col_count = col_widths.len().max(1);
                 let mut col_x = vec![0.0_f32; col_count];
@@ -1193,9 +1204,13 @@ fn resolve_grid_columns(
     auto_fit_min: f32,
     gap: f32,
     avail_width: f32,
+    item_count: usize,
 ) -> Vec<f32> {
     if auto_fit_min > 0.0 {
-        let count = (((avail_width + gap) / (auto_fit_min + gap)).floor() as usize).max(1);
+        // True CSS `repeat(auto-fit, minmax(min, 1fr))`: collapse empty trailing tracks so items
+        // expand to fill 100% of available width across desktop and ultrawide monitors.
+        let max_cols = (((avail_width + gap) / (auto_fit_min + gap)).floor() as usize).max(1);
+        let count = max_cols.min(item_count.max(1)).max(1);
         let col_w = ((avail_width - gap * ((count - 1) as f32)) / (count as f32)).max(1.0);
         return vec![col_w; count];
     }

@@ -3,6 +3,7 @@
 use iney_core::{Role, View, row, text};
 use iney_math::{Color, Edges};
 use iney_platform::ColorScheme;
+use iney_text::TextWrap;
 
 use crate::theme::Theme;
 
@@ -99,6 +100,7 @@ pub fn button(
             text(label_str)
                 .font_size(font_sz)
                 .font_weight(600)
+                .text_wrap(TextWrap::NoWrap)
                 .bind_text_color(move || {
                     let t = theme.get();
                     match variant {
@@ -178,6 +180,7 @@ pub fn badge(theme: Theme, label: impl Into<String>, accent: bool) -> View {
             text(label)
                 .font_size(11.0)
                 .font_weight(600)
+                .text_wrap(TextWrap::NoWrap)
                 .bind_text_color(move || {
                     let t = theme.get();
                     if accent { t.accent } else { t.text_muted }

@@ -5,6 +5,7 @@ use iney_core::{Role, View, WindowCommand, WindowCommandQueue, row, text};
 use iney_math::{Color, Edges};
 use iney_platform::{CursorShape, DecorationMode};
 use iney_reactive::create_signal;
+use iney_text::TextWrap;
 
 use crate::theme::Theme;
 
@@ -32,6 +33,7 @@ pub fn titlebar(
         text(title)
             .font_size(14.0)
             .font_weight(650)
+            .text_wrap(TextWrap::NoWrap)
             .bind_text_color(move || theme.get().text),
     );
     if let Some(sub) = subtitle {

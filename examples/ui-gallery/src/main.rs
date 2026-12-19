@@ -344,6 +344,8 @@ fn build_gallery(telemetry: Signal<PerfTelemetry>, scene: &Scene) -> View {
                         .child(
                             row()
                                 .w_full()
+                                .gap(10.0)
+                                .flex_wrap()
                                 .justify_between()
                                 .align_center()
                                 .child(spinner_animated(
@@ -983,5 +985,66 @@ mod tests {
             .expect("save palette png");
 
         assert!(stats_top.instances > 40);
+    }
+
+    #[test]
+    fn gallery_tab2_adaptive_grid_fills_viewport_and_never_clips_pause_button() {
+        use iney_core::{Role, reset_animations};
+
+        for (w, h, out_name) in [
+            (1920_u32, 900_u32, "iney-gallery-tab2-1920.png"),
+            (1120_u32, 760_u32, "iney-gallery-tab2-1120.png"),
+            (360_u32, 760_u32, "iney-gallery-tab2-360.png"),
+        ] {
+            reset_runtime();
+            reset_animations();
+            let mut app = HeadlessApp::new(w, h, 1.0, ThemeTokens::dark(false).bg, build_gallery);
+            app.render_frame().expect("frame 0");
+
+            let tab2 = app
+                .scene()
+                .iter_nodes()
+                .find(|(_, n)| {
+                    n.is_visible()
+                        && n.semantics.role == Role::Tab
+                        && n.semantics.label() == Some("Adaptive & Status")
+                })
+                .map(|(id, _)| id)
+                .expect("Adaptive & Status tab");
+            let tab2_rect = app.scene().node_rect(tab2);
+            app.click(tab2_rect.center());
+            app.render_frame().expect("tab2 frame");
+
+            let pause_btn = app
+                .scene()
+                .iter_nodes()
+                .find(|(_, n)| {
+                    n.is_visible()
+                        && n.semantics.role == Role::Button
+                        && n.semantics.label() == Some("Pause / Play")
+                })
+                .map(|(id, _)| id)
+                .expect("Pause / Play button");
+            let btn_rect = app.scene().node_rect(pause_btn);
+            assert!(
+                btn_rect.width() >= 75.0 && btn_rect.height() <= 38.0,
+                "Pause / Play must stay single-line & uncrushed at {w}x{h}, got {btn_rect:?}"
+            );
+            assert!(
+                btn_rect.right() <= (w as f32) - 16.0,
+                "Pause / Play must stay inside card/viewport at {w}x{h}, got {btn_rect:?}"
+            );
+            // At wide desktop (1920px), the 2 cards in auto-fit grid must fill the full width (~930px each, NOT 260px!).
+            if w >= 1120 {
+                assert!(
+                    btn_rect.right() > (w as f32) * 0.85,
+                    "Tab 2 auto-fit 2-card grid must expand across full viewport at {w}px, pause btn right={}",
+                    btn_rect.right()
+                );
+            }
+
+            app.save_png(std::env::temp_dir().join(out_name))
+                .expect("save tab2 png");
+        }
     }
 }

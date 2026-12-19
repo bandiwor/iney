@@ -84,6 +84,7 @@ pub fn tabs(theme: Theme, labels: &[&str], active: Signal<usize>, panels: Vec<Vi
                     text(lbl_str)
                         .font_size(13.0)
                         .font_weight(600)
+                        .text_wrap(TextWrap::NoWrap)
                         .trim_text_box()
                         .bind_text_color(move || {
                             let t = theme.get();
@@ -140,6 +141,7 @@ pub fn accordion_item(
                 .w_full()
                 .px(14.0)
                 .py(11.0)
+                .gap(10.0)
                 .justify_between()
                 .align_center()
                 .role(Role::Button)
@@ -150,6 +152,7 @@ pub fn accordion_item(
                 .on_click(move || open.update(|v| *v = !*v))
                 .child(
                     text(title_str)
+                        .flex_grow(1.0)
                         .font_size(14.0)
                         .font_weight(600)
                         .bind_text_color(move || theme.get().text),

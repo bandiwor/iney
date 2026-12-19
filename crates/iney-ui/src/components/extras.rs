@@ -95,6 +95,7 @@ pub fn segmented_control(theme: Theme, options: &[&str], selected: Signal<usize>
                     text(label)
                         .font_size(12.5)
                         .font_weight(600)
+                        .text_wrap(TextWrap::NoWrap)
                         .trim_text_box()
                         .bind_text_color(move || {
                             let t = theme.get();
@@ -174,6 +175,7 @@ pub fn chip(
             text(label_str)
                 .font_size(12.5)
                 .font_weight(600)
+                .text_wrap(TextWrap::NoWrap)
                 .trim_text_box()
                 .bind_text_color(move || {
                     let t = theme.get();
@@ -291,7 +293,9 @@ pub fn number_stepper(
     let step = step.max(1);
     let label_str = label.into();
     row()
+        .w_full()
         .gap(12.0)
+        .flex_wrap()
         .align_center()
         .justify_between()
         .child(
@@ -795,7 +799,9 @@ pub fn rating(theme: Theme, label: impl Into<String>, value: Signal<u8>, max: u8
     }
 
     row()
+        .w_full()
         .gap(10.0)
+        .flex_wrap()
         .align_center()
         .child(
             text(label_str)
@@ -861,6 +867,7 @@ pub fn kbd(theme: Theme, keys: impl Into<String>) -> View {
                 .font_size(11.0)
                 .font_weight(650)
                 .font_family("monospace")
+                .text_wrap(TextWrap::NoWrap)
                 .trim_text_box()
                 .bind_text_color(move || theme.get().text),
         )
@@ -877,6 +884,7 @@ pub fn stat_card(
     let mut footer = row()
         .w_full()
         .gap(10.0)
+        .flex_wrap()
         .align_center()
         .justify_between()
         .child(
@@ -903,6 +911,7 @@ pub fn stat_card(
                         .font_size(11.0)
                         .font_weight(700)
                         .font_family("monospace")
+                        .text_wrap(TextWrap::NoWrap)
                         .bind_text_color(move || {
                             let t = theme.get();
                             if positive { t.success } else { t.danger }
