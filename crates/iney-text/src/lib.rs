@@ -8,8 +8,7 @@ use std::collections::HashMap;
 
 use iney_math::{Color, Corners, Point, Rect, Size};
 use iney_render::{
-    AtlasAlloc, DisplayList, PixelFormat, RenderBackend, RenderCmd, ShelfAtlas, TextureId,
-    TexturedQuad,
+    AtlasAlloc, DisplayList, PixelFormat, RenderBackend, ShelfAtlas, TextureId, TexturedQuad,
 };
 use parley::{
     Alignment, AlignmentOptions, FontContext, FontFamily, FontWeight, Layout, LayoutContext,
@@ -43,10 +42,10 @@ pub enum TextAlign {
     End,
 }
 
-/// Style properties for a text run.
+/// Style properties for a text run (`family` uses `Cow<'static, str>` for zero heap allocs on defaults).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TextStyle {
-    pub family: String,
+    pub family: Cow<'static, str>,
     pub size: f32,
     pub weight: u16,
     pub line_height: f32,
@@ -60,7 +59,7 @@ pub struct TextStyle {
 impl Default for TextStyle {
     fn default() -> Self {
         Self {
-            family: String::from("sans-serif"),
+            family: Cow::Borrowed("sans-serif"),
             size: 15.0,
             weight: 400,
             line_height: 1.4,
@@ -76,28 +75,73 @@ impl Default for TextStyle {
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct TextBrush(pub Color);
 
+/// Packed 24-byte glyph cache key (down from 32 B) for higher L1/L2 cache density.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct GlyphKey {
     font_blob_id: u64,
-    font_index: u32,
-    glyph_id: u16,
-    size_q4: u32,
-    /// Horizontal subpixel phase in `[0, 3]` (0.0, 0.25, 0.50, 0.75 px).
-    subpx_x: u8,
     /// Hash of normalized variable-font variation coordinates (e.g. wght axis in Adwaita Sans / Inter).
     coords_hash: u64,
-    hinted: bool,
+    font_index: u16,
+    /// Quantized font size in quarter-pixels (`font_size * 4`, up to 16,383 px).
+    size_q4: u16,
+    glyph_id: u16,
+    /// Bits `0..=1`: horizontal subpixel phase (`0..=3`), Bit `2`: grid hinted.
+    flags: u8,
 }
 
+impl GlyphKey {
+    #[inline]
+    const fn new(
+        font_blob_id: u64,
+        font_index: u32,
+        glyph_id: u16,
+        size_q4: u32,
+        subpx_x: u8,
+        coords_hash: u64,
+        hinted: bool,
+    ) -> Self {
+        let flags = (subpx_x & 0b11) | ((hinted as u8) << 2);
+        Self {
+            font_blob_id,
+            coords_hash,
+            font_index: font_index as u16,
+            size_q4: if size_q4 > u16::MAX as u32 {
+                u16::MAX
+            } else {
+                size_q4 as u16
+            },
+            glyph_id,
+            flags,
+        }
+    }
+
+    #[inline]
+    const fn subpx_x(self) -> u8 {
+        self.flags & 0b11
+    }
+
+    #[inline]
+    const fn hinted(self) -> bool {
+        (self.flags & 0b100) != 0
+    }
+}
+
+/// Packed 28-byte cached glyph entry (`Option<CachedGlyph>` stays 28 B via `bool` niche).
 #[derive(Debug, Clone, Copy)]
 struct CachedGlyph {
     uv: Rect,
-    width: f32,
-    height: f32,
-    offset_x: f32,
-    offset_y: f32,
+    width: u16,
+    height: u16,
+    offset_x: i16,
+    offset_y: i16,
     is_color: bool,
 }
+
+const _: () = {
+    assert!(size_of::<GlyphKey>() == 24);
+    assert!(size_of::<CachedGlyph>() == 28);
+    assert!(size_of::<Option<CachedGlyph>>() == 28);
+};
 
 /// Cached shaped & broken text layout ready for fast measurement and painting.
 pub struct ShapedText {
@@ -271,11 +315,11 @@ impl TextEngine {
     }
 
     pub fn r8_texture_id(&self) -> TextureId {
-        self.r8_tex_id.unwrap_or(TextureId(1))
+        self.r8_tex_id.unwrap_or(TextureId::R8_DEFAULT)
     }
 
     pub fn rgba_texture_id(&self) -> TextureId {
-        self.rgba_tex_id.unwrap_or(TextureId(2))
+        self.rgba_tex_id.unwrap_or(TextureId::RGBA_DEFAULT)
     }
 
     /// Uploads or updates an RGBA8 image/video frame inside the shared RGBA8 shelf atlas
@@ -333,7 +377,7 @@ impl TextEngine {
             .ranged_builder(&mut self.font_cx, text, scale, true);
 
         // Prefer modern crisp UI/variable fonts ahead of legacy generic fallbacks like FreeSans.
-        let family_str = match style.family.as_str() {
+        let family_str = match style.family.as_ref() {
             "" | "sans-serif" => {
                 "Inter, Adwaita Sans, SF Pro Text, Segoe UI, Noto Sans, Roboto, Liberation Sans, sans-serif"
             }
@@ -464,15 +508,15 @@ impl TextEngine {
                         (bx, ((frac_x * 4.0).floor() as u8).min(3))
                     };
 
-                    let key = GlyphKey {
-                        font_blob_id: blob_id,
+                    let key = GlyphKey::new(
+                        blob_id,
                         font_index,
-                        glyph_id: glyph.id as u16,
-                        size_q4: (font_size * 4.0).round() as u32,
+                        glyph.id as u16,
+                        (font_size * 4.0).round() as u32,
                         subpx_x,
                         coords_hash,
                         hinted,
-                    };
+                    );
 
                     let cached = self.get_or_rasterize_glyph(key, font_ref, font_size, norm_coords);
                     let Some(cg) = cached else {
@@ -480,19 +524,19 @@ impl TextEngine {
                     };
 
                     // Snap final physical pixel position to exact integers so 1:1 atlas texels never blur.
-                    let gx = (base_x + cg.offset_x) * inv_scale;
-                    let gy = (phys_y.round() - cg.offset_y) * inv_scale;
-                    let gw = cg.width * inv_scale;
-                    let gh = cg.height * inv_scale;
+                    let gx = (base_x + f32::from(cg.offset_x)) * inv_scale;
+                    let gy = (phys_y.round() - f32::from(cg.offset_y)) * inv_scale;
+                    let gw = f32::from(cg.width) * inv_scale;
+                    let gh = f32::from(cg.height) * inv_scale;
 
-                    display_list.push(RenderCmd::TexturedQuad(TexturedQuad {
+                    display_list.push_textured_quad(TexturedQuad {
                         bounds: Rect::new(gx, gy, gw, gh),
                         uv: cg.uv,
                         texture: if cg.is_color { rgba_tex } else { r8_tex },
                         tint: if cg.is_color { Color::WHITE } else { tint },
                         corners: Corners::ZERO,
                         is_alpha_mask: !cg.is_color,
-                    }));
+                    });
                 }
             }
         }
@@ -515,10 +559,10 @@ impl TextEngine {
             .builder(font_ref)
             .size(font_size)
             .normalized_coords(norm_coords)
-            .hint(key.hinted)
+            .hint(key.hinted())
             .build();
 
-        let subpx_offset = Vector::new(f32::from(key.subpx_x) * 0.25, 0.0);
+        let subpx_offset = Vector::new(f32::from(key.subpx_x()) * 0.25, 0.0);
         let image = Render::new(&[
             Source::ColorOutline(0),
             Source::ColorBitmap(StrikeWith::BestFit),
@@ -563,10 +607,16 @@ impl TextEngine {
 
         let result = alloc.map(|a| CachedGlyph {
             uv: a.uv,
-            width: w as f32,
-            height: h as f32,
-            offset_x: img.placement.left as f32,
-            offset_y: img.placement.top as f32,
+            width: w.min(u32::from(u16::MAX)) as u16,
+            height: h.min(u32::from(u16::MAX)) as u16,
+            offset_x: img
+                .placement
+                .left
+                .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+            offset_y: img
+                .placement
+                .top
+                .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
             is_color,
         });
         self.glyph_cache.insert(key, result);

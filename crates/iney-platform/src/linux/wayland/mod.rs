@@ -10,6 +10,7 @@ mod events;
 
 use std::collections::{HashMap, HashSet};
 use std::io;
+use std::num::NonZeroU32;
 use std::os::fd::RawFd;
 
 use iney_math::{Point, Rect, Size};
@@ -142,7 +143,7 @@ pub struct WaylandPlatform {
 
     windows: HashMap<WindowId, WaylandWindow>,
     surface_to_window: HashMap<u32, WindowId>,
-    next_window_id: u64,
+    next_window_id: NonZeroU32,
 
     // Input & seat state
     pointer_focus: Option<WindowId>,
@@ -201,7 +202,7 @@ impl WaylandPlatform {
             text_input_id: None,
             windows: HashMap::new(),
             surface_to_window: HashMap::new(),
-            next_window_id: 1,
+            next_window_id: NonZeroU32::MIN,
             pointer_focus: None,
             pointer_pos: Point::ZERO,
             pointer_enter_serial: 0,
@@ -695,7 +696,10 @@ impl PlatformBackend for WaylandPlatform {
             .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "missing xdg_wm_base"))?;
 
         let window = WindowId(self.next_window_id);
-        self.next_window_id += 1;
+        self.next_window_id = self
+            .next_window_id
+            .checked_add(1)
+            .unwrap_or(NonZeroU32::MIN);
 
         let surface_id = self.conn.alloc_id();
         self.objects.insert(surface_id, ObjectKind::Surface(window));

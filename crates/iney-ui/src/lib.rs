@@ -139,19 +139,19 @@ mod tests {
         let sld = slider_id.expect("slider node");
 
         // 3. Field validation waits until blur/submit (MWG validate-input-after-interaction).
-        let inp_rect = app.scene().node(inp).expect("inp").computed_rect;
+        let inp_rect = app.scene().node_rect(inp);
         app.click(inp_rect.center());
         app.type_text("invalid");
         app.render_frame().expect("typing frame");
         assert!(
-            !app.scene().node(inp).expect("inp").semantics.invalid,
+            !app.scene().node(inp).expect("inp").semantics.invalid(),
             "error must not appear prematurely while typing before blur"
         );
         // Blur by clicking blank area -> invalid becomes true.
         app.click(Point::new(10.0, 400.0));
         app.render_frame().expect("blur frame");
         assert!(
-            app.scene().node(inp).expect("inp").semantics.invalid,
+            app.scene().node(inp).expect("inp").semantics.invalid(),
             "invalid email must flag aria-invalid after blur"
         );
         // Fix value -> invalid clears immediately.
@@ -159,12 +159,12 @@ mod tests {
         app.type_text("@iney.dev");
         app.render_frame().expect("fixed frame");
         assert!(
-            !app.scene().node(inp).expect("inp").semantics.invalid,
+            !app.scene().node(inp).expect("inp").semantics.invalid(),
             "error must clear immediately once corrected"
         );
 
         // 4. Slider hold-and-drag updates value continuously + Home/End work.
-        let sld_rect = app.scene().node(sld).expect("sld").computed_rect;
+        let sld_rect = app.scene().node_rect(sld);
         let start = Point::new(sld_rect.left() + 10.0, sld_rect.center().y);
         app.scene_mut().handle_pointer_move(start);
         assert_eq!(app.scene().cursor_shape(), CursorShape::Pointer);

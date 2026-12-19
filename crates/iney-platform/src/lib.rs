@@ -6,6 +6,7 @@
 //!   remain 100% OS-agnostic (including mobile lifecycle and safe-area insets).
 
 use std::io;
+use std::num::NonZeroU32;
 
 use iney_math::{Edges, Point, Size};
 
@@ -15,9 +16,30 @@ pub mod linux;
 pub mod macos;
 pub mod windows;
 
-/// Unique handle to a native OS window.
+/// Unique non-zero handle to a native OS window (`Option<WindowId>` is 4 bytes via niche optimization).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct WindowId(pub u64);
+pub struct WindowId(pub NonZeroU32);
+
+impl WindowId {
+    #[inline]
+    pub const fn new(raw: u32) -> Option<Self> {
+        match NonZeroU32::new(raw) {
+            Some(v) => Some(Self(v)),
+            None => None,
+        }
+    }
+
+    #[inline]
+    pub const fn get(self) -> u32 {
+        self.0.get()
+    }
+}
+
+const _: () = {
+    assert!(size_of::<WindowId>() == 4);
+    assert!(size_of::<Option<WindowId>>() == 4);
+    assert!(size_of::<SystemPreferences>() == 8);
+};
 
 /// Color scheme requested by the operating system.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

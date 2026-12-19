@@ -2,6 +2,7 @@
 //! `text_input()`, `virtual_list()`, `modal_dialog()`, `popover()`) with fine-grained
 //! `Signal<T>` reactive bindings and zero proc-macros.
 
+use std::borrow::Cow;
 use std::rc::Rc;
 
 use iney_math::{Color, Corners, Edges, Point, Rect, Transform2D};
@@ -11,9 +12,8 @@ use iney_render::Brush;
 use iney_text::{TextAlign, TextEditor, TextStyle, TextWrap};
 
 use crate::scene::{
-    ClickCallback, ContainerStyleFn, HoverCallback, ImageFrame, KeyCallback, NodeContent,
-    NodePatch, PatchQueue, PointCallback, PointerRectCallback, Scene, ScrollStateCallback,
-    Semantics, TextCallback, VirtualItemBuilder,
+    ImageFrame, ImageNodeData, NodeContent, NodePatch, NodeRare, PatchQueue, Scene, Semantics,
+    TextInputData, TextNodeData, VirtualItemBuilder, VirtualListData,
 };
 use crate::style::{
     Align, AnchorPlacement, BackdropBlurStyle, DisplayMode, GridTrack, Justify, Length, Overflow,
@@ -27,25 +27,12 @@ type PostMountHook = Box<dyn FnOnce(NodeId, PatchQueue)>;
 /// Declarative fluent UI element blueprint mounted into a `Scene`.
 pub struct View {
     style: Style,
-    hover_bg: Option<Brush>,
-    active_bg: Option<Brush>,
     content: NodeContent,
     semantics: Semantics,
+    rare: Option<Box<NodeRare>>,
     cursor: CursorShape,
     visible: bool,
     children: Vec<Self>,
-    on_click: Option<ClickCallback>,
-    on_hover: Option<HoverCallback>,
-    on_pointer_down: Option<PointerRectCallback>,
-    on_pointer_move: Option<PointerRectCallback>,
-    on_blur: Option<ClickCallback>,
-    on_right_click: Option<PointCallback>,
-    on_dismiss: Option<ClickCallback>,
-    on_text_change: Option<TextCallback>,
-    on_submit: Option<TextCallback>,
-    on_key: Option<KeyCallback>,
-    on_scroll_state: Option<ScrollStateCallback>,
-    container_query: Option<ContainerStyleFn>,
     post_mount: Vec<PostMountHook>,
     id_out: Option<Box<dyn FnOnce(NodeId)>>,
 }
@@ -62,32 +49,21 @@ impl std::fmt::Debug for View {
 impl View {
     fn container(display: DisplayMode) -> Self {
         Self {
-            style: Style {
-                display,
-                ..Style::default()
-            },
-            hover_bg: None,
-            active_bg: None,
+            style: Style::with_display(display),
             content: NodeContent::Container,
             semantics: Semantics::default(),
+            rare: None,
             cursor: CursorShape::Default,
             visible: true,
             children: Vec::new(),
-            on_click: None,
-            on_hover: None,
-            on_pointer_down: None,
-            on_pointer_move: None,
-            on_blur: None,
-            on_right_click: None,
-            on_dismiss: None,
-            on_text_change: None,
-            on_submit: None,
-            on_key: None,
-            on_scroll_state: None,
-            container_query: None,
             post_mount: Vec::new(),
             id_out: None,
         }
+    }
+
+    #[inline]
+    fn rare_mut(&mut self) -> &mut NodeRare {
+        self.rare.get_or_insert_with(Box::default)
     }
 
     /// Mounts this declarative tree into `scene`, registering all reactive signal effects.
@@ -95,23 +71,10 @@ impl View {
         let patches = scene.patches();
         let id = scene.alloc_node(self.style, self.content);
         if let Some(n) = scene.node_mut(id) {
-            n.visible = self.visible;
-            n.hover_bg = self.hover_bg;
-            n.active_bg = self.active_bg;
+            n.set_visible(self.visible);
             n.semantics = self.semantics;
+            n.rare = self.rare;
             n.cursor = self.cursor;
-            n.on_click = self.on_click;
-            n.on_hover = self.on_hover;
-            n.on_pointer_down = self.on_pointer_down;
-            n.on_pointer_move = self.on_pointer_move;
-            n.on_blur = self.on_blur;
-            n.on_right_click = self.on_right_click;
-            n.on_dismiss = self.on_dismiss;
-            n.on_text_change = self.on_text_change;
-            n.on_submit = self.on_submit;
-            n.on_key = self.on_key;
-            n.on_scroll_state = self.on_scroll_state;
-            n.container_query = self.container_query;
         }
         if let Some(out) = self.id_out {
             out(id);
@@ -165,27 +128,27 @@ impl View {
     }
 
     pub fn flex_wrap(mut self) -> Self {
-        self.style.flex_wrap = true;
+        self.style.set_flex_wrap(true);
         self
     }
 
     pub fn min_w(mut self, px: f32) -> Self {
-        self.style.min_width = px;
+        self.style.extras_mut().min_width = px;
         self
     }
 
     pub fn min_h(mut self, px: f32) -> Self {
-        self.style.min_height = px;
+        self.style.extras_mut().min_height = px;
         self
     }
 
     pub fn max_w(mut self, px: f32) -> Self {
-        self.style.max_width = px;
+        self.style.extras_mut().max_width = px;
         self
     }
 
     pub fn max_h(mut self, px: f32) -> Self {
-        self.style.max_height = px;
+        self.style.extras_mut().max_height = px;
         self
     }
 
@@ -247,20 +210,20 @@ impl View {
     }
 
     pub fn margin(mut self, edges: Edges) -> Self {
-        self.style.margin = edges;
+        self.style.extras_mut().margin = edges;
         self
     }
 
     pub fn grid_columns(mut self, tracks: Vec<GridTrack>) -> Self {
         self.style.display = DisplayMode::Grid;
-        self.style.grid_columns = tracks;
+        self.style.set_grid_columns(tracks);
         self
     }
 
     /// Responsive `auto-fit` grid (automatically adds/removes columns as container resizes).
     pub fn grid_auto_fit(mut self, min_col_width: f32) -> Self {
         self.style.display = DisplayMode::Grid;
-        self.style.grid_auto_fit_min = min_col_width;
+        self.style.extras_mut().grid_auto_fit_min = min_col_width;
         self
     }
 
@@ -275,20 +238,20 @@ impl View {
     }
 
     pub fn hit_slop(mut self, edges: Edges) -> Self {
-        self.style.hit_slop = edges;
+        self.style.extras_mut().hit_slop = edges;
         self
     }
 
     /// Container query: mutates `style` dynamically based on available inline container width.
     pub fn container_query(mut self, f: impl Fn(f32, &mut Style) + 'static) -> Self {
-        self.container_query = Some(Rc::new(f));
+        self.rare_mut().container_query = Some(Rc::new(f));
         self
     }
 
     // ---- Visuals ----
 
     pub fn bg(mut self, color: Color) -> Self {
-        self.style.background = Some(Brush::Solid(color));
+        self.style.set_bg_color(color);
         self
     }
 
@@ -299,22 +262,22 @@ impl View {
         color_start: Color,
         color_end: Color,
     ) -> Self {
-        self.style.background = Some(Brush::LinearGradient {
+        self.style.set_background(Some(Brush::linear_gradient(
             start,
             end,
             color_start,
             color_end,
-        });
+        )));
         self
     }
 
     pub fn hover_bg(mut self, color: Color) -> Self {
-        self.hover_bg = Some(Brush::Solid(color));
+        self.rare_mut().hover_bg = Some(Brush::Solid(color));
         self
     }
 
     pub fn active_bg(mut self, color: Color) -> Self {
-        self.active_bg = Some(Brush::Solid(color));
+        self.rare_mut().active_bg = Some(Brush::Solid(color));
         self
     }
 
@@ -335,7 +298,7 @@ impl View {
     }
 
     pub fn shadow(mut self, blur_radius: f32, offset_y: f32, color: Color) -> Self {
-        self.style.shadow = Some(ShadowStyle {
+        self.style.extras_mut().shadow = Some(ShadowStyle {
             color,
             blur_radius,
             spread: 0.0,
@@ -345,7 +308,7 @@ impl View {
     }
 
     pub fn backdrop_blur(mut self, radius: f32, tint: Color) -> Self {
-        self.style.backdrop_blur = Some(BackdropBlurStyle { radius, tint });
+        self.style.extras_mut().backdrop_blur = Some(BackdropBlurStyle { radius, tint });
         self
     }
 
@@ -355,12 +318,12 @@ impl View {
     }
 
     pub fn transform(mut self, t: Transform2D) -> Self {
-        self.style.transform = t;
+        self.style.extras_mut().transform = t;
         self
     }
 
     pub fn focus_ring(mut self, color: Color) -> Self {
-        self.style.focus_ring_color = Some(color);
+        self.style.set_focus_ring_color(Some(color));
         self
     }
 
@@ -373,9 +336,8 @@ impl View {
 
     pub fn font_size(mut self, px: f32) -> Self {
         match &mut self.content {
-            NodeContent::Text { style, .. } | NodeContent::TextInput { style, .. } => {
-                style.size = px;
-            }
+            NodeContent::Text(d) => d.style.size = px,
+            NodeContent::TextInput(d) => d.style.size = px,
             _ => {}
         }
         self
@@ -383,20 +345,18 @@ impl View {
 
     pub fn font_weight(mut self, weight: u16) -> Self {
         match &mut self.content {
-            NodeContent::Text { style, .. } | NodeContent::TextInput { style, .. } => {
-                style.weight = weight;
-            }
+            NodeContent::Text(d) => d.style.weight = weight,
+            NodeContent::TextInput(d) => d.style.weight = weight,
             _ => {}
         }
         self
     }
 
-    pub fn font_family(mut self, family: impl Into<String>) -> Self {
+    pub fn font_family(mut self, family: impl Into<Cow<'static, str>>) -> Self {
         let fam = family.into();
         match &mut self.content {
-            NodeContent::Text { style, .. } | NodeContent::TextInput { style, .. } => {
-                style.family = fam;
-            }
+            NodeContent::Text(d) => d.style.family = fam,
+            NodeContent::TextInput(d) => d.style.family = fam,
             _ => {}
         }
         self
@@ -404,54 +364,47 @@ impl View {
 
     pub fn text_color(mut self, color: Color) -> Self {
         match &mut self.content {
-            NodeContent::Text { style, .. } | NodeContent::TextInput { style, .. } => {
-                style.color = color;
-            }
+            NodeContent::Text(d) => d.style.color = color,
+            NodeContent::TextInput(d) => d.style.color = color,
             _ => {}
         }
         self
     }
 
     pub fn text_wrap(mut self, wrap: TextWrap) -> Self {
-        if let NodeContent::Text { style, .. } = &mut self.content {
-            style.wrap = wrap;
+        if let NodeContent::Text(d) = &mut self.content {
+            d.style.wrap = wrap;
         }
         self
     }
 
     pub fn text_align(mut self, align: TextAlign) -> Self {
-        if let NodeContent::Text { style, .. } = &mut self.content {
-            style.align = align;
+        if let NodeContent::Text(d) = &mut self.content {
+            d.style.align = align;
         }
         self
     }
 
     pub fn trim_text_box(mut self) -> Self {
-        if let NodeContent::Text { style, .. } = &mut self.content {
-            style.trim_vertical_box = true;
+        if let NodeContent::Text(d) = &mut self.content {
+            d.style.trim_vertical_box = true;
         }
         self
     }
 
     pub fn input_colors(mut self, placeholder: Color, caret: Color, selection: Color) -> Self {
-        if let NodeContent::TextInput {
-            placeholder_color,
-            caret_color,
-            selection_color,
-            ..
-        } = &mut self.content
-        {
-            *placeholder_color = placeholder;
-            *caret_color = caret;
-            *selection_color = selection;
+        if let NodeContent::TextInput(d) = &mut self.content {
+            d.placeholder_color = placeholder;
+            d.caret_color = caret;
+            d.selection_color = selection;
         }
         self
     }
 
     /// Enables multi-line Enter newlines inside a `text_input` (used by `text_area`).
     pub fn multiline(mut self, yes: bool) -> Self {
-        if let NodeContent::TextInput { editor, .. } = &mut self.content {
-            editor.multiline = yes;
+        if let NodeContent::TextInput(d) = &mut self.content {
+            d.editor.multiline = yes;
         }
         self
     }
@@ -464,12 +417,12 @@ impl View {
     }
 
     pub fn aria_label(mut self, label: impl Into<String>) -> Self {
-        self.semantics.label = Some(label.into());
+        self.semantics.set_label(Some(label.into()));
         self
     }
 
     pub fn aria_description(mut self, desc: impl Into<String>) -> Self {
-        self.semantics.description = Some(desc.into());
+        self.semantics.set_description(Some(desc.into()));
         self
     }
 
@@ -479,68 +432,68 @@ impl View {
     }
 
     pub fn focusable(mut self, yes: bool) -> Self {
-        self.semantics.focusable = yes;
+        self.semantics.set_focusable(yes);
         self
     }
 
     pub fn disabled(mut self, yes: bool) -> Self {
-        self.semantics.disabled = yes;
+        self.semantics.set_disabled(yes);
         self
     }
 
     pub fn on_click(mut self, f: impl Fn() + 'static) -> Self {
-        self.semantics.focusable = true;
-        self.on_click = Some(Rc::new(f));
+        self.semantics.set_focusable(true);
+        self.rare_mut().on_click = Some(Rc::new(f));
         self
     }
 
     pub fn on_hover(mut self, f: impl Fn(bool) + 'static) -> Self {
-        self.on_hover = Some(Rc::new(f));
+        self.rare_mut().on_hover = Some(Rc::new(f));
         self
     }
 
     pub fn on_pointer_down(mut self, f: impl Fn(Point, Rect) + 'static) -> Self {
-        self.on_pointer_down = Some(Rc::new(f));
+        self.rare_mut().on_pointer_down = Some(Rc::new(f));
         self
     }
 
     pub fn on_pointer_move(mut self, f: impl Fn(Point, Rect) + 'static) -> Self {
-        self.on_pointer_move = Some(Rc::new(f));
+        self.rare_mut().on_pointer_move = Some(Rc::new(f));
         self
     }
 
     pub fn on_blur(mut self, f: impl Fn() + 'static) -> Self {
-        self.on_blur = Some(Rc::new(f));
+        self.rare_mut().on_blur = Some(Rc::new(f));
         self
     }
 
     pub fn on_right_click(mut self, f: impl Fn(Point) + 'static) -> Self {
-        self.on_right_click = Some(Rc::new(f));
+        self.rare_mut().on_right_click = Some(Rc::new(f));
         self
     }
 
     pub fn on_dismiss(mut self, f: impl Fn() + 'static) -> Self {
-        self.on_dismiss = Some(Rc::new(f));
+        self.rare_mut().on_dismiss = Some(Rc::new(f));
         self
     }
 
     pub fn on_text_change(mut self, f: impl Fn(&str) + 'static) -> Self {
-        self.on_text_change = Some(Rc::new(f));
+        self.rare_mut().on_text_change = Some(Rc::new(f));
         self
     }
 
     pub fn on_submit(mut self, f: impl Fn(&str) + 'static) -> Self {
-        self.on_submit = Some(Rc::new(f));
+        self.rare_mut().on_submit = Some(Rc::new(f));
         self
     }
 
     pub fn on_key(mut self, f: impl Fn(Key, Modifiers) -> bool + 'static) -> Self {
-        self.on_key = Some(Rc::new(f));
+        self.rare_mut().on_key = Some(Rc::new(f));
         self
     }
 
     pub fn on_scroll_state(mut self, f: impl Fn(ScrollDirection, f32) + 'static) -> Self {
-        self.on_scroll_state = Some(Rc::new(f));
+        self.rare_mut().on_scroll_state = Some(Rc::new(f));
         self
     }
 
@@ -557,8 +510,8 @@ impl View {
     }
 
     pub fn bind_text(mut self, f: impl Fn() -> String + 'static) -> Self {
-        if let NodeContent::Text { text, .. } = &mut self.content {
-            *text = f();
+        if let NodeContent::Text(d) = &mut self.content {
+            d.text = f();
         }
         self.post_mount.push(Box::new(move |id, patches| {
             create_effect(move || {
@@ -569,7 +522,7 @@ impl View {
     }
 
     pub fn bind_bg(mut self, f: impl Fn() -> Color + 'static) -> Self {
-        self.style.background = Some(Brush::Solid(f()));
+        self.style.set_bg_color(f());
         self.post_mount.push(Box::new(move |id, patches| {
             create_effect(move || {
                 patches.push(NodePatch::SetBg(id, Some(Brush::Solid(f()))));
@@ -579,8 +532,8 @@ impl View {
     }
 
     pub fn bind_text_color(mut self, f: impl Fn() -> Color + 'static) -> Self {
-        if let NodeContent::Text { style, .. } = &mut self.content {
-            style.color = f();
+        if let NodeContent::Text(d) = &mut self.content {
+            d.style.color = f();
         }
         self.post_mount.push(Box::new(move |id, patches| {
             create_effect(move || {
@@ -602,8 +555,8 @@ impl View {
     }
 
     pub fn bind_virtual_count(mut self, count_sig: ReadSignal<usize>) -> Self {
-        if let NodeContent::VirtualList { state, .. } = &mut self.content {
-            state.set_item_count(count_sig.get_untracked(), 600.0);
+        if let NodeContent::VirtualList(vl) = &mut self.content {
+            vl.state.set_item_count(count_sig.get_untracked(), 600.0);
         }
         self.post_mount.push(Box::new(move |id, patches| {
             create_effect(move || {
@@ -624,12 +577,8 @@ impl View {
     }
 
     pub fn bind_scroll_bottom_signal(mut self, distance_sig: Signal<f32>) -> Self {
-        if let NodeContent::VirtualList {
-            on_scroll_bottom_distance,
-            ..
-        } = &mut self.content
-        {
-            *on_scroll_bottom_distance = Some(Rc::new(move |dist| {
+        if let NodeContent::VirtualList(vl) = &mut self.content {
+            vl.on_scroll_bottom_distance = Some(Rc::new(move |dist| {
                 distance_sig.set(dist);
             }));
         }
@@ -666,7 +615,7 @@ impl View {
 
     /// Synchronizes programmatic `aria-invalid` state with visual validation (`:user-invalid`).
     pub fn bind_invalid(mut self, f: impl Fn() -> bool + 'static) -> Self {
-        self.semantics.invalid = f();
+        self.semantics.set_invalid(f());
         self.post_mount.push(Box::new(move |id, patches| {
             create_effect(move || {
                 patches.push(NodePatch::SetInvalid(id, f()));
@@ -676,13 +625,13 @@ impl View {
     }
 
     pub fn bind_focus_ring(mut self, f: impl Fn() -> Color + 'static) -> Self {
-        self.style.focus_ring_color = Some(f());
+        self.style.set_focus_ring_color(Some(f()));
         self.post_mount.push(Box::new(move |id, patches| {
             create_effect(move || {
                 let col = f();
                 patches.push(NodePatch::SetStyleFn(
                     id,
-                    Box::new(move |s| s.focus_ring_color = Some(col)),
+                    Box::new(move |s| s.set_focus_ring_color(Some(col))),
                 ));
             });
         }));
@@ -722,18 +671,11 @@ impl View {
 
     pub fn bind_image(mut self, frame_sig: Signal<ImageFrame>) -> Self {
         let initial = frame_sig.get_untracked();
-        if let NodeContent::Image {
-            width,
-            height,
-            rgba,
-            dirty,
-            ..
-        } = &mut self.content
-        {
-            *width = initial.width;
-            *height = initial.height;
-            *rgba = initial.rgba;
-            *dirty = true;
+        if let NodeContent::Image(img) = &mut self.content {
+            img.width = initial.width;
+            img.height = initial.height;
+            img.rgba = initial.rgba;
+            img.dirty = true;
         }
         self.post_mount.push(Box::new(move |id, patches| {
             create_effect(move || {
@@ -784,24 +726,24 @@ pub fn scroll_y() -> View {
 pub fn image_canvas(initial: ImageFrame) -> View {
     let mut v = View::container(DisplayMode::FlexColumn);
     v.semantics.role = Role::Video;
-    v.content = NodeContent::Image {
+    v.content = NodeContent::Image(Box::new(ImageNodeData {
         width: initial.width,
         height: initial.height,
         rgba: initial.rgba,
         dirty: true,
         atlas_slot: None,
-    };
+    }));
     v
 }
 
 pub fn text(content: impl Into<String>) -> View {
     let mut v = View::container(DisplayMode::FlexColumn);
-    v.content = NodeContent::Text {
+    v.content = NodeContent::Text(Box::new(TextNodeData {
         text: content.into(),
         style: TextStyle::default(),
         cached: None,
         cached_width: -1.0,
-    };
+    }));
     v
 }
 
@@ -812,9 +754,9 @@ pub fn text_reactive(f: impl Fn() -> String + 'static) -> View {
 pub fn text_input(placeholder: impl Into<String>) -> View {
     let mut v = View::container(DisplayMode::FlexRow);
     v.semantics.role = Role::TextInput;
-    v.semantics.focusable = true;
+    v.semantics.set_focusable(true);
     v.cursor = CursorShape::Text;
-    v.content = NodeContent::TextInput {
+    v.content = NodeContent::TextInput(Box::new(TextInputData {
         editor: TextEditor::new(""),
         style: TextStyle::default(),
         placeholder: placeholder.into(),
@@ -822,7 +764,7 @@ pub fn text_input(placeholder: impl Into<String>) -> View {
         caret_color: Color::oklch(0.75, 0.17, 255.0),
         selection_color: Color::oklch(0.55, 0.18, 255.0).with_alpha(0.4),
         cached: None,
-    };
+    }));
     v
 }
 
@@ -835,13 +777,13 @@ pub fn virtual_list(
     let mut v = View::container(DisplayMode::FlexColumn);
     v.style.overflow = Overflow::Clip;
     v.semantics.role = Role::List;
-    v.content = NodeContent::VirtualList {
+    v.content = NodeContent::VirtualList(Box::new(VirtualListData {
         state: VirtualListState::new(initial_count, estimated_item_height, reverse_anchor),
         builder: Rc::new(item_builder) as VirtualItemBuilder,
         visible_slots: std::collections::HashMap::new(),
         last_positions: Vec::new(),
         on_scroll_bottom_distance: None,
-    };
+    }));
     v
 }
 
@@ -849,10 +791,10 @@ pub fn virtual_list(
 pub fn modal_dialog(light_dismiss: bool, scrim: Color) -> View {
     let mut v = col();
     v.semantics.role = Role::Dialog;
-    v.style.overlay = OverlayKind::ModalDialog {
+    v.style.set_overlay(OverlayKind::ModalDialog {
         light_dismiss,
         scrim,
-    };
+    });
     v
 }
 
@@ -865,12 +807,12 @@ pub fn popover(
 ) -> View {
     let mut v = col();
     v.semantics.role = Role::Menu;
-    v.style.overlay = OverlayKind::Popover {
+    v.style.set_overlay(OverlayKind::Popover {
         anchor,
         anchor_point: None,
         placement,
         offset,
         light_dismiss,
-    };
+    });
     v
 }

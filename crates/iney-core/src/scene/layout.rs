@@ -46,16 +46,17 @@ impl Scene {
         text_engine: &mut TextEngine,
         overlays: &mut Vec<NodeId>,
     ) -> Size {
-        let Some((visible, overlay_kind, container_query)) = self
-            .node(id)
-            .map(|n| (n.visible, n.style.overlay, n.container_query.clone()))
-        else {
+        let Some((visible, overlay_kind, container_query)) = self.node(id).map(|n| {
+            (
+                n.is_visible(),
+                n.style.overlay(),
+                n.rare.as_deref().and_then(|r| r.container_query.clone()),
+            )
+        }) else {
             return Size::ZERO;
         };
         if !visible {
-            if let Some(n) = self.node_mut(id) {
-                n.computed_rect = Rect::ZERO;
-            }
+            self.set_node_rect(id, Rect::ZERO);
             return Size::ZERO;
         }
 
@@ -81,9 +82,9 @@ impl Scene {
             (
                 n.style.clone(),
                 n.children.clone(),
-                matches!(n.content, NodeContent::Text { .. }),
-                matches!(n.content, NodeContent::TextInput { .. }),
-                matches!(n.content, NodeContent::VirtualList { .. }),
+                matches!(n.content, NodeContent::Text(_)),
+                matches!(n.content, NodeContent::TextInput(_)),
+                matches!(n.content, NodeContent::VirtualList(_)),
             )
         };
 
@@ -94,7 +95,7 @@ impl Scene {
         // Enforce WCAG 2.5.8 / 2.5.5 pointer-aware minimum target size on interactive controls.
         let min_target = if self
             .node(id)
-            .is_some_and(|n| n.on_click.is_some() || n.semantics.focusable)
+            .is_some_and(|n| n.has_click() || n.semantics.focusable())
         {
             match self.preferences.pointer_kind {
                 PointerKind::Fine => 24.0_f32,
@@ -107,15 +108,18 @@ impl Scene {
         let explicit_w = Self::resolve_length(style.width, constraints.max.width);
         let explicit_h = Self::resolve_length(style.height, constraints.max.height);
 
-        let min_w = style.min_width.max(min_target).max(constraints.min.width);
-        let min_h = style.min_height.max(min_target).max(constraints.min.height);
+        let min_w = style.min_width().max(min_target).max(constraints.min.width);
+        let min_h = style
+            .min_height()
+            .max(min_target)
+            .max(constraints.min.height);
         let max_w = explicit_w
             .unwrap_or(constraints.max.width)
-            .min(style.max_width)
+            .min(style.max_width())
             .max(min_w);
         let max_h = explicit_h
             .unwrap_or(constraints.max.height)
-            .min(style.max_height)
+            .min(style.max_height())
             .max(min_h);
 
         let pad_x = style.padding.horizontal_sum();
@@ -159,7 +163,7 @@ impl Scene {
         } else {
             match style.display {
                 DisplayMode::FlexRow => {
-                    if style.flex_wrap && child_max_w.is_finite() {
+                    if style.flex_wrap() && child_max_w.is_finite() {
                         self.layout_flex_row_wrap(
                             &children,
                             style.gap,
@@ -197,8 +201,8 @@ impl Scene {
                 ),
                 DisplayMode::Grid => self.layout_grid(
                     &children,
-                    &style.grid_columns,
-                    style.grid_auto_fit_min,
+                    style.grid_columns(),
+                    style.grid_auto_fit_min(),
                     style.gap,
                     Size::new(child_max_w, child_max_h),
                     text_engine,
@@ -222,10 +226,16 @@ impl Scene {
             .clamp(min_h, max_h);
 
         let final_size = constraints.constrain(Size::new(out_w, out_h));
+        self.set_node_size(id, final_size);
+        let is_scrollable = matches!(
+            style.overflow,
+            Overflow::ScrollY | Overflow::ScrollX | Overflow::ScrollBoth
+        );
         if let Some(n) = self.node_mut(id) {
-            n.computed_rect.size = final_size;
-            n.scroll_content_size =
-                Size::new(content_size.width + pad_x, content_size.height + pad_y);
+            if is_scrollable {
+                n.scroll_mut().content_size =
+                    Size::new(content_size.width + pad_x, content_size.height + pad_y);
+            }
             n.dirty = DirtyFlags::NONE;
         }
 
@@ -248,36 +258,31 @@ impl Scene {
         let Some(n) = self.node_mut(id) else {
             return Size::ZERO;
         };
-        let NodeContent::Text {
-            text,
-            style,
-            cached,
-            cached_width,
-        } = &mut n.content
-        else {
+        let NodeContent::Text(data) = &mut n.content else {
             return Size::ZERO;
         };
 
-        let needs_reshape = cached.is_none()
-            || (*cached_width - max_width).abs() > 0.5
-            || cached
+        let needs_reshape = data.cached.is_none()
+            || (data.cached_width - max_width).abs() > 0.5
+            || data
+                .cached
                 .as_ref()
                 .is_some_and(|c| (c.scale_factor - scale).abs() > 1e-3);
         if needs_reshape {
-            let mut effective = style.clone();
+            let mut effective = data.style.clone();
             effective.size *= text_scale;
             let opt_max = if max_width.is_finite() {
                 Some(max_width)
             } else {
                 None
             };
-            let shaped = text_engine.shape(text, &effective, opt_max, scale);
+            let shaped = text_engine.shape(&data.text, &effective, opt_max, scale);
             let sz = shaped.logical_size;
-            *cached = Some(shaped);
-            *cached_width = max_width;
+            data.cached = Some(shaped);
+            data.cached_width = max_width;
             sz
         } else {
-            cached.as_ref().map_or(Size::ZERO, |c| c.logical_size)
+            data.cached.as_ref().map_or(Size::ZERO, |c| c.logical_size)
         }
     }
 
@@ -292,28 +297,20 @@ impl Scene {
         let Some(n) = self.node_mut(id) else {
             return Size::ZERO;
         };
-        let NodeContent::TextInput {
-            editor,
-            style,
-            placeholder,
-            placeholder_color,
-            cached,
-            ..
-        } = &mut n.content
-        else {
+        let NodeContent::TextInput(data) = &mut n.content else {
             return Size::ZERO;
         };
 
-        let display = editor.display_text();
-        let mut effective = style.clone();
+        let display = data.editor.display_text();
+        let mut effective = data.style.clone();
         effective.size *= text_scale;
         let (content, color) = if display.is_empty() {
-            (placeholder.as_str(), *placeholder_color)
+            (data.placeholder.as_str(), data.placeholder_color)
         } else {
             (display.as_str(), effective.color)
         };
         effective.color = color;
-        let opt_max = if max_width.is_finite() && editor.multiline {
+        let opt_max = if max_width.is_finite() && data.editor.multiline {
             Some(max_width)
         } else {
             None
@@ -324,7 +321,7 @@ impl Scene {
             shaped.logical_size.width.max(120.0),
             shaped.logical_size.height.max(min_h),
         );
-        *cached = Some(shaped);
+        data.cached = Some(shaped);
         sz
     }
 
@@ -344,10 +341,10 @@ impl Scene {
         let mut total_grow = 0.0_f32;
         for &cid in children {
             if let Some(c) = self.node(cid)
-                && c.visible
+                && c.is_visible()
                 && c.style.display != DisplayMode::None
             {
-                if !matches!(c.style.overlay, OverlayKind::None) {
+                if !matches!(c.style.overlay(), OverlayKind::None) {
                     overlays.push(cid);
                     continue;
                 }
@@ -381,7 +378,7 @@ impl Scene {
             if grow > 0.0 {
                 continue;
             }
-            let margin = self.node(cid).map_or(Edges::ZERO, |c| c.style.margin);
+            let margin = self.node(cid).map_or(Edges::ZERO, |c| c.style.margin());
             let child_constraints = if is_row {
                 BoxConstraints {
                     min: Size::new(
@@ -440,7 +437,7 @@ impl Scene {
                 if grow <= 0.0 {
                     continue;
                 }
-                let margin = self.node(cid).map_or(Edges::ZERO, |c| c.style.margin);
+                let margin = self.node(cid).map_or(Edges::ZERO, |c| c.style.margin());
                 let share = remaining * (grow / total_grow);
                 let child_constraints = if is_row {
                     let w = (share - margin.horizontal_sum()).max(0.0);
@@ -500,10 +497,14 @@ impl Scene {
         let mut max_w = 0.0_f32;
 
         for &cid in children {
-            let Some((vis, disp, overlay, margin)) = self
-                .node(cid)
-                .map(|c| (c.visible, c.style.display, c.style.overlay, c.style.margin))
-            else {
+            let Some((vis, disp, overlay, margin)) = self.node(cid).map(|c| {
+                (
+                    c.is_visible(),
+                    c.style.display,
+                    c.style.overlay(),
+                    c.style.margin(),
+                )
+            }) else {
                 continue;
             };
             if !vis || disp == DisplayMode::None {
@@ -570,10 +571,10 @@ impl Scene {
 
         for &cid in children {
             let Some(c) = self.node(cid) else { continue };
-            if !c.visible || c.style.display == DisplayMode::None {
+            if !c.is_visible() || c.style.display == DisplayMode::None {
                 continue;
             }
-            if !matches!(c.style.overlay, OverlayKind::None) {
+            if !matches!(c.style.overlay(), OverlayKind::None) {
                 overlays.push(cid);
                 continue;
             }
@@ -633,11 +634,11 @@ impl Scene {
             };
             let pad = n.style.padding;
             let vh = (viewport_size.height - pad.vertical_sum()).max(1.0);
-            let NodeContent::VirtualList { state, builder, .. } = &mut n.content else {
+            let NodeContent::VirtualList(vl) = &mut n.content else {
                 return;
             };
-            let positions = state.layout_window(vh);
-            (positions, Rc::clone(builder), pad)
+            let positions = vl.state.layout_window(vh);
+            (positions, Rc::clone(&vl.builder), pad)
         };
 
         // Pass 1: mount & measure every item in the initial window.
@@ -646,8 +647,8 @@ impl Scene {
 
         for &idx in &needed {
             let existing = self.node(id).and_then(|n| {
-                if let NodeContent::VirtualList { visible_slots, .. } = &n.content {
-                    visible_slots.get(&idx).copied()
+                if let NodeContent::VirtualList(vl) = &n.content {
+                    vl.visible_slots.get(&idx).copied()
                 } else {
                     None
                 }
@@ -661,9 +662,9 @@ impl Scene {
                     c.parent = Some(id);
                 }
                 if let Some(n) = self.node_mut(id)
-                    && let NodeContent::VirtualList { visible_slots, .. } = &mut n.content
+                    && let NodeContent::VirtualList(vl) = &mut n.content
                 {
-                    visible_slots.insert(idx, cid);
+                    vl.visible_slots.insert(idx, cid);
                 }
                 cid
             };
@@ -678,9 +679,9 @@ impl Scene {
                 overlays,
             );
             if let Some(n) = self.node_mut(id)
-                && let NodeContent::VirtualList { state, .. } = &mut n.content
+                && let NodeContent::VirtualList(vl) = &mut n.content
             {
-                state.record_measured_height(idx, sz.height);
+                vl.state.record_measured_height(idx, sz.height);
             }
         }
 
@@ -689,8 +690,8 @@ impl Scene {
         let final_positions = {
             let Some(n) = self.node_mut(id) else { return };
             let vh = (viewport_size.height - pad.vertical_sum()).max(1.0);
-            if let NodeContent::VirtualList { state, .. } = &mut n.content {
-                state.layout_window(vh)
+            if let NodeContent::VirtualList(vl) = &mut n.content {
+                vl.state.layout_window(vh)
             } else {
                 Vec::new()
             }
@@ -699,8 +700,8 @@ impl Scene {
         let mut measured_new = false;
         for &(idx, _) in &final_positions {
             let has = self.node(id).is_some_and(|n| {
-                if let NodeContent::VirtualList { visible_slots, .. } = &n.content {
-                    visible_slots.contains_key(&idx)
+                if let NodeContent::VirtualList(vl) = &n.content {
+                    vl.visible_slots.contains_key(&idx)
                 } else {
                     false
                 }
@@ -712,9 +713,9 @@ impl Scene {
                     c.parent = Some(id);
                 }
                 if let Some(n) = self.node_mut(id)
-                    && let NodeContent::VirtualList { visible_slots, .. } = &mut n.content
+                    && let NodeContent::VirtualList(vl) = &mut n.content
                 {
-                    visible_slots.insert(idx, cid);
+                    vl.visible_slots.insert(idx, cid);
                 }
                 let sz = self.layout_node(
                     cid,
@@ -726,9 +727,9 @@ impl Scene {
                     overlays,
                 );
                 if let Some(n) = self.node_mut(id)
-                    && let NodeContent::VirtualList { state, .. } = &mut n.content
+                    && let NodeContent::VirtualList(vl) = &mut n.content
                 {
-                    state.record_measured_height(idx, sz.height);
+                    vl.state.record_measured_height(idx, sz.height);
                 }
                 measured_new = true;
             }
@@ -737,9 +738,9 @@ impl Scene {
         let settled_positions = if measured_new {
             let vh = (viewport_size.height - pad.vertical_sum()).max(1.0);
             if let Some(n) = self.node_mut(id)
-                && let NodeContent::VirtualList { state, .. } = &mut n.content
+                && let NodeContent::VirtualList(vl) = &mut n.content
             {
-                state.layout_window(vh)
+                vl.state.layout_window(vh)
             } else {
                 final_positions
             }
@@ -754,8 +755,8 @@ impl Scene {
         let current_keys: Vec<usize> = self
             .node(id)
             .map(|n| {
-                if let NodeContent::VirtualList { visible_slots, .. } = &n.content {
-                    visible_slots.keys().copied().collect()
+                if let NodeContent::VirtualList(vl) = &n.content {
+                    vl.visible_slots.keys().copied().collect()
                 } else {
                     Vec::new()
                 }
@@ -765,8 +766,8 @@ impl Scene {
         for key in current_keys {
             if !needed.contains(&key)
                 && let Some(n) = self.node_mut(id)
-                && let NodeContent::VirtualList { visible_slots, .. } = &mut n.content
-                && let Some(cid) = visible_slots.remove(&key)
+                && let NodeContent::VirtualList(vl) = &mut n.content
+                && let Some(cid) = vl.visible_slots.remove(&key)
             {
                 to_remove.push(cid);
             }
@@ -776,20 +777,20 @@ impl Scene {
         }
 
         if let Some(n) = self.node_mut(id)
-            && let NodeContent::VirtualList { last_positions, .. } = &mut n.content
+            && let NodeContent::VirtualList(vl) = &mut n.content
         {
-            *last_positions = settled_positions;
+            vl.last_positions = settled_positions;
         }
     }
 
     fn position_node(&mut self, id: NodeId, origin: Point, size: Size) {
-        let Some((style, children, scroll_offset, is_virtual)) = self.node_mut(id).map(|n| {
-            n.computed_rect = Rect::from_origin_size(origin, size);
+        self.set_node_rect(id, Rect::from_origin_size(origin, size));
+        let Some((style, children, scroll_offset, is_virtual)) = self.node(id).map(|n| {
             (
                 n.style.clone(),
                 n.children.clone(),
-                n.scroll_offset,
-                matches!(n.content, NodeContent::VirtualList { .. }),
+                n.scroll_offset(),
+                matches!(n.content, NodeContent::VirtualList(_)),
             )
         }) else {
             return;
@@ -805,21 +806,16 @@ impl Scene {
         if is_virtual {
             let placed: Vec<(NodeId, f32)> = {
                 let Some(n) = self.node(id) else { return };
-                let NodeContent::VirtualList {
-                    visible_slots,
-                    last_positions,
-                    ..
-                } = &n.content
-                else {
+                let NodeContent::VirtualList(vl) = &n.content else {
                     return;
                 };
-                last_positions
+                vl.last_positions
                     .iter()
-                    .filter_map(|&(idx, y)| visible_slots.get(&idx).map(|&cid| (cid, y)))
+                    .filter_map(|&(idx, y)| vl.visible_slots.get(&idx).map(|&cid| (cid, y)))
                     .collect()
             };
             for (cid, y) in placed {
-                let csize = self.node(cid).map_or(Size::ZERO, |c| c.computed_rect.size);
+                let csize = self.rect_unchecked(cid).size;
                 let item_origin = Point::new(
                     origin.x + style.padding.left,
                     origin.y + style.padding.top + y,
@@ -833,22 +829,21 @@ impl Scene {
             .into_iter()
             .filter(|&cid| {
                 self.node(cid).is_some_and(|c| {
-                    c.visible
+                    c.is_visible()
                         && c.style.display != DisplayMode::None
-                        && matches!(c.style.overlay, OverlayKind::None)
+                        && matches!(c.style.overlay(), OverlayKind::None)
                 })
             })
             .collect();
 
         match style.display {
-            DisplayMode::FlexRow if style.flex_wrap => {
+            DisplayMode::FlexRow if style.flex_wrap() => {
                 let mut cursor_x = 0.0_f32;
                 let mut cursor_y = 0.0_f32;
                 let mut line_h = 0.0_f32;
                 for cid in flow_children {
-                    let (csize, cmargin) = self.node(cid).map_or((Size::ZERO, Edges::ZERO), |c| {
-                        (c.computed_rect.size, c.style.margin)
-                    });
+                    let csize = self.rect_unchecked(cid).size;
+                    let cmargin = self.node(cid).map_or(Edges::ZERO, |c| c.style.margin());
                     let item_w = csize.width + cmargin.horizontal_sum();
                     let item_h = csize.height + cmargin.vertical_sum();
                     if cursor_x > 0.0 && cursor_x + style.gap + item_w > inner_w + 0.5 {
@@ -873,11 +868,12 @@ impl Scene {
                 let total_main: f32 = flow_children
                     .iter()
                     .map(|&cid| {
-                        let c = self.node(cid).expect("live child");
+                        let crect = self.rect_unchecked(cid);
+                        let cmargin = self.node(cid).map_or(Edges::ZERO, |c| c.style.margin());
                         if is_row {
-                            c.computed_rect.width() + c.style.margin.horizontal_sum()
+                            crect.width() + cmargin.horizontal_sum()
                         } else {
-                            c.computed_rect.height() + c.style.margin.vertical_sum()
+                            crect.height() + cmargin.vertical_sum()
                         }
                     })
                     .sum::<f32>()
@@ -895,9 +891,8 @@ impl Scene {
                 };
 
                 for cid in flow_children {
-                    let (csize, cmargin) = self.node(cid).map_or((Size::ZERO, Edges::ZERO), |c| {
-                        (c.computed_rect.size, c.style.margin)
-                    });
+                    let csize = self.rect_unchecked(cid).size;
+                    let cmargin = self.node(cid).map_or(Edges::ZERO, |c| c.style.margin());
                     let child_origin = if is_row {
                         let cross_avail = (inner_h - cmargin.vertical_sum()).max(0.0);
                         let cy = match style.align {
@@ -934,8 +929,8 @@ impl Scene {
             }
             DisplayMode::Grid => {
                 let col_widths = resolve_grid_columns(
-                    &style.grid_columns,
-                    style.grid_auto_fit_min,
+                    style.grid_columns(),
+                    style.grid_auto_fit_min(),
                     style.gap,
                     inner_w,
                 );
@@ -950,7 +945,7 @@ impl Scene {
                 let mut y = 0.0_f32;
                 let mut row_h = 0.0_f32;
                 for cid in flow_children {
-                    let csize = self.node(cid).map_or(Size::ZERO, |c| c.computed_rect.size);
+                    let csize = self.rect_unchecked(cid).size;
                     let pt = Point::new(content_origin.x + col_x[col_idx], content_origin.y + y);
                     self.position_node(cid, pt, csize);
                     row_h = row_h.max(csize.height);
@@ -964,7 +959,7 @@ impl Scene {
             }
             DisplayMode::Stack => {
                 for cid in flow_children {
-                    let csize = self.node(cid).map_or(Size::ZERO, |c| c.computed_rect.size);
+                    let csize = self.rect_unchecked(cid).size;
                     let cx = match style.align {
                         Align::Start | Align::Stretch => 0.0,
                         Align::Center => (inner_w - csize.width).max(0.0) * 0.5,
@@ -988,12 +983,12 @@ impl Scene {
 
     /// Top-layer overlay layout: `ModalDialog` (centered) & Popover (anchor-positioned + auto-flip).
     fn layout_overlay(&mut self, id: NodeId, text_engine: &mut TextEngine) {
-        let Some(overlay_kind) = self.node(id).map(|n| n.style.overlay) else {
+        let Some(overlay_kind) = self.node(id).map(|n| n.style.overlay()) else {
             return;
         };
         // Temporarily clear overlay flag while measuring its internal box.
         if let Some(n) = self.node_mut(id) {
-            n.style.overlay = OverlayKind::None;
+            n.style.set_overlay(OverlayKind::None);
         }
         let mut nested = Vec::new();
         let max_size = Size::new(
@@ -1007,7 +1002,7 @@ impl Scene {
             &mut nested,
         );
         if let Some(n) = self.node_mut(id) {
-            n.style.overlay = overlay_kind;
+            n.style.set_overlay(overlay_kind);
         }
 
         let origin = match overlay_kind {
@@ -1025,9 +1020,9 @@ impl Scene {
                 let anchor_rect = if let Some(pt) = anchor_point {
                     Rect::new(pt.x, pt.y, 1.0, 1.0)
                 } else if let Some(aid) = anchor
-                    && let Some(an) = self.node(aid)
+                    && self.node(aid).is_some()
                 {
-                    an.computed_rect
+                    self.rect_unchecked(aid)
                 } else {
                     Rect::new(
                         self.viewport.width * 0.5,

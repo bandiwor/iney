@@ -7,6 +7,7 @@ mod paint;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::num::NonZeroU32;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -18,7 +19,7 @@ use iney_text::{ShapedText, TextEditor, TextStyle};
 
 use crate::style::{OverlayKind, ScrollDirection, Style};
 use crate::virtual_list::VirtualListState;
-use crate::{LivePoliteness, NodeId, Role};
+use crate::{LivePoliteness, NodeId, Role, next_generation};
 
 /// Bitflags tracking which pipeline phases need work for a node.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -42,26 +43,176 @@ impl DirtyFlags {
     }
 }
 
-/// Accessibility metadata stored per node for AT-SPI / AccessKit / Android Accessibility bridging.
+const SEM_FOCUSABLE: u8 = 1 << 0;
+const SEM_DISABLED: u8 = 1 << 1;
+const SEM_INVALID: u8 = 1 << 2;
+const SEM_INERT: u8 = 1 << 3;
+
+/// Cold accessibility strings allocated only for nodes with explicit `aria_label`/`aria_description`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Semantics {
-    pub role: Role,
+pub struct A11yText {
     pub label: Option<String>,
     pub description: Option<String>,
-    pub focusable: bool,
-    pub disabled: bool,
-    pub invalid: bool,
-    pub inert: bool,
-    pub live: LivePoliteness,
 }
 
-/// Live interaction flags maintained by the hit-test & focus manager.
+/// Compact 16-byte accessibility metadata per node (down from 56 B).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Semantics {
+    pub text: Option<Box<A11yText>>,
+    pub role: Role,
+    pub live: LivePoliteness,
+    flags: u8,
+}
+
+impl Semantics {
+    #[inline]
+    pub const fn focusable(&self) -> bool {
+        (self.flags & SEM_FOCUSABLE) != 0
+    }
+
+    #[inline]
+    pub fn set_focusable(&mut self, v: bool) {
+        if v {
+            self.flags |= SEM_FOCUSABLE;
+        } else {
+            self.flags &= !SEM_FOCUSABLE;
+        }
+    }
+
+    #[inline]
+    pub const fn disabled(&self) -> bool {
+        (self.flags & SEM_DISABLED) != 0
+    }
+
+    #[inline]
+    pub fn set_disabled(&mut self, v: bool) {
+        if v {
+            self.flags |= SEM_DISABLED;
+        } else {
+            self.flags &= !SEM_DISABLED;
+        }
+    }
+
+    #[inline]
+    pub const fn invalid(&self) -> bool {
+        (self.flags & SEM_INVALID) != 0
+    }
+
+    #[inline]
+    pub fn set_invalid(&mut self, v: bool) {
+        if v {
+            self.flags |= SEM_INVALID;
+        } else {
+            self.flags &= !SEM_INVALID;
+        }
+    }
+
+    #[inline]
+    pub const fn inert(&self) -> bool {
+        (self.flags & SEM_INERT) != 0
+    }
+
+    #[inline]
+    pub fn set_inert(&mut self, v: bool) {
+        if v {
+            self.flags |= SEM_INERT;
+        } else {
+            self.flags &= !SEM_INERT;
+        }
+    }
+
+    #[inline]
+    pub fn label(&self) -> Option<&str> {
+        self.text.as_deref().and_then(|t| t.label.as_deref())
+    }
+
+    #[inline]
+    pub fn set_label(&mut self, label: Option<String>) {
+        if label.is_none() && self.text.is_none() {
+            return;
+        }
+        self.text.get_or_insert_with(Box::default).label = label;
+    }
+
+    #[inline]
+    pub fn description(&self) -> Option<&str> {
+        self.text.as_deref().and_then(|t| t.description.as_deref())
+    }
+
+    #[inline]
+    pub fn set_description(&mut self, desc: Option<String>) {
+        if desc.is_none() && self.text.is_none() {
+            return;
+        }
+        self.text.get_or_insert_with(Box::default).description = desc;
+    }
+}
+
+const INT_HOVERED: u8 = 1 << 0;
+const INT_PRESSED: u8 = 1 << 1;
+const INT_FOCUSED: u8 = 1 << 2;
+const INT_FOCUS_VISIBLE: u8 = 1 << 3;
+
+/// Compact 1-byte bitfield of live interaction flags (down from 4 B).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct InteractionState {
-    pub hovered: bool,
-    pub pressed: bool,
-    pub focused: bool,
-    pub focus_visible: bool,
+pub struct InteractionState(u8);
+
+impl InteractionState {
+    #[inline]
+    pub const fn hovered(self) -> bool {
+        (self.0 & INT_HOVERED) != 0
+    }
+
+    #[inline]
+    pub fn set_hovered(&mut self, v: bool) {
+        if v {
+            self.0 |= INT_HOVERED;
+        } else {
+            self.0 &= !INT_HOVERED;
+        }
+    }
+
+    #[inline]
+    pub const fn pressed(self) -> bool {
+        (self.0 & INT_PRESSED) != 0
+    }
+
+    #[inline]
+    pub fn set_pressed(&mut self, v: bool) {
+        if v {
+            self.0 |= INT_PRESSED;
+        } else {
+            self.0 &= !INT_PRESSED;
+        }
+    }
+
+    #[inline]
+    pub const fn focused(self) -> bool {
+        (self.0 & INT_FOCUSED) != 0
+    }
+
+    #[inline]
+    pub fn set_focused(&mut self, v: bool) {
+        if v {
+            self.0 |= INT_FOCUSED;
+        } else {
+            self.0 &= !INT_FOCUSED;
+        }
+    }
+
+    #[inline]
+    pub const fn focus_visible(self) -> bool {
+        (self.0 & INT_FOCUS_VISIBLE) != 0
+    }
+
+    #[inline]
+    pub fn set_focus_visible(&mut self, v: bool) {
+        if v {
+            self.0 |= INT_FOCUS_VISIBLE;
+        } else {
+            self.0 &= !INT_FOCUS_VISIBLE;
+        }
+    }
 }
 
 /// Callback signatures stored on interactive nodes (cloned out before invoking to prevent re-entrancy).
@@ -113,40 +264,73 @@ impl WindowCommandQueue {
     }
 }
 
-/// Node-specific payload.
+/// Out-of-line text node payload so `NodeContent::Container` never pays for text shaping fields.
+#[derive(Debug)]
+pub struct TextNodeData {
+    pub text: String,
+    pub style: TextStyle,
+    pub cached: Option<ShapedText>,
+    pub cached_width: f32,
+}
+
+/// Out-of-line editable text-input payload.
+#[derive(Debug)]
+pub struct TextInputData {
+    pub editor: TextEditor,
+    pub style: TextStyle,
+    pub placeholder: String,
+    pub placeholder_color: Color,
+    pub caret_color: Color,
+    pub selection_color: Color,
+    pub cached: Option<ShapedText>,
+}
+
+/// Out-of-line virtualized list payload (`O(visible)` materialized items).
+pub struct VirtualListData {
+    pub state: VirtualListState,
+    pub builder: VirtualItemBuilder,
+    /// Materialized visible slice `(item_index -> NodeId)` — strictly `O(visible)` nodes!
+    pub visible_slots: HashMap<usize, NodeId>,
+    /// Exact `(item_index, y_in_viewport)` placements computed after lazy height measurement.
+    pub last_positions: Vec<(usize, f32)>,
+    pub on_scroll_bottom_distance: Option<Rc<dyn Fn(f32)>>,
+}
+
+impl std::fmt::Debug for VirtualListData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VirtualListData")
+            .field("items", &self.state.item_count())
+            .field("visible_slots", &self.visible_slots.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Out-of-line live RGBA8 image / video canvas payload.
+pub struct ImageNodeData {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Arc<[u8]>,
+    pub dirty: bool,
+    pub atlas_slot: Option<(TextureId, u64, AtlasAlloc)>,
+}
+
+impl std::fmt::Debug for ImageNodeData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImageNodeData")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("dirty", &self.dirty)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Compact 16-byte node-specific payload (down from ~500 B via boxed heavy variants).
 pub enum NodeContent {
     Container,
-    Text {
-        text: String,
-        style: TextStyle,
-        cached: Option<ShapedText>,
-        cached_width: f32,
-    },
-    TextInput {
-        editor: TextEditor,
-        style: TextStyle,
-        placeholder: String,
-        placeholder_color: Color,
-        caret_color: Color,
-        selection_color: Color,
-        cached: Option<ShapedText>,
-    },
-    VirtualList {
-        state: VirtualListState,
-        builder: VirtualItemBuilder,
-        /// Materialized visible slice `(item_index -> NodeId)` — strictly `O(visible)` nodes!
-        visible_slots: HashMap<usize, NodeId>,
-        /// Exact `(item_index, y_in_viewport)` placements computed after lazy height measurement.
-        last_positions: Vec<(usize, f32)>,
-        on_scroll_bottom_distance: Option<Rc<dyn Fn(f32)>>,
-    },
-    Image {
-        width: u32,
-        height: u32,
-        rgba: Arc<[u8]>,
-        dirty: bool,
-        atlas_slot: Option<(TextureId, u64, AtlasAlloc)>,
-    },
+    Text(Box<TextNodeData>),
+    TextInput(Box<TextInputData>),
+    VirtualList(Box<VirtualListData>),
+    Image(Box<ImageNodeData>),
 }
 
 /// Shared immutable RGBA8 frame payload (`Send + Sync`) for reactive `image_canvas` / video nodes.
@@ -161,44 +345,38 @@ impl std::fmt::Debug for NodeContent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Container => f.write_str("Container"),
-            Self::Text { text, .. } => f.debug_struct("Text").field("len", &text.len()).finish(),
-            Self::TextInput { editor, .. } => f
+            Self::Text(d) => f.debug_struct("Text").field("len", &d.text.len()).finish(),
+            Self::TextInput(d) => f
                 .debug_struct("TextInput")
-                .field("len", &editor.text().len())
+                .field("len", &d.editor.text().len())
                 .finish(),
-            Self::VirtualList { state, .. } => f
+            Self::VirtualList(d) => f
                 .debug_struct("VirtualList")
-                .field("items", &state.item_count())
+                .field("items", &d.state.item_count())
                 .finish(),
-            Self::Image { width, height, .. } => f
+            Self::Image(d) => f
                 .debug_struct("Image")
-                .field("width", width)
-                .field("height", height)
+                .field("width", &d.width)
+                .field("height", &d.height)
                 .finish(),
         }
     }
 }
 
-/// A single node stored inside the contiguous scene arena.
-pub struct SceneNode {
-    pub generation: u32,
-    pub alive: bool,
-    pub visible: bool,
-    pub parent: Option<NodeId>,
-    pub children: Vec<NodeId>,
-    pub style: Style,
+/// Scroll state stored lazily inside `NodeRare` only for scrollable containers.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ScrollState {
+    pub offset: Vec2,
+    pub content_size: Size,
+    pub last_dir: ScrollDirection,
+}
+
+/// Cold per-node callbacks, interactive state backgrounds, and scroll state (`Option<Box<NodeRare>>` = 8 B).
+#[derive(Default)]
+pub struct NodeRare {
     pub hover_bg: Option<Brush>,
     pub active_bg: Option<Brush>,
-    pub content: NodeContent,
-    pub semantics: Semantics,
-    pub interaction: InteractionState,
-    pub cursor: CursorShape,
-    pub computed_rect: Rect,
-    pub scroll_offset: Vec2,
-    pub scroll_content_size: Size,
-    pub last_scroll_dir: ScrollDirection,
-    pub dirty: DirtyFlags,
-
+    pub scroll: Option<ScrollState>,
     pub on_click: Option<ClickCallback>,
     pub on_hover: Option<HoverCallback>,
     pub on_pointer_down: Option<PointerRectCallback>,
@@ -213,12 +391,117 @@ pub struct SceneNode {
     pub container_query: Option<ContainerStyleFn>,
 }
 
+impl std::fmt::Debug for NodeRare {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodeRare")
+            .field("has_click", &self.on_click.is_some())
+            .field("has_scroll", &self.scroll.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+const NODE_ALIVE: u8 = 1 << 0;
+const NODE_VISIBLE: u8 = 1 << 1;
+
+/// Compact 192-byte (exact 3 cache-line) node stored inside the contiguous scene arena
+/// (down from ~1,300 B). Bounding boxes live in parallel `SoA` `Scene::rects` (4 rects/cache line).
+pub struct SceneNode {
+    pub style: Style,
+    pub children: Vec<NodeId>,
+    pub content: NodeContent,
+    pub semantics: Semantics,
+    pub parent: Option<NodeId>,
+    pub rare: Option<Box<NodeRare>>,
+    pub generation: NonZeroU32,
+    flags: u8,
+    pub interaction: InteractionState,
+    pub cursor: CursorShape,
+    pub dirty: DirtyFlags,
+}
+
+const _: () = {
+    assert!(size_of::<InteractionState>() == 1);
+    assert!(size_of::<Semantics>() == 16);
+    assert!(size_of::<NodeContent>() == 16);
+    assert!(size_of::<Option<Box<NodeRare>>>() == 8);
+    assert!(size_of::<SceneNode>() == 192);
+};
+
+impl SceneNode {
+    #[inline]
+    pub const fn is_alive(&self) -> bool {
+        (self.flags & NODE_ALIVE) != 0
+    }
+
+    #[inline]
+    pub fn set_alive(&mut self, v: bool) {
+        if v {
+            self.flags |= NODE_ALIVE;
+        } else {
+            self.flags &= !NODE_ALIVE;
+        }
+    }
+
+    #[inline]
+    pub const fn is_visible(&self) -> bool {
+        (self.flags & NODE_VISIBLE) != 0
+    }
+
+    #[inline]
+    pub fn set_visible(&mut self, v: bool) {
+        if v {
+            self.flags |= NODE_VISIBLE;
+        } else {
+            self.flags &= !NODE_VISIBLE;
+        }
+    }
+
+    #[inline]
+    pub fn rare_mut(&mut self) -> &mut NodeRare {
+        self.rare.get_or_insert_with(Box::default)
+    }
+
+    #[inline]
+    pub fn scroll_offset(&self) -> Vec2 {
+        self.rare
+            .as_deref()
+            .and_then(|r| r.scroll)
+            .map_or(Vec2::ZERO, |s| s.offset)
+    }
+
+    #[inline]
+    pub fn scroll_content_size(&self) -> Size {
+        self.rare
+            .as_deref()
+            .and_then(|r| r.scroll)
+            .map_or(Size::ZERO, |s| s.content_size)
+    }
+
+    #[inline]
+    pub fn scroll_mut(&mut self) -> &mut ScrollState {
+        self.rare_mut()
+            .scroll
+            .get_or_insert_with(ScrollState::default)
+    }
+
+    #[inline]
+    pub fn has_click(&self) -> bool {
+        self.rare.as_deref().is_some_and(|r| r.on_click.is_some())
+    }
+
+    #[inline]
+    pub fn has_pointer_move(&self) -> bool {
+        self.rare
+            .as_deref()
+            .is_some_and(|r| r.on_pointer_move.is_some())
+    }
+}
+
 impl std::fmt::Debug for SceneNode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SceneNode")
-            .field("alive", &self.alive)
-            .field("visible", &self.visible)
-            .field("computed_rect", &self.computed_rect)
+            .field("alive", &self.is_alive())
+            .field("visible", &self.is_visible())
             .field("content", &self.content)
             .finish_non_exhaustive()
     }
@@ -324,9 +607,11 @@ pub struct LiveAnnouncement {
     pub message: String,
 }
 
-/// Flat arena UI scene graph owning all nodes, layout, input dispatch, focus, and painting.
+/// Flat arena UI scene graph owning all nodes, parallel `SoA` rects, layout, input, focus, and paint.
 pub struct Scene {
     nodes: Vec<SceneNode>,
+    /// Parallel `SoA` bounding boxes (`16 B` each = 4 nodes per 64-byte L1 cache line for hit-test/culling).
+    rects: Vec<Rect>,
     free_list: Vec<u32>,
     root: Option<NodeId>,
     viewport: Size,
@@ -366,6 +651,7 @@ impl Scene {
     pub fn new(viewport: Size, scale_factor: f32) -> Self {
         Self {
             nodes: Vec::with_capacity(256),
+            rects: Vec::with_capacity(256),
             free_list: Vec::new(),
             root: None,
             viewport,
@@ -481,23 +767,55 @@ impl Scene {
     pub fn is_text_input_focused(&self) -> bool {
         self.focused_node
             .and_then(|id| self.node(id))
-            .is_some_and(|n| matches!(n.content, NodeContent::TextInput { .. }))
+            .is_some_and(|n| matches!(n.content, NodeContent::TextInput(_)))
+    }
+
+    /// Returns the computed layout rectangle for `id` from the dense `SoA` `rects` array.
+    #[inline]
+    pub fn node_rect(&self, id: NodeId) -> Rect {
+        if self.node(id).is_some() {
+            self.rects[id.index as usize]
+        } else {
+            Rect::ZERO
+        }
+    }
+
+    #[inline]
+    pub(super) fn rect_unchecked(&self, id: NodeId) -> Rect {
+        self.rects
+            .get(id.index as usize)
+            .copied()
+            .unwrap_or(Rect::ZERO)
+    }
+
+    #[inline]
+    pub(super) fn set_node_rect(&mut self, id: NodeId, rect: Rect) {
+        if let Some(slot) = self.rects.get_mut(id.index as usize) {
+            *slot = rect;
+        }
+    }
+
+    #[inline]
+    pub(super) fn set_node_size(&mut self, id: NodeId, size: Size) {
+        if let Some(slot) = self.rects.get_mut(id.index as usize) {
+            slot.size = size;
+        }
     }
 
     pub fn focused_rect(&self) -> Option<Rect> {
         self.focused_node
-            .and_then(|id| self.node(id))
-            .map(|n| n.computed_rect)
+            .filter(|&id| self.node(id).is_some())
+            .map(|id| self.rects[id.index as usize])
     }
 
     pub fn live_node_count(&self) -> usize {
-        self.nodes.iter().filter(|n| n.alive).count()
+        self.nodes.iter().filter(|n| n.is_alive()).count()
     }
 
     /// Iterates over all live `(NodeId, &SceneNode)` entries in the flat scene arena.
     pub fn iter_nodes(&self) -> impl Iterator<Item = (NodeId, &SceneNode)> {
         self.nodes.iter().enumerate().filter_map(|(i, n)| {
-            n.alive.then_some((
+            n.is_alive().then_some((
                 NodeId {
                     index: i as u32,
                     generation: n.generation,
@@ -531,80 +849,46 @@ impl Scene {
             let slot = &mut self.nodes[index as usize];
             let generation = slot.generation;
             *slot = SceneNode {
-                generation,
-                alive: true,
-                visible: true,
-                parent: None,
-                children: Vec::new(),
                 style,
-                hover_bg: None,
-                active_bg: None,
+                children: Vec::new(),
                 content,
                 semantics: Semantics::default(),
+                parent: None,
+                rare: None,
+                generation,
+                flags: NODE_ALIVE | NODE_VISIBLE,
                 interaction: InteractionState::default(),
                 cursor: CursorShape::Default,
-                computed_rect: Rect::ZERO,
-                scroll_offset: Vec2::ZERO,
-                scroll_content_size: Size::ZERO,
-                last_scroll_dir: ScrollDirection::Idle,
                 dirty: DirtyFlags::ALL,
-                on_click: None,
-                on_hover: None,
-                on_pointer_down: None,
-                on_pointer_move: None,
-                on_blur: None,
-                on_right_click: None,
-                on_dismiss: None,
-                on_text_change: None,
-                on_submit: None,
-                on_key: None,
-                on_scroll_state: None,
-                container_query: None,
             };
+            self.rects[index as usize] = Rect::ZERO;
             NodeId { index, generation }
         } else {
             let index = self.nodes.len() as u32;
             self.nodes.push(SceneNode {
-                generation: 0,
-                alive: true,
-                visible: true,
-                parent: None,
-                children: Vec::new(),
                 style,
-                hover_bg: None,
-                active_bg: None,
+                children: Vec::new(),
                 content,
                 semantics: Semantics::default(),
+                parent: None,
+                rare: None,
+                generation: NonZeroU32::MIN,
+                flags: NODE_ALIVE | NODE_VISIBLE,
                 interaction: InteractionState::default(),
                 cursor: CursorShape::Default,
-                computed_rect: Rect::ZERO,
-                scroll_offset: Vec2::ZERO,
-                scroll_content_size: Size::ZERO,
-                last_scroll_dir: ScrollDirection::Idle,
                 dirty: DirtyFlags::ALL,
-                on_click: None,
-                on_hover: None,
-                on_pointer_down: None,
-                on_pointer_move: None,
-                on_blur: None,
-                on_right_click: None,
-                on_dismiss: None,
-                on_text_change: None,
-                on_submit: None,
-                on_key: None,
-                on_scroll_state: None,
-                container_query: None,
             });
+            self.rects.push(Rect::ZERO);
             NodeId {
                 index,
-                generation: 0,
+                generation: NonZeroU32::MIN,
             }
         }
     }
 
     pub fn node(&self, id: NodeId) -> Option<&SceneNode> {
         let n = self.nodes.get(id.index as usize)?;
-        if n.alive && n.generation == id.generation {
+        if n.is_alive() && n.generation == id.generation {
             Some(n)
         } else {
             None
@@ -613,7 +897,7 @@ impl Scene {
 
     pub fn node_mut(&mut self, id: NodeId) -> Option<&mut SceneNode> {
         let n = self.nodes.get_mut(id.index as usize)?;
-        if n.alive && n.generation == id.generation {
+        if n.is_alive() && n.generation == id.generation {
             Some(n)
         } else {
             None
@@ -637,16 +921,17 @@ impl Scene {
             let Some(n) = self.node_mut(id) else {
                 return;
             };
-            n.alive = false;
-            n.generation = n.generation.wrapping_add(1);
+            n.set_alive(false);
+            n.generation = next_generation(n.generation);
             let ch = std::mem::take(&mut n.children);
-            let vslots = if let NodeContent::VirtualList { visible_slots, .. } = &mut n.content {
-                visible_slots.drain().map(|(_, cid)| cid).collect()
+            let vslots = if let NodeContent::VirtualList(vl) = &mut n.content {
+                vl.visible_slots.drain().map(|(_, cid)| cid).collect()
             } else {
                 Vec::new()
             };
             (ch, vslots)
         };
+        self.rects[id.index as usize] = Rect::ZERO;
         self.free_list.push(id.index);
         self.hovered_chain.retain(|&n| n != id);
         self.pressed_chain.retain(|&n| n != id);
@@ -672,7 +957,7 @@ impl Scene {
 
     pub fn mark_all_dirty(&mut self) {
         for n in &mut self.nodes {
-            if n.alive {
+            if n.is_alive() {
                 n.dirty = DirtyFlags::ALL;
             }
         }
@@ -689,12 +974,12 @@ impl Scene {
             match patch {
                 NodePatch::SetVisible(id, vis) => {
                     let was_modal = self.node(id).is_some_and(|n| {
-                        matches!(n.style.overlay, OverlayKind::ModalDialog { .. })
+                        matches!(n.style.overlay(), OverlayKind::ModalDialog { .. })
                     });
                     if let Some(n) = self.node_mut(id)
-                        && n.visible != vis
+                        && n.is_visible() != vis
                     {
-                        n.visible = vis;
+                        n.set_visible(vis);
                         n.dirty = DirtyFlags::ALL;
                         if was_modal {
                             if vis {
@@ -710,32 +995,27 @@ impl Scene {
                 }
                 NodePatch::SetText(id, next) => {
                     if let Some(n) = self.node_mut(id)
-                        && let NodeContent::Text {
-                            text,
-                            cached,
-                            cached_width,
-                            ..
-                        } = &mut n.content
-                        && *text != next
+                        && let NodeContent::Text(data) = &mut n.content
+                        && data.text != next
                     {
-                        *text = next;
-                        *cached = None;
-                        *cached_width = -1.0;
+                        data.text = next;
+                        data.cached = None;
+                        data.cached_width = -1.0;
                         n.dirty = DirtyFlags::ALL;
                     }
                 }
                 NodePatch::SetTextColor(id, color) => {
                     if let Some(n) = self.node_mut(id)
-                        && let NodeContent::Text { style, cached, .. } = &mut n.content
+                        && let NodeContent::Text(data) = &mut n.content
                     {
-                        style.color = color;
-                        *cached = None;
+                        data.style.color = color;
+                        data.cached = None;
                         n.dirty.insert(DirtyFlags::PAINT);
                     }
                 }
                 NodePatch::SetBg(id, bg) => {
                     if let Some(n) = self.node_mut(id) {
-                        n.style.background = bg;
+                        n.style.set_background(bg);
                         n.dirty.insert(DirtyFlags::PAINT);
                     }
                 }
@@ -753,25 +1033,20 @@ impl Scene {
                     }
                 }
                 NodePatch::SetVirtualCount(id, item_count) => {
+                    let vh = self.node_rect(id).height().max(400.0);
                     if let Some(n) = self.node_mut(id) {
-                        let vh = n.computed_rect.height().max(400.0);
-                        if let NodeContent::VirtualList { state, .. } = &mut n.content {
-                            state.set_item_count(item_count, vh);
+                        if let NodeContent::VirtualList(vl) = &mut n.content {
+                            vl.state.set_item_count(item_count, vh);
                         }
                         n.dirty = DirtyFlags::ALL;
                     }
                 }
                 NodePatch::ScrollVirtualToBottom(id) => {
+                    let vh = self.node_rect(id).height().max(400.0);
                     if let Some(n) = self.node_mut(id) {
-                        let vh = n.computed_rect.height().max(400.0);
-                        if let NodeContent::VirtualList {
-                            state,
-                            on_scroll_bottom_distance,
-                            ..
-                        } = &mut n.content
-                        {
-                            state.scroll_to_bottom(vh);
-                            if let Some(cb) = on_scroll_bottom_distance.clone() {
+                        if let NodeContent::VirtualList(vl) = &mut n.content {
+                            vl.state.scroll_to_bottom(vh);
+                            if let Some(cb) = vl.on_scroll_bottom_distance.clone() {
                                 cb(0.0);
                             }
                         }
@@ -780,10 +1055,10 @@ impl Scene {
                 }
                 NodePatch::ClearTextInput(id) => {
                     if let Some(n) = self.node_mut(id)
-                        && let NodeContent::TextInput { editor, cached, .. } = &mut n.content
+                        && let NodeContent::TextInput(data) = &mut n.content
                     {
-                        editor.clear();
-                        *cached = None;
+                        data.editor.clear();
+                        data.cached = None;
                         n.dirty = DirtyFlags::ALL;
                     }
                 }
@@ -795,7 +1070,9 @@ impl Scene {
                 }
                 NodePatch::SetAnchorPoint(id, pt) => {
                     if let Some(n) = self.node_mut(id)
-                        && let OverlayKind::Popover { anchor_point, .. } = &mut n.style.overlay
+                        && matches!(n.style.overlay(), OverlayKind::Popover { .. })
+                        && let OverlayKind::Popover { anchor_point, .. } =
+                            &mut n.style.extras_mut().overlay
                     {
                         *anchor_point = Some(pt);
                         n.dirty = DirtyFlags::ALL;
@@ -803,7 +1080,9 @@ impl Scene {
                 }
                 NodePatch::SetAnchorNode(id, target) => {
                     if let Some(n) = self.node_mut(id)
-                        && let OverlayKind::Popover { anchor, .. } = &mut n.style.overlay
+                        && matches!(n.style.overlay(), OverlayKind::Popover { .. })
+                        && let OverlayKind::Popover { anchor, .. } =
+                            &mut n.style.extras_mut().overlay
                     {
                         *anchor = target;
                         n.dirty = DirtyFlags::ALL;
@@ -811,9 +1090,9 @@ impl Scene {
                 }
                 NodePatch::RebuildVirtualVisible(id) => {
                     let old_slots: Vec<NodeId> = if let Some(n) = self.node_mut(id)
-                        && let NodeContent::VirtualList { visible_slots, .. } = &mut n.content
+                        && let NodeContent::VirtualList(vl) = &mut n.content
                     {
-                        visible_slots.drain().map(|(_, cid)| cid).collect()
+                        vl.visible_slots.drain().map(|(_, cid)| cid).collect()
                     } else {
                         Vec::new()
                     };
@@ -826,24 +1105,18 @@ impl Scene {
                 }
                 NodePatch::SetImage(id, frame) => {
                     if let Some(n) = self.node_mut(id)
-                        && let NodeContent::Image {
-                            width,
-                            height,
-                            rgba,
-                            dirty,
-                            ..
-                        } = &mut n.content
+                        && let NodeContent::Image(img) = &mut n.content
                     {
-                        *width = frame.width;
-                        *height = frame.height;
-                        *rgba = frame.rgba;
-                        *dirty = true;
+                        img.width = frame.width;
+                        img.height = frame.height;
+                        img.rgba = frame.rgba;
+                        img.dirty = true;
                         n.dirty.insert(DirtyFlags::PAINT);
                     }
                 }
                 NodePatch::SetInvalid(id, inv) => {
                     if let Some(n) = self.node_mut(id) {
-                        n.semantics.invalid = inv;
+                        n.semantics.set_invalid(inv);
                     }
                 }
             }

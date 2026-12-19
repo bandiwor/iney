@@ -8,14 +8,15 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufWriter};
+use std::num::NonZeroU32;
 use std::path::Path;
 use std::time::Instant;
 
 use iney_math::{Color, Corners, Point, Rect, Size, Transform2D};
 
 use crate::{
-    BackdropBlur, BoxShadow, Brush, DisplayList, FrameStats, PixelFormat, Quad, RenderBackend,
-    RenderCmd, TextureId, TexturedQuad,
+    BackdropBlur, BoxShadow, DisplayList, FrameStats, LinearGradient, PixelFormat, QuadFill,
+    RenderBackend, RenderCmd, TextureId, TexturedQuad,
 };
 
 #[derive(Debug, Clone)]
@@ -107,18 +108,24 @@ impl CpuRenderer {
         dst[3] = a + dst[3] * inv;
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_quad(
         &mut self,
-        quad: Quad,
+        quad_bounds: Rect,
+        quad_corners: Corners,
+        solid_fill: Option<Color>,
+        grad_fill: Option<LinearGradient>,
+        border_color: Color,
+        border_width: f32,
         clip_rect: Rect,
         clip_corners: Corners,
         opacity: f32,
         transform: Transform2D,
     ) {
         let s = self.scale_factor;
-        let bounds = transform.transform_rect_bbox(quad.bounds).scale(s);
-        let corners = quad.corners.scale(s).clamp_to_size(bounds.size);
-        let bw = quad.border_width * s;
+        let bounds = transform.transform_rect_bbox(quad_bounds).scale(s);
+        let corners = quad_corners.scale(s).clamp_to_size(bounds.size);
+        let bw = border_width * s;
 
         let visible = bounds.intersection(clip_rect);
         if visible.is_empty() {
@@ -149,26 +156,21 @@ impl CpuRenderer {
                     continue;
                 }
 
-                let fill = match quad.fill {
-                    Brush::Solid(c) => c,
-                    Brush::LinearGradient {
-                        start,
-                        end,
-                        color_start,
-                        color_end,
-                    } => {
-                        let gs = transform.transform_point(start);
-                        let ge = transform.transform_point(end);
-                        let dx = (ge.x - gs.x) * s;
-                        let dy = (ge.y - gs.y) * s;
-                        let denom = (dx * dx + dy * dy).max(1e-5);
-                        let t =
-                            (((fx - gs.x * s) * dx + (fy - gs.y * s) * dy) / denom).clamp(0.0, 1.0);
-                        color_start.mix_oklab(color_end, t)
-                    }
+                let fill = if let Some(c) = solid_fill {
+                    c
+                } else if let Some(g) = grad_fill {
+                    let gs = transform.transform_point(g.start);
+                    let ge = transform.transform_point(g.end);
+                    let dx = (ge.x - gs.x) * s;
+                    let dy = (ge.y - gs.y) * s;
+                    let denom = (dx * dx + dy * dy).max(1e-5);
+                    let t = (((fx - gs.x * s) * dx + (fy - gs.y * s) * dy) / denom).clamp(0.0, 1.0);
+                    g.color_start.mix_oklab(g.color_end, t)
+                } else {
+                    Color::TRANSPARENT
                 };
 
-                let mut premul = if bw > 0.01 && matches!(quad.fill, Brush::Solid(_)) {
+                let mut premul = if bw > 0.01 && solid_fill.is_some() {
                     let inner_cov = (0.5 - (dist + bw)).clamp(0.0, 1.0);
                     let border_cov = (fill_cov - inner_cov).clamp(0.0, 1.0);
                     let pf = [
@@ -178,10 +180,10 @@ impl CpuRenderer {
                         fill.a * inner_cov,
                     ];
                     let pb = [
-                        quad.border_color.r * quad.border_color.a * border_cov,
-                        quad.border_color.g * quad.border_color.a * border_cov,
-                        quad.border_color.b * quad.border_color.a * border_cov,
-                        quad.border_color.a * border_cov,
+                        border_color.r * border_color.a * border_cov,
+                        border_color.g * border_color.a * border_cov,
+                        border_color.b * border_color.a * border_cov,
+                        border_color.a * border_cov,
                     ];
                     let inv_b = 1.0 - pb[3];
                     [
@@ -513,9 +515,9 @@ impl RenderBackend for CpuRenderer {
         pixels: &[u8],
     ) -> TextureId {
         let tid = id.unwrap_or_else(|| {
-            let next = TextureId(self.next_texture_id);
-            self.next_texture_id += 1;
-            next
+            let raw = self.next_texture_id.max(1);
+            self.next_texture_id = raw.saturating_add(1);
+            TextureId(NonZeroU32::new(raw).unwrap_or(NonZeroU32::MIN))
         });
         self.textures.insert(
             tid,
@@ -572,19 +574,59 @@ impl RenderBackend for CpuRenderer {
                         opacity_stack.pop();
                     }
                 }
-                RenderCmd::Quad(quad) => {
-                    self.draw_quad(quad, clip_rect, clip_corners, opacity, transform);
+                RenderCmd::Quad {
+                    bounds,
+                    corners,
+                    fill,
+                    border,
+                } => {
+                    let (solid, grad) = match fill {
+                        QuadFill::Solid(c) => (Some(c), None),
+                        QuadFill::Gradient(gid) => (None, list.gradient(gid)),
+                    };
+                    let (bc, bw) = border
+                        .and_then(|bid| list.border(bid))
+                        .map_or((Color::TRANSPARENT, 0.0), |bd| (bd.color, bd.width));
+                    self.draw_quad(
+                        bounds,
+                        corners,
+                        solid,
+                        grad,
+                        bc,
+                        bw,
+                        clip_rect,
+                        clip_corners,
+                        opacity,
+                        transform,
+                    );
                     instances += 1;
                 }
-                RenderCmd::Shadow(shadow) => {
-                    self.draw_shadow(shadow, clip_rect, clip_corners, opacity, transform);
-                    instances += 1;
+                RenderCmd::Shadow(sh_id) => {
+                    if let Some(shadow) = list.shadow(sh_id) {
+                        self.draw_shadow(shadow, clip_rect, clip_corners, opacity, transform);
+                        instances += 1;
+                    }
                 }
                 RenderCmd::BackdropBlur(blur) => {
                     self.draw_backdrop_blur(blur, clip_rect, clip_corners, opacity, transform);
                     instances += 1;
                 }
-                RenderCmd::TexturedQuad(tq) => {
+                RenderCmd::TexturedQuad {
+                    bounds,
+                    uv,
+                    tint,
+                    texture,
+                    corners,
+                    is_alpha_mask,
+                } => {
+                    let tq = TexturedQuad {
+                        bounds,
+                        uv,
+                        texture,
+                        tint,
+                        corners: corners.map_or(Corners::ZERO, |cid| list.corners(cid)),
+                        is_alpha_mask,
+                    };
                     self.draw_textured(tq, clip_rect, clip_corners, opacity, transform);
                     instances += 1;
                 }
@@ -650,38 +692,39 @@ fn erf_approx(x: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Brush, Quad};
 
     #[test]
     fn cpu_renderer_draws_rounded_quad_shadow_blur_and_gradient() {
         let mut renderer = CpuRenderer::new(160, 120, 1.0);
         let mut list = DisplayList::default();
         list.clear(Color::from_hex(0x0010_141E));
-        list.push(RenderCmd::Shadow(BoxShadow {
+        list.push_shadow(BoxShadow {
             bounds: Rect::new(24.0, 24.0, 112.0, 72.0),
             corners: Corners::all(16.0),
             color: Color::BLACK.with_alpha(0.6),
             blur_radius: 12.0,
             spread: 0.0,
             offset: Point::new(0.0, 4.0),
-        }));
-        list.push(RenderCmd::Quad(Quad {
+        });
+        list.push_quad(Quad {
             bounds: Rect::new(24.0, 24.0, 112.0, 72.0),
             corners: Corners::all(16.0),
-            fill: Brush::LinearGradient {
-                start: Point::new(24.0, 24.0),
-                end: Point::new(136.0, 96.0),
-                color_start: Color::oklch(0.65, 0.18, 250.0),
-                color_end: Color::oklch(0.70, 0.17, 175.0),
-            },
+            fill: Brush::linear_gradient(
+                Point::new(24.0, 24.0),
+                Point::new(136.0, 96.0),
+                Color::oklch(0.65, 0.18, 250.0),
+                Color::oklch(0.70, 0.17, 175.0),
+            ),
             border_color: Color::WHITE.with_alpha(0.4),
             border_width: 0.0,
-        }));
-        list.push(RenderCmd::BackdropBlur(BackdropBlur {
+        });
+        list.push_backdrop_blur(BackdropBlur {
             bounds: Rect::new(40.0, 40.0, 80.0, 40.0),
             corners: Corners::all(10.0),
             radius: 6.0,
             tint: Color::WHITE.with_alpha(0.15),
-        }));
+        });
 
         let stats = renderer.render(&list).expect("cpu render");
         assert_eq!(stats.instances, 3);

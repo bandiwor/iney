@@ -19,7 +19,7 @@ impl RenderBackend for MetalRendererStub {
         _format: PixelFormat,
         _pixels: &[u8],
     ) -> TextureId {
-        id.unwrap_or(TextureId(1))
+        id.unwrap_or(TextureId::R8_DEFAULT)
     }
     fn render(&mut self, _list: &DisplayList) -> io::Result<FrameStats> {
         Err(io::Error::new(
@@ -42,7 +42,7 @@ impl RenderBackend for Dx12RendererStub {
         _format: PixelFormat,
         _pixels: &[u8],
     ) -> TextureId {
-        id.unwrap_or(TextureId(1))
+        id.unwrap_or(TextureId::R8_DEFAULT)
     }
     fn render(&mut self, _list: &DisplayList) -> io::Result<FrameStats> {
         Err(io::Error::new(

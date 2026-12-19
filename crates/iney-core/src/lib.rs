@@ -8,6 +8,8 @@ pub mod scene;
 pub mod style;
 pub mod virtual_list;
 
+use std::num::NonZeroU32;
+
 use iney_math::Size;
 
 pub use app::{HeadlessApp, PerfTelemetry, current_rss_mb};
@@ -25,12 +27,25 @@ pub use style::{
 };
 pub use virtual_list::VirtualListState;
 
-/// Generational node handle inside the flat scene arena.
+/// Generational node handle inside the flat scene arena (`Option<NodeId>` is 8 bytes via niche).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NodeId {
     pub index: u32,
-    pub generation: u32,
+    pub generation: NonZeroU32,
 }
+
+#[inline]
+pub(crate) const fn next_generation(g: NonZeroU32) -> NonZeroU32 {
+    match g.checked_add(1) {
+        Some(next) => next,
+        None => NonZeroU32::MIN,
+    }
+}
+
+const _: () = {
+    assert!(size_of::<NodeId>() == 8);
+    assert!(size_of::<Option<NodeId>>() == 8);
+};
 
 /// Constraints passed top-down during single-pass layout (`Constraints -> Size`).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -193,11 +208,7 @@ mod tests {
         );
 
         // Click button -> signal increments.
-        let btn_rect = app
-            .scene()
-            .node(btn_id.get().expect("btn"))
-            .expect("btn node")
-            .computed_rect;
+        let btn_rect = app.scene().node_rect(btn_id.get().expect("btn"));
         app.click(btn_rect.center());
         assert_eq!(count.get(), 1);
 
@@ -214,11 +225,7 @@ mod tests {
         assert!(!modal_open.get(), "outside click must light-dismiss modal");
 
         // Focus text input, type Cyrillic + Latin, and press Enter.
-        let inp_rect = app
-            .scene()
-            .node(input_id.get().expect("input"))
-            .expect("input node")
-            .computed_rect;
+        let inp_rect = app.scene().node_rect(input_id.get().expect("input"));
         app.render_frame().expect("post-modal frame");
         app.click(inp_rect.center());
         app.type_text("Привет iney");
@@ -245,11 +252,7 @@ mod tests {
         });
 
         app.render_frame().expect("render");
-        let rect = app
-            .scene()
-            .node(pop_id.get().expect("pop"))
-            .expect("pop node")
-            .computed_rect;
+        let rect = app.scene().node_rect(pop_id.get().expect("pop"));
         assert!(
             rect.right() <= 800.0,
             "popover overflowed right edge: {rect:?}"
@@ -294,11 +297,7 @@ mod tests {
         });
         app.render_frame().expect("render");
 
-        let txt_rect = app
-            .scene()
-            .node(txt_id.get().expect("txt"))
-            .expect("txt node")
-            .computed_rect;
+        let txt_rect = app.scene().node_rect(txt_id.get().expect("txt"));
         app.scene_mut().handle_pointer_move(txt_rect.center());
         assert_eq!(
             app.scene().cursor_shape(),
@@ -310,7 +309,7 @@ mod tests {
                 .node(btn_id.get().expect("btn"))
                 .expect("btn node")
                 .interaction
-                .hovered,
+                .hovered(),
             "parent button must stay hovered when pointer is over its text child"
         );
 
@@ -348,11 +347,7 @@ mod tests {
         });
         app.render_frame().expect("render");
 
-        let rect = app
-            .scene()
-            .node(track_id.get().expect("track"))
-            .expect("track node")
-            .computed_rect;
+        let rect = app.scene().node_rect(track_id.get().expect("track"));
         let start = Point::new(rect.left() + rect.width() * 0.2, rect.center().y);
         app.scene_mut().handle_pointer_move(start);
         app.scene_mut()
@@ -399,11 +394,7 @@ mod tests {
             )
         });
         app.render_frame().expect("render");
-        let rect = app
-            .scene()
-            .node(inp_id.get().expect("inp"))
-            .expect("inp node")
-            .computed_rect;
+        let rect = app.scene().node_rect(inp_id.get().expect("inp"));
         app.click(rect.center());
         app.type_text("Hello world");
         assert_eq!(current.get(), "Hello world");
@@ -493,7 +484,7 @@ mod tests {
             .scene()
             .node(scroll_id.get().expect("scroll"))
             .expect("scroll node")
-            .scroll_offset;
+            .scroll_offset();
         assert_eq!(
             offset.y, 0.0,
             "background scroll container must not scroll while modal is open"

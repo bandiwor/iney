@@ -34,11 +34,12 @@ impl Scene {
 
     fn find_overlays(&self, id: NodeId, cb: &mut impl FnMut(NodeId, OverlayKind)) {
         let Some(n) = self.node(id) else { return };
-        if !n.visible {
+        if !n.is_visible() {
             return;
         }
-        if !matches!(n.style.overlay, OverlayKind::None) {
-            cb(id, n.style.overlay);
+        let ov = n.style.overlay();
+        if !matches!(ov, OverlayKind::None) {
+            cb(id, ov);
         }
         for &cid in &n.children {
             self.find_overlays(cid, cb);
@@ -53,7 +54,7 @@ impl Scene {
                 return Some(hit);
             }
             if let Some(n) = self.node(ov)
-                && matches!(n.style.overlay, OverlayKind::ModalDialog { .. })
+                && matches!(n.style.overlay(), OverlayKind::ModalDialog { .. })
             {
                 // Underlying tree is inert behind modal scrim!
                 return None;
@@ -65,16 +66,16 @@ impl Scene {
 
     fn hit_test_subtree(&self, id: NodeId, point: Point) -> Option<NodeId> {
         let n = self.node(id)?;
-        if !n.visible || n.semantics.inert || n.style.display == DisplayMode::None {
+        if !n.is_visible() || n.semantics.inert() || n.style.display == DisplayMode::None {
             return None;
         }
-        let hit_rect = n.computed_rect.outset(n.style.hit_slop);
+        let hit_rect = self.rect_unchecked(id).outset(n.style.hit_slop());
         if n.style.overflow != Overflow::Visible && !hit_rect.contains(point) {
             return None;
         }
 
-        if let NodeContent::VirtualList { visible_slots, .. } = &n.content {
-            let mut ids: Vec<NodeId> = visible_slots.values().copied().collect();
+        if let NodeContent::VirtualList(vl) = &n.content {
+            let mut ids: Vec<NodeId> = vl.visible_slots.values().copied().collect();
             ids.reverse();
             for cid in ids {
                 if let Some(hit) = self.hit_test_subtree(cid, point) {
@@ -84,7 +85,7 @@ impl Scene {
         } else {
             for &cid in n.children.iter().rev() {
                 if let Some(c) = self.node(cid)
-                    && matches!(c.style.overlay, OverlayKind::None)
+                    && matches!(c.style.overlay(), OverlayKind::None)
                     && let Some(hit) = self.hit_test_subtree(cid, point)
                 {
                     return Some(hit);
@@ -112,17 +113,17 @@ impl Scene {
     fn resolve_cursor_for_chain(&self, chain: &[NodeId]) -> CursorShape {
         for &id in chain {
             let Some(n) = self.node(id) else { continue };
-            if n.semantics.disabled {
+            if n.semantics.disabled() {
                 return CursorShape::NotAllowed;
             }
             if n.cursor != CursorShape::Default {
                 return n.cursor;
             }
-            if matches!(n.content, NodeContent::TextInput { .. }) {
+            if matches!(n.content, NodeContent::TextInput(_)) {
                 return CursorShape::Text;
             }
-            if n.on_click.is_some()
-                || n.on_pointer_move.is_some()
+            if n.has_click()
+                || n.has_pointer_move()
                 || matches!(
                     n.semantics.role,
                     Role::Button
@@ -144,10 +145,10 @@ impl Scene {
         let mut cur = start;
         while let Some(id) = cur {
             if let Some(n) = self.node(id) {
-                if n.semantics.disabled {
+                if n.semantics.disabled() {
                     return None;
                 }
-                if n.on_click.is_some() {
+                if n.has_click() {
                     return Some(id);
                 }
                 cur = n.parent;
@@ -163,9 +164,13 @@ impl Scene {
 
         // Active pointer capture (Slider thumb drag or TextInput mouse-drag selection).
         if let Some(cap_id) = self.drag_capture_node {
-            let drag = self
-                .node(cap_id)
-                .and_then(|n| n.on_pointer_move.clone().map(|cb| (cb, n.computed_rect)));
+            let cap_rect = self.rect_unchecked(cap_id);
+            let drag = self.node(cap_id).and_then(|n| {
+                n.rare
+                    .as_deref()
+                    .and_then(|r| r.on_pointer_move.clone())
+                    .map(|cb| (cb, cap_rect))
+            });
             if let Some((cb, rect)) = drag {
                 cb(pos, rect);
                 self.cursor_shape = CursorShape::Grabbing;
@@ -173,26 +178,21 @@ impl Scene {
                 return;
             }
             let text_dragged = if let Some(n) = self.node_mut(cap_id)
-                && let NodeContent::TextInput {
-                    editor,
-                    style: tstyle,
-                    cached,
-                    ..
-                } = &mut n.content
+                && let NodeContent::TextInput(data) = &mut n.content
             {
-                if !editor.display_text().is_empty()
-                    && let Some(shaped) = cached.as_ref()
+                if !data.editor.display_text().is_empty()
+                    && let Some(shaped) = data.cached.as_ref()
                 {
                     let local = Point::new(
-                        pos.x - (n.computed_rect.left() + n.style.padding.left),
-                        pos.y - (n.computed_rect.top() + n.style.padding.top),
+                        pos.x - (cap_rect.left() + n.style.padding.left),
+                        pos.y - (cap_rect.top() + n.style.padding.top),
                     );
                     let idx = shaped.hit_byte_index(
-                        editor.text(),
+                        data.editor.text(),
                         local,
-                        tstyle.size * tstyle.line_height,
+                        data.style.size * data.style.line_height,
                     );
-                    editor.set_caret(idx, true);
+                    data.editor.set_caret(idx, true);
                     n.dirty.insert(DirtyFlags::PAINT);
                 }
                 true
@@ -217,8 +217,8 @@ impl Scene {
                 if !self.hovered_chain.contains(&old_id)
                     && let Some(n) = self.node_mut(old_id)
                 {
-                    n.interaction.hovered = false;
-                    if let Some(cb) = n.on_hover.clone() {
+                    n.interaction.set_hovered(false);
+                    if let Some(cb) = n.rare.as_deref().and_then(|r| r.on_hover.clone()) {
                         leave_cbs.push(cb);
                     }
                 }
@@ -232,8 +232,8 @@ impl Scene {
             let mut enter_cbs = Vec::new();
             for new_id in entered {
                 if let Some(n) = self.node_mut(new_id) {
-                    n.interaction.hovered = true;
-                    if let Some(cb) = n.on_hover.clone() {
+                    n.interaction.set_hovered(true);
+                    if let Some(cb) = n.rare.as_deref().and_then(|r| r.on_hover.clone()) {
                         enter_cbs.push(cb);
                     }
                 }
@@ -259,17 +259,17 @@ impl Scene {
             if let Some(&top_ov) = overlays.last() {
                 let inside_ov = self.hit_test_subtree(top_ov, pos).is_some();
                 if !inside_ov && let Some(n) = self.node(top_ov) {
-                    let light_dismiss = match n.style.overlay {
+                    let light_dismiss = match n.style.overlay() {
                         OverlayKind::ModalDialog { light_dismiss, .. }
                         | OverlayKind::Popover { light_dismiss, .. } => light_dismiss,
                         OverlayKind::None => false,
                     };
                     if light_dismiss {
-                        let cb = n.on_dismiss.clone();
+                        let cb = n.rare.as_deref().and_then(|r| r.on_dismiss.clone());
                         if let Some(cb) = cb {
                             cb();
                         } else if let Some(nm) = self.node_mut(top_ov) {
-                            nm.visible = false;
+                            nm.set_visible(false);
                         }
                         self.needs_redraw = true;
                         return;
@@ -281,7 +281,9 @@ impl Scene {
             if button == MouseButton::Right {
                 if let Some(mut cur) = target {
                     loop {
-                        let cb = self.node(cur).and_then(|n| n.on_right_click.clone());
+                        let cb = self
+                            .node(cur)
+                            .and_then(|n| n.rare.as_deref().and_then(|r| r.on_right_click.clone()));
                         if let Some(cb) = cb {
                             cb(pos);
                             self.needs_redraw = true;
@@ -301,7 +303,7 @@ impl Scene {
                 let chain = self.ancestor_chain(target);
                 for &id in &chain {
                     if let Some(n) = self.node_mut(id) {
-                        n.interaction.pressed = true;
+                        n.interaction.set_pressed(true);
                     }
                 }
                 self.pressed_chain = chain;
@@ -315,8 +317,9 @@ impl Scene {
                     if let Some(fid) = focus_target
                         && self
                             .node(fid)
-                            .is_some_and(|n| matches!(n.content, NodeContent::TextInput { .. }))
+                            .is_some_and(|n| matches!(n.content, NodeContent::TextInput(_)))
                     {
+                        let frect = self.rect_unchecked(fid);
                         let now = Instant::now();
                         let is_double = self.last_click.is_some_and(|(prev_t, prev_id)| {
                             prev_id == fid
@@ -324,37 +327,32 @@ impl Scene {
                         });
                         if is_double {
                             if let Some(n) = self.node_mut(fid)
-                                && let NodeContent::TextInput { editor, .. } = &mut n.content
+                                && let NodeContent::TextInput(data) = &mut n.content
                             {
-                                editor.select_all();
+                                data.editor.select_all();
                                 n.dirty.insert(DirtyFlags::PAINT);
                             }
                             self.last_click = None;
                         } else {
                             if let Some(n) = self.node_mut(fid)
-                                && let NodeContent::TextInput {
-                                    editor,
-                                    style: tstyle,
-                                    cached,
-                                    ..
-                                } = &mut n.content
+                                && let NodeContent::TextInput(data) = &mut n.content
                             {
-                                let idx = if !editor.display_text().is_empty()
-                                    && let Some(shaped) = cached.as_ref()
+                                let idx = if !data.editor.display_text().is_empty()
+                                    && let Some(shaped) = data.cached.as_ref()
                                 {
                                     let local = Point::new(
-                                        pos.x - (n.computed_rect.left() + n.style.padding.left),
-                                        pos.y - (n.computed_rect.top() + n.style.padding.top),
+                                        pos.x - (frect.left() + n.style.padding.left),
+                                        pos.y - (frect.top() + n.style.padding.top),
                                     );
                                     shaped.hit_byte_index(
-                                        editor.text(),
+                                        data.editor.text(),
                                         local,
-                                        tstyle.size * tstyle.line_height,
+                                        data.style.size * data.style.line_height,
                                     )
                                 } else {
                                     0
                                 };
-                                editor.set_caret(idx, false);
+                                data.editor.set_caret(idx, false);
                                 n.dirty.insert(DirtyFlags::PAINT);
                             }
                             self.drag_capture_node = Some(fid);
@@ -371,8 +369,9 @@ impl Scene {
                     // NEVER hijacked by outer drag containers!
                     let mut cur = tid;
                     loop {
+                        let rect = self.rect_unchecked(cur);
                         let action = self.node(cur).map(|n| {
-                            let interactive = n.on_click.is_some()
+                            let interactive = n.has_click()
                                 || matches!(
                                     n.semantics.role,
                                     Role::Button
@@ -383,16 +382,19 @@ impl Scene {
                                         | Role::Tab
                                         | Role::MenuItem
                                 );
+                            let (on_down, has_drag) =
+                                n.rare.as_deref().map_or((None, false), |r| {
+                                    (r.on_pointer_down.clone(), r.on_pointer_move.is_some())
+                                });
                             (
-                                n.semantics.disabled,
+                                n.semantics.disabled(),
                                 interactive,
-                                n.on_pointer_down.clone(),
-                                n.on_pointer_move.is_some(),
-                                n.computed_rect,
+                                on_down,
+                                has_drag,
                                 n.parent,
                             )
                         });
-                        let Some((disabled, interactive, on_down, has_drag, rect, parent)) = action
+                        let Some((disabled, interactive, on_down, has_drag, parent)) = action
                         else {
                             break;
                         };
@@ -426,7 +428,7 @@ impl Scene {
             let pressed_ids = std::mem::take(&mut self.pressed_chain);
             for id in pressed_ids {
                 if let Some(n) = self.node_mut(id) {
-                    n.interaction.pressed = false;
+                    n.interaction.set_pressed(false);
                 }
             }
             if let Some(prev) = self.pressed_node.take()
@@ -437,7 +439,9 @@ impl Scene {
                 let release_btn = self.find_clickable_ancestor(release_hit);
                 if let Some(btn_id) = release_btn
                     && press_btn == Some(btn_id)
-                    && let Some(cb) = self.node(btn_id).and_then(|n| n.on_click.clone())
+                    && let Some(cb) = self
+                        .node(btn_id)
+                        .and_then(|n| n.rare.as_deref().and_then(|r| r.on_click.clone()))
                 {
                     cb();
                 }
@@ -461,6 +465,7 @@ impl Scene {
         };
 
         loop {
+            let cur_rect = self.rect_unchecked(cur);
             let mut handled = false;
             let mut scroll_cb = None;
             let mut dist_cb = None;
@@ -468,36 +473,33 @@ impl Scene {
             let mut scroll_y_val = 0.0_f32;
 
             if let Some(n) = self.node_mut(cur) {
-                let vh = (n.computed_rect.height() - n.style.padding.vertical_sum()).max(1.0);
-                if let NodeContent::VirtualList {
-                    state,
-                    on_scroll_bottom_distance,
-                    ..
-                } = &mut n.content
-                {
-                    state.scroll_by(delta_y * 3.0, vh);
-                    dist_val = state.distance_from_bottom(vh);
-                    scroll_y_val = (state.anchor_index as f32) * 74.0 + state.anchor_offset;
-                    dist_cb.clone_from(on_scroll_bottom_distance);
-                    scroll_cb.clone_from(&n.on_scroll_state);
-                    n.last_scroll_dir = dir;
+                let vh = (cur_rect.height() - n.style.padding.vertical_sum()).max(1.0);
+                if let NodeContent::VirtualList(vl) = &mut n.content {
+                    vl.state.scroll_by(delta_y * 3.0, vh);
+                    dist_val = vl.state.distance_from_bottom(vh);
+                    scroll_y_val = (vl.state.anchor_index as f32) * 74.0 + vl.state.anchor_offset;
+                    dist_cb.clone_from(&vl.on_scroll_bottom_distance);
+                    scroll_cb = n.rare.as_deref().and_then(|r| r.on_scroll_state.clone());
+                    n.scroll_mut().last_dir = dir;
                     n.dirty = DirtyFlags::ALL;
                     handled = true;
                 } else if matches!(
                     n.style.overflow,
                     Overflow::ScrollY | Overflow::ScrollX | Overflow::ScrollBoth
                 ) {
-                    let max_y = (n.scroll_content_size.height - n.computed_rect.height()).max(0.0);
-                    let max_x = (n.scroll_content_size.width - n.computed_rect.width()).max(0.0);
-                    if matches!(n.style.overflow, Overflow::ScrollY | Overflow::ScrollBoth) {
-                        n.scroll_offset.y = (n.scroll_offset.y + delta_y * 3.0).clamp(0.0, max_y);
+                    let overflow = n.style.overflow;
+                    scroll_cb = n.rare.as_deref().and_then(|r| r.on_scroll_state.clone());
+                    let sc = n.scroll_mut();
+                    let max_y = (sc.content_size.height - cur_rect.height()).max(0.0);
+                    let max_x = (sc.content_size.width - cur_rect.width()).max(0.0);
+                    if matches!(overflow, Overflow::ScrollY | Overflow::ScrollBoth) {
+                        sc.offset.y = (sc.offset.y + delta_y * 3.0).clamp(0.0, max_y);
                     }
-                    if matches!(n.style.overflow, Overflow::ScrollX | Overflow::ScrollBoth) {
-                        n.scroll_offset.x = (n.scroll_offset.x + delta_x * 3.0).clamp(0.0, max_x);
+                    if matches!(overflow, Overflow::ScrollX | Overflow::ScrollBoth) {
+                        sc.offset.x = (sc.offset.x + delta_x * 3.0).clamp(0.0, max_x);
                     }
-                    scroll_y_val = n.scroll_offset.y;
-                    scroll_cb.clone_from(&n.on_scroll_state);
-                    n.last_scroll_dir = dir;
+                    scroll_y_val = sc.offset.y;
+                    sc.last_dir = dir;
                     n.dirty = DirtyFlags::ALL;
                     handled = true;
                 }
@@ -517,7 +519,7 @@ impl Scene {
             // contain scroll gestures inside modal dialogs so the background page never scrolls.
             if self
                 .node(cur)
-                .is_some_and(|n| matches!(n.style.overlay, OverlayKind::ModalDialog { .. }))
+                .is_some_and(|n| matches!(n.style.overlay(), OverlayKind::ModalDialog { .. }))
             {
                 return;
             }
@@ -545,11 +547,13 @@ impl Scene {
         if key == Key::Escape {
             let overlays = self.visible_overlays();
             if let Some(&top_ov) = overlays.last() {
-                let cb = self.node(top_ov).and_then(|n| n.on_dismiss.clone());
+                let cb = self
+                    .node(top_ov)
+                    .and_then(|n| n.rare.as_deref().and_then(|r| r.on_dismiss.clone()));
                 if let Some(cb) = cb {
                     cb();
                 } else if let Some(n) = self.node_mut(top_ov) {
-                    n.visible = false;
+                    n.set_visible(false);
                 }
                 return;
             }
@@ -567,7 +571,9 @@ impl Scene {
             return;
         };
 
-        if let Some(on_key) = self.node(fid).and_then(|n| n.on_key.clone())
+        if let Some(on_key) = self
+            .node(fid)
+            .and_then(|n| n.rare.as_deref().and_then(|r| r.on_key.clone()))
             && on_key(key, modifiers)
         {
             return;
@@ -576,72 +582,72 @@ impl Scene {
         // Handle TextInput editing shortcuts + text insertion.
         let is_text_input = self
             .node(fid)
-            .is_some_and(|n| matches!(n.content, NodeContent::TextInput { .. }));
+            .is_some_and(|n| matches!(n.content, NodeContent::TextInput(_)));
         if is_text_input {
             let mut changed_text: Option<String> = None;
             let mut submitted_text: Option<String> = None;
             let mut copy_out: Option<String> = None;
 
             if let Some(n) = self.node_mut(fid)
-                && let NodeContent::TextInput { editor, cached, .. } = &mut n.content
+                && let NodeContent::TextInput(data) = &mut n.content
             {
                 let mut mutated = false;
                 match key {
                     // IME-safe Enter-to-submit (Modern Web Guidance `ime-safe-enter-submit`):
                     // never submit while an IME composition string is active.
-                    Key::Enter if !modifiers.shift && !editor.multiline => {
-                        if !editor.is_composing() {
-                            submitted_text = Some(editor.text().to_owned());
+                    Key::Enter if !modifiers.shift && !data.editor.multiline => {
+                        if !data.editor.is_composing() {
+                            submitted_text = Some(data.editor.text().to_owned());
                         }
                     }
                     Key::Enter => {
-                        if !editor.is_composing() {
-                            editor.insert_text("\n");
+                        if !data.editor.is_composing() {
+                            data.editor.insert_text("\n");
                             mutated = true;
                         }
                     }
                     Key::Backspace => {
-                        editor.backspace(modifiers.ctrl);
+                        data.editor.backspace(modifiers.ctrl);
                         mutated = true;
                     }
                     Key::Delete => {
-                        editor.delete_forward(modifiers.ctrl);
+                        data.editor.delete_forward(modifiers.ctrl);
                         mutated = true;
                     }
-                    Key::ArrowLeft => editor.move_left(modifiers.shift, modifiers.ctrl),
-                    Key::ArrowRight => editor.move_right(modifiers.shift, modifiers.ctrl),
-                    Key::Home => editor.move_home(modifiers.shift),
-                    Key::End => editor.move_end(modifiers.shift),
-                    Key::Character('a' | 'A') if modifiers.ctrl => editor.select_all(),
+                    Key::ArrowLeft => data.editor.move_left(modifiers.shift, modifiers.ctrl),
+                    Key::ArrowRight => data.editor.move_right(modifiers.shift, modifiers.ctrl),
+                    Key::Home => data.editor.move_home(modifiers.shift),
+                    Key::End => data.editor.move_end(modifiers.shift),
+                    Key::Character('a' | 'A') if modifiers.ctrl => data.editor.select_all(),
                     Key::Character('c' | 'C') if modifiers.ctrl => {
-                        if editor.has_selection() {
-                            copy_out = Some(editor.selected_text().to_owned());
+                        if data.editor.has_selection() {
+                            copy_out = Some(data.editor.selected_text().to_owned());
                         }
                     }
                     Key::Character('x' | 'X') if modifiers.ctrl => {
-                        if editor.has_selection() {
-                            copy_out = Some(editor.delete_selection());
+                        if data.editor.has_selection() {
+                            copy_out = Some(data.editor.delete_selection());
                             mutated = true;
                         }
                     }
                     Key::Character('v' | 'V') if modifiers.ctrl => {
                         if let Some(clip) = clipboard_in {
-                            editor.insert_text(&clip);
+                            data.editor.insert_text(&clip);
                             mutated = true;
                         }
                     }
                     Key::Character('z' | 'Z') if modifiers.ctrl => {
                         mutated = if modifiers.shift {
-                            editor.redo()
+                            data.editor.redo()
                         } else {
-                            editor.undo()
+                            data.editor.undo()
                         };
                     }
                     Key::Character('y' | 'Y') if modifiers.ctrl => {
-                        mutated = editor.redo();
+                        mutated = data.editor.redo();
                     }
                     Key::Space => {
-                        editor.insert_text(" ");
+                        data.editor.insert_text(" ");
                         mutated = true;
                     }
                     _ => {
@@ -649,15 +655,15 @@ impl Scene {
                             && !modifiers.alt
                             && let Some(t) = text
                         {
-                            editor.insert_text(t);
+                            data.editor.insert_text(t);
                             mutated = true;
                         }
                     }
                 }
                 if mutated {
-                    *cached = None;
+                    data.cached = None;
                     n.dirty = DirtyFlags::ALL;
-                    changed_text = Some(editor.text().to_owned());
+                    changed_text = Some(data.editor.text().to_owned());
                 } else {
                     n.dirty.insert(DirtyFlags::PAINT);
                 }
@@ -667,12 +673,16 @@ impl Scene {
                 self.pending_clipboard_write = Some(clip);
             }
             if let Some(txt) = changed_text
-                && let Some(cb) = self.node(fid).and_then(|n| n.on_text_change.clone())
+                && let Some(cb) = self
+                    .node(fid)
+                    .and_then(|n| n.rare.as_deref().and_then(|r| r.on_text_change.clone()))
             {
                 cb(&txt);
             }
             if let Some(txt) = submitted_text
-                && let Some(cb) = self.node(fid).and_then(|n| n.on_submit.clone())
+                && let Some(cb) = self
+                    .node(fid)
+                    .and_then(|n| n.rare.as_deref().and_then(|r| r.on_submit.clone()))
             {
                 cb(&txt);
             }
@@ -682,10 +692,10 @@ impl Scene {
         // Activate focused button/control on Enter or Space (WCAG keyboard operability).
         if matches!(key, Key::Enter | Key::Space)
             && let Some(cb) = self.node(fid).and_then(|n| {
-                if n.semantics.disabled {
+                if n.semantics.disabled() {
                     None
                 } else {
-                    n.on_click.clone()
+                    n.rare.as_deref().and_then(|r| r.on_click.clone())
                 }
             })
         {
@@ -699,30 +709,32 @@ impl Scene {
         };
         let mut changed_text = None;
         if let Some(n) = self.node_mut(fid)
-            && let NodeContent::TextInput { editor, cached, .. } = &mut n.content
+            && let NodeContent::TextInput(data) = &mut n.content
         {
             match event {
                 ImeEvent::Preedit { text, .. } => {
-                    editor.set_preedit(Some(text));
-                    *cached = None;
+                    data.editor.set_preedit(Some(text));
+                    data.cached = None;
                     n.dirty = DirtyFlags::ALL;
                 }
                 ImeEvent::Commit(text) => {
-                    editor.commit_ime(&text);
-                    *cached = None;
+                    data.editor.commit_ime(&text);
+                    data.cached = None;
                     n.dirty = DirtyFlags::ALL;
-                    changed_text = Some(editor.text().to_owned());
+                    changed_text = Some(data.editor.text().to_owned());
                 }
                 ImeEvent::Disabled => {
-                    editor.set_preedit(None);
-                    *cached = None;
+                    data.editor.set_preedit(None);
+                    data.cached = None;
                 }
                 ImeEvent::Enabled => {}
             }
             self.needs_redraw = true;
         }
         if let Some(txt) = changed_text
-            && let Some(cb) = self.node(fid).and_then(|n| n.on_text_change.clone())
+            && let Some(cb) = self
+                .node(fid)
+                .and_then(|n| n.rare.as_deref().and_then(|r| r.on_text_change.clone()))
         {
             cb(&txt);
         }
@@ -733,16 +745,16 @@ impl Scene {
             if let Some(fid) = target
                 && let Some(n) = self.node_mut(fid)
             {
-                n.interaction.focus_visible = focus_visible;
+                n.interaction.set_focus_visible(focus_visible);
             }
             return;
         }
         let blur_cb = if let Some(prev) = self.focused_node
             && let Some(n) = self.node_mut(prev)
         {
-            n.interaction.focused = false;
-            n.interaction.focus_visible = false;
-            n.on_blur.clone()
+            n.interaction.set_focused(false);
+            n.interaction.set_focus_visible(false);
+            n.rare.as_deref().and_then(|r| r.on_blur.clone())
         } else {
             None
         };
@@ -750,8 +762,8 @@ impl Scene {
         if let Some(next) = target
             && let Some(n) = self.node_mut(next)
         {
-            n.interaction.focused = true;
-            n.interaction.focus_visible = focus_visible;
+            n.interaction.set_focused(true);
+            n.interaction.set_focus_visible(focus_visible);
         }
         if let Some(cb) = blur_cb {
             cb();
@@ -762,7 +774,7 @@ impl Scene {
     fn find_focusable_ancestor(&self, mut id: NodeId) -> Option<NodeId> {
         loop {
             let n = self.node(id)?;
-            if n.semantics.focusable && !n.semantics.disabled {
+            if n.semantics.focusable() && !n.semantics.disabled() {
                 return Some(id);
             }
             id = n.parent?;
@@ -801,13 +813,13 @@ impl Scene {
 
     fn collect_focusables(&self, id: NodeId, out: &mut Vec<NodeId>, allow_root_overlay: bool) {
         let Some(n) = self.node(id) else { return };
-        if !n.visible || n.semantics.inert || n.style.display == DisplayMode::None {
+        if !n.is_visible() || n.semantics.inert() || n.style.display == DisplayMode::None {
             return;
         }
-        if !allow_root_overlay && !matches!(n.style.overlay, OverlayKind::None) {
+        if !allow_root_overlay && !matches!(n.style.overlay(), OverlayKind::None) {
             return;
         }
-        if n.semantics.focusable && !n.semantics.disabled {
+        if n.semantics.focusable() && !n.semantics.disabled() {
             out.push(id);
         }
         for &cid in &n.children {

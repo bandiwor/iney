@@ -640,7 +640,11 @@ impl RenderBackend for VulkanRenderer {
         } else {
             VK_FORMAT_R8G8B8A8_SRGB
         };
-        let tid = id.unwrap_or(if is_r8 { TextureId(1) } else { TextureId(2) });
+        let tid = id.unwrap_or(if is_r8 {
+            TextureId::R8_DEFAULT
+        } else {
+            TextureId::RGBA_DEFAULT
+        });
 
         if (pixels.len() as u64) > self.staging_buf.size
             && self.recreate_staging_buffer(pixels.len() as u64).is_err()
@@ -1002,7 +1006,7 @@ impl Drop for VulkanRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BackdropBlur, BoxShadow, Brush, Quad, RenderCmd};
+    use crate::{BackdropBlur, BoxShadow, Brush, Quad};
     use iney_math::{Color, Corners, Point, Rect};
 
     #[test]
@@ -1012,32 +1016,32 @@ mod tests {
         };
         let mut list = DisplayList::default();
         list.clear(Color::from_hex(0x0010_141E));
-        list.push(RenderCmd::Shadow(BoxShadow {
+        list.push_shadow(BoxShadow {
             bounds: Rect::new(24.0, 24.0, 112.0, 72.0),
             corners: Corners::all(16.0),
             color: Color::BLACK.with_alpha(0.6),
             blur_radius: 12.0,
             spread: 0.0,
             offset: Point::new(0.0, 4.0),
-        }));
-        list.push(RenderCmd::Quad(Quad {
+        });
+        list.push_quad(Quad {
             bounds: Rect::new(24.0, 24.0, 112.0, 72.0),
             corners: Corners::all(16.0),
-            fill: Brush::LinearGradient {
-                start: Point::new(24.0, 24.0),
-                end: Point::new(136.0, 96.0),
-                color_start: Color::oklch(0.65, 0.18, 250.0),
-                color_end: Color::oklch(0.70, 0.17, 175.0),
-            },
+            fill: Brush::linear_gradient(
+                Point::new(24.0, 24.0),
+                Point::new(136.0, 96.0),
+                Color::oklch(0.65, 0.18, 250.0),
+                Color::oklch(0.70, 0.17, 175.0),
+            ),
             border_color: Color::WHITE.with_alpha(0.3),
             border_width: 0.0,
-        }));
-        list.push(RenderCmd::BackdropBlur(BackdropBlur {
+        });
+        list.push_backdrop_blur(BackdropBlur {
             bounds: Rect::new(40.0, 40.0, 80.0, 40.0),
             corners: Corners::all(10.0),
             radius: 6.0,
             tint: Color::WHITE.with_alpha(0.15),
-        }));
+        });
 
         let stats = vk.render(&list).expect("vulkan render");
         assert!(stats.draw_calls >= 3, "expected SDF + Kawase blur passes");

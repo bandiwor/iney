@@ -3,7 +3,7 @@
 use iney_math::{Corners, Rect, Transform2D};
 
 use super::{GpuInstance, MAX_INSTANCES, VulkanRenderer};
-use crate::{Brush, DisplayList, RenderCmd};
+use crate::{DisplayList, QuadFill, RenderCmd};
 
 impl VulkanRenderer {
     pub(super) fn encode_display_list(
@@ -61,30 +61,39 @@ impl VulkanRenderer {
                         opacity_stack.pop();
                     }
                 }
-                RenderCmd::Quad(q) => {
-                    let b = transform.transform_rect_bbox(q.bounds).scale(s);
-                    let c = q.corners.scale(s).clamp_to_size(b.size);
-                    let (kind, color0, color1, uv_rect) = match q.fill {
-                        Brush::Solid(col) => (
+                RenderCmd::Quad {
+                    bounds,
+                    corners,
+                    fill,
+                    border,
+                } => {
+                    let b = transform.transform_rect_bbox(bounds).scale(s);
+                    let c = corners.scale(s).clamp_to_size(b.size);
+                    let (border_color, border_width) = border
+                        .and_then(|bid| list.border(bid))
+                        .map_or((iney_math::Color::TRANSPARENT, 0.0), |bd| {
+                            (bd.color, bd.width)
+                        });
+                    let (kind, color0, color1, uv_rect) = match fill {
+                        QuadFill::Solid(col) => (
                             0.0,
                             col.to_linear_array(),
-                            q.border_color.to_linear_array(),
+                            border_color.to_linear_array(),
                             [0.0; 4],
                         ),
-                        Brush::LinearGradient {
-                            start,
-                            end,
-                            color_start,
-                            color_end,
-                        } => {
-                            let gs = transform.transform_point(start);
-                            let ge = transform.transform_point(end);
-                            (
-                                1.0,
-                                color_start.to_linear_array(),
-                                color_end.to_linear_array(),
-                                [gs.x * s, gs.y * s, ge.x * s, ge.y * s],
-                            )
+                        QuadFill::Gradient(gid) => {
+                            if let Some(g) = list.gradient(gid) {
+                                let gs = transform.transform_point(g.start);
+                                let ge = transform.transform_point(g.end);
+                                (
+                                    1.0,
+                                    g.color_start.to_linear_array(),
+                                    g.color_end.to_linear_array(),
+                                    [gs.x * s, gs.y * s, ge.x * s, ge.y * s],
+                                )
+                            } else {
+                                (0.0, [0.0; 4], [0.0; 4], [0.0; 4])
+                            }
                         }
                     };
                     self.staged_instances.push(GpuInstance {
@@ -95,10 +104,13 @@ impl VulkanRenderer {
                         color0,
                         color1,
                         uv_rect,
-                        params: [kind, q.border_width * s, opacity, 0.0],
+                        params: [kind, border_width * s, opacity, 0.0],
                     });
                 }
-                RenderCmd::Shadow(sh) => {
+                RenderCmd::Shadow(sh_id) => {
+                    let Some(sh) = list.shadow(sh_id) else {
+                        continue;
+                    };
                     let shifted = Rect::new(
                         sh.bounds.x() + sh.offset.x,
                         sh.bounds.y() + sh.offset.y,
@@ -118,9 +130,16 @@ impl VulkanRenderer {
                         params: [2.0, sh.blur_radius * s, opacity, sh.spread * s],
                     });
                 }
-                RenderCmd::TexturedQuad(tq) => {
-                    let b = transform.transform_rect_bbox(tq.bounds).scale(s);
-                    let (bx, by, bw, bh) = if tq.is_alpha_mask {
+                RenderCmd::TexturedQuad {
+                    bounds,
+                    uv,
+                    tint,
+                    corners,
+                    is_alpha_mask,
+                    ..
+                } => {
+                    let b = transform.transform_rect_bbox(bounds).scale(s);
+                    let (bx, by, bw, bh) = if is_alpha_mask {
                         (
                             b.x().round(),
                             b.y().round(),
@@ -130,16 +149,19 @@ impl VulkanRenderer {
                     } else {
                         (b.x(), b.y(), b.width(), b.height())
                     };
-                    let c = tq.corners.scale(s).clamp_to_size(b.size);
-                    let kind = if tq.is_alpha_mask { 3.0 } else { 4.0 };
+                    let c = corners
+                        .map_or(Corners::ZERO, |cid| list.corners(cid))
+                        .scale(s)
+                        .clamp_to_size(b.size);
+                    let kind = if is_alpha_mask { 3.0 } else { 4.0 };
                     self.staged_instances.push(GpuInstance {
                         bounds: [bx, by, bw, bh],
                         corners: c.to_array(),
                         clip_rect: clip_arr,
                         clip_corners: clip_c_arr,
-                        color0: tq.tint.to_linear_array(),
+                        color0: tint.to_linear_array(),
                         color1: [0.0; 4],
-                        uv_rect: [tq.uv.x(), tq.uv.y(), tq.uv.width(), tq.uv.height()],
+                        uv_rect: [uv.x(), uv.y(), uv.width(), uv.height()],
                         params: [kind, 0.0, opacity, 0.0],
                     });
                 }

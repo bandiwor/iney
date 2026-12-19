@@ -191,11 +191,11 @@ pub fn adaptive_split(gap: f32, first: View, second: View) -> View {
         .w_full()
         .gap(gap)
         .container_query(|avail_w, s| {
-            s.grid_columns = if avail_w < 540.0 {
+            s.set_grid_columns(if avail_w < 540.0 {
                 vec![iney_core::GridTrack::Fr(1.0)]
             } else {
                 vec![iney_core::GridTrack::Fr(1.0), iney_core::GridTrack::Fr(1.0)]
-            };
+            });
         })
         .child(first)
         .child(second)

@@ -10,6 +10,7 @@ mod store;
 use std::cell::RefCell;
 use std::fmt;
 use std::marker::PhantomData;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 pub use sender::SignalSender;
@@ -18,15 +19,34 @@ use store::ReactiveStore;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct SlotId {
     pub(crate) index: u32,
-    pub(crate) generation: u32,
+    pub(crate) generation: NonZeroU32,
 }
 
+#[inline]
+pub(crate) const fn next_generation(g: NonZeroU32) -> NonZeroU32 {
+    match g.checked_add(1) {
+        Some(next) => next,
+        None => NonZeroU32::MIN,
+    }
+}
+
+/// Lifetime scope handle (`Option<ScopeId>` is 8 bytes via `NonZeroU32` niche optimization).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ScopeId(pub(crate) SlotId);
 
-/// Identifier of an effect / memo computation node.
+/// Identifier of an effect / memo computation node (`Option<EffectId>` is 8 bytes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct EffectId(pub(crate) SlotId);
+
+const _: () = {
+    assert!(size_of::<SlotId>() == 8);
+    assert!(size_of::<Option<SlotId>>() == 8);
+    assert!(size_of::<Option<ScopeId>>() == 8);
+    assert!(size_of::<Option<EffectId>>() == 8);
+    assert!(size_of::<Signal<u32>>() == 8);
+    assert!(size_of::<ReadSignal<u32>>() == 8);
+    assert!(size_of::<Option<Signal<u32>>>() == 8);
+};
 
 /// Copyable handle to a reactive value stored in the thread-local reactive arena.
 pub struct Signal<T: 'static> {
@@ -238,7 +258,7 @@ pub fn create_effect(f: impl FnMut() + 'static) -> EffectId {
     create_effect_with_depth(2, f)
 }
 
-fn create_effect_with_depth(depth: u32, f: impl FnMut() + 'static) -> EffectId {
+fn create_effect_with_depth(depth: u16, f: impl FnMut() + 'static) -> EffectId {
     let id = STORE.with(|s| s.borrow_mut().alloc_effect(Box::new(f), depth));
     run_effect(id);
     id
@@ -276,7 +296,7 @@ fn run_effect(effect_id: EffectId) {
         let mut store = s.borrow_mut();
         store.clear_effect_deps(effect_id);
         let eff = store.effect_slot_mut(effect_id)?;
-        eff.dirty = false;
+        eff.set_dirty(false);
         let cb = eff.callback.take()?;
         store.tracking_stack.push(Some(effect_id));
         Some(cb)
@@ -320,12 +340,12 @@ pub(crate) fn flush_dirty_effects() {
                 return None;
             }
             let mut best_pos = None;
-            let mut best_depth = u32::MAX;
+            let mut best_depth = u16::MAX;
             for (pos, &eff_id) in store.dirty_effects.iter().enumerate() {
                 if let Some(eff) = store.effects.get(eff_id.0.index as usize)
-                    && eff.alive
+                    && eff.is_alive()
                     && eff.generation == eff_id.0.generation
-                    && eff.dirty
+                    && eff.is_dirty()
                     && eff.depth < best_depth
                 {
                     best_depth = eff.depth;

@@ -7,6 +7,8 @@ pub mod vector;
 #[cfg(target_os = "linux")]
 pub mod vulkan;
 
+use std::num::NonZeroU32;
+
 use iney_math::{Color, Corners, Point, Rect, Size, Transform2D};
 
 pub use atlas::{AtlasAlloc, ShelfAtlas};
@@ -15,13 +17,65 @@ pub use vector::{PathCmd, VectorPath};
 #[cfg(target_os = "linux")]
 pub use vulkan::{ExportedDmabuf, VulkanRenderer};
 
-/// Identifier for a texture or glyph atlas page managed by `RenderBackend`.
+/// Non-zero identifier for a texture or glyph atlas page (`Option<TextureId>` is 4 bytes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct TextureId(pub u32);
+pub struct TextureId(pub NonZeroU32);
 
-/// Identifier for a zero-copy external video surface (DMA-BUF / `AHardwareBuffer` / DXGI / `IOSurface`).
+impl TextureId {
+    pub const R8_DEFAULT: Self = Self(NonZeroU32::MIN);
+    pub const RGBA_DEFAULT: Self = Self(match NonZeroU32::new(2) {
+        Some(v) => v,
+        None => unreachable!(),
+    });
+
+    #[inline]
+    pub const fn new(raw: u32) -> Option<Self> {
+        match NonZeroU32::new(raw) {
+            Some(v) => Some(Self(v)),
+            None => None,
+        }
+    }
+
+    #[inline]
+    pub const fn get(self) -> u32 {
+        self.0.get()
+    }
+}
+
+/// Non-zero identifier for a zero-copy external video surface (`Option<ExternalSurfaceId>` is 4 bytes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ExternalSurfaceId(pub u32);
+pub struct ExternalSurfaceId(pub NonZeroU32);
+
+impl ExternalSurfaceId {
+    #[inline]
+    pub const fn new(raw: u32) -> Option<Self> {
+        match NonZeroU32::new(raw) {
+            Some(v) => Some(Self(v)),
+            None => None,
+        }
+    }
+
+    #[inline]
+    pub const fn get(self) -> u32 {
+        self.0.get()
+    }
+}
+
+/// Index into `DisplayList::gradients` (reused per frame with zero allocations).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GradientId(pub u32);
+
+/// Non-zero 1-based index into `DisplayList::borders` (`Option<BorderId>` is 4 bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BorderId(pub NonZeroU32);
+
+/// Index into `DisplayList::shadows`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ShadowId(pub u32);
+
+/// Non-zero 1-based index into `DisplayList::corners` (`Option<CornersId>` is 4 bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CornersId(pub NonZeroU32);
 
 /// Pixel format of an uploaded texture or atlas region.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,20 +106,50 @@ pub struct ExternalVideoPlane {
     pub modifier: u64,
 }
 
-/// Fill style for quads and vector paths.
+/// Linear `OKLab` gradient endpoints and colors.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Brush {
-    Solid(Color),
-    LinearGradient {
-        start: Point,
-        end: Point,
-        color_start: Color,
-        color_end: Color,
-    },
+pub struct LinearGradient {
+    pub start: Point,
+    pub end: Point,
+    pub color_start: Color,
+    pub color_end: Color,
 }
 
-/// Instanced SDF rounded rectangle / border / shadow primitive.
+/// Out-of-line quad border stored in `DisplayList::borders` only when `width > 0.01`.
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct QuadBorder {
+    pub color: Color,
+    pub width: f32,
+}
+
+/// Fill style for quads and styles (`Option<Brush>` is 24 bytes via boxed gradient).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Brush {
+    Solid(Color),
+    LinearGradient(Box<LinearGradient>),
+}
+
+impl Brush {
+    #[inline]
+    pub fn linear_gradient(start: Point, end: Point, color_start: Color, color_end: Color) -> Self {
+        Self::LinearGradient(Box::new(LinearGradient {
+            start,
+            end,
+            color_start,
+            color_end,
+        }))
+    }
+}
+
+/// Compact `Copy` fill stored inline inside `RenderCmd::Quad` (20 bytes).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum QuadFill {
+    Solid(Color),
+    Gradient(GradientId),
+}
+
+/// High-level SDF rounded rectangle / border descriptor pushed into a `DisplayList`.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Quad {
     pub bounds: Rect,
     pub corners: Corners,
@@ -85,7 +169,7 @@ pub struct BoxShadow {
     pub offset: Point,
 }
 
-/// Textured quad (glyph, bitmap image, or rasterized vector).
+/// High-level textured quad descriptor (glyph, bitmap image, or rasterized vector).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TexturedQuad {
     pub bounds: Rect,
@@ -105,8 +189,8 @@ pub struct BackdropBlur {
     pub tint: Color,
 }
 
-/// Flat command stream recorded by `iney-core` and executed by any `RenderBackend`.
-#[derive(Debug, Clone, PartialEq)]
+/// Compact 64-byte (single cache-line) command stream entry executed by any `RenderBackend`.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum RenderCmd {
     PushClip {
         rect: Rect,
@@ -117,10 +201,22 @@ pub enum RenderCmd {
     PopTransform,
     PushOpacity(f32),
     PopOpacity,
-    Shadow(BoxShadow),
+    Shadow(ShadowId),
     BackdropBlur(BackdropBlur),
-    Quad(Quad),
-    TexturedQuad(TexturedQuad),
+    Quad {
+        bounds: Rect,
+        corners: Corners,
+        fill: QuadFill,
+        border: Option<BorderId>,
+    },
+    TexturedQuad {
+        bounds: Rect,
+        uv: Rect,
+        tint: Color,
+        texture: TextureId,
+        corners: Option<CornersId>,
+        is_alpha_mask: bool,
+    },
     ExternalVideo {
         bounds: Rect,
         corners: Corners,
@@ -129,21 +225,190 @@ pub enum RenderCmd {
     },
 }
 
-/// Per-frame recorded command buffer.
+const _: () = {
+    assert!(size_of::<TextureId>() == 4);
+    assert!(size_of::<Option<TextureId>>() == 4);
+    assert!(size_of::<ExternalSurfaceId>() == 4);
+    assert!(size_of::<Option<ExternalSurfaceId>>() == 4);
+    assert!(size_of::<Option<BorderId>>() == 4);
+    assert!(size_of::<Option<CornersId>>() == 4);
+    assert!(size_of::<Brush>() == 24);
+    assert!(size_of::<Option<Brush>>() == 24);
+    assert!(size_of::<RenderCmd>() <= 64);
+};
+
+/// Per-frame recorded command buffer with reusable side arenas (zero per-frame heap allocations).
 #[derive(Debug, Clone, Default)]
 pub struct DisplayList {
     pub clear_color: Color,
     pub commands: Vec<RenderCmd>,
+    pub gradients: Vec<LinearGradient>,
+    pub borders: Vec<QuadBorder>,
+    pub shadows: Vec<BoxShadow>,
+    pub corners: Vec<Corners>,
 }
 
 impl DisplayList {
     pub fn clear(&mut self, color: Color) {
         self.clear_color = color;
         self.commands.clear();
+        self.gradients.clear();
+        self.borders.clear();
+        self.shadows.clear();
+        self.corners.clear();
     }
 
+    #[inline]
     pub fn push(&mut self, cmd: RenderCmd) {
         self.commands.push(cmd);
+    }
+
+    #[inline]
+    pub fn push_clip(&mut self, rect: Rect, corners: Corners) {
+        self.commands.push(RenderCmd::PushClip { rect, corners });
+    }
+
+    #[inline]
+    pub fn pop_clip(&mut self) {
+        self.commands.push(RenderCmd::PopClip);
+    }
+
+    #[inline]
+    pub fn push_transform(&mut self, t: Transform2D) {
+        self.commands.push(RenderCmd::PushTransform(t));
+    }
+
+    #[inline]
+    pub fn pop_transform(&mut self) {
+        self.commands.push(RenderCmd::PopTransform);
+    }
+
+    #[inline]
+    pub fn push_opacity(&mut self, alpha: f32) {
+        self.commands.push(RenderCmd::PushOpacity(alpha));
+    }
+
+    #[inline]
+    pub fn pop_opacity(&mut self) {
+        self.commands.push(RenderCmd::PopOpacity);
+    }
+
+    #[inline]
+    pub fn push_backdrop_blur(&mut self, blur: BackdropBlur) {
+        self.commands.push(RenderCmd::BackdropBlur(blur));
+    }
+
+    #[inline]
+    pub fn push_shadow(&mut self, shadow: BoxShadow) {
+        let id = ShadowId(self.shadows.len() as u32);
+        self.shadows.push(shadow);
+        self.commands.push(RenderCmd::Shadow(id));
+    }
+
+    #[inline]
+    pub fn push_quad(&mut self, quad: Quad) {
+        let fill = match quad.fill {
+            Brush::Solid(c) => QuadFill::Solid(c),
+            Brush::LinearGradient(g) => {
+                let id = GradientId(self.gradients.len() as u32);
+                self.gradients.push(*g);
+                QuadFill::Gradient(id)
+            }
+        };
+        let border = if quad.border_width > 0.01 {
+            self.borders.push(QuadBorder {
+                color: quad.border_color,
+                width: quad.border_width,
+            });
+            NonZeroU32::new(self.borders.len() as u32).map(BorderId)
+        } else {
+            None
+        };
+        self.commands.push(RenderCmd::Quad {
+            bounds: quad.bounds,
+            corners: quad.corners,
+            fill,
+            border,
+        });
+    }
+
+    #[inline]
+    pub fn push_solid_quad(
+        &mut self,
+        bounds: Rect,
+        corners: Corners,
+        color: Color,
+        border_color: Color,
+        border_width: f32,
+    ) {
+        let border = if border_width > 0.01 {
+            self.borders.push(QuadBorder {
+                color: border_color,
+                width: border_width,
+            });
+            NonZeroU32::new(self.borders.len() as u32).map(BorderId)
+        } else {
+            None
+        };
+        self.commands.push(RenderCmd::Quad {
+            bounds,
+            corners,
+            fill: QuadFill::Solid(color),
+            border,
+        });
+    }
+
+    #[inline]
+    pub fn push_gradient_quad(&mut self, bounds: Rect, corners: Corners, gradient: LinearGradient) {
+        let id = GradientId(self.gradients.len() as u32);
+        self.gradients.push(gradient);
+        self.commands.push(RenderCmd::Quad {
+            bounds,
+            corners,
+            fill: QuadFill::Gradient(id),
+            border: None,
+        });
+    }
+
+    #[inline]
+    pub fn push_textured_quad(&mut self, quad: TexturedQuad) {
+        let corners = if quad.corners.max_radius() > 0.01 {
+            self.corners.push(quad.corners);
+            NonZeroU32::new(self.corners.len() as u32).map(CornersId)
+        } else {
+            None
+        };
+        self.commands.push(RenderCmd::TexturedQuad {
+            bounds: quad.bounds,
+            uv: quad.uv,
+            tint: quad.tint,
+            texture: quad.texture,
+            corners,
+            is_alpha_mask: quad.is_alpha_mask,
+        });
+    }
+
+    #[inline]
+    pub fn gradient(&self, id: GradientId) -> Option<LinearGradient> {
+        self.gradients.get(id.0 as usize).copied()
+    }
+
+    #[inline]
+    pub fn border(&self, id: BorderId) -> Option<QuadBorder> {
+        self.borders.get((id.0.get() - 1) as usize).copied()
+    }
+
+    #[inline]
+    pub fn shadow(&self, id: ShadowId) -> Option<BoxShadow> {
+        self.shadows.get(id.0 as usize).copied()
+    }
+
+    #[inline]
+    pub fn corners(&self, id: CornersId) -> Corners {
+        self.corners
+            .get((id.0.get() - 1) as usize)
+            .copied()
+            .unwrap_or(Corners::ZERO)
     }
 }
 

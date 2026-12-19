@@ -1,35 +1,74 @@
 //! Thread-local generational arena storing signals, effects, and reactive scopes.
 
 use std::any::Any;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use crate::sender::CrossThreadHub;
-use crate::{EffectId, ScopeId, SlotId};
+use crate::{EffectId, ScopeId, SlotId, next_generation};
+
+const EFFECT_ALIVE: u8 = 1 << 0;
+const EFFECT_DIRTY: u8 = 1 << 1;
 
 pub(crate) struct SignalSlot {
-    pub(crate) generation: u32,
+    pub(crate) generation: NonZeroU32,
     pub(crate) alive: bool,
     pub(crate) value: Option<Box<dyn Any>>,
     pub(crate) subscribers: Vec<EffectId>,
 }
 
 pub(crate) struct EffectSlot {
-    pub(crate) generation: u32,
-    pub(crate) alive: bool,
-    pub(crate) depth: u32,
-    pub(crate) dirty: bool,
+    pub(crate) generation: NonZeroU32,
+    pub(crate) depth: u16,
+    flags: u8,
     pub(crate) callback: Option<Box<dyn FnMut()>>,
     pub(crate) dependencies: Vec<SlotId>,
 }
 
+impl EffectSlot {
+    #[inline]
+    pub(crate) const fn is_alive(&self) -> bool {
+        (self.flags & EFFECT_ALIVE) != 0
+    }
+
+    #[inline]
+    pub(crate) const fn is_dirty(&self) -> bool {
+        (self.flags & EFFECT_DIRTY) != 0
+    }
+
+    #[inline]
+    pub(crate) fn set_alive(&mut self, v: bool) {
+        if v {
+            self.flags |= EFFECT_ALIVE;
+        } else {
+            self.flags &= !EFFECT_ALIVE;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_dirty(&mut self, v: bool) {
+        if v {
+            self.flags |= EFFECT_DIRTY;
+        } else {
+            self.flags &= !EFFECT_DIRTY;
+        }
+    }
+}
+
 pub(crate) struct ScopeSlot {
-    pub(crate) generation: u32,
+    pub(crate) generation: NonZeroU32,
     pub(crate) alive: bool,
     pub(crate) parent: Option<ScopeId>,
     pub(crate) children: Vec<ScopeId>,
     pub(crate) signals: Vec<SlotId>,
     pub(crate) effects: Vec<EffectId>,
 }
+
+const _: () = {
+    assert!(size_of::<SignalSlot>() == 48);
+    assert!(size_of::<EffectSlot>() == 48);
+    assert!(size_of::<ScopeSlot>() == 88);
+};
 
 pub(crate) type WakeCallback = Arc<dyn Fn() + Send + Sync>;
 
@@ -54,10 +93,10 @@ impl ReactiveStore {
     pub(crate) fn new() -> Self {
         let root_id = ScopeId(SlotId {
             index: 0,
-            generation: 0,
+            generation: NonZeroU32::MIN,
         });
         let root_slot = ScopeSlot {
-            generation: 0,
+            generation: NonZeroU32::MIN,
             alive: true,
             parent: None,
             children: Vec::new(),
@@ -95,14 +134,14 @@ impl ReactiveStore {
         } else {
             let index = self.signals.len() as u32;
             self.signals.push(SignalSlot {
-                generation: 0,
+                generation: NonZeroU32::MIN,
                 alive: true,
                 value: Some(Box::new(value)),
                 subscribers: Vec::new(),
             });
             SlotId {
                 index,
-                generation: 0,
+                generation: NonZeroU32::MIN,
             }
         };
         if let Some(scope) = self.scope_mut(self.current_scope) {
@@ -111,12 +150,11 @@ impl ReactiveStore {
         id
     }
 
-    pub(crate) fn alloc_effect(&mut self, callback: Box<dyn FnMut()>, depth: u32) -> EffectId {
+    pub(crate) fn alloc_effect(&mut self, callback: Box<dyn FnMut()>, depth: u16) -> EffectId {
         let id = if let Some(index) = self.free_effects.pop() {
             let slot = &mut self.effects[index as usize];
-            slot.alive = true;
             slot.depth = depth;
-            slot.dirty = false;
+            slot.flags = EFFECT_ALIVE;
             slot.callback = Some(callback);
             slot.dependencies.clear();
             EffectId(SlotId {
@@ -126,16 +164,15 @@ impl ReactiveStore {
         } else {
             let index = self.effects.len() as u32;
             self.effects.push(EffectSlot {
-                generation: 0,
-                alive: true,
+                generation: NonZeroU32::MIN,
                 depth,
-                dirty: false,
+                flags: EFFECT_ALIVE,
                 callback: Some(callback),
                 dependencies: Vec::new(),
             });
             EffectId(SlotId {
                 index,
-                generation: 0,
+                generation: NonZeroU32::MIN,
             })
         };
         if let Some(scope) = self.scope_mut(self.current_scope) {
@@ -159,7 +196,7 @@ impl ReactiveStore {
         } else {
             let index = self.scopes.len() as u32;
             self.scopes.push(ScopeSlot {
-                generation: 0,
+                generation: NonZeroU32::MIN,
                 alive: true,
                 parent: Some(parent),
                 children: Vec::new(),
@@ -168,7 +205,7 @@ impl ReactiveStore {
             });
             ScopeId(SlotId {
                 index,
-                generation: 0,
+                generation: NonZeroU32::MIN,
             })
         };
         if let Some(p) = self.scope_mut(parent) {
@@ -206,7 +243,7 @@ impl ReactiveStore {
 
     pub(crate) fn effect_slot_mut(&mut self, id: EffectId) -> Option<&mut EffectSlot> {
         let slot = self.effects.get_mut(id.0.index as usize)?;
-        if slot.alive && slot.generation == id.0.generation {
+        if slot.is_alive() && slot.generation == id.0.generation {
             Some(slot)
         } else {
             None
@@ -250,9 +287,9 @@ impl ReactiveStore {
         };
         for sub in subs {
             if let Some(eff) = self.effect_slot_mut(sub)
-                && !eff.dirty
+                && !eff.is_dirty()
             {
-                eff.dirty = true;
+                eff.set_dirty(true);
                 self.dirty_effects.push(sub);
             }
         }
@@ -265,10 +302,10 @@ impl ReactiveStore {
     pub(crate) fn dispose_effect(&mut self, effect_id: EffectId) {
         self.clear_effect_deps(effect_id);
         if let Some(eff) = self.effect_slot_mut(effect_id) {
-            eff.alive = false;
-            eff.dirty = false;
+            eff.set_alive(false);
+            eff.set_dirty(false);
             eff.callback = None;
-            eff.generation = eff.generation.wrapping_add(1);
+            eff.generation = next_generation(eff.generation);
             self.free_effects.push(effect_id.0.index);
         }
     }
@@ -278,7 +315,7 @@ impl ReactiveStore {
             sig.alive = false;
             sig.value = None;
             sig.subscribers.clear();
-            sig.generation = sig.generation.wrapping_add(1);
+            sig.generation = next_generation(sig.generation);
             self.free_signals.push(signal_id.index);
         }
     }
@@ -292,7 +329,7 @@ impl ReactiveStore {
                 return;
             };
             scope.alive = false;
-            scope.generation = scope.generation.wrapping_add(1);
+            scope.generation = next_generation(scope.generation);
             (
                 std::mem::take(&mut scope.children),
                 std::mem::take(&mut scope.effects),
