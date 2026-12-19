@@ -30,8 +30,10 @@ use iney_video::{
     probe_capabilities,
 };
 
-const VIDEO_W: u32 = 320;
-const VIDEO_H: u32 = 180;
+const VIDEO_W: u32 = 480;
+const VIDEO_H: u32 = 270;
+const TARGET_FPS: u64 = 60;
+const FRAME_DUR_NS: u64 = 1_000_000_000 / TARGET_FPS;
 
 fn render_video_frame(time_sec: f32) -> ImageFrame {
     let (y, uv) = generate_animated_nv12_frame(VIDEO_W, VIDEO_H, time_sec);
@@ -103,14 +105,47 @@ fn build_media_demo(
 
             let mut audio_cursor = 0_usize;
             let mut frame_no = 0_u64;
-            let started = Instant::now();
-            let mut scratch = vec![0.0_f32; 1600 * 2];
+            // 800 stereo frames = exact 48 kHz / 60 FPS audio quantum.
+            let mut scratch = vec![0.0_f32; 800 * 2];
+            let mut rgba_buf = Vec::with_capacity((VIDEO_W * VIDEO_H * 4) as usize);
+            let mut was_paused = false;
+
+            // Align A/V master clock AFTER audio open + WAV decode so startup latency never
+            // triggers false late-frame drops.
+            av_sync.rebase(Some(&audio), 0);
 
             loop {
-                std::thread::sleep(Duration::from_millis(33)); // ~30 FPS video feed
                 if !p_flag.load(Ordering::Relaxed) {
+                    was_paused = true;
+                    std::thread::sleep(Duration::from_millis(12));
                     continue;
                 }
+                if was_paused {
+                    av_sync.rebase(Some(&audio), frame_no * FRAME_DUR_NS);
+                    was_paused = false;
+                }
+
+                let pts_ns = frame_no * FRAME_DUR_NS;
+                let master_ns = av_sync.master_clock_ns(Some(&audio));
+                match av_sync.evaluate(pts_ns, master_ns) {
+                    FrameDecision::Wait(wait_dur) => {
+                        // Sleep precisely up to frame deadline without drifting or oversleeping.
+                        let sleep_dur = wait_dur.saturating_sub(Duration::from_millis(1));
+                        if sleep_dur.is_zero() {
+                            std::thread::yield_now();
+                        } else {
+                            std::thread::sleep(sleep_dur.min(Duration::from_millis(10)));
+                        }
+                        continue;
+                    }
+                    FrameDecision::DropLate => {
+                        // Advance immediately WITHOUT sleeping so playback catches up in < 1 ms!
+                        frame_no += 1;
+                        continue;
+                    }
+                    FrameDecision::PresentNow => {}
+                }
+
                 let gain = if a_flag.load(Ordering::Relaxed) {
                     (f32::from_bits(v_bits.load(Ordering::Relaxed)) / 100.0).clamp(0.0, 1.0)
                 } else {
@@ -122,33 +157,26 @@ fn build_media_demo(
                 }
                 let _ = audio.write_interleaved_f32(&scratch);
 
-                let pts_ns = frame_no * 33_333_333;
-                let master_ns = av_sync.master_clock_ns(Some(&audio));
-                let decision = av_sync.evaluate(pts_ns, master_ns);
-                frame_no += 1;
-                if matches!(decision, FrameDecision::DropLate) {
-                    continue;
-                }
-                let elapsed = started.elapsed().as_secs_f32();
-                let (y, uv) = generate_animated_nv12_frame(VIDEO_W, VIDEO_H, elapsed);
-                let mut rgba = Vec::with_capacity((VIDEO_W * VIDEO_H * 4) as usize);
-                nv12_to_rgba8(VIDEO_W, VIDEO_H, &y, &uv, YcbcrMatrix::Bt709, &mut rgba);
+                let pts_sec = (pts_ns as f64 / 1_000_000_000.0) as f32;
+                let (y, uv) = generate_animated_nv12_frame(VIDEO_W, VIDEO_H, pts_sec);
+                nv12_to_rgba8(VIDEO_W, VIDEO_H, &y, &uv, YcbcrMatrix::Bt709, &mut rgba_buf);
 
                 let rms = if gain > 0.001 {
                     meter.rms().max(gain * 0.35)
                 } else {
-                    0.05 + (elapsed * 3.0).sin().abs() * 0.15
+                    0.05 + (pts_sec * 3.0).sin().abs() * 0.15
                 };
                 frame_tx.set(ImageFrame {
                     width: VIDEO_W,
                     height: VIDEO_H,
-                    rgba: Arc::from(rgba),
+                    rgba: Arc::from(rgba_buf.as_slice()),
                 });
                 vu_tx.set(rms.clamp(0.0, 1.0));
+                frame_no += 1;
                 idx_tx.set(frame_no);
                 if frame_no.is_multiple_of(15) {
                     sync_tx.set(format!(
-                        "A/V Sync: {} | {} frames ({} dropped)",
+                        "A/V Sync: {} @ 60 FPS | {} frames ({} dropped)",
                         audio.backend_name(),
                         av_sync.presented_frames(),
                         av_sync.dropped_frames()
@@ -467,6 +495,47 @@ mod tests {
         let out = std::env::temp_dir().join("iney-media-demo-cpu.png");
         app.save_png(&out).expect("save media demo png");
         assert!(out.exists());
+
+        // Verify live NativeAudio + AvSyncClock 60 FPS pacing sustains smooth playback with ~0 drops!
+        let mut audio = NativeAudio::open_default_output(AudioSpec::default());
+        let mut av_sync = AvSyncClock::new();
+        av_sync.rebase(Some(&audio), 0);
+        let silence = vec![0.0_f32; 800 * 2];
+        let mut frame_no = 0_u64;
+        let deadline = Instant::now() + Duration::from_millis(550);
+        while Instant::now() < deadline {
+            let pts_ns = frame_no * FRAME_DUR_NS;
+            let master_ns = av_sync.master_clock_ns(Some(&audio));
+            match av_sync.evaluate(pts_ns, master_ns) {
+                FrameDecision::Wait(d) => {
+                    let s = d.saturating_sub(Duration::from_millis(1));
+                    if s.is_zero() {
+                        std::thread::yield_now();
+                    } else {
+                        std::thread::sleep(s.min(Duration::from_millis(8)));
+                    }
+                }
+                FrameDecision::DropLate => {
+                    frame_no += 1;
+                }
+                FrameDecision::PresentNow => {
+                    let _ = audio.write_interleaved_f32(&silence);
+                    frame_no += 1;
+                }
+            }
+        }
+        assert!(
+            av_sync.presented_frames() >= 28,
+            "expected smooth ~60 FPS (~33 frames in 550ms), got presented={} dropped={}",
+            av_sync.presented_frames(),
+            av_sync.dropped_frames()
+        );
+        assert!(
+            av_sync.dropped_frames() <= 2,
+            "A/V sync must not drop frames during smooth playback: presented={} dropped={}",
+            av_sync.presented_frames(),
+            av_sync.dropped_frames()
+        );
 
         #[cfg(target_os = "linux")]
         {
