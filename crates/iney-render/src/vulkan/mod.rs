@@ -93,7 +93,7 @@ const SDF_FRAG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sdf_uber.f
 const BLUR_VERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/blur.vert.spv"));
 const BLUR_FRAG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/blur.frag.spv"));
 
-const MAX_INSTANCES: usize = 32_768;
+const MAX_INSTANCES: usize = 8_192;
 
 /// 128-byte std430 instance record uploaded directly to the GPU SSBO.
 #[repr(C)]
@@ -677,7 +677,7 @@ impl VulkanRenderer {
         })?;
         let [sdf_desc_set, blur_desc_down, blur_desc_up] = desc_sets;
 
-        // Persistent mapped instance SSBO (4 MB for 32k instances) + staging buffer (8 MB).
+        // Compact host-coherent instance SSBO (1 MB for 8k instances) + 512 KB growable staging buffer.
         let instance_buf = create_host_buffer(
             device,
             &fns,
@@ -689,7 +689,7 @@ impl VulkanRenderer {
             device,
             &fns,
             &mem_props,
-            8 * 1024 * 1024,
+            512 * 1024,
             VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
         )?;
 

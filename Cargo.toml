@@ -12,6 +12,7 @@ members = [
     "crates/iney-audio",
     "crates/iney-video",
     "crates/iney-net",
+    "examples/showcase",
 ]
 
 [workspace.package]

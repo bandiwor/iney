@@ -158,11 +158,11 @@ impl TextEngine {
             font_cx: FontContext::new(),
             layout_cx: LayoutContext::new(),
             scale_cx: ScaleContext::new(),
-            r8_atlas: ShelfAtlas::new(1024, 1024, PixelFormat::R8),
-            rgba_atlas: ShelfAtlas::new(1024, 1024, PixelFormat::Rgba8),
+            r8_atlas: ShelfAtlas::new(512, 512, PixelFormat::R8),
+            rgba_atlas: ShelfAtlas::new(128, 128, PixelFormat::Rgba8),
             r8_tex_id: None,
             rgba_tex_id: None,
-            glyph_cache: HashMap::with_capacity(512),
+            glyph_cache: HashMap::with_capacity(256),
         }
     }
 
@@ -327,8 +327,9 @@ impl TextEngine {
                         continue;
                     };
 
-                    let gx = origin.x + (glyph.x + cg.offset_x) * inv_scale;
-                    let gy = origin.y - shaped.trim_top + (glyph.y - cg.offset_y) * inv_scale;
+                    let gx = origin.x + (glyph.x + cg.offset_x).round() * inv_scale;
+                    let gy =
+                        origin.y - shaped.trim_top + (glyph.y - cg.offset_y).round() * inv_scale;
                     let gw = cg.width * inv_scale;
                     let gh = cg.height * inv_scale;
 
