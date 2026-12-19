@@ -231,7 +231,7 @@ fn build_showcase(telemetry: Signal<PerfTelemetry>, scene: &Scene) -> View {
                                     )
                                     .child(
                                         text(body)
-                                            .font_size(14.5)
+                                            .font_size(14.0)
                                             .text_wrap(TextWrap::Pretty)
                                             .text_color(t.text),
                                     ),
@@ -289,7 +289,7 @@ fn build_showcase(telemetry: Signal<PerfTelemetry>, scene: &Scene) -> View {
                         .px(14.0)
                         .py(10.0)
                         .rounded(12.0)
-                        .font_size(14.5)
+                        .font_size(14.0)
                         .bind_bg(move || theme().surface_elevated)
                         .bind_border(1.0, move || theme().border.with_alpha(0.45))
                         .bind_text_color(move || theme().text)
@@ -387,7 +387,7 @@ fn build_showcase(telemetry: Signal<PerfTelemetry>, scene: &Scene) -> View {
                         })
                         .child(
                             text("Toggle Light / Dark")
-                                .font_size(13.5)
+                                .font_size(13.0)
                                 .bind_text_color(move || theme().text),
                         ),
                 )
@@ -405,7 +405,7 @@ fn build_showcase(telemetry: Signal<PerfTelemetry>, scene: &Scene) -> View {
                         })
                         .child(
                             text("About iney...")
-                                .font_size(13.5)
+                                .font_size(13.0)
                                 .bind_text_color(move || theme().text),
                         ),
                 ),
@@ -420,6 +420,7 @@ fn main() -> std::io::Result<()> {
         min_size: Some(Size::new(380.0, 480.0)),
         prefer_client_decorations: true,
         transparent: false,
+        max_fps: None,
     };
 
     #[cfg(target_os = "linux")]

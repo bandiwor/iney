@@ -83,6 +83,9 @@ struct GlyphKey {
     size_q4: u32,
     /// Horizontal subpixel phase in `[0, 3]` (0.0, 0.25, 0.50, 0.75 px).
     subpx_x: u8,
+    /// Hash of normalized variable-font variation coordinates (e.g. wght axis in Adwaita Sans / Inter).
+    coords_hash: u64,
+    hinted: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -213,10 +216,16 @@ impl TextEngine {
             .layout_cx
             .ranged_builder(&mut self.font_cx, text, scale, true);
 
-        let family_str = if style.family.is_empty() {
-            "sans-serif"
-        } else {
-            style.family.as_str()
+        // Prefer modern crisp UI/variable fonts ahead of legacy generic fallbacks like FreeSans.
+        let family_str = match style.family.as_str() {
+            "" | "sans-serif" => {
+                "Inter, Adwaita Sans, SF Pro Text, Segoe UI, Noto Sans, Roboto, Liberation Sans, sans-serif"
+            }
+            "monospace" => {
+                "JetBrains Mono, Adwaita Mono, SF Mono, Cascadia Mono, Noto Sans Mono, Liberation Mono, monospace"
+            }
+            "serif" => "Noto Serif, Liberation Serif, Georgia, serif",
+            custom => custom,
         };
         builder.push_default(StyleProperty::FontFamily(FontFamily::Source(
             Cow::Borrowed(family_str),
@@ -298,8 +307,8 @@ impl TextEngine {
         let inv_scale = 1.0 / scale;
         let r8_tex = self.r8_texture_id();
         let rgba_tex = self.rgba_texture_id();
-        let origin_px_x = origin.x * scale;
-        let origin_px_y = (origin.y - shaped.trim_top) * scale;
+        let origin_px_x = (origin.x * scale).round();
+        let origin_px_y = ((origin.y - shaped.trim_top) * scale).round();
 
         for line in shaped.layout.lines() {
             for item in line.items() {
@@ -318,13 +327,26 @@ impl TextEngine {
                 };
                 let blob_id = font_data.data.id();
                 let font_index = font_data.index;
+                let mut coord_buf = [0_i16; 8];
+                let raw_coords = run.normalized_coords();
+                let coord_len = raw_coords.len().min(coord_buf.len());
+                for (dst, src) in coord_buf[..coord_len].iter_mut().zip(raw_coords) {
+                    *dst = src.to_bits();
+                }
+                let norm_coords = &coord_buf[..coord_len];
+                let coords_hash = hash_coords(norm_coords);
+                let hinted = scale <= 1.5;
 
                 for glyph in glyph_run.positioned_glyphs() {
                     let phys_x = origin_px_x + glyph.x;
                     let phys_y = origin_px_y + glyph.y;
-                    let base_x = phys_x.floor();
-                    let frac_x = phys_x - base_x;
-                    let subpx_x = ((frac_x * 4.0).floor() as u8).min(3);
+                    let (base_x, subpx_x) = if hinted {
+                        (phys_x.round(), 0_u8)
+                    } else {
+                        let bx = phys_x.floor();
+                        let frac_x = phys_x - bx;
+                        (bx, ((frac_x * 4.0).floor() as u8).min(3))
+                    };
 
                     let key = GlyphKey {
                         font_blob_id: blob_id,
@@ -332,9 +354,11 @@ impl TextEngine {
                         glyph_id: glyph.id as u16,
                         size_q4: (font_size * 4.0).round() as u32,
                         subpx_x,
+                        coords_hash,
+                        hinted,
                     };
 
-                    let cached = self.get_or_rasterize_glyph(key, font_ref, font_size);
+                    let cached = self.get_or_rasterize_glyph(key, font_ref, font_size, norm_coords);
                     let Some(cg) = cached else {
                         continue;
                     };
@@ -363,18 +387,19 @@ impl TextEngine {
         key: GlyphKey,
         font_ref: FontRef<'_>,
         font_size: f32,
+        norm_coords: &[i16],
     ) -> Option<CachedGlyph> {
         if let Some(&cached) = self.glyph_cache.get(&key) {
             return cached;
         }
 
-        // Use unhinted outlines matching parley/harfrust advances + baked 4-phase subpixel X offset
-        // for crisp kerning and razor-sharp 1:1 texel alignment without bilinear smudge.
+        // Apply variable-font axes (e.g. wght on Adwaita Sans / Inter) and grid hinting on <= 1.5x DPI.
         let mut scaler = self
             .scale_cx
             .builder(font_ref)
             .size(font_size)
-            .hint(false)
+            .normalized_coords(norm_coords)
+            .hint(key.hinted)
             .build();
 
         let subpx_offset = Vector::new(f32::from(key.subpx_x) * 0.25, 0.0);
@@ -431,6 +456,15 @@ impl TextEngine {
         self.glyph_cache.insert(key, result);
         result
     }
+}
+
+fn hash_coords(coords: &[i16]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    for &c in coords {
+        h ^= u64::from(c as u16);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
 }
 
 #[cfg(test)]

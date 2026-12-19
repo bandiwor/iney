@@ -206,9 +206,9 @@ pub mod desktop {
     enum ActiveRenderer {
         VulkanDmabuf {
             vk: VulkanRenderer,
-            wl_buffers: [Option<u32>; 2],
+            wl_buffers: [Option<u32>; 3],
             size: (u32, u32),
-            slot: usize,
+            next_slot: usize,
         },
         VulkanShm {
             vk: VulkanRenderer,
@@ -228,10 +228,13 @@ pub mod desktop {
         }
     }
 
-    /// Runs a live native Wayland desktop window with `0.0%` idle CPU usage.
+    /// Runs a live native Wayland desktop window with `0.0%` idle CPU usage, Wayland vsync
+    /// (`wl_surface::frame`), triple-buffered DMA-BUF direct-scanout safety, and optional FPS cap.
     ///
-    /// Set `INEY_BACKEND=cpu` to force the `wl_shm` software fallback, or `INEY_MAX_FRAMES=N`
-    /// to render `N` frames and exit cleanly (useful for automated live benchmarks).
+    /// Environment overrides:
+    /// - `INEY_BACKEND=cpu` — force the `wl_shm` software fallback.
+    /// - `INEY_MAX_FPS=60` — cap active rendering to at most N FPS (on top of vsync).
+    /// - `INEY_MAX_FRAMES=N` — render `N` frames and exit cleanly (for live benchmarks).
     pub fn run_window(
         config: WindowConfig,
         clear_color: Color,
@@ -246,6 +249,12 @@ pub mod desktop {
 
         let transparent = config.transparent;
         let initial_size = config.size;
+        let max_fps: Option<u32> = std::env::var("INEY_MAX_FPS")
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+            .or(config.max_fps)
+            .filter(|&fps| fps > 0);
+        let min_frame_interval = max_fps.map(|fps| Duration::from_secs_f64(1.0 / f64::from(fps)));
         let window_id = platform.create_window(config)?;
 
         let mut scene = Scene::new(initial_size, 1.0);
@@ -275,9 +284,9 @@ pub mod desktop {
             match VulkanRenderer::new(phys_w, phys_h, 1.0, true) {
                 Ok(vk) if vk.supports_dmabuf_export() => ActiveRenderer::VulkanDmabuf {
                     vk,
-                    wl_buffers: [None, None],
+                    wl_buffers: [None, None, None],
                     size: (phys_w, phys_h),
-                    slot: 0,
+                    next_slot: 0,
                 },
                 Ok(vk) => ActiveRenderer::VulkanShm { vk },
                 Err(_) => ActiveRenderer::Cpu {
@@ -302,15 +311,17 @@ pub mod desktop {
         let mut running = true;
         let mut rendered_frames = 0_u64;
         let mut last_ime_focused = false;
-        let mut smoothed_fps = 60.0_f32;
-        let mut last_frame_instant = Instant::now();
+        let mut smoothed_fps = max_fps.map_or(60.0_f32, |f| f as f32);
+        let mut last_present_instant: Option<Instant> = None;
+        let mut last_telemetry_update = Instant::now();
+        let mut dirty = false;
+        let mut pending_resize_commit = false;
 
         while running {
             platform.dispatch_events(&mut platform_events)?;
             drain_cross_thread_updates();
             let _ = executor.tick();
 
-            let mut need_render = false;
             for ev in platform_events.drain(..) {
                 match ev {
                     PlatformEvent::CloseRequested { .. } => {
@@ -322,14 +333,15 @@ pub mod desktop {
                         ..
                     } => {
                         scene.set_viewport(logical_size, scale_factor);
-                        need_render = true;
+                        dirty = true;
+                        pending_resize_commit = true;
                     }
                     PlatformEvent::SafeAreaChanged { insets, .. } => {
                         scene.set_safe_area(insets);
-                        need_render = true;
+                        dirty = true;
                     }
                     PlatformEvent::RedrawRequested { .. } => {
-                        need_render = true;
+                        dirty = true;
                     }
                     PlatformEvent::PointerMoved { position, .. } => {
                         scene.handle_pointer_move(position);
@@ -373,10 +385,14 @@ pub mod desktop {
                     }
                     PlatformEvent::PreferencesChanged(prefs) => {
                         scene.set_preferences(prefs);
-                        need_render = true;
+                        dirty = true;
                     }
                     _ => {}
                 }
+            }
+
+            if scene.take_needs_redraw() || max_frames.is_some() {
+                dirty = true;
             }
 
             // Sync IME state with text input focus.
@@ -386,107 +402,165 @@ pub mod desktop {
                 last_ime_focused = ime_focused;
             }
 
-            if (need_render || scene.take_needs_redraw())
-                && platform.is_window_configured(window_id)
-            {
-                let frame_start = Instant::now();
+            let configured = platform.is_window_configured(window_id);
+            let vsync_open =
+                max_frames.is_some() || pending_resize_commit || platform.is_frame_ready(window_id);
+            let fps_wait = if max_frames.is_some() || pending_resize_commit {
+                None
+            } else {
+                min_frame_interval.and_then(|min_dt| {
+                    last_present_instant.and_then(|last| min_dt.checked_sub(last.elapsed()))
+                })
+            };
+
+            let mut waiting_for_buffer_release = false;
+
+            if dirty && configured && vsync_open && fps_wait.is_none() {
                 let (logical, scale) = platform
                     .window_metrics(window_id)
                     .unwrap_or((initial_size, 1.0));
                 let pw = (logical.width * scale).round().max(1.0) as u32;
                 let ph = (logical.height * scale).round().max(1.0) as u32;
 
-                scene.layout(&mut text_engine);
-                display_list.clear(clear_color);
-                scene.paint(&mut text_engine, &mut display_list);
-
-                let stats = match &mut renderer {
+                // Pick a free triple-buffered DMA-BUF slot so we never overwrite a buffer
+                // being scanned out in fullscreen direct-scanout mode.
+                let free_dmabuf_slot = match &mut renderer {
                     ActiveRenderer::VulkanDmabuf {
-                        vk,
                         wl_buffers,
                         size,
-                        slot,
+                        next_slot,
+                        ..
                     } => {
-                        if *size != (pw, ph) {
+                        if *size == (pw, ph) {
+                            (0..wl_buffers.len()).find_map(|offset| {
+                                let idx = (*next_slot + offset) % wl_buffers.len();
+                                let busy =
+                                    wl_buffers[idx].is_some_and(|id| platform.is_buffer_busy(id));
+                                (!busy).then_some(idx)
+                            })
+                        } else {
                             for b in wl_buffers.iter_mut() {
                                 if let Some(old_id) = b.take() {
                                     platform.destroy_wl_buffer(old_id);
                                 }
                             }
                             *size = (pw, ph);
+                            *next_slot = 0;
+                            Some(0)
                         }
-                        vk.resize(Size::new(pw as f32, ph as f32), scale);
-                        let cur_slot = *slot;
-                        vk.set_active_target(cur_slot);
-                        text_engine.sync_atlases(vk);
-                        let stats = vk.render(&display_list)?;
-
-                        let buf_id = if let Some(id) = wl_buffers[cur_slot] {
-                            id
-                        } else {
-                            let dmabuf = vk.dmabuf_target(cur_slot).ok_or_else(|| {
-                                io::Error::other("missing exported Vulkan DMA-BUF")
-                            })?;
-                            let drm_fmt = if transparent {
-                                DRM_FORMAT_ARGB8888
-                            } else {
-                                DRM_FORMAT_XRGB8888
-                            };
-                            let id = platform.create_dmabuf_buffer(
-                                dmabuf.width,
-                                dmabuf.height,
-                                drm_fmt,
-                                dmabuf.fd,
-                                dmabuf.offset,
-                                dmabuf.stride,
-                                dmabuf.modifier,
-                            )?;
-                            wl_buffers[cur_slot] = Some(id);
-                            id
-                        };
-                        platform.commit_buffer(window_id, buf_id, pw, ph)?;
-                        *slot = (cur_slot + 1) % 2;
-                        stats
                     }
-                    ActiveRenderer::VulkanShm { vk } => {
-                        vk.resize(Size::new(pw as f32, ph as f32), scale);
-                        text_engine.sync_atlases(vk);
-                        let stats = vk.render(&display_list)?;
-                        let rgba = vk.readback_rgba8()?;
-                        platform.present_shm_rgba8(window_id, pw, ph, &rgba)?;
-                        stats
-                    }
-                    ActiveRenderer::Cpu { cpu } => {
-                        cpu.resize(Size::new(pw as f32, ph as f32), scale);
-                        text_engine.sync_atlases(cpu);
-                        let stats = cpu.render(&display_list)?;
-                        platform.present_shm_rgba8(window_id, pw, ph, cpu.pixels_rgba8())?;
-                        stats
-                    }
+                    _ => Some(0),
                 };
 
-                let frame_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
-                let dt = last_frame_instant.elapsed().as_secs_f32().max(0.0005);
-                last_frame_instant = Instant::now();
-                let inst_fps = (1.0 / dt).min(1000.0);
-                smoothed_fps = smoothed_fps * 0.8 + inst_fps * 0.2;
+                if let Some(cur_slot) = free_dmabuf_slot {
+                    let frame_start = Instant::now();
+                    dirty = false;
+                    pending_resize_commit = false;
 
-                telemetry.set(PerfTelemetry {
-                    rss_mb: current_rss_mb(),
-                    frame_ms,
-                    fps: smoothed_fps,
-                    draw_calls: stats.draw_calls,
-                    instances: stats.instances,
-                    live_nodes: scene.live_node_count(),
-                    dirty_nodes: scene.last_dirty_node_count(),
-                    backend: renderer.name(),
-                });
+                    scene.layout(&mut text_engine);
+                    display_list.clear(clear_color);
+                    scene.paint(&mut text_engine, &mut display_list);
 
-                rendered_frames += 1;
-                if let Some(limit) = max_frames
-                    && rendered_frames >= limit
-                {
-                    break;
+                    let stats = match &mut renderer {
+                        ActiveRenderer::VulkanDmabuf {
+                            vk,
+                            wl_buffers,
+                            next_slot,
+                            ..
+                        } => {
+                            vk.resize(Size::new(pw as f32, ph as f32), scale);
+                            vk.set_active_target(cur_slot);
+                            text_engine.sync_atlases(vk);
+                            let stats = vk.render(&display_list)?;
+
+                            let buf_id = if let Some(id) = wl_buffers[cur_slot] {
+                                id
+                            } else {
+                                let dmabuf = vk.dmabuf_target(cur_slot).ok_or_else(|| {
+                                    io::Error::other("missing exported Vulkan DMA-BUF")
+                                })?;
+                                let drm_fmt = if transparent {
+                                    DRM_FORMAT_ARGB8888
+                                } else {
+                                    DRM_FORMAT_XRGB8888
+                                };
+                                let id = platform.create_dmabuf_buffer(
+                                    dmabuf.width,
+                                    dmabuf.height,
+                                    drm_fmt,
+                                    dmabuf.fd,
+                                    dmabuf.offset,
+                                    dmabuf.stride,
+                                    dmabuf.modifier,
+                                )?;
+                                wl_buffers[cur_slot] = Some(id);
+                                id
+                            };
+                            platform.commit_buffer(window_id, buf_id, pw, ph)?;
+                            *next_slot = (cur_slot + 1) % wl_buffers.len();
+                            stats
+                        }
+                        ActiveRenderer::VulkanShm { vk } => {
+                            vk.resize(Size::new(pw as f32, ph as f32), scale);
+                            text_engine.sync_atlases(vk);
+                            let stats = vk.render(&display_list)?;
+                            let rgba = vk.readback_rgba8()?;
+                            platform.present_shm_rgba8(window_id, pw, ph, &rgba)?;
+                            stats
+                        }
+                        ActiveRenderer::Cpu { cpu } => {
+                            cpu.resize(Size::new(pw as f32, ph as f32), scale);
+                            text_engine.sync_atlases(cpu);
+                            let stats = cpu.render(&display_list)?;
+                            platform.present_shm_rgba8(window_id, pw, ph, cpu.pixels_rgba8())?;
+                            stats
+                        }
+                    };
+
+                    let frame_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
+                    let now = Instant::now();
+                    if let Some(prev) = last_present_instant {
+                        let dt = now.duration_since(prev).as_secs_f32().max(0.0005);
+                        if dt <= 0.25 {
+                            let inst_fps = (1.0 / dt).min(1000.0);
+                            smoothed_fps = smoothed_fps * 0.8 + inst_fps * 0.2;
+                        }
+                    }
+                    last_present_instant = Some(now);
+
+                    rendered_frames += 1;
+                    // Populate HUD immediately after frame 1, then refresh telemetry at most every
+                    // 150ms quietly without scheduling extra idle frames (0.0% idle CPU/GPU!).
+                    if rendered_frames == 1
+                        || max_frames.is_some()
+                        || last_telemetry_update.elapsed() >= Duration::from_millis(150)
+                    {
+                        last_telemetry_update = now;
+                        telemetry.set(PerfTelemetry {
+                            rss_mb: current_rss_mb(),
+                            frame_ms,
+                            fps: smoothed_fps,
+                            draw_calls: stats.draw_calls,
+                            instances: stats.instances,
+                            live_nodes: scene.live_node_count(),
+                            dirty_nodes: scene.last_dirty_node_count(),
+                            backend: renderer.name(),
+                        });
+                        if rendered_frames == 1 {
+                            dirty = true;
+                        } else {
+                            let _ = scene.apply_patches();
+                            let _ = scene.take_needs_redraw();
+                        }
+                    }
+
+                    if let Some(limit) = max_frames
+                        && rendered_frames >= limit
+                    {
+                        break;
+                    }
+                } else {
+                    waiting_for_buffer_release = true;
                 }
             }
 
@@ -494,10 +568,29 @@ pub mod desktop {
                 break;
             }
 
-            // Sleep strictly in the kernel (0.0% idle CPU) until Wayland/timer/cross-thread wakes us!
-            let timeout = if scene.take_needs_redraw() {
-                scene.request_redraw();
+            if scene.take_needs_redraw() {
+                dirty = true;
+            }
+
+            // Sleep strictly in the kernel (0.0% idle CPU) until Wayland vsync/release,
+            // FPS-cap timer, executor timer, or cross-thread wakeup fires!
+            let vsync_now =
+                max_frames.is_some() || pending_resize_commit || platform.is_frame_ready(window_id);
+            let fps_wait_now = if max_frames.is_some() || pending_resize_commit {
+                None
+            } else {
+                min_frame_interval.and_then(|min_dt| {
+                    last_present_instant.and_then(|last| min_dt.checked_sub(last.elapsed()))
+                })
+            };
+            let timeout = if max_frames.is_some() && configured && !waiting_for_buffer_release {
                 Some(Duration::ZERO)
+            } else if dirty && configured && vsync_now && !waiting_for_buffer_release {
+                match (fps_wait_now, executor.next_timeout()) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, _) => Some(Duration::ZERO),
+                }
             } else {
                 executor.next_timeout()
             };

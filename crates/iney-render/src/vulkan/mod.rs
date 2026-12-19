@@ -197,8 +197,9 @@ pub struct VulkanRenderer {
     r8_atlas_img: GpuImage,
     rgba_atlas_img: GpuImage,
 
-    // Double-buffered render targets (exportable as DMA-BUF when `export_dmabuf == true`).
-    targets: [GpuImage; 2],
+    // Triple-buffered render targets (exportable as DMA-BUF when `export_dmabuf == true`,
+    // guaranteeing flicker-free fullscreen direct scanout with wl_buffer::release tracking).
+    targets: [GpuImage; 3],
     active_target: usize,
     export_dmabuf: bool,
 
@@ -743,6 +744,8 @@ impl VulkanRenderer {
             create_render_target(device, &fns, &mem_props, w, h, target_format, use_dmabuf)?;
         let target1 =
             create_render_target(device, &fns, &mem_props, w, h, target_format, use_dmabuf)?;
+        let target2 =
+            create_render_target(device, &fns, &mem_props, w, h, target_format, use_dmabuf)?;
         let blur_w = (w / 2).max(1);
         let blur_h = (h / 2).max(1);
         let blur_down_img = create_gpu_image(
@@ -796,7 +799,7 @@ impl VulkanRenderer {
             staging_buf,
             r8_atlas_img,
             rgba_atlas_img,
-            targets: [target0, target1],
+            targets: [target0, target1, target2],
             active_target: 0,
             export_dmabuf: use_dmabuf,
             blur_ping: blur_down_img,
@@ -830,9 +833,9 @@ impl VulkanRenderer {
         })
     }
 
-    /// Selects which double-buffered swapchain slot (`0` or `1`) will be rendered next.
+    /// Selects which triple-buffered swapchain slot (`0`, `1`, or `2`) will be rendered next.
     pub fn set_active_target(&mut self, slot: usize) {
-        self.active_target = slot % 2;
+        self.active_target = slot % self.targets.len();
     }
 
     /// Copies the last rendered target back to CPU RGBA8 bytes (used in GPU tests & screenshots).
@@ -1324,7 +1327,16 @@ impl RenderBackend for VulkanRenderer {
         destroy_gpu_image(self.device, &self.fns, &self.blur_ping);
         destroy_gpu_image(self.device, &self.fns, &self.blur_pong);
 
-        if let (Ok(t0), Ok(t1)) = (
+        if let (Ok(t0), Ok(t1), Ok(t2)) = (
+            create_render_target(
+                self.device,
+                &self.fns,
+                &self.mem_props,
+                w,
+                h,
+                target_format,
+                self.export_dmabuf,
+            ),
             create_render_target(
                 self.device,
                 &self.fns,
@@ -1344,7 +1356,7 @@ impl RenderBackend for VulkanRenderer {
                 self.export_dmabuf,
             ),
         ) {
-            self.targets = [t0, t1];
+            self.targets = [t0, t1, t2];
             self.width = w;
             self.height = h;
         }

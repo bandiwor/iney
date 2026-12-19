@@ -281,6 +281,13 @@ impl WaylandPlatform {
         self.windows.get(&window).is_some_and(|w| w.configured)
     }
 
+    /// Returns `true` when the compositor's `wl_surface::frame` vsync gate is open for a new frame.
+    pub fn is_frame_ready(&self, window: WindowId) -> bool {
+        self.windows
+            .get(&window)
+            .is_some_and(|w| w.configured && !w.frame_callback_pending)
+    }
+
     /// Current logical size and fractional DPI scale factor of `window`.
     pub fn window_metrics(&self, window: WindowId) -> Option<(Size, f32)> {
         self.windows

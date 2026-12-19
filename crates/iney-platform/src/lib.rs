@@ -92,6 +92,8 @@ pub struct WindowConfig {
     pub min_size: Option<Size>,
     pub prefer_client_decorations: bool,
     pub transparent: bool,
+    /// Optional frame-rate cap (`None` = monitor vsync via Wayland `wl_surface::frame`).
+    pub max_fps: Option<u32>,
 }
 
 impl Default for WindowConfig {
@@ -103,6 +105,7 @@ impl Default for WindowConfig {
             min_size: Some(Size::new(360.0, 480.0)),
             prefer_client_decorations: true,
             transparent: false,
+            max_fps: None,
         }
     }
 }

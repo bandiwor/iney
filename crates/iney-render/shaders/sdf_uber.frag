@@ -129,10 +129,12 @@ void main() {
         }
         vec2 atlas_uv = inst.uv_rect.xy + local_uv * inst.uv_rect.zw;
         float cov = texture(u_r8_atlas, atlas_uv).r;
-        // Perceptual stem-weight compensation for linear sRGB framebuffer blending:
-        // prevents light text on dark backgrounds from blooming and keeps dark text on light crisp.
-        float lum = dot(inst.color0.rgb, vec3(0.2126, 0.7152, 0.0722));
-        float gamma = mix(0.68, 1.42, clamp(lum, 0.0, 1.0));
+        // Perceptual sRGB-matched stem contrast for linear framebuffer compositing:
+        // uses sRGB perceptual lightness so white, muted gray, accent, and dark text all match
+        // native desktop font stem weight cleanly.
+        float lum = clamp(dot(inst.color0.rgb, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+        float srgb_lum = pow(lum, 1.0 / 2.2);
+        float gamma = mix(0.58, 1.85, srgb_lum);
         cov = pow(clamp(cov, 0.0, 1.0), gamma);
         float a = inst.color0.a * cov;
         color = vec4(inst.color0.rgb * a, a);

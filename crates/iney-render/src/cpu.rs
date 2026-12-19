@@ -425,8 +425,12 @@ impl CpuRenderer {
         let clip_center = clip_rect.center();
 
         let glyph_gamma = if quad.is_alpha_mask || tex.format == PixelFormat::R8 {
-            let lum = quad.tint.relative_luminance();
-            0.68 + (1.42 - 0.68) * lum.clamp(0.0, 1.0)
+            let srgb_lum = quad
+                .tint
+                .relative_luminance()
+                .clamp(0.0, 1.0)
+                .powf(1.0 / 2.2);
+            0.58 + (1.85 - 0.58) * srgb_lum
         } else {
             1.0
         };
