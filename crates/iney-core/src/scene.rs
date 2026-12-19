@@ -7,7 +7,8 @@ use std::rc::Rc;
 
 use iney_math::{Color, Corners, Edges, Point, Rect, Size, Vec2};
 use iney_platform::{
-    ColorScheme, CursorShape, ImeEvent, Key, Modifiers, MouseButton, PointerKind, SystemPreferences,
+    ColorScheme, CursorShape, DecorationMode, ImeEvent, Key, Modifiers, MouseButton, PointerKind,
+    SystemPreferences,
 };
 use iney_render::{BackdropBlur, BoxShadow, Brush, DisplayList, Quad, RenderCmd};
 use iney_text::{ShapedText, TextEditor, TextEngine, TextStyle};
@@ -64,12 +65,52 @@ pub struct InteractionState {
 
 /// Callback signatures stored on interactive nodes (cloned out before invoking to prevent re-entrancy).
 pub type ClickCallback = Rc<dyn Fn()>;
+pub type HoverCallback = Rc<dyn Fn(bool)>;
 pub type PointCallback = Rc<dyn Fn(Point)>;
+pub type PointerRectCallback = Rc<dyn Fn(Point, Rect)>;
 pub type TextCallback = Rc<dyn Fn(&str)>;
 pub type KeyCallback = Rc<dyn Fn(Key, Modifiers) -> bool>;
 pub type ScrollStateCallback = Rc<dyn Fn(ScrollDirection, f32)>;
 pub type ContainerStyleFn = Rc<dyn Fn(f32, &mut Style)>;
 pub type VirtualItemBuilder = Rc<dyn Fn(usize) -> crate::builder::View>;
+
+/// Cross-platform window management actions emitted by CSD chrome (e.g. `iney-ui::Titlebar`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowCommand {
+    Minimize,
+    ToggleMaximize,
+    Close,
+    StartDrag,
+    StartResize(u32),
+}
+
+/// Shared single-thread queue for CSD window commands drained by the platform runner.
+#[derive(Default, Clone)]
+pub struct WindowCommandQueue {
+    inner: Rc<RefCell<Vec<WindowCommand>>>,
+}
+
+impl std::fmt::Debug for WindowCommandQueue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WindowCommandQueue")
+            .field("pending", &self.inner.borrow().len())
+            .finish()
+    }
+}
+
+impl WindowCommandQueue {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&self, cmd: WindowCommand) {
+        self.inner.borrow_mut().push(cmd);
+    }
+
+    pub fn drain(&self) -> Vec<WindowCommand> {
+        std::mem::take(&mut *self.inner.borrow_mut())
+    }
+}
 
 /// Node-specific payload.
 pub enum NodeContent {
@@ -138,6 +179,8 @@ pub struct SceneNode {
     pub dirty: DirtyFlags,
 
     pub on_click: Option<ClickCallback>,
+    pub on_hover: Option<HoverCallback>,
+    pub on_pointer_down: Option<PointerRectCallback>,
     pub on_right_click: Option<PointCallback>,
     pub on_dismiss: Option<ClickCallback>,
     pub on_text_change: Option<TextCallback>,
@@ -171,6 +214,7 @@ pub enum NodePatch {
     ClearTextInput(NodeId),
     SetStyleFn(NodeId, Box<dyn FnOnce(&mut Style)>),
     SetAnchorPoint(NodeId, Point),
+    SetAnchorNode(NodeId, Option<NodeId>),
     RebuildVirtualVisible(NodeId),
 }
 
@@ -198,6 +242,9 @@ impl std::fmt::Debug for NodePatch {
             Self::SetStyleFn(id, _) => f.debug_tuple("SetStyleFn").field(id).finish(),
             Self::SetAnchorPoint(id, p) => {
                 f.debug_tuple("SetAnchorPoint").field(id).field(p).finish()
+            }
+            Self::SetAnchorNode(id, a) => {
+                f.debug_tuple("SetAnchorNode").field(id).field(a).finish()
             }
             Self::RebuildVirtualVisible(id) => {
                 f.debug_tuple("RebuildVirtualVisible").field(id).finish()
@@ -254,7 +301,9 @@ pub struct Scene {
     scale_factor: f32,
     safe_area: Edges,
     preferences: SystemPreferences,
+    decoration_mode: DecorationMode,
     patches: PatchQueue,
+    window_commands: WindowCommandQueue,
 
     hovered_node: Option<NodeId>,
     pressed_node: Option<NodeId>,
@@ -288,7 +337,9 @@ impl Scene {
             scale_factor: scale_factor.max(0.5),
             safe_area: Edges::ZERO,
             preferences: SystemPreferences::default(),
+            decoration_mode: DecorationMode::ClientSide,
             patches: PatchQueue::new(),
+            window_commands: WindowCommandQueue::new(),
             hovered_node: None,
             pressed_node: None,
             focused_node: None,
@@ -305,6 +356,25 @@ impl Scene {
 
     pub fn patches(&self) -> PatchQueue {
         self.patches.clone()
+    }
+
+    pub fn window_commands(&self) -> WindowCommandQueue {
+        self.window_commands.clone()
+    }
+
+    pub fn take_window_commands(&self) -> Vec<WindowCommand> {
+        self.window_commands.drain()
+    }
+
+    pub fn decoration_mode(&self) -> DecorationMode {
+        self.decoration_mode
+    }
+
+    pub fn set_decoration_mode(&mut self, mode: DecorationMode) {
+        if self.decoration_mode != mode {
+            self.decoration_mode = mode;
+            self.needs_redraw = true;
+        }
     }
 
     pub fn root(&self) -> Option<NodeId> {
@@ -428,6 +498,8 @@ impl Scene {
                 last_scroll_dir: ScrollDirection::Idle,
                 dirty: DirtyFlags::ALL,
                 on_click: None,
+                on_hover: None,
+                on_pointer_down: None,
                 on_right_click: None,
                 on_dismiss: None,
                 on_text_change: None,
@@ -458,6 +530,8 @@ impl Scene {
                 last_scroll_dir: ScrollDirection::Idle,
                 dirty: DirtyFlags::ALL,
                 on_click: None,
+                on_hover: None,
+                on_pointer_down: None,
                 on_right_click: None,
                 on_dismiss: None,
                 on_text_change: None,
@@ -667,6 +741,14 @@ impl Scene {
                         n.dirty = DirtyFlags::ALL;
                     }
                 }
+                NodePatch::SetAnchorNode(id, target) => {
+                    if let Some(n) = self.node_mut(id)
+                        && let OverlayKind::Popover { anchor, .. } = &mut n.style.overlay
+                    {
+                        *anchor = target;
+                        n.dirty = DirtyFlags::ALL;
+                    }
+                }
                 NodePatch::RebuildVirtualVisible(id) => {
                     let old_slots: Vec<NodeId> = if let Some(n) = self.node_mut(id)
                         && let NodeContent::VirtualList { visible_slots, .. } = &mut n.content
@@ -801,6 +883,16 @@ impl Scene {
         let pad_y = style.padding.vertical_sum();
         let inner_max_w = (max_w - pad_x).max(0.0);
         let inner_max_h = (max_h - pad_y).max(0.0);
+        let child_max_w = if matches!(style.overflow, Overflow::ScrollX | Overflow::ScrollBoth) {
+            f32::INFINITY
+        } else {
+            inner_max_w
+        };
+        let child_max_h = if matches!(style.overflow, Overflow::ScrollY | Overflow::ScrollBoth) {
+            f32::INFINITY
+        } else {
+            inner_max_h
+        };
 
         let w_definite = explicit_w.is_some()
             || ((constraints.min.width - constraints.max.width).abs() < 0.5
@@ -827,23 +919,40 @@ impl Scene {
             Size::new(w, h)
         } else {
             match style.display {
-                DisplayMode::FlexRow => self.layout_flex(
-                    &children,
-                    true,
-                    h_definite,
-                    style.gap,
-                    style.align,
-                    Size::new(inner_max_w, inner_max_h),
-                    text_engine,
-                    overlays,
-                ),
+                DisplayMode::FlexRow => {
+                    if style.flex_wrap && child_max_w.is_finite() {
+                        self.layout_flex_row_wrap(
+                            &children,
+                            style.gap,
+                            Size::new(child_max_w, child_max_h),
+                            text_engine,
+                            overlays,
+                        )
+                    } else {
+                        self.layout_flex(
+                            &children,
+                            true,
+                            h_definite
+                                && !matches!(
+                                    style.overflow,
+                                    Overflow::ScrollY | Overflow::ScrollBoth
+                                ),
+                            style.gap,
+                            style.align,
+                            Size::new(child_max_w, child_max_h),
+                            text_engine,
+                            overlays,
+                        )
+                    }
+                }
                 DisplayMode::FlexColumn => self.layout_flex(
                     &children,
                     false,
-                    w_definite,
+                    w_definite
+                        && !matches!(style.overflow, Overflow::ScrollX | Overflow::ScrollBoth),
                     style.gap,
                     style.align,
-                    Size::new(inner_max_w, inner_max_h),
+                    Size::new(child_max_w, child_max_h),
                     text_engine,
                     overlays,
                 ),
@@ -852,13 +961,13 @@ impl Scene {
                     &style.grid_columns,
                     style.grid_auto_fit_min,
                     style.gap,
-                    Size::new(inner_max_w, inner_max_h),
+                    Size::new(child_max_w, child_max_h),
                     text_engine,
                     overlays,
                 ),
                 DisplayMode::Stack => self.layout_stack(
                     &children,
-                    Size::new(inner_max_w, inner_max_h),
+                    Size::new(child_max_w, child_max_h),
                     text_engine,
                     overlays,
                 ),
@@ -1136,6 +1245,65 @@ impl Scene {
         } else {
             Size::new(max_cross, used_main)
         }
+    }
+
+    fn layout_flex_row_wrap(
+        &mut self,
+        children: &[NodeId],
+        gap: f32,
+        inner_max: Size,
+        text_engine: &mut TextEngine,
+        overlays: &mut Vec<NodeId>,
+    ) -> Size {
+        let mut cursor_x = 0.0_f32;
+        let mut line_h = 0.0_f32;
+        let mut total_h = 0.0_f32;
+        let mut max_w = 0.0_f32;
+
+        for &cid in children {
+            let Some((vis, disp, overlay, margin)) = self
+                .node(cid)
+                .map(|c| (c.visible, c.style.display, c.style.overlay, c.style.margin))
+            else {
+                continue;
+            };
+            if !vis || disp == DisplayMode::None {
+                continue;
+            }
+            if !matches!(overlay, OverlayKind::None) {
+                overlays.push(cid);
+                continue;
+            }
+            let sz = self.layout_node(
+                cid,
+                BoxConstraints {
+                    min: Size::ZERO,
+                    max: Size::new(
+                        (inner_max.width - margin.horizontal_sum()).max(0.0),
+                        (inner_max.height - margin.vertical_sum()).max(0.0),
+                    ),
+                },
+                text_engine,
+                overlays,
+            );
+            let item_w = sz.width + margin.horizontal_sum();
+            let item_h = sz.height + margin.vertical_sum();
+            if cursor_x > 0.0 && cursor_x + gap + item_w > inner_max.width + 0.5 {
+                max_w = max_w.max(cursor_x);
+                total_h += line_h + gap;
+                cursor_x = item_w;
+                line_h = item_h;
+            } else {
+                if cursor_x > 0.0 {
+                    cursor_x += gap;
+                }
+                cursor_x += item_w;
+                line_h = line_h.max(item_h);
+            }
+        }
+        max_w = max_w.max(cursor_x);
+        total_h += line_h;
+        Size::new(max_w, total_h)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1434,6 +1602,32 @@ impl Scene {
             .collect();
 
         match style.display {
+            DisplayMode::FlexRow if style.flex_wrap => {
+                let mut cursor_x = 0.0_f32;
+                let mut cursor_y = 0.0_f32;
+                let mut line_h = 0.0_f32;
+                for cid in flow_children {
+                    let (csize, cmargin) = self.node(cid).map_or((Size::ZERO, Edges::ZERO), |c| {
+                        (c.computed_rect.size, c.style.margin)
+                    });
+                    let item_w = csize.width + cmargin.horizontal_sum();
+                    let item_h = csize.height + cmargin.vertical_sum();
+                    if cursor_x > 0.0 && cursor_x + style.gap + item_w > inner_w + 0.5 {
+                        cursor_x = 0.0;
+                        cursor_y += line_h + style.gap;
+                        line_h = 0.0;
+                    } else if cursor_x > 0.0 {
+                        cursor_x += style.gap;
+                    }
+                    let pt = Point::new(
+                        content_origin.x + cursor_x + cmargin.left,
+                        content_origin.y + cursor_y + cmargin.top,
+                    );
+                    cursor_x += item_w;
+                    line_h = line_h.max(item_h);
+                    self.position_node(cid, pt, csize);
+                }
+            }
             DisplayMode::FlexRow | DisplayMode::FlexColumn => {
                 let is_row = style.display == DisplayMode::FlexRow;
                 let total_gaps = style.gap * ((flow_children.len().saturating_sub(1)) as f32);
@@ -1888,6 +2082,76 @@ impl Scene {
             }
         }
 
+        // Scroll shadows + WCAG-contrast overlay scrollbar thumb for scrollable containers.
+        if matches!(style.overflow, Overflow::ScrollY | Overflow::ScrollBoth)
+            && let Some(n) = self.node(id)
+        {
+            let content_h = n.scroll_content_size.height;
+            let view_h = rect.height();
+            if content_h > view_h + 1.0 {
+                let max_scroll = (content_h - view_h).max(1.0);
+                let scroll_y = n.scroll_offset.y.clamp(0.0, max_scroll);
+                let shadow_tint = match self.preferences.color_scheme {
+                    ColorScheme::Dark => Color::BLACK.with_alpha(0.32),
+                    ColorScheme::Light => Color::BLACK.with_alpha(0.14),
+                };
+                if scroll_y > 1.0 {
+                    list.push(RenderCmd::Quad(Quad {
+                        bounds: Rect::new(rect.left(), rect.top(), rect.width(), 12.0),
+                        corners: Corners::ZERO,
+                        fill: Brush::LinearGradient {
+                            start: Point::new(rect.left(), rect.top()),
+                            end: Point::new(rect.left(), rect.top() + 12.0),
+                            color_start: shadow_tint,
+                            color_end: Color::TRANSPARENT,
+                        },
+                        border_color: Color::TRANSPARENT,
+                        border_width: 0.0,
+                    }));
+                }
+                if scroll_y < max_scroll - 1.0 {
+                    list.push(RenderCmd::Quad(Quad {
+                        bounds: Rect::new(rect.left(), rect.bottom() - 12.0, rect.width(), 12.0),
+                        corners: Corners::ZERO,
+                        fill: Brush::LinearGradient {
+                            start: Point::new(rect.left(), rect.bottom() - 12.0),
+                            end: Point::new(rect.left(), rect.bottom()),
+                            color_start: Color::TRANSPARENT,
+                            color_end: shadow_tint,
+                        },
+                        border_color: Color::TRANSPARENT,
+                        border_width: 0.0,
+                    }));
+                }
+                let track_pad = 4.0;
+                let track_h = (view_h - track_pad * 2.0).max(20.0);
+                let thumb_h = ((view_h / content_h) * track_h).clamp(28.0, track_h);
+                let thumb_y =
+                    rect.top() + track_pad + (scroll_y / max_scroll) * (track_h - thumb_h);
+                let thumb_w = if self.preferences.high_contrast {
+                    8.0
+                } else {
+                    6.0
+                };
+                let thumb_color = match (
+                    self.preferences.color_scheme,
+                    self.preferences.high_contrast,
+                ) {
+                    (ColorScheme::Dark, true) => Color::oklch(0.82, 0.02, 255.0),
+                    (ColorScheme::Dark, false) => Color::oklch(0.68, 0.02, 255.0).with_alpha(0.55),
+                    (ColorScheme::Light, true) => Color::oklch(0.28, 0.02, 255.0),
+                    (ColorScheme::Light, false) => Color::oklch(0.45, 0.02, 255.0).with_alpha(0.50),
+                };
+                list.push(RenderCmd::Quad(Quad {
+                    bounds: Rect::new(rect.right() - thumb_w - 3.0, thumb_y, thumb_w, thumb_h),
+                    corners: Corners::all(thumb_w * 0.5),
+                    fill: Brush::Solid(thumb_color),
+                    border_color: Color::TRANSPARENT,
+                    border_width: 0.0,
+                }));
+            }
+        }
+
         if clips {
             list.push(RenderCmd::PopClip);
         }
@@ -1996,17 +2260,29 @@ impl Scene {
         self.pointer_pos = pos;
         let next = self.hit_test(pos);
         if next != self.hovered_node {
-            if let Some(prev) = self.hovered_node
+            let leave_cb = if let Some(prev) = self.hovered_node
                 && let Some(n) = self.node_mut(prev)
             {
                 n.interaction.hovered = false;
-            }
-            if let Some(cur) = next
+                n.on_hover.clone()
+            } else {
+                None
+            };
+            let enter_cb = if let Some(cur) = next
                 && let Some(n) = self.node_mut(cur)
             {
                 n.interaction.hovered = true;
-            }
+                n.on_hover.clone()
+            } else {
+                None
+            };
             self.hovered_node = next;
+            if let Some(cb) = leave_cb {
+                cb(false);
+            }
+            if let Some(cb) = enter_cb {
+                cb(true);
+            }
             self.cursor_shape =
                 next.and_then(|id| self.node(id))
                     .map_or(CursorShape::Default, |n| {
@@ -2014,7 +2290,7 @@ impl Scene {
                             n.cursor
                         } else if matches!(n.content, NodeContent::TextInput { .. }) {
                             CursorShape::Text
-                        } else if n.on_click.is_some() {
+                        } else if n.on_click.is_some() || n.on_pointer_down.is_some() {
                             CursorShape::Pointer
                         } else {
                             CursorShape::Default
@@ -2080,6 +2356,25 @@ impl Scene {
                     // Focus nearest focusable ancestor (or clear focus).
                     let focus_target = self.find_focusable_ancestor(tid);
                     self.set_focus(focus_target, false);
+                    // Invoke nearest `on_pointer_down` handler (e.g. Slider scrub, CSD titlebar drag).
+                    let mut cur = tid;
+                    loop {
+                        let down = self.node(cur).and_then(|n| {
+                            if n.semantics.disabled {
+                                None
+                            } else {
+                                n.on_pointer_down.clone().map(|cb| (cb, n.computed_rect))
+                            }
+                        });
+                        if let Some((cb, rect)) = down {
+                            cb(pos, rect);
+                            break;
+                        }
+                        match self.node(cur).and_then(|n| n.parent) {
+                            Some(p) => cur = p,
+                            None => break,
+                        }
+                    }
                 } else {
                     self.set_focus(None, false);
                 }

@@ -4,15 +4,16 @@
 
 use std::rc::Rc;
 
-use iney_math::{Color, Corners, Edges, Point, Transform2D};
+use iney_math::{Color, Corners, Edges, Point, Rect, Transform2D};
 use iney_platform::{CursorShape, Key, Modifiers};
 use iney_reactive::{ReadSignal, Signal, create_effect};
 use iney_render::Brush;
 use iney_text::{TextAlign, TextEditor, TextStyle, TextWrap};
 
 use crate::scene::{
-    ClickCallback, ContainerStyleFn, KeyCallback, NodeContent, NodePatch, PatchQueue,
-    PointCallback, Scene, ScrollStateCallback, Semantics, TextCallback, VirtualItemBuilder,
+    ClickCallback, ContainerStyleFn, HoverCallback, KeyCallback, NodeContent, NodePatch,
+    PatchQueue, PointCallback, PointerRectCallback, Scene, ScrollStateCallback, Semantics,
+    TextCallback, VirtualItemBuilder,
 };
 use crate::style::{
     Align, AnchorPlacement, BackdropBlurStyle, DisplayMode, GridTrack, Justify, Length, Overflow,
@@ -34,6 +35,8 @@ pub struct View {
     visible: bool,
     children: Vec<Self>,
     on_click: Option<ClickCallback>,
+    on_hover: Option<HoverCallback>,
+    on_pointer_down: Option<PointerRectCallback>,
     on_right_click: Option<PointCallback>,
     on_dismiss: Option<ClickCallback>,
     on_text_change: Option<TextCallback>,
@@ -69,6 +72,8 @@ impl View {
             visible: true,
             children: Vec::new(),
             on_click: None,
+            on_hover: None,
+            on_pointer_down: None,
             on_right_click: None,
             on_dismiss: None,
             on_text_change: None,
@@ -92,6 +97,8 @@ impl View {
             n.semantics = self.semantics;
             n.cursor = self.cursor;
             n.on_click = self.on_click;
+            n.on_hover = self.on_hover;
+            n.on_pointer_down = self.on_pointer_down;
             n.on_right_click = self.on_right_click;
             n.on_dismiss = self.on_dismiss;
             n.on_text_change = self.on_text_change;
@@ -138,6 +145,21 @@ impl View {
 
     pub fn h_full(mut self) -> Self {
         self.style.height = Length::Fill;
+        self
+    }
+
+    pub fn w_percent(mut self, pct: f32) -> Self {
+        self.style.width = Length::Percent(pct);
+        self
+    }
+
+    pub fn h_percent(mut self, pct: f32) -> Self {
+        self.style.height = Length::Percent(pct);
+        self
+    }
+
+    pub fn flex_wrap(mut self) -> Self {
+        self.style.flex_wrap = true;
         self
     }
 
@@ -458,6 +480,16 @@ impl View {
         self
     }
 
+    pub fn on_hover(mut self, f: impl Fn(bool) + 'static) -> Self {
+        self.on_hover = Some(Rc::new(f));
+        self
+    }
+
+    pub fn on_pointer_down(mut self, f: impl Fn(Point, Rect) + 'static) -> Self {
+        self.on_pointer_down = Some(Rc::new(f));
+        self
+    }
+
     pub fn on_right_click(mut self, f: impl Fn(Point) + 'static) -> Self {
         self.on_right_click = Some(Rc::new(f));
         self
@@ -587,6 +619,70 @@ impl View {
             });
         }));
         self
+    }
+
+    pub fn bind_anchor_node(mut self, anchor_sig: Signal<Option<NodeId>>) -> Self {
+        self.post_mount.push(Box::new(move |id, patches| {
+            create_effect(move || {
+                patches.push(NodePatch::SetAnchorNode(id, anchor_sig.get()));
+            });
+        }));
+        self
+    }
+
+    pub fn bind_opacity(mut self, f: impl Fn() -> f32 + 'static) -> Self {
+        self.style.opacity = f();
+        self.post_mount.push(Box::new(move |id, patches| {
+            create_effect(move || {
+                patches.push(NodePatch::SetOpacity(id, f()));
+            });
+        }));
+        self
+    }
+
+    pub fn bind_focus_ring(mut self, f: impl Fn() -> Color + 'static) -> Self {
+        self.style.focus_ring_color = Some(f());
+        self.post_mount.push(Box::new(move |id, patches| {
+            create_effect(move || {
+                let col = f();
+                patches.push(NodePatch::SetStyleFn(
+                    id,
+                    Box::new(move |s| s.focus_ring_color = Some(col)),
+                ));
+            });
+        }));
+        self
+    }
+
+    /// Reactively computes a value `T` (tracking any signals read by `compute`) and applies it
+    /// to this node's `Style` via `apply` right before layout/paint.
+    pub fn bind_style_from<T: 'static>(
+        mut self,
+        compute: impl Fn() -> T + 'static,
+        apply: impl Fn(T, &mut Style) + 'static,
+    ) -> Self {
+        apply(compute(), &mut self.style);
+        let apply = Rc::new(apply);
+        self.post_mount.push(Box::new(move |id, patches| {
+            let apply = Rc::clone(&apply);
+            create_effect(move || {
+                let value = compute();
+                let apply_inner = Rc::clone(&apply);
+                patches.push(NodePatch::SetStyleFn(
+                    id,
+                    Box::new(move |s| apply_inner(value, s)),
+                ));
+            });
+        }));
+        self
+    }
+
+    pub fn bind_width(self, f: impl Fn() -> Length + 'static) -> Self {
+        self.bind_style_from(f, |w, s| s.width = w)
+    }
+
+    pub fn bind_height(self, f: impl Fn() -> Length + 'static) -> Self {
+        self.bind_style_from(f, |h, s| s.height = h)
     }
 
     // ---- Children ----

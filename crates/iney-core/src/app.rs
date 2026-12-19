@@ -197,6 +197,7 @@ pub mod desktop {
     };
     use std::io;
 
+    use crate::scene::WindowCommand;
     use iney_platform::linux::{DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888, WaylandPlatform};
     use iney_render::VulkanRenderer;
     use iney_runtime::{Interest, LocalExecutor, Reactor, Token};
@@ -316,6 +317,7 @@ pub mod desktop {
         let mut last_telemetry_update = Instant::now();
         let mut dirty = false;
         let mut pending_resize_commit = false;
+        let mut is_maximized = false;
 
         while running {
             platform.dispatch_events(&mut platform_events)?;
@@ -387,7 +389,27 @@ pub mod desktop {
                         scene.set_preferences(prefs);
                         dirty = true;
                     }
+                    PlatformEvent::DecorationModeChanged { mode, .. } => {
+                        scene.set_decoration_mode(mode);
+                        dirty = true;
+                    }
                     _ => {}
+                }
+            }
+
+            // Execute window management commands emitted by CSD titlebars.
+            for cmd in scene.take_window_commands() {
+                match cmd {
+                    WindowCommand::Minimize => platform.set_minimized(window_id),
+                    WindowCommand::ToggleMaximize => {
+                        is_maximized = !is_maximized;
+                        platform.set_maximized(window_id, is_maximized);
+                    }
+                    WindowCommand::Close => running = false,
+                    WindowCommand::StartDrag => platform.start_window_drag(window_id),
+                    WindowCommand::StartResize(edges) => {
+                        platform.start_window_resize(window_id, edges);
+                    }
                 }
             }
 

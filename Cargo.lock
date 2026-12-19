@@ -375,6 +375,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "iney-ui-gallery"
+version = "0.1.0"
+dependencies = [
+ "iney-core",
+ "iney-math",
+ "iney-platform",
+ "iney-reactive",
+ "iney-render",
+ "iney-text",
+ "iney-ui",
+ "png",
+]
+
+[[package]]
 name = "iney-video"
 version = "0.1.0"
 dependencies = [

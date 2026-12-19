@@ -16,7 +16,9 @@ pub use builder::{
     virtual_list,
 };
 pub use motion::{ReducedMotionBehavior, SpringConfig, SpringValue};
-pub use scene::{LiveAnnouncement, NodePatch, PatchQueue, Scene};
+pub use scene::{
+    LiveAnnouncement, NodePatch, PatchQueue, Scene, WindowCommand, WindowCommandQueue,
+};
 pub use style::{
     Align, AnchorPlacement, BackdropBlurStyle, DisplayMode, GridTrack, Justify, Length, Overflow,
     OverlayKind, ScrollDirection, ShadowStyle, Style,
