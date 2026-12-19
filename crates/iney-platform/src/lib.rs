@@ -10,6 +10,8 @@ use std::io;
 use iney_math::{Edges, Point, Size};
 
 pub mod android;
+#[cfg(target_os = "linux")]
+pub mod linux;
 pub mod macos;
 pub mod windows;
 
