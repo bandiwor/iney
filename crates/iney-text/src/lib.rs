@@ -8,7 +8,8 @@ use std::collections::HashMap;
 
 use iney_math::{Color, Corners, Point, Rect, Size};
 use iney_render::{
-    DisplayList, PixelFormat, RenderBackend, RenderCmd, ShelfAtlas, TextureId, TexturedQuad,
+    AtlasAlloc, DisplayList, PixelFormat, RenderBackend, RenderCmd, ShelfAtlas, TextureId,
+    TexturedQuad,
 };
 use parley::{
     Alignment, AlignmentOptions, FontContext, FontFamily, FontWeight, Layout, LayoutContext,
@@ -201,6 +202,47 @@ impl TextEngine {
 
     pub fn rgba_texture_id(&self) -> TextureId {
         self.rgba_tex_id.unwrap_or(TextureId(2))
+    }
+
+    /// Uploads or updates an RGBA8 image/video frame inside the shared RGBA8 shelf atlas
+    /// (zero allocation churn when dimensions stay constant across frames).
+    pub fn upsert_rgba_image(
+        &mut self,
+        prev: Option<(u64, AtlasAlloc)>,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Option<(TextureId, u64, AtlasAlloc)> {
+        if width + 2 > self.rgba_atlas.width() || height + 2 > self.rgba_atlas.height() {
+            let new_w = (width + 4).next_power_of_two().max(self.rgba_atlas.width());
+            let new_h = (height + 4)
+                .next_power_of_two()
+                .max(self.rgba_atlas.height());
+            let next_gen = self.rgba_atlas.generation() + 1;
+            self.rgba_atlas = ShelfAtlas::new(new_w, new_h, PixelFormat::Rgba8);
+            // Bump generation past previous so callers detect re-allocation cleanly.
+            while self.rgba_atlas.generation() < next_gen {
+                self.rgba_atlas.clear();
+            }
+            self.glyph_cache
+                .retain(|_, v| v.is_none_or(|g| !g.is_color));
+        }
+        let cur_gen = self.rgba_atlas.generation();
+        if let Some((gen_id, alloc)) = prev
+            && gen_id == cur_gen
+            && alloc.width == width
+            && alloc.height == height
+        {
+            self.rgba_atlas.update_region(alloc, rgba);
+            return Some((self.rgba_texture_id(), cur_gen, alloc));
+        }
+        let alloc = self.rgba_atlas.allocate(width, height, rgba).or_else(|| {
+            self.rgba_atlas.clear();
+            self.glyph_cache
+                .retain(|_, v| v.is_none_or(|g| !g.is_color));
+            self.rgba_atlas.allocate(width, height, rgba)
+        })?;
+        Some((self.rgba_texture_id(), self.rgba_atlas.generation(), alloc))
     }
 
     /// Shapes, wraps, and aligns `text` at `scale_factor` inside an optional `max_width` (logical px).

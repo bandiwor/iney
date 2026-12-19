@@ -1,8 +1,23 @@
-//! Modern zero-legacy networking (`TLS 1.3`, `HTTP/2`, `HTTP/3 QUIC`, `WebSocket`) built atop
-//! `iney-runtime` with streaming backpressure and cancellation tokens.
+//! Modern zero-legacy networking (`TLS 1.3` via `rustls`, `HTTP/1.1` streaming, `HTTP/2` framing,
+//! `HTTP/3 QUIC` varints & framing, and RFC 6455 `WebSocket`) with streaming backpressure and
+//! cooperative cancellation tokens.
+
+pub mod h2;
+pub mod h3;
+pub mod http;
+pub mod tls;
+pub mod url;
+pub mod ws;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+pub use h2::{H2_CLIENT_PREFACE, H2Frame, H2FrameHeader, H2FrameType, hpack_encode_request};
+pub use h3::{H3FrameType, Http3Config, decode_quic_varint, encode_h3_frame, encode_quic_varint};
+pub use http::{HttpMethod, HttpRequest, HttpResponse, send, send_streaming};
+pub use tls::{NetStream, tls13_client_config};
+pub use url::{Scheme, Url};
+pub use ws::{WebSocketClient, WsMessage, compute_accept_key};
 
 /// Cooperative cancellation token for in-flight HTTP / media / socket transfers.
 #[derive(Debug, Clone, Default)]
@@ -22,15 +37,4 @@ impl CancelToken {
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
     }
-}
-
-/// HTTP request method.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HttpMethod {
-    Get,
-    Post,
-    Put,
-    Patch,
-    Delete,
-    Head,
 }

@@ -137,6 +137,14 @@ impl ShelfAtlas {
         })
     }
 
+    /// Overwrites an existing allocation in place (zero atlas churn for live video / dynamic canvases).
+    pub fn update_region(&mut self, alloc: AtlasAlloc, data: &[u8]) {
+        if alloc.x + alloc.width <= self.width && alloc.y + alloc.height <= self.height {
+            self.blit(alloc.x, alloc.y, alloc.width, alloc.height, data);
+            self.dirty = true;
+        }
+    }
+
     fn blit(&mut self, dst_x: u32, dst_y: u32, w: u32, h: u32, src: &[u8]) {
         let bpp = match self.format {
             PixelFormat::R8 | PixelFormat::Nv12 => 1,

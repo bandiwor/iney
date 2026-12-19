@@ -4,13 +4,17 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use iney_math::{Color, Corners, Edges, Point, Rect, Size, Vec2};
 use iney_platform::{
     ColorScheme, CursorShape, DecorationMode, ImeEvent, Key, Modifiers, MouseButton, PointerKind,
     SystemPreferences,
 };
-use iney_render::{BackdropBlur, BoxShadow, Brush, DisplayList, Quad, RenderCmd};
+use iney_render::{
+    AtlasAlloc, BackdropBlur, BoxShadow, Brush, DisplayList, Quad, RenderCmd, TextureId,
+    TexturedQuad,
+};
 use iney_text::{ShapedText, TextEditor, TextEngine, TextStyle};
 
 use crate::style::{
@@ -139,6 +143,21 @@ pub enum NodeContent {
         last_positions: Vec<(usize, f32)>,
         on_scroll_bottom_distance: Option<Rc<dyn Fn(f32)>>,
     },
+    Image {
+        width: u32,
+        height: u32,
+        rgba: Arc<[u8]>,
+        dirty: bool,
+        atlas_slot: Option<(TextureId, u64, AtlasAlloc)>,
+    },
+}
+
+/// Shared immutable RGBA8 frame payload (`Send + Sync`) for reactive `image_canvas` / video nodes.
+#[derive(Debug, Clone)]
+pub struct ImageFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Arc<[u8]>,
 }
 
 impl std::fmt::Debug for NodeContent {
@@ -153,6 +172,11 @@ impl std::fmt::Debug for NodeContent {
             Self::VirtualList { state, .. } => f
                 .debug_struct("VirtualList")
                 .field("items", &state.item_count())
+                .finish(),
+            Self::Image { width, height, .. } => f
+                .debug_struct("Image")
+                .field("width", width)
+                .field("height", height)
                 .finish(),
         }
     }
@@ -216,6 +240,7 @@ pub enum NodePatch {
     SetAnchorPoint(NodeId, Point),
     SetAnchorNode(NodeId, Option<NodeId>),
     RebuildVirtualVisible(NodeId),
+    SetImage(NodeId, ImageFrame),
 }
 
 impl std::fmt::Debug for NodePatch {
@@ -249,6 +274,12 @@ impl std::fmt::Debug for NodePatch {
             Self::RebuildVirtualVisible(id) => {
                 f.debug_tuple("RebuildVirtualVisible").field(id).finish()
             }
+            Self::SetImage(id, frame) => f
+                .debug_struct("SetImage")
+                .field("id", id)
+                .field("w", &frame.width)
+                .field("h", &frame.height)
+                .finish(),
         }
     }
 }
@@ -762,6 +793,23 @@ impl Scene {
                     }
                     if let Some(n) = self.node_mut(id) {
                         n.dirty = DirtyFlags::ALL;
+                    }
+                }
+                NodePatch::SetImage(id, frame) => {
+                    if let Some(n) = self.node_mut(id)
+                        && let NodeContent::Image {
+                            width,
+                            height,
+                            rgba,
+                            dirty,
+                            ..
+                        } = &mut n.content
+                    {
+                        *width = frame.width;
+                        *height = frame.height;
+                        *rgba = frame.rgba;
+                        *dirty = true;
+                        n.dirty.insert(DirtyFlags::PAINT);
                     }
                 }
             }
@@ -1998,8 +2046,8 @@ impl Scene {
         );
 
         // Paint leaf content or virtual list items.
-        let virtual_children: Option<Vec<NodeId>> = if let Some(n) = self.node(id) {
-            match &n.content {
+        let virtual_children: Option<Vec<NodeId>> = if let Some(n) = self.node_mut(id) {
+            match &mut n.content {
                 NodeContent::Container => None,
                 NodeContent::Text { cached, .. } => {
                     if let Some(shaped) = cached {
@@ -2067,6 +2115,30 @@ impl Scene {
                         .filter_map(|&(idx, _)| visible_slots.get(&idx).copied())
                         .collect(),
                 ),
+                NodeContent::Image {
+                    width,
+                    height,
+                    rgba,
+                    dirty,
+                    atlas_slot,
+                } => {
+                    if (*dirty || atlas_slot.is_none()) && *width > 0 && *height > 0 {
+                        let prev = atlas_slot.map(|(_, g, a)| (g, a));
+                        *atlas_slot = text_engine.upsert_rgba_image(prev, *width, *height, rgba);
+                        *dirty = false;
+                    }
+                    if let Some((tex_id, _, alloc)) = *atlas_slot {
+                        list.push(RenderCmd::TexturedQuad(TexturedQuad {
+                            bounds: rect,
+                            uv: alloc.uv,
+                            texture: tex_id,
+                            tint: Color::WHITE,
+                            corners: style.corners,
+                            is_alpha_mask: false,
+                        }));
+                    }
+                    None
+                }
             }
         } else {
             None

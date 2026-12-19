@@ -11,9 +11,9 @@ use iney_render::Brush;
 use iney_text::{TextAlign, TextEditor, TextStyle, TextWrap};
 
 use crate::scene::{
-    ClickCallback, ContainerStyleFn, HoverCallback, KeyCallback, NodeContent, NodePatch,
-    PatchQueue, PointCallback, PointerRectCallback, Scene, ScrollStateCallback, Semantics,
-    TextCallback, VirtualItemBuilder,
+    ClickCallback, ContainerStyleFn, HoverCallback, ImageFrame, KeyCallback, NodeContent,
+    NodePatch, PatchQueue, PointCallback, PointerRectCallback, Scene, ScrollStateCallback,
+    Semantics, TextCallback, VirtualItemBuilder,
 };
 use crate::style::{
     Align, AnchorPlacement, BackdropBlurStyle, DisplayMode, GridTrack, Justify, Length, Overflow,
@@ -685,6 +685,29 @@ impl View {
         self.bind_style_from(f, |h, s| s.height = h)
     }
 
+    pub fn bind_image(mut self, frame_sig: Signal<ImageFrame>) -> Self {
+        let initial = frame_sig.get_untracked();
+        if let NodeContent::Image {
+            width,
+            height,
+            rgba,
+            dirty,
+            ..
+        } = &mut self.content
+        {
+            *width = initial.width;
+            *height = initial.height;
+            *rgba = initial.rgba;
+            *dirty = true;
+        }
+        self.post_mount.push(Box::new(move |id, patches| {
+            create_effect(move || {
+                patches.push(NodePatch::SetImage(id, frame_sig.get()));
+            });
+        }));
+        self
+    }
+
     // ---- Children ----
 
     pub fn child(mut self, child: Self) -> Self {
@@ -720,6 +743,20 @@ pub fn stack() -> View {
 
 pub fn scroll_y() -> View {
     col().overflow(Overflow::ScrollY)
+}
+
+/// Live RGBA8 image / video canvas node rendered directly via `iney-render` with rounded corners.
+pub fn image_canvas(initial: ImageFrame) -> View {
+    let mut v = View::container(DisplayMode::FlexColumn);
+    v.semantics.role = Role::Video;
+    v.content = NodeContent::Image {
+        width: initial.width,
+        height: initial.height,
+        rgba: initial.rgba,
+        dirty: true,
+        atlas_slot: None,
+    };
+    v
 }
 
 pub fn text(content: impl Into<String>) -> View {

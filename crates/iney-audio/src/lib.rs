@@ -1,7 +1,22 @@
 //! Low-latency zero-legacy audio playback & capture (`PipeWire` on Linux; contracts for
-//! WASAPI / `CoreAudio` / `AAudio`) with lock-free SPSC ring buffers and modern codecs.
+//! WASAPI / `CoreAudio` / `AAudio`) with lock-free SPSC ring buffers, DSP, and `symphonia` codecs.
+
+pub mod decode;
+pub mod dsp;
+#[cfg(target_os = "linux")]
+pub mod pipewire;
+pub mod ringbuf;
+pub mod stubs;
 
 use std::io;
+use std::sync::Arc;
+
+pub use decode::{DecodedAudio, decode_audio_bytes, encode_wav_pcm16};
+pub use dsp::{AtomicLevelMeter, LinearResampler};
+#[cfg(target_os = "linux")]
+pub use pipewire::PipeWireBackend;
+pub use ringbuf::{RingConsumer, RingProducer, spsc_ring};
+pub use stubs::{AAudioBackend, CoreAudioBackend, NullAudioBackend, WasapiBackend};
 
 /// Audio stream sample parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,4 +46,70 @@ pub trait AudioBackend {
     fn open_stream(&mut self, direction: StreamDirection, spec: AudioSpec) -> io::Result<()>;
     fn write_interleaved_f32(&mut self, samples: &[f32]) -> usize;
     fn playback_clock_ns(&self) -> u64;
+}
+
+/// Unified native audio engine that prefers `PipeWire` on Linux and falls back gracefully
+/// to a deterministic null clock in headless environments.
+#[derive(Debug)]
+pub enum NativeAudio {
+    #[cfg(target_os = "linux")]
+    PipeWire(Box<PipeWireBackend>),
+    Null(NullAudioBackend),
+}
+
+impl NativeAudio {
+    /// Opens the best available native audio output stream for `spec`.
+    pub fn open_default_output(spec: AudioSpec) -> Self {
+        #[cfg(target_os = "linux")]
+        if let Ok(mut pw) = PipeWireBackend::new()
+            && pw.open_stream(StreamDirection::Output, spec).is_ok()
+        {
+            return Self::PipeWire(Box::new(pw));
+        }
+        let mut null = NullAudioBackend::new();
+        let _ = null.open_stream(StreamDirection::Output, spec);
+        Self::Null(null)
+    }
+
+    pub fn backend_name(&self) -> &'static str {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::PipeWire(_) => "PipeWire Native",
+            Self::Null(_) => "Headless Null Audio",
+        }
+    }
+
+    pub fn level_meter(&self) -> Arc<AtomicLevelMeter> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::PipeWire(pw) => pw.level_meter(),
+            Self::Null(n) => n.level_meter(),
+        }
+    }
+}
+
+impl AudioBackend for NativeAudio {
+    fn open_stream(&mut self, direction: StreamDirection, spec: AudioSpec) -> io::Result<()> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::PipeWire(pw) => pw.open_stream(direction, spec),
+            Self::Null(n) => n.open_stream(direction, spec),
+        }
+    }
+
+    fn write_interleaved_f32(&mut self, samples: &[f32]) -> usize {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::PipeWire(pw) => pw.write_interleaved_f32(samples),
+            Self::Null(n) => n.write_interleaved_f32(samples),
+        }
+    }
+
+    fn playback_clock_ns(&self) -> u64 {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::PipeWire(pw) => pw.playback_clock_ns(),
+            Self::Null(n) => n.playback_clock_ns(),
+        }
+    }
 }

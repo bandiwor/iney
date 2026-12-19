@@ -14,6 +14,7 @@ members = [
     "crates/iney-net",
     "examples/showcase",
     "examples/ui-gallery",
+    "examples/media-demo",
 ]
 
 [workspace.package]
@@ -61,8 +62,9 @@ parley = "0.14"
 swash = "0.2"
 fontique = "0.14"
 png = "0.18"
-symphonia = { version = "0.6", default-features = false, features = ["aac", "flac", "mp3", "ogg", "isomp4", "mkv", "pcm", "vorbis"] }
-rustls = "0.23"
+symphonia = { version = "0.6", default-features = false, features = ["opt-simd", "aac", "flac", "mp3", "ogg", "isomp4", "mkv", "pcm", "vorbis", "wav"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+webpki-roots = "1.0"
 
 [profile.release]
 opt-level = 3

@@ -1,0 +1,25 @@
+[package]
+name = "iney-media-demo"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+iney-audio.workspace = true
+iney-core.workspace = true
+iney-math.workspace = true
+iney-net.workspace = true
+iney-platform.workspace = true
+iney-reactive.workspace = true
+iney-render.workspace = true
+iney-ui.workspace = true
+iney-video.workspace = true
+
+[dev-dependencies]
+iney-text.workspace = true
+png.workspace = true

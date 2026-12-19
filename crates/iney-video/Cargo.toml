@@ -11,3 +11,6 @@ workspace = true
 [dependencies]
 iney-audio.workspace = true
 iney-render.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
