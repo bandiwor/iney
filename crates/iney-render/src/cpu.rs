@@ -1726,8 +1726,8 @@ impl RenderBackend for CpuRenderer {
                         instances += 1;
                     }
                 }
-                RenderCmd::ExternalVideo { .. } => {
-                    // Handled by GPU YCbCr sampler or CPU NV12 upload via TexturedQuad.
+                RenderCmd::ExternalVideo { .. } | RenderCmd::CustomShader(_) => {
+                    // External video & custom SPIR-V shader passes are GPU-only commands.
                 }
             }
         }

@@ -3,12 +3,17 @@
 
 pub mod color;
 pub mod hw;
+pub mod stream;
 pub mod sync;
 
 use iney_render::{ExternalVideoPlane, PixelFormat, RenderBackend, TextureId, YcbcrMatrix};
 
 pub use color::{generate_animated_nv12_frame, nv12_to_rgba8};
 pub use hw::{PlatformVideoContract, VideoCapabilities, probe_capabilities};
+pub use stream::{
+    Nv12GeneratorSource, StreamingVideoPlayer, VideoFrameQueue, VideoSource, VideoStreamConfig,
+    VideoStreamStats,
+};
 pub use sync::{AvSyncClock, FrameDecision};
 
 /// Supported modern video codecs (zero legacy MPEG-2/WMV).

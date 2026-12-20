@@ -7,13 +7,16 @@ pub mod vector;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod vulkan;
 
+use std::borrow::Cow;
+use std::io;
 use std::num::NonZeroU32;
+use std::sync::Arc;
 
 use iney_math::{Color, Corners, Point, Rect, Size, Transform2D};
 
 pub use atlas::{AtlasAlloc, ShelfAtlas};
 pub use cpu::CpuRenderer;
-pub use vector::{PathCmd, VectorPath};
+pub use vector::{CanvasBuffer, LineCap, PathCmd, StrokeStyle, VectorPath};
 #[cfg(target_os = "linux")]
 pub use vulkan::ExportedDmabuf;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -191,6 +194,82 @@ pub struct BackdropBlur {
     pub tint: Color,
 }
 
+/// Official Khronos SPIR-V binary magic number (`0x0723_0203`).
+pub const SPIRV_MAGIC: u32 = 0x0723_0203;
+
+/// Compact 4-byte handle into [`DisplayList::custom_shaders`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ShaderPassId(pub u32);
+
+/// Validated user-defined SPIR-V shader / render-to-texture pass recorded in a [`DisplayList`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct CustomShaderPass {
+    pub bounds: Rect,
+    pub spirv_words: Arc<[u32]>,
+    pub entry_point: Cow<'static, str>,
+    pub push_constants: [u8; 64],
+    pub push_len: u8,
+    pub target_size: (u32, u32),
+}
+
+impl CustomShaderPass {
+    /// Creates a validated custom SPIR-V shader pass descriptor.
+    pub fn new(
+        bounds: Rect,
+        spirv_words: Arc<[u32]>,
+        entry_point: impl Into<Cow<'static, str>>,
+        push_bytes: &[u8],
+    ) -> io::Result<Self> {
+        validate_spirv_words(&spirv_words)?;
+        if push_bytes.len() > 64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "custom shader push constants exceed 64-byte inline budget",
+            ));
+        }
+        let mut push_constants = [0_u8; 64];
+        push_constants[..push_bytes.len()].copy_from_slice(push_bytes);
+        let tw = bounds.width().round().max(1.0) as u32;
+        let th = bounds.height().round().max(1.0) as u32;
+        Ok(Self {
+            bounds,
+            spirv_words,
+            entry_point: entry_point.into(),
+            push_constants,
+            push_len: push_bytes.len() as u8,
+            target_size: (tw, th),
+        })
+    }
+
+    #[must_use]
+    pub fn push_slice(&self) -> &[u8] {
+        &self.push_constants[..usize::from(self.push_len)]
+    }
+}
+
+/// Validates a SPIR-V module header (Khronos magic, minimum 5-word header, non-zero ID bound).
+pub fn validate_spirv_words(words: &[u32]) -> io::Result<()> {
+    if words.len() < 5 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "SPIR-V module truncated (fewer than 5 header words)",
+        ));
+    }
+    if words[0] != SPIRV_MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid SPIR-V magic: {:#010x}", words[0]),
+        ));
+    }
+    if words[3] == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid SPIR-V header: zero ID bound",
+        ));
+    }
+    Ok(())
+}
+
 /// Compact 64-byte (single cache-line) command stream entry executed by any `RenderBackend`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum RenderCmd {
@@ -225,6 +304,7 @@ pub enum RenderCmd {
         surface: ExternalSurfaceId,
         matrix: YcbcrMatrix,
     },
+    CustomShader(ShaderPassId),
 }
 
 const _: () = {
@@ -234,6 +314,7 @@ const _: () = {
     assert!(size_of::<Option<ExternalSurfaceId>>() == 4);
     assert!(size_of::<Option<BorderId>>() == 4);
     assert!(size_of::<Option<CornersId>>() == 4);
+    assert!(size_of::<ShaderPassId>() == 4);
     assert!(size_of::<Brush>() == 24);
     assert!(size_of::<Option<Brush>>() == 24);
     assert!(size_of::<RenderCmd>() <= 64);
@@ -248,6 +329,7 @@ pub struct DisplayList {
     pub borders: Vec<QuadBorder>,
     pub shadows: Vec<BoxShadow>,
     pub corners: Vec<Corners>,
+    pub custom_shaders: Vec<CustomShaderPass>,
     has_textured_quads: bool,
 }
 
@@ -259,7 +341,89 @@ impl DisplayList {
         self.borders.clear();
         self.shadows.clear();
         self.corners.clear();
+        self.custom_shaders.clear();
         self.has_textured_quads = false;
+    }
+
+    /// Records a validated custom SPIR-V shader pass into the command stream.
+    pub fn push_custom_shader(&mut self, pass: CustomShaderPass) -> io::Result<ShaderPassId> {
+        validate_spirv_words(&pass.spirv_words)?;
+        let id = ShaderPassId(self.custom_shaders.len() as u32);
+        self.custom_shaders.push(pass);
+        self.commands.push(RenderCmd::CustomShader(id));
+        Ok(id)
+    }
+
+    /// Appends all recorded commands and side-arena items from `other` into `self`, remapping
+    /// arena indices in O(N) (used by cached `NodeContent::Canvas` replay for 0% idle redraw work).
+    pub fn append_from(&mut self, other: &Self) {
+        if other.commands.is_empty() {
+            return;
+        }
+        let grad_off = self.gradients.len() as u32;
+        let border_off = self.borders.len() as u32;
+        let shadow_off = self.shadows.len() as u32;
+        let corner_off = self.corners.len() as u32;
+        let shader_off = self.custom_shaders.len() as u32;
+
+        self.gradients.extend_from_slice(&other.gradients);
+        self.borders.extend_from_slice(&other.borders);
+        self.shadows.extend_from_slice(&other.shadows);
+        self.corners.extend_from_slice(&other.corners);
+        self.custom_shaders
+            .extend(other.custom_shaders.iter().cloned());
+        if other.has_textured_quads {
+            self.has_textured_quads = true;
+        }
+
+        self.commands.reserve(other.commands.len());
+        for &cmd in &other.commands {
+            let remapped = match cmd {
+                RenderCmd::Shadow(ShadowId(i)) => RenderCmd::Shadow(ShadowId(i + shadow_off)),
+                RenderCmd::Quad {
+                    bounds,
+                    corners,
+                    fill,
+                    border,
+                } => RenderCmd::Quad {
+                    bounds,
+                    corners,
+                    fill: match fill {
+                        QuadFill::Solid(c) => QuadFill::Solid(c),
+                        QuadFill::Gradient(GradientId(i)) => {
+                            QuadFill::Gradient(GradientId(i + grad_off))
+                        }
+                    },
+                    border: border.map(|BorderId(i)| {
+                        BorderId(NonZeroU32::new(i.get() + border_off).expect("non-zero border id"))
+                    }),
+                },
+                RenderCmd::TexturedQuad {
+                    bounds,
+                    uv,
+                    tint,
+                    texture,
+                    corners,
+                    is_alpha_mask,
+                } => RenderCmd::TexturedQuad {
+                    bounds,
+                    uv,
+                    tint,
+                    texture,
+                    corners: corners.map(|CornersId(i)| {
+                        CornersId(
+                            NonZeroU32::new(i.get() + corner_off).expect("non-zero corners id"),
+                        )
+                    }),
+                    is_alpha_mask,
+                },
+                RenderCmd::CustomShader(ShaderPassId(i)) => {
+                    RenderCmd::CustomShader(ShaderPassId(i + shader_off))
+                }
+                other_cmd => other_cmd,
+            };
+            self.commands.push(remapped);
+        }
     }
 
     #[inline]

@@ -207,7 +207,7 @@ impl VulkanRenderer {
                         params: [5.0, blur.radius * s, opacity, 0.0],
                     });
                 }
-                RenderCmd::ExternalVideo { .. } => {}
+                RenderCmd::ExternalVideo { .. } | RenderCmd::CustomShader(_) => {}
             }
         }
 

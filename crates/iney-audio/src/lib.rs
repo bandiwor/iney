@@ -6,6 +6,7 @@ pub mod dsp;
 #[cfg(target_os = "linux")]
 pub mod pipewire;
 pub mod ringbuf;
+pub mod stream;
 pub mod stubs;
 pub mod wasapi;
 
@@ -20,6 +21,7 @@ pub use dsp::{AtomicLevelMeter, LinearResampler};
 #[cfg(target_os = "linux")]
 pub use pipewire::PipeWireBackend;
 pub use ringbuf::{RingConsumer, RingProducer, spsc_ring};
+pub use stream::{AudioStreamBuffer, AudioStreamConfig, AudioStreamStats};
 pub use stubs::{AAudioBackend, CoreAudioBackend, NullAudioBackend};
 pub use wasapi::WasapiBackend;
 
