@@ -288,19 +288,30 @@ fn all_transition_presets_and_custom_spec_produce_valid_styles_and_key_roundtrip
             NavDirection::Back,
             NavDirection::Replace,
         ] {
-            // Mid-transition (p = 0.5) must stay finite and in valid opacity bounds.
-            let mid_in = kind.evaluate(TransitionFrame {
-                progress: 0.5,
-                entering: true,
-                direction: dir,
-            });
-            let mid_out = kind.evaluate(TransitionFrame {
-                progress: 0.5,
-                entering: false,
-                direction: dir,
-            });
-            assert!((0.0..=1.0).contains(&mid_in.opacity));
-            assert!((0.0..=1.0).contains(&mid_out.opacity));
+            // Across the entire simultaneous spring sweep (`p_in = s`, `p_out = 1 - s`),
+            // incoming and outgoing screens MUST NEVER overlap (`min(in_op, out_op) == 0.0`).
+            for step in 0..=100_u32 {
+                let s = (step as f32) / 100.0;
+                let st_in = kind.evaluate(TransitionFrame {
+                    progress: s,
+                    entering: true,
+                    direction: dir,
+                });
+                let st_out = kind.evaluate(TransitionFrame {
+                    progress: 1.0 - s,
+                    entering: false,
+                    direction: dir,
+                });
+                assert!((0.0..=1.0).contains(&st_in.opacity));
+                assert!((0.0..=1.0).contains(&st_out.opacity));
+                let overlap = st_in.opacity.min(st_out.opacity);
+                assert!(
+                    overlap <= 1e-6,
+                    "{kind:?} ({dir:?}) overlapped at s={s:.2}: in={} out={}",
+                    st_in.opacity,
+                    st_out.opacity
+                );
+            }
 
             // Settled entering screen (p = 1.0) MUST be exact opacity 1.0 & identity transform!
             let settled = kind.evaluate(TransitionFrame {

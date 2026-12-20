@@ -115,21 +115,33 @@ impl TransitionKind {
     /// Recommended spring physics for this preset.
     pub const fn spring_config(self) -> SpringConfig {
         match self {
-            Self::DepthPush | Self::SlideVertical => SpringConfig::GENTLE,
             Self::PopRise => SpringConfig::POPOVER,
             _ => SpringConfig::SNAPPY,
         }
     }
 
     /// Evaluates opacity and transform for a single frame of this preset.
+    ///
+    /// Uses a strictly disjoint exit-before-enter handoff (`exit` finishes at `p = 0.72`,
+    /// `enter` begins at `p = 0.28` with perceptual gamma-weighted exit fade for linear
+    /// framebuffers) so `min(enter(s).opacity, exit(1 - s).opacity) == 0.0` at every instant:
+    /// outgoing and incoming screens never overlap or double-expose regardless of stack order.
     pub fn evaluate(self, frame: TransitionFrame) -> TransitionStyle {
         let p = frame.progress.clamp(0.0, 1.0);
-        let inv = 1.0 - p;
         let dir_sign = match frame.direction {
             NavDirection::Forward => 1.0_f32,
             NavDirection::Back => -1.0_f32,
             NavDirection::Initial | NavDirection::Replace => 0.0_f32,
         };
+
+        // Strictly disjoint handoff around `s = 0.28` (`p_exit = 0.72`, `p_enter = 0.28`):
+        // - Exiting screen fades swiftly to 0.0 with squared perceptual falloff for linear sRGB.
+        // - Entering screen rises smoothly once the exiting screen is completely gone.
+        let exit_raw = smoothstep(0.72, 1.0, p);
+        let exit_op = exit_raw * exit_raw;
+        let exit_travel = 1.0 - exit_raw;
+        let enter_op = smoothstep(0.28, 0.84, p);
+        let enter_rem = 1.0 - smoothstep(0.26, 1.0, p);
 
         match self {
             Self::None => TransitionStyle {
@@ -137,101 +149,111 @@ impl TransitionKind {
                 transform: Transform2D::IDENTITY,
             },
             Self::Fade => TransitionStyle {
-                opacity: p,
+                opacity: if frame.entering { enter_op } else { exit_op },
                 transform: Transform2D::IDENTITY,
             },
             Self::SlideFade => {
                 let dx = if frame.entering {
-                    inv * 42.0 * dir_sign
+                    enter_rem * 36.0 * dir_sign
                 } else {
-                    -inv * 18.0 * dir_sign
+                    -exit_travel * 26.0 * dir_sign
                 };
                 TransitionStyle {
-                    opacity: p,
+                    opacity: if frame.entering { enter_op } else { exit_op },
                     transform: Transform2D::translate(dx, 0.0),
                 }
             }
             Self::SlideVertical => {
                 let dy = if frame.entering {
-                    inv * 32.0 * dir_sign
+                    enter_rem * 28.0 * dir_sign
                 } else {
-                    -inv * 16.0 * dir_sign
+                    -exit_travel * 20.0 * dir_sign
                 };
                 TransitionStyle {
-                    opacity: p,
+                    opacity: if frame.entering { enter_op } else { exit_op },
                     transform: Transform2D::translate(0.0, dy),
                 }
             }
             Self::ZoomIn => {
                 let scale = if frame.entering {
                     if dir_sign >= 0.0 {
-                        0.93 + 0.07 * p
+                        1.0 - 0.06 * enter_rem
                     } else {
-                        1.05 - 0.05 * p
+                        1.0 + 0.05 * enter_rem
                     }
                 } else if dir_sign >= 0.0 {
-                    1.0 + 0.04 * inv
+                    1.0 + 0.04 * exit_travel
                 } else {
-                    1.0 - 0.06 * inv
+                    1.0 - 0.05 * exit_travel
                 };
                 TransitionStyle {
-                    opacity: p,
+                    opacity: if frame.entering { enter_op } else { exit_op },
                     transform: Transform2D::scale(scale, scale),
                 }
             }
             Self::DepthPush => {
                 if dir_sign == 0.0 {
                     return TransitionStyle {
-                        opacity: p,
+                        opacity: if frame.entering { enter_op } else { exit_op },
                         transform: Transform2D::IDENTITY,
                     };
                 }
                 if dir_sign > 0.0 {
-                    // Forward: incoming slides over from right; outgoing recedes slightly and dims.
+                    // Forward: old screen recedes & vanishes cleanly; new screen glides in from right.
                     if frame.entering {
                         TransitionStyle {
-                            opacity: (0.25 + 0.75 * p).min(1.0),
-                            transform: Transform2D::translate(inv * 56.0, 0.0),
+                            opacity: enter_op,
+                            transform: Transform2D::translate(enter_rem * 48.0, 0.0),
                         }
                     } else {
-                        let s = 0.95 + 0.05 * p;
+                        let s = 1.0 - 0.05 * exit_travel;
                         TransitionStyle {
-                            opacity: 0.45 * p,
-                            transform: Transform2D::translate(-inv * 16.0, 0.0)
+                            opacity: exit_op,
+                            transform: Transform2D::translate(-exit_travel * 18.0, 0.0)
                                 .then(Transform2D::scale(s, s)),
                         }
                     }
                 } else {
-                    // Back: incoming emerges from background scale; outgoing slides off to the right.
+                    // Back: old screen slides away to right & vanishes; previous screen rises from depth.
                     if frame.entering {
-                        let s = 0.95 + 0.05 * p;
+                        let s = 1.0 - 0.04 * enter_rem;
                         TransitionStyle {
-                            opacity: (0.45 + 0.55 * p).min(1.0),
-                            transform: Transform2D::translate(-inv * 16.0, 0.0)
+                            opacity: enter_op,
+                            transform: Transform2D::translate(-enter_rem * 18.0, 0.0)
                                 .then(Transform2D::scale(s, s)),
                         }
                     } else {
                         TransitionStyle {
-                            opacity: p,
-                            transform: Transform2D::translate(inv * 56.0, 0.0),
+                            opacity: exit_op,
+                            transform: Transform2D::translate(exit_travel * 48.0, 0.0),
                         }
                     }
                 }
             }
             Self::PopRise => {
-                let s = 0.96 + 0.04 * p;
-                let dy = if frame.entering {
-                    inv * 18.0
+                let s = if frame.entering {
+                    1.0 - 0.04 * enter_rem
                 } else {
-                    -inv * 10.0
+                    1.0 - 0.02 * exit_travel
+                };
+                let dy = if frame.entering {
+                    enter_rem * 18.0
+                } else {
+                    -exit_travel * 12.0
                 };
                 TransitionStyle {
-                    opacity: p,
+                    opacity: if frame.entering { enter_op } else { exit_op },
                     transform: Transform2D::translate(0.0, dy).then(Transform2D::scale(s, s)),
                 }
             }
         }
     }
+}
+
+#[inline]
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 /// Custom transition evaluator callback.
@@ -442,6 +464,7 @@ fn build_animated_panel(
 
     let act_vis = Rc::clone(&is_active);
     let ov_vis = override_spec.clone();
+    let dir_vis = Rc::clone(&direction_fn);
     let act_op = Rc::clone(&is_active);
     let ov_op = override_spec.clone();
     let dir_op = Rc::clone(&direction_fn);
@@ -465,8 +488,14 @@ fn build_animated_panel(
             };
         }
         if reduced_motion() {
+            let op = if active {
+                smoothstep(0.28, 0.84, p)
+            } else {
+                let raw = smoothstep(0.72, 1.0, p);
+                raw * raw
+            };
             return TransitionStyle {
-                opacity: p.clamp(0.0, 1.0),
+                opacity: op,
                 transform: Transform2D::IDENTITY,
             };
         }
@@ -486,15 +515,10 @@ fn build_animated_panel(
         .h_full()
         .visible_when(move || {
             let active = act_vis();
-            let is_instant = ov_vis.as_ref().map_or_else(
-                || default_transition() == TransitionKind::None,
-                TransitionSpec::is_none,
-            );
-            if is_instant {
-                active
-            } else {
-                active || progress.get() > 0.02
+            if active {
+                return true;
             }
+            eval_style(&ov_vis, dir_vis(), false, progress.get()).opacity > 0.005
         })
         .bind_opacity(move || eval_style(&ov_op, dir_op(), act_op(), progress.get()).opacity)
         .bind_transform(move || eval_style(&ov_tr, dir_tr(), act_tr(), progress.get()).transform)
