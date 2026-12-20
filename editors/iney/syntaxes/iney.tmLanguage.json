@@ -1,0 +1,93 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Iney UI DSL",
+  "scopeName": "source.iney",
+  "fileTypes": ["iney"],
+  "patterns": [
+    { "include": "#comment" },
+    { "include": "#shortcut" },
+    { "include": "#property" },
+    { "include": "#tag" },
+    { "include": "#string" },
+    { "include": "#color" },
+    { "include": "#number" },
+    { "include": "#expr" }
+  ],
+  "repository": {
+    "comment": {
+      "match": "//.*$",
+      "name": "comment.line.double-slash.iney"
+    },
+    "shortcut": {
+      "patterns": [
+        {
+          "match": "@t\\s*\\(",
+          "name": "keyword.control.i18n.iney"
+        },
+        {
+          "match": "@nav\\b",
+          "name": "keyword.control.router.iney"
+        }
+      ]
+    },
+    "property": {
+      "match": "^(\\s*)([a-z_][a-z0-9_-]*)\\s*(:)",
+      "captures": {
+        "2": { "name": "variable.other.property.iney" },
+        "3": { "name": "punctuation.separator.key-value.iney" }
+      }
+    },
+    "tag": {
+      "patterns": [
+        {
+          "match": "^(\\s*)(col|row|stack|grid|scroll_y|scroll_x|text|rich_text|text_input|button|icon_button|card|badge|checkbox|switch|slider|progress|divider|kbd|canvas|image_canvas|modal_dialog|popover|virtual_list|slot)\\b",
+          "captures": {
+            "2": { "name": "entity.name.tag.builtin.iney" }
+          }
+        },
+        {
+          "match": "^(\\s*)([A-Z][A-Za-z0-9_]*)\\b",
+          "captures": {
+            "2": { "name": "entity.name.type.component.iney" }
+          }
+        }
+      ]
+    },
+    "string": {
+      "begin": "\"",
+      "end": "\"",
+      "name": "string.quoted.double.iney",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.iney"
+        }
+      ]
+    },
+    "color": {
+      "patterns": [
+        {
+          "match": "#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?\\b",
+          "name": "constant.other.color.hex.iney"
+        },
+        {
+          "match": "\\boklch\\s*\\([^)]*\\)",
+          "name": "constant.other.color.oklch.iney"
+        }
+      ]
+    },
+    "number": {
+      "match": "\\b[0-9]+(\\.[0-9]+)?(px|%|fr)?\\b",
+      "name": "constant.numeric.iney"
+    },
+    "expr": {
+      "begin": "\\{",
+      "end": "\\}",
+      "name": "meta.embedded.expression.rust.iney",
+      "patterns": [
+        { "include": "#string" },
+        { "include": "#number" }
+      ]
+    }
+  }
+}

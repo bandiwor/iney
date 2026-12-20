@@ -17,6 +17,7 @@ members = [
     "crates/iney-video",
     "crates/iney-net",
     "crates/iney",
+    "crates/iney-cli",
     "examples/showcase",
     "examples/ui-gallery",
     "examples/media-demo",

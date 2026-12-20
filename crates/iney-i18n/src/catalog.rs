@@ -469,6 +469,14 @@ impl Catalog {
         self.bundles.keys().cloned().collect()
     }
 
+    /// Returns all translation keys defined in `locale`'s bundle in deterministic sorted order.
+    pub fn keys_for_locale(&self, locale: &LocaleId) -> Vec<String> {
+        self.bundles
+            .get(locale)
+            .map(|b| b.keys().map(ToOwned::to_owned).collect())
+            .unwrap_or_default()
+    }
+
     /// Negotiates the best available locale in this catalog for a user preference list.
     pub fn negotiate(&self, requested: &[LocaleId]) -> LocaleId {
         let avail = self.available_locales();

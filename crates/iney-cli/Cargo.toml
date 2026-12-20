@@ -1,0 +1,17 @@
+[package]
+name = "iney-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Developer CLI and lightweight .iney Language Server (LSP) for Iney applications."
+
+[[bin]]
+name = "iney"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+iney-i18n.workspace = true

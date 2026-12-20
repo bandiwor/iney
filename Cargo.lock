@@ -347,6 +347,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "iney-cli"
+version = "0.1.0"
+dependencies = [
+ "iney-i18n",
+]
+
+[[package]]
 name = "iney-core"
 version = "0.1.0"
 dependencies = [
