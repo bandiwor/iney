@@ -1,12 +1,16 @@
 //! `iney-dsl` — zero-dependency, compile-time Sass-style indentation UI DSL for `iney`.
 //!
-//! Compiles `.iney` screen files directly into static `iney-core` / `iney-ui` builder Rust code
-//! at compile time: **0 runtime parser, 0 extra allocations, 0 ns overhead vs hand-written Rust**.
+//! Provides two macros backed by the same zero-cost compiler:
+//! - [`ui!`]: write Sass-style indented screens directly inline in `.rs` files (no quotes, no `{}`)
+//! - [`include_ui!`]: compile external `.iney` screen files with automatic Cargo change tracking
+//!
+//! Both compile directly into static `iney-core` / `iney-ui` builder calls at build time:
+//! **0 runtime parser, 0 extra allocations, 0 ns overhead vs hand-written Rust**.
 //!
 //! # Syntax Highlights
 //! - Indentation hierarchy (Sass/Pug style)
-//! - Pixel & percent units: `5px`, `12.5px`, `100%`, `padding = (8px, 16px)`
-//! - Compile-time linear `const Color` literals: `#fff`, `#1e293b`, `#3b82f6cc`, `transparent`, `oklch(...)`
+//! - Pixel & percent units: `5px`, `12.5px`, `5.px`, `100%`, `padding = (8px, 16px)`
+//! - Compile-time linear `const Color` literals: `#fff`, `#1e293b`, `"#2563eb"`, `transparent`, `oklch(...)`
 //! - Explicit static (`=`) vs reactive (`= @expr`) bindings so static props never allocate closures
 //! - Short auto-wrapped events (`@click = count.set(0)`, `@hover(h) = hovered.set(h)`) and direct handlers (`on_click = save`)
 //! - Control flow (`when cond`, `if / else`, `for item in list`) and arbitrary custom Rust components
@@ -15,10 +19,78 @@ mod ast;
 mod codegen;
 mod color;
 mod parser;
+mod tokens;
 
 use std::path::PathBuf;
 
-use proc_macro::{Span, TokenStream, TokenTree};
+use proc_macro::{Group, Span, TokenStream, TokenTree};
+
+/// Compiles inline Sass-style indented UI directly inside a `.rs` file into a zero-cost `iney_core::View`.
+///
+/// Reconstructs exact line/column indentation from Rust `Span` coordinates (Rust 1.88+), or accepts
+/// a single raw string literal `ui!(r#" ... "#)` as a fallback for `macro_rules!` contexts.
+///
+/// ```ignore
+/// let view = iney_dsl::ui! {
+///     card(title = "Profile", gap = 12px)
+///         button("Some text", bg = "#2563eb", color = #fff, padding = 5px, @click = count.update(|c| *c += 1))
+///             image(icon, size = 16px)
+///         button("Btn2", variant = secondary, on_click = reset)
+/// };
+/// ```
+#[proc_macro]
+pub fn ui(input: TokenStream) -> TokenStream {
+    let raw_tokens: Vec<TokenTree> = input.into_iter().collect();
+    if raw_tokens.is_empty() {
+        return compile_err_at(
+            Span::call_site(),
+            "ui!: expected at least one UI node inside `ui! { ... }`",
+        );
+    }
+
+    // Optional raw-string mode: `ui!(r#" ... "#)`
+    if raw_tokens.len() == 1
+        && let TokenTree::Literal(lit) = &raw_tokens[0]
+        && let Ok(src) = decode_string_literal(&lit.to_string())
+    {
+        return compile_dsl_source(&src, None, lit.span(), None);
+    }
+
+    let reconstructed = tokens::reconstruct_from_tokens(raw_tokens.into_iter().collect());
+    let ast = match parser::parse_dsl(&reconstructed.text) {
+        Ok(f) => f,
+        Err(e) => {
+            let err_span = reconstructed.span_for_dsl_line(e.span.line);
+            let src_line = reconstructed.base_line + e.span.line.saturating_sub(1);
+            return compile_err_at(
+                err_span,
+                &format!("ui! syntax error (line {src_line}): {}", e.message),
+            );
+        }
+    };
+
+    let rust_code = match codegen::generate_file(&ast, None) {
+        Ok(code) => code,
+        Err(e) => {
+            let err_span = reconstructed.span_for_dsl_line(e.span.line);
+            let src_line = reconstructed.base_line + e.span.line.saturating_sub(1);
+            return compile_err_at(
+                err_span,
+                &format!("ui! error (line {src_line}): {}", e.message),
+            );
+        }
+    };
+
+    match rust_code.parse::<TokenStream>() {
+        Ok(ts) => ts,
+        Err(e) => compile_err_at(
+            Span::call_site(),
+            &format!(
+                "ui!: internal codegen produced invalid Rust tokens: {e}\n--- generated ---\n{rust_code}"
+            ),
+        ),
+    }
+}
 
 /// Compiles a Sass-style `.iney` file at compile time into a zero-cost `iney_core::View`.
 ///
@@ -32,38 +104,56 @@ use proc_macro::{Span, TokenStream, TokenTree};
 pub fn include_ui(input: TokenStream) -> TokenStream {
     let rel_path = match extract_single_string_literal(input) {
         Ok(p) => p,
-        Err(msg) => return compile_err(&msg),
+        Err(msg) => return compile_err_at(Span::call_site(), &msg),
     };
 
     let resolved = resolve_dsl_path(&rel_path);
     let source = match std::fs::read_to_string(&resolved) {
         Ok(s) => s,
         Err(e) => {
-            return compile_err(&format!(
-                "include_ui!: failed to read `{}` (resolved `{}`): {e}",
-                rel_path,
-                resolved.display()
-            ));
+            return compile_err_at(
+                Span::call_site(),
+                &format!(
+                    "include_ui!: failed to read `{}` (resolved `{}`): {e}",
+                    rel_path,
+                    resolved.display()
+                ),
+            );
         }
     };
 
-    let ast = match parser::parse_dsl(&source) {
-        Ok(f) => f,
-        Err(e) => return compile_err(&format!("{}:{e}", resolved.display())),
-    };
-
     let abs_display = resolved.to_string_lossy().into_owned();
-    let rust_code = match codegen::generate_file(&ast, Some(&abs_display)) {
-        Ok(code) => code,
-        Err(e) => return compile_err(&format!("{}:{e}", resolved.display())),
-    };
+    compile_dsl_source(
+        &source,
+        Some(&abs_display),
+        Span::call_site(),
+        Some(&abs_display),
+    )
+}
 
+fn compile_dsl_source(
+    source: &str,
+    track_abs_path: Option<&str>,
+    err_span: Span,
+    label: Option<&str>,
+) -> TokenStream {
+    let prefix = label.unwrap_or("ui!");
+    let ast = match parser::parse_dsl(source) {
+        Ok(f) => f,
+        Err(e) => return compile_err_at(err_span, &format!("{prefix}:{e}")),
+    };
+    let rust_code = match codegen::generate_file(&ast, track_abs_path) {
+        Ok(code) => code,
+        Err(e) => return compile_err_at(err_span, &format!("{prefix}:{e}")),
+    };
     match rust_code.parse::<TokenStream>() {
         Ok(ts) => ts,
-        Err(e) => compile_err(&format!(
-            "include_ui!: internal codegen produced invalid Rust tokens in `{}`: {e}\n--- generated ---\n{rust_code}",
-            resolved.display()
-        )),
+        Err(e) => compile_err_at(
+            err_span,
+            &format!(
+                "{prefix}: internal codegen produced invalid Rust tokens: {e}\n--- generated ---\n{rust_code}"
+            ),
+        ),
     }
 }
 
@@ -104,24 +194,53 @@ fn extract_single_string_literal(input: TokenStream) -> Result<String, String> {
             "include_ui! expects a string literal path, e.g. include_ui!(\"screens/home.iney\")",
         ));
     };
-    let raw = lit.to_string();
+    decode_string_literal(&lit.to_string())
+        .map_err(|raw| format!("include_ui! expects a string literal path, found `{raw}`"))
+}
+
+fn decode_string_literal(raw: &str) -> Result<String, String> {
     if let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
         Ok(inner.replace("\\\\", "\\").replace("\\\"", "\""))
-    } else if let Some(inner) = raw.strip_prefix("r#\"").and_then(|s| s.strip_suffix("\"#")) {
-        Ok(inner.to_owned())
-    } else if let Some(inner) = raw.strip_prefix("r\"").and_then(|s| s.strip_suffix('"')) {
-        Ok(inner.to_owned())
+    } else if let Some(rest) = raw.strip_prefix('r') {
+        let hashes = rest.bytes().take_while(|&b| b == b'#').count();
+        let after_hashes = &rest[hashes..];
+        let suffix = format!("\"{}", "#".repeat(hashes));
+        if let Some(inner) = after_hashes
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix(&suffix))
+        {
+            Ok(inner.to_owned())
+        } else {
+            Err(raw.to_owned())
+        }
     } else {
-        Err(format!(
-            "include_ui! expects a string literal path, found `{raw}`"
-        ))
+        Err(raw.to_owned())
     }
 }
 
-fn compile_err(msg: &str) -> TokenStream {
-    format!("::core::compile_error!({msg:?});")
+fn compile_err_at(span: Span, msg: &str) -> TokenStream {
+    let ts: TokenStream = format!("::core::compile_error!({msg:?});")
         .parse()
-        .expect("compile_error tokens")
+        .expect("compile_error tokens");
+    set_span_recursive(ts, span)
+}
+
+fn set_span_recursive(stream: TokenStream, span: Span) -> TokenStream {
+    stream
+        .into_iter()
+        .map(|mut tt| {
+            match &mut tt {
+                TokenTree::Group(g) => {
+                    let mut rebuilt =
+                        Group::new(g.delimiter(), set_span_recursive(g.stream(), span));
+                    rebuilt.set_span(span);
+                    *g = rebuilt;
+                }
+                _ => tt.set_span(span),
+            }
+            tt
+        })
+        .collect()
 }
 
 #[cfg(test)]

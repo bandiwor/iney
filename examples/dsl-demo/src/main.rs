@@ -10,7 +10,7 @@
 use std::sync::{Arc, OnceLock};
 
 use iney_core::{ImageFrame, PerfTelemetry, Scene, View};
-use iney_dsl::include_ui;
+use iney_dsl::{include_ui, ui};
 use iney_i18n::{Catalog, LocaleId, i18n_args};
 use iney_math::{Color, Size};
 use iney_platform::WindowConfig;
@@ -76,6 +76,19 @@ fn tr(loc: Signal<LocaleId>, key: &str) -> String {
 
 fn tr_tasks(loc: Signal<LocaleId>, count: i32) -> String {
     catalog().translate_args(&loc.get(), "tasks_status", &i18n_args!("n" => count))
+}
+
+fn inline_macro_pill(theme: Theme) -> View {
+    ui! {
+        row(
+            padding = (3px, 8px),
+            rounded = 999px,
+            align = center,
+            bg = @theme.get().surface_elevated,
+            border = @(1px, theme.get().border_subtle)
+        )
+            text("ui! + .iney", font_size = 11px, font_weight = 650, font_family = "monospace", color = @theme.get().text_muted)
+    }
 }
 
 fn stat_tile(

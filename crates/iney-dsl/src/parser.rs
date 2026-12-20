@@ -499,8 +499,8 @@ pub fn parse_value(raw: &str, span: SpanInfo) -> Result<Value, DslError> {
         }
     }
 
-    // Pixel length (`5px`, `12.5px`, `-4px`).
-    if let Some(num_str) = s.strip_suffix("px")
+    // Pixel length (`5px`, `12.5px`, `-4px`, or `5.px`).
+    if let Some(num_str) = s.strip_suffix(".px").or_else(|| s.strip_suffix("px"))
         && let Ok(n) = num_str.parse::<f64>()
     {
         return Ok(Value::Px(n));
