@@ -127,6 +127,16 @@ struct PendingIme {
     commit_text: Option<String>,
 }
 
+/// Active incoming OS drag-and-drop session over a Wayland surface (`wl_data_device` v1..v3).
+#[derive(Debug, Clone)]
+pub(super) struct DndOfferState {
+    pub offer_id: u32,
+    pub window: WindowId,
+    pub serial: u32,
+    pub position: Point,
+    pub accepted_mime: Option<String>,
+}
+
 /// Pure-Rust Linux Wayland platform backend.
 pub struct WaylandPlatform {
     conn: WireConnection,
@@ -156,11 +166,13 @@ pub struct WaylandPlatform {
     key_repeat_rate: i32,
     key_repeat_delay_ms: i32,
 
-    // Clipboard state
+    // Clipboard & OS Drag-and-Drop (`wl_data_device`) state
+    data_device_manager_version: u32,
     active_selection_offer: Option<u32>,
     offer_mimes: HashMap<u32, Vec<String>>,
     clipboard_source_id: Option<u32>,
     clipboard_owned_text: Option<String>,
+    dnd_offer: Option<DndOfferState>,
 
     // IME state
     ime_focus: Option<WindowId>,
@@ -212,10 +224,12 @@ impl WaylandPlatform {
             xkb: XkbState::load(),
             key_repeat_rate: 25,
             key_repeat_delay_ms: 400,
+            data_device_manager_version: 1,
             active_selection_offer: None,
             offer_mimes: HashMap::new(),
             clipboard_source_id: None,
             clipboard_owned_text: None,
+            dnd_offer: None,
             ime_focus: None,
             pending_ime: PendingIme::default(),
             busy_buffers: HashSet::new(),

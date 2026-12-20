@@ -7,6 +7,7 @@
 
 use std::io;
 use std::num::NonZeroU32;
+use std::path::PathBuf;
 
 use iney_math::{Edges, Point, Size};
 
@@ -283,8 +284,107 @@ pub enum PlatformEvent {
         window: WindowId,
         event: ImeEvent,
     },
+    /// OS external drag entered the window surface (e.g. Wayland `wl_data_device::enter`).
+    FileDragEntered {
+        window: WindowId,
+        position: Point,
+    },
+    /// OS external drag moved over the window surface (`wl_data_device::motion`).
+    FileDragMoved {
+        window: WindowId,
+        position: Point,
+    },
+    /// OS external drag left the window surface without dropping (`wl_data_device::leave`).
+    FileDragLeft {
+        window: WindowId,
+    },
+    /// OS external files dropped onto the window surface (`wl_data_device::drop` + `text/uri-list`).
+    FilesDropped {
+        window: WindowId,
+        position: Point,
+        paths: Vec<PathBuf>,
+    },
     PreferencesChanged(SystemPreferences),
     Lifecycle(AppLifecycle),
+}
+
+/// Parses an RFC 2483 `text/uri-list` payload (used by Wayland/X11/Freedesktop file drops)
+/// into decoded local filesystem paths (`file:///path/with%20spaces` -> `/path/with spaces`).
+pub fn parse_uri_list(raw: &str) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let path_part = if let Some(rest) = trimmed.strip_prefix("file://localhost") {
+            rest
+        } else if let Some(rest) = trimmed.strip_prefix("file://") {
+            if rest.starts_with('/') {
+                rest
+            } else if let Some(slash) = rest.find('/') {
+                &rest[slash..]
+            } else {
+                continue;
+            }
+        } else if trimmed.starts_with('/') {
+            trimmed
+        } else {
+            continue;
+        };
+        let decoded = percent_decode_utf8(path_part);
+        if !decoded.is_empty() {
+            paths.push(PathBuf::from(decoded));
+        }
+    }
+    paths
+}
+
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0_usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[inline]
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_uri_list_decodes_spaces_cyrillic_and_ignores_comments() {
+        let raw = "# dragged from Dolphin\r\nfile:///home/user/My%20Docs/%D0%BF%D1%80%D0%B8%D0%B2%D0%B5%D1%82.txt\r\nfile://localhost/tmp/a%2Bb.rs\n\nhttps://ignored.example/x\n";
+        let paths = parse_uri_list(raw);
+        assert_eq!(
+            paths,
+            vec![
+                PathBuf::from("/home/user/My Docs/привет.txt"),
+                PathBuf::from("/tmp/a+b.rs"),
+            ]
+        );
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

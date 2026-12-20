@@ -233,6 +233,30 @@ impl WaylandPlatform {
                         self.offer_mimes.insert(offer_id, Vec::new());
                     }
                 }
+                1 => {
+                    // enter(serial: uint, surface: object, x: fixed, y: fixed, id: object)
+                    let serial = r.u32().unwrap_or(0);
+                    let surface_id = r.u32().unwrap_or(0);
+                    let x = r.fixed().unwrap_or(0.0);
+                    let y = r.fixed().unwrap_or(0.0);
+                    let offer_id = r.u32().unwrap_or(0);
+                    self.handle_dnd_enter(serial, surface_id, Point::new(x, y), offer_id);
+                }
+                2 => {
+                    // leave()
+                    self.handle_dnd_leave();
+                }
+                3 => {
+                    // motion(time: uint, x: fixed, y: fixed)
+                    let _time = r.u32();
+                    let x = r.fixed().unwrap_or(0.0);
+                    let y = r.fixed().unwrap_or(0.0);
+                    self.handle_dnd_motion(Point::new(x, y));
+                }
+                4 => {
+                    // drop()
+                    self.handle_dnd_drop();
+                }
                 5 => {
                     // selection(offer_id)
                     let offer_id = r.u32().unwrap_or(0);
@@ -313,7 +337,10 @@ impl WaylandPlatform {
             ObjectKind::Compositor => self.globals.compositor = Some(id),
             ObjectKind::Shm => self.globals.shm = Some(id),
             ObjectKind::Seat => self.globals.seat = Some(id),
-            ObjectKind::DataDeviceManager => self.globals.data_device_manager = Some(id),
+            ObjectKind::DataDeviceManager => {
+                self.globals.data_device_manager = Some(id);
+                self.data_device_manager_version = target_ver;
+            }
             ObjectKind::XdgWmBase => self.globals.xdg_wm_base = Some(id),
             ObjectKind::DecorationManager => self.globals.decoration_manager = Some(id),
             ObjectKind::Viewporter => self.globals.viewporter = Some(id),

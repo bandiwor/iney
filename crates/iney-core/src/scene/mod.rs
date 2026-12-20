@@ -8,6 +8,7 @@ mod paint;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::num::NonZeroU32;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -15,7 +16,7 @@ use std::time::Instant;
 use iney_math::{Color, Edges, Point, Rect, Size, Transform2D, Vec2};
 use iney_platform::{CursorShape, DecorationMode, Key, Modifiers, SystemPreferences};
 use iney_render::{AtlasAlloc, Brush, TextureId};
-use iney_text::{ShapedText, TextEditor, TextStyle};
+use iney_text::{RichText, RichTextPalette, ShapedText, TextEditor, TextStyle};
 
 use crate::style::{OverlayKind, ScrollDirection, Style};
 use crate::virtual_list::VirtualListState;
@@ -152,6 +153,7 @@ const INT_HOVERED: u8 = 1 << 0;
 const INT_PRESSED: u8 = 1 << 1;
 const INT_FOCUSED: u8 = 1 << 2;
 const INT_FOCUS_VISIBLE: u8 = 1 << 3;
+const INT_DROP_HOVERED: u8 = 1 << 4;
 
 /// Compact 1-byte bitfield of live interaction flags (down from 4 B).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -213,6 +215,41 @@ impl InteractionState {
             self.0 &= !INT_FOCUS_VISIBLE;
         }
     }
+
+    #[inline]
+    pub const fn drop_hovered(self) -> bool {
+        (self.0 & INT_DROP_HOVERED) != 0
+    }
+
+    #[inline]
+    pub fn set_drop_hovered(&mut self, v: bool) {
+        if v {
+            self.0 |= INT_DROP_HOVERED;
+        } else {
+            self.0 &= !INT_DROP_HOVERED;
+        }
+    }
+}
+
+/// Typed drag-and-drop payload carried during an internal UI drag operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DragPayload {
+    /// Semantic MIME/domain tag matched against drop targets (e.g. `"kanban/card"`, `"tree/item"`).
+    pub kind: String,
+    /// Application-defined item identifier or serialized value.
+    pub data: String,
+    /// Human-readable preview label rendered in the floating cursor drag ghost.
+    pub label: String,
+}
+
+impl DragPayload {
+    pub fn new(kind: impl Into<String>, data: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            kind: kind.into(),
+            data: data.into(),
+            label: label.into(),
+        }
+    }
 }
 
 /// Callback signatures stored on interactive nodes (cloned out before invoking to prevent re-entrancy).
@@ -225,6 +262,9 @@ pub type KeyCallback = Rc<dyn Fn(Key, Modifiers) -> bool>;
 pub type ScrollStateCallback = Rc<dyn Fn(ScrollDirection, f32)>;
 pub type ContainerStyleFn = Rc<dyn Fn(f32, &mut Style)>;
 pub type VirtualItemBuilder = Rc<dyn Fn(usize) -> crate::builder::View>;
+pub type DragPayloadFn = Rc<dyn Fn() -> DragPayload>;
+pub type DropCallback = Rc<dyn Fn(&DragPayload, Point, Rect)>;
+pub type FileDropCallback = Rc<dyn Fn(&[PathBuf], Point)>;
 
 /// Cross-platform window management actions emitted by CSD chrome (e.g. `iney-ui::Titlebar`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -269,8 +309,73 @@ impl WindowCommandQueue {
 pub struct TextNodeData {
     pub text: String,
     pub style: TextStyle,
+    pub selectable: bool,
+    pub selection_anchor: usize,
+    pub selection_head: usize,
+    pub selection_color: Color,
     pub cached: Option<ShapedText>,
     pub cached_width: f32,
+}
+
+impl TextNodeData {
+    #[inline]
+    pub fn selection_range(&self) -> Option<(usize, usize)> {
+        if !self.selectable || self.selection_anchor == self.selection_head {
+            return None;
+        }
+        let a = self.selection_anchor.min(self.text.len());
+        let b = self.selection_head.min(self.text.len());
+        Some((a.min(b), a.max(b)))
+    }
+
+    #[inline]
+    pub fn clear_selection(&mut self) {
+        self.selection_anchor = 0;
+        self.selection_head = 0;
+    }
+}
+
+/// Out-of-line multi-style rich text payload with clickable links, spoilers, and mouse selection.
+pub struct RichTextNodeData {
+    pub rich: RichText,
+    pub style: TextStyle,
+    pub palette: RichTextPalette,
+    pub selectable: bool,
+    pub selection_anchor: usize,
+    pub selection_head: usize,
+    pub revealed_spoilers: Vec<u32>,
+    pub hovered_link: Option<String>,
+    pub on_link: Option<TextCallback>,
+    pub cached: Option<ShapedText>,
+    pub cached_width: f32,
+}
+
+impl std::fmt::Debug for RichTextNodeData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RichTextNodeData")
+            .field("len", &self.rich.text.len())
+            .field("spans", &self.rich.spans.len())
+            .field("selectable", &self.selectable)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RichTextNodeData {
+    #[inline]
+    pub fn selection_range(&self) -> Option<(usize, usize)> {
+        if !self.selectable || self.selection_anchor == self.selection_head {
+            return None;
+        }
+        let a = self.selection_anchor.min(self.rich.text.len());
+        let b = self.selection_head.min(self.rich.text.len());
+        Some((a.min(b), a.max(b)))
+    }
+
+    #[inline]
+    pub fn clear_selection(&mut self) {
+        self.selection_anchor = 0;
+        self.selection_head = 0;
+    }
 }
 
 /// Out-of-line editable text-input payload.
@@ -329,6 +434,7 @@ impl std::fmt::Debug for ImageNodeData {
 pub enum NodeContent {
     Container,
     Text(Box<TextNodeData>),
+    RichText(Box<RichTextNodeData>),
     TextInput(Box<TextInputData>),
     VirtualList(Box<VirtualListData>),
     Image(Box<ImageNodeData>),
@@ -347,6 +453,11 @@ impl std::fmt::Debug for NodeContent {
         match self {
             Self::Container => f.write_str("Container"),
             Self::Text(d) => f.debug_struct("Text").field("len", &d.text.len()).finish(),
+            Self::RichText(d) => f
+                .debug_struct("RichText")
+                .field("len", &d.rich.text.len())
+                .field("spans", &d.rich.spans.len())
+                .finish(),
             Self::TextInput(d) => f
                 .debug_struct("TextInput")
                 .field("len", &d.editor.text().len())
@@ -377,8 +488,10 @@ pub struct ScrollState {
 pub struct NodeRare {
     pub hover_bg: Option<Brush>,
     pub active_bg: Option<Brush>,
+    pub drop_bg: Option<Brush>,
     pub scroll: Option<ScrollState>,
     pub on_click: Option<ClickCallback>,
+    pub on_double_click: Option<ClickCallback>,
     pub on_hover: Option<HoverCallback>,
     pub on_pointer_down: Option<PointerRectCallback>,
     pub on_pointer_move: Option<PointerRectCallback>,
@@ -390,6 +503,12 @@ pub struct NodeRare {
     pub on_key: Option<KeyCallback>,
     pub on_scroll_state: Option<ScrollStateCallback>,
     pub container_query: Option<ContainerStyleFn>,
+    pub drag_payload: Option<DragPayloadFn>,
+    pub drop_accepts: Option<String>,
+    pub on_drop: Option<DropCallback>,
+    pub on_drop_hover: Option<HoverCallback>,
+    pub on_file_drop: Option<FileDropCallback>,
+    pub on_file_drag_over: Option<HoverCallback>,
 }
 
 impl std::fmt::Debug for NodeRare {
@@ -512,10 +631,14 @@ impl std::fmt::Debug for SceneNode {
 pub enum NodePatch {
     SetVisible(NodeId, bool),
     SetText(NodeId, String),
+    SetRichText(NodeId, RichText),
+    SetRichPalette(NodeId, RichTextPalette),
     SetTextColor(NodeId, Color),
+    SetSelectionColor(NodeId, Color),
     SetBg(NodeId, Option<Brush>),
     SetHoverBg(NodeId, Option<Brush>),
     SetActiveBg(NodeId, Option<Brush>),
+    SetDropBg(NodeId, Option<Brush>),
     SetBorder(NodeId, Color, f32),
     SetOpacity(NodeId, f32),
     SetTransform(NodeId, Transform2D),
@@ -527,6 +650,7 @@ pub enum NodePatch {
     SetAnchorPoint(NodeId, Point),
     SetAnchorNode(NodeId, Option<NodeId>),
     RebuildVirtualVisible(NodeId),
+    RefreshVirtualVisible(NodeId),
     SetImage(NodeId, ImageFrame),
     SetInvalid(NodeId, bool),
 }
@@ -536,10 +660,22 @@ impl std::fmt::Debug for NodePatch {
         match self {
             Self::SetVisible(id, v) => f.debug_tuple("SetVisible").field(id).field(v).finish(),
             Self::SetText(id, s) => f.debug_tuple("SetText").field(id).field(s).finish(),
+            Self::SetRichText(id, r) => f
+                .debug_tuple("SetRichText")
+                .field(id)
+                .field(&r.text.len())
+                .finish(),
+            Self::SetRichPalette(id, _) => f.debug_tuple("SetRichPalette").field(id).finish(),
             Self::SetTextColor(id, c) => f.debug_tuple("SetTextColor").field(id).field(c).finish(),
+            Self::SetSelectionColor(id, c) => f
+                .debug_tuple("SetSelectionColor")
+                .field(id)
+                .field(c)
+                .finish(),
             Self::SetBg(id, b) => f.debug_tuple("SetBg").field(id).field(b).finish(),
             Self::SetHoverBg(id, b) => f.debug_tuple("SetHoverBg").field(id).field(b).finish(),
             Self::SetActiveBg(id, b) => f.debug_tuple("SetActiveBg").field(id).field(b).finish(),
+            Self::SetDropBg(id, b) => f.debug_tuple("SetDropBg").field(id).field(b).finish(),
             Self::SetBorder(id, c, w) => f
                 .debug_tuple("SetBorder")
                 .field(id)
@@ -567,6 +703,9 @@ impl std::fmt::Debug for NodePatch {
             }
             Self::RebuildVirtualVisible(id) => {
                 f.debug_tuple("RebuildVirtualVisible").field(id).finish()
+            }
+            Self::RefreshVirtualVisible(id) => {
+                f.debug_tuple("RefreshVirtualVisible").field(id).finish()
             }
             Self::SetImage(id, frame) => f
                 .debug_struct("SetImage")
@@ -618,6 +757,15 @@ pub struct LiveAnnouncement {
     pub message: String,
 }
 
+/// Live internal UI drag-and-drop session state.
+#[derive(Debug, Clone)]
+pub(super) struct ActiveUiDrag {
+    pub source: NodeId,
+    pub payload: DragPayload,
+    pub pos: Point,
+    pub hovered_target: Option<NodeId>,
+}
+
 /// Flat arena UI scene graph owning all nodes, parallel `SoA` rects, layout, input, focus, and paint.
 pub struct Scene {
     nodes: Vec<SceneNode>,
@@ -637,7 +785,11 @@ pub struct Scene {
     pressed_node: Option<NodeId>,
     pressed_chain: Vec<NodeId>,
     drag_capture_node: Option<NodeId>,
-    last_click: Option<(Instant, NodeId)>,
+    last_click: Option<(Instant, NodeId, Point)>,
+    click_streak: u8,
+    pending_ui_drag: Option<(NodeId, Point, DragPayload)>,
+    pub(super) active_ui_drag: Option<ActiveUiDrag>,
+    active_file_drag_target: Option<NodeId>,
     focused_node: Option<NodeId>,
     focus_return_stack: Vec<NodeId>,
     keyboard_navigation: bool,
@@ -678,6 +830,10 @@ impl Scene {
             pressed_chain: Vec::new(),
             drag_capture_node: None,
             last_click: None,
+            click_streak: 0,
+            pending_ui_drag: None,
+            active_ui_drag: None,
+            active_file_drag_target: None,
             focused_node: None,
             focus_return_stack: Vec::new(),
             keyboard_navigation: false,
@@ -957,11 +1113,28 @@ impl Scene {
         if self.drag_capture_node == Some(id) {
             self.drag_capture_node = None;
         }
-        if self.last_click.is_some_and(|(_, cid)| cid == id) {
+        if self.last_click.is_some_and(|(_, cid, _)| cid == id) {
             self.last_click = None;
         }
         if self.focused_node == Some(id) {
             self.focused_node = None;
+        }
+        if self
+            .pending_ui_drag
+            .as_ref()
+            .is_some_and(|(sid, _, _)| *sid == id)
+        {
+            self.pending_ui_drag = None;
+        }
+        if self.active_ui_drag.as_ref().is_some_and(|d| d.source == id) {
+            self.active_ui_drag = None;
+        } else if let Some(d) = self.active_ui_drag.as_mut()
+            && d.hovered_target == Some(id)
+        {
+            d.hovered_target = None;
+        }
+        if self.active_file_drag_target == Some(id) {
+            self.active_file_drag_target = None;
         }
         for c in children {
             self.remove_subtree(c);
@@ -1016,6 +1189,7 @@ impl Scene {
                         match &mut n.content {
                             NodeContent::Text(data) if data.text != next => {
                                 data.text = next;
+                                data.clear_selection();
                                 data.cached = None;
                                 data.cached_width = -1.0;
                                 n.dirty = DirtyFlags::ALL;
@@ -1032,6 +1206,33 @@ impl Scene {
                         }
                     }
                 }
+                NodePatch::SetRichText(id, next) => {
+                    if let Some(n) = self.node_mut(id)
+                        && let NodeContent::RichText(data) = &mut n.content
+                        && data.rich != next
+                    {
+                        data.rich = next;
+                        data.clear_selection();
+                        data.revealed_spoilers.clear();
+                        data.hovered_link = None;
+                        data.cached = None;
+                        data.cached_width = -1.0;
+                        n.dirty = DirtyFlags::ALL;
+                        self.layout_dirty = true;
+                    }
+                }
+                NodePatch::SetRichPalette(id, palette) => {
+                    if let Some(n) = self.node_mut(id)
+                        && let NodeContent::RichText(data) = &mut n.content
+                        && data.palette != palette
+                    {
+                        data.palette = palette;
+                        data.cached = None;
+                        data.cached_width = -1.0;
+                        n.dirty = DirtyFlags::ALL;
+                        self.layout_dirty = true;
+                    }
+                }
                 NodePatch::SetTextColor(id, color) => {
                     if let Some(n) = self.node_mut(id) {
                         match &mut n.content {
@@ -1039,8 +1240,35 @@ impl Scene {
                                 data.style.color = color;
                                 n.dirty.insert(DirtyFlags::PAINT);
                             }
+                            NodeContent::RichText(data) => {
+                                data.style.color = color;
+                                data.palette.text = color;
+                                data.cached = None;
+                                data.cached_width = -1.0;
+                                n.dirty = DirtyFlags::ALL;
+                                self.layout_dirty = true;
+                            }
                             NodeContent::TextInput(data) => {
                                 data.style.color = color;
+                                n.dirty.insert(DirtyFlags::PAINT);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                NodePatch::SetSelectionColor(id, color) => {
+                    if let Some(n) = self.node_mut(id) {
+                        match &mut n.content {
+                            NodeContent::Text(data) => {
+                                data.selection_color = color;
+                                n.dirty.insert(DirtyFlags::PAINT);
+                            }
+                            NodeContent::RichText(data) => {
+                                data.palette.selection = color;
+                                n.dirty.insert(DirtyFlags::PAINT);
+                            }
+                            NodeContent::TextInput(data) => {
+                                data.selection_color = color;
                                 n.dirty.insert(DirtyFlags::PAINT);
                             }
                             _ => {}
@@ -1062,6 +1290,12 @@ impl Scene {
                 NodePatch::SetActiveBg(id, bg) => {
                     if let Some(n) = self.node_mut(id) {
                         n.rare_mut().active_bg = bg;
+                        n.dirty.insert(DirtyFlags::PAINT);
+                    }
+                }
+                NodePatch::SetDropBg(id, bg) => {
+                    if let Some(n) = self.node_mut(id) {
+                        n.rare_mut().drop_bg = bg;
                         n.dirty.insert(DirtyFlags::PAINT);
                     }
                 }
@@ -1165,6 +1399,22 @@ impl Scene {
                             vl.state.anchor_index = 0;
                             vl.state.anchor_offset = 0.0;
                         }
+                        vl.visible_slots.drain().map(|(_, cid)| cid).collect()
+                    } else {
+                        Vec::new()
+                    };
+                    for cid in old_slots {
+                        self.remove_subtree(cid);
+                    }
+                    if let Some(n) = self.node_mut(id) {
+                        n.dirty = DirtyFlags::ALL;
+                        self.layout_dirty = true;
+                    }
+                }
+                NodePatch::RefreshVirtualVisible(id) => {
+                    let old_slots: Vec<NodeId> = if let Some(n) = self.node_mut(id)
+                        && let NodeContent::VirtualList(vl) = &mut n.content
+                    {
                         vl.visible_slots.drain().map(|(_, cid)| cid).collect()
                     } else {
                         Vec::new()

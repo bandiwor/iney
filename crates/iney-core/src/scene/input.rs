@@ -1,11 +1,13 @@
 //! Hit-testing, pointer/scroll/keyboard/IME routing, top-layer modal trapping, and focus management.
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use iney_math::Point;
 use iney_platform::{CursorShape, ImeEvent, Key, Modifiers, MouseButton};
+use iney_text::word_bounds_at;
 
-use super::{DirtyFlags, NodeContent, Scene};
+use super::{ActiveUiDrag, DirtyFlags, NodeContent, Scene};
 use crate::style::{DisplayMode, Overflow, OverlayKind, ScrollDirection};
 use crate::{NodeId, Role};
 
@@ -119,8 +121,34 @@ impl Scene {
             if n.cursor != CursorShape::Default {
                 return n.cursor;
             }
-            if matches!(n.content, NodeContent::TextInput(_)) {
-                return CursorShape::Text;
+            match &n.content {
+                NodeContent::TextInput(_) => return CursorShape::Text,
+                NodeContent::Text(data) if data.selectable => return CursorShape::Text,
+                NodeContent::RichText(data) => {
+                    if let Some(shaped) = data.cached.as_ref() {
+                        let rect = self.rect_unchecked(id);
+                        let local = Point::new(
+                            self.pointer_pos.x - (rect.left() + n.style.padding.left),
+                            self.pointer_pos.y - (rect.top() + n.style.padding.top),
+                        );
+                        let idx = shaped.hit_byte_index(
+                            &data.rich.text,
+                            local,
+                            data.style.size * data.style.line_height,
+                        );
+                        let over_unrevealed_spoiler = data
+                            .rich
+                            .spoiler_at_byte(idx)
+                            .is_some_and(|sid| !data.revealed_spoilers.contains(&sid));
+                        if over_unrevealed_spoiler || data.rich.link_at_byte(idx).is_some() {
+                            return CursorShape::Pointer;
+                        }
+                    }
+                    if data.selectable {
+                        return CursorShape::Text;
+                    }
+                }
+                _ => {}
             }
             if n.has_click()
                 || n.has_pointer_move()
@@ -137,8 +165,144 @@ impl Scene {
             {
                 return CursorShape::Pointer;
             }
+            if n.rare.as_deref().is_some_and(|r| r.drag_payload.is_some()) {
+                return CursorShape::Grab;
+            }
         }
         CursorShape::Default
+    }
+
+    fn find_drop_target_for_kind(
+        &self,
+        start: Option<NodeId>,
+        kind: &str,
+        source: NodeId,
+    ) -> Option<NodeId> {
+        let mut cur = start;
+        while let Some(id) = cur {
+            if let Some(n) = self.node(id) {
+                if id != source
+                    && !n.semantics.disabled()
+                    && let Some(r) = n.rare.as_deref()
+                    && r.on_drop.is_some()
+                {
+                    let matches = r
+                        .drop_accepts
+                        .as_deref()
+                        .is_none_or(|a| a.is_empty() || a == "*" || a == kind);
+                    if matches {
+                        return Some(id);
+                    }
+                }
+                cur = n.parent;
+            } else {
+                break;
+            }
+        }
+        None
+    }
+
+    fn find_file_drop_target(&self, start: Option<NodeId>) -> Option<NodeId> {
+        let mut cur = start;
+        while let Some(id) = cur {
+            if let Some(n) = self.node(id) {
+                if !n.semantics.disabled()
+                    && n.rare.as_deref().is_some_and(|r| r.on_file_drop.is_some())
+                {
+                    return Some(id);
+                }
+                cur = n.parent;
+            } else {
+                break;
+            }
+        }
+        None
+    }
+
+    fn set_drop_hover_target(&mut self, prev: Option<NodeId>, next: Option<NodeId>, is_file: bool) {
+        if prev == next {
+            return;
+        }
+        let leave_cb = prev.and_then(|id| {
+            let n = self.node_mut(id)?;
+            n.interaction.set_drop_hovered(false);
+            n.dirty.insert(DirtyFlags::PAINT);
+            n.rare.as_deref().and_then(|r| {
+                if is_file {
+                    r.on_file_drag_over.clone()
+                } else {
+                    r.on_drop_hover.clone()
+                }
+            })
+        });
+        let enter_cb = next.and_then(|id| {
+            let n = self.node_mut(id)?;
+            n.interaction.set_drop_hovered(true);
+            n.dirty.insert(DirtyFlags::PAINT);
+            n.rare.as_deref().and_then(|r| {
+                if is_file {
+                    r.on_file_drag_over.clone()
+                } else {
+                    r.on_drop_hover.clone()
+                }
+            })
+        });
+        if let Some(cb) = leave_cb {
+            cb(false);
+        }
+        if let Some(cb) = enter_cb {
+            cb(true);
+        }
+        self.needs_redraw = true;
+    }
+
+    /// Cancels an in-flight internal UI drag-and-drop operation cleanly.
+    pub fn cancel_ui_drag(&mut self) {
+        self.pending_ui_drag = None;
+        if let Some(drag) = self.active_ui_drag.take() {
+            self.set_drop_hover_target(drag.hovered_target, None, false);
+            let chain = self.ancestor_chain(self.hit_test(self.pointer_pos));
+            self.cursor_shape = self.resolve_cursor_for_chain(&chain);
+            self.needs_redraw = true;
+        }
+    }
+
+    /// Routes OS external file drag movement (e.g. Wayland `wl_data_device::enter` / `motion`).
+    pub fn handle_file_drag_move(&mut self, pos: Point) {
+        self.pointer_pos = pos;
+        let hit = self.hit_test(pos);
+        let next = self.find_file_drop_target(hit);
+        let prev = self.active_file_drag_target;
+        self.active_file_drag_target = next;
+        self.set_drop_hover_target(prev, next, true);
+    }
+
+    /// Clears OS external file drag hover when the pointer leaves the window (`wl_data_device::leave`).
+    pub fn handle_file_drag_leave(&mut self) {
+        let prev = self.active_file_drag_target.take();
+        self.set_drop_hover_target(prev, None, true);
+    }
+
+    /// Routes dropped OS file paths (`wl_data_device::drop`) to the matching drop zone under `pos`.
+    pub fn handle_file_drop(&mut self, pos: Point, paths: &[PathBuf]) {
+        self.pointer_pos = pos;
+        let hit = self.hit_test(pos);
+        let target = self
+            .find_file_drop_target(hit)
+            .or(self.active_file_drag_target);
+        let prev = self.active_file_drag_target.take();
+        self.set_drop_hover_target(prev, None, true);
+        if paths.is_empty() {
+            return;
+        }
+        if let Some(tid) = target
+            && let Some(cb) = self
+                .node(tid)
+                .and_then(|n| n.rare.as_deref().and_then(|r| r.on_file_drop.clone()))
+        {
+            cb(paths, pos);
+            self.needs_redraw = true;
+        }
     }
 
     fn find_clickable_ancestor(&self, start: Option<NodeId>) -> Option<NodeId> {
@@ -162,40 +326,125 @@ impl Scene {
     pub fn handle_pointer_move(&mut self, pos: Point) {
         self.pointer_pos = pos;
 
-        // Active pointer capture (Slider thumb drag or TextInput mouse-drag selection).
+        // Promote a pending UI drag once the pointer moves past the 5px click threshold.
+        if let Some((source, start_pos, _)) = &self.pending_ui_drag {
+            let dx = pos.x - start_pos.x;
+            let dy = pos.y - start_pos.y;
+            if dx * dx + dy * dy >= 25.0 {
+                let (src, _, payload) = self.pending_ui_drag.take().expect("pending drag");
+                self.pressed_node = None;
+                self.active_ui_drag = Some(ActiveUiDrag {
+                    source: src,
+                    payload,
+                    pos,
+                    hovered_target: None,
+                });
+            } else {
+                let _ = source;
+            }
+        }
+
+        // Live internal UI drag-and-drop tracking.
+        if self.active_ui_drag.is_some() {
+            let hit = self.hit_test(pos);
+            let (source, kind, prev_target) = {
+                let drag = self.active_ui_drag.as_ref().expect("active drag");
+                (drag.source, drag.payload.kind.clone(), drag.hovered_target)
+            };
+            let next_target = self.find_drop_target_for_kind(hit, &kind, source);
+            if let Some(drag) = self.active_ui_drag.as_mut() {
+                drag.pos = pos;
+                drag.hovered_target = next_target;
+            }
+            self.set_drop_hover_target(prev_target, next_target, false);
+            self.cursor_shape = if next_target.is_some() {
+                CursorShape::Grabbing
+            } else {
+                CursorShape::NotAllowed
+            };
+            self.needs_redraw = true;
+            return;
+        }
+
+        // Active pointer capture (Slider/Splitter drag or TextInput/RichText mouse-drag selection).
         if let Some(cap_id) = self.drag_capture_node {
             let cap_rect = self.rect_unchecked(cap_id);
             let drag = self.node(cap_id).and_then(|n| {
                 n.rare
                     .as_deref()
                     .and_then(|r| r.on_pointer_move.clone())
-                    .map(|cb| (cb, cap_rect))
+                    .map(|cb| (cb, cap_rect, n.cursor))
             });
-            if let Some((cb, rect)) = drag {
+            if let Some((cb, rect, cursor)) = drag {
                 cb(pos, rect);
-                self.cursor_shape = CursorShape::Grabbing;
+                self.cursor_shape = match cursor {
+                    CursorShape::EwResize
+                    | CursorShape::NsResize
+                    | CursorShape::NwseResize
+                    | CursorShape::NeswResize => cursor,
+                    _ => CursorShape::Grabbing,
+                };
                 self.needs_redraw = true;
                 return;
             }
-            let text_dragged = if let Some(n) = self.node_mut(cap_id)
-                && let NodeContent::TextInput(data) = &mut n.content
-            {
-                if !data.editor.display_text().is_empty()
-                    && let Some(shaped) = data.cached.as_ref()
-                {
-                    let local = Point::new(
-                        pos.x - (cap_rect.left() + n.style.padding.left),
-                        pos.y - (cap_rect.top() + n.style.padding.top),
-                    );
-                    let idx = shaped.hit_byte_index(
-                        data.editor.text(),
-                        local,
-                        data.style.size * data.style.line_height,
-                    );
-                    data.editor.set_caret(idx, true);
-                    n.dirty.insert(DirtyFlags::PAINT);
+            let text_dragged = if let Some(n) = self.node_mut(cap_id) {
+                match &mut n.content {
+                    NodeContent::TextInput(data) => {
+                        if !data.editor.display_text().is_empty()
+                            && let Some(shaped) = data.cached.as_ref()
+                        {
+                            let local = Point::new(
+                                pos.x - (cap_rect.left() + n.style.padding.left),
+                                pos.y - (cap_rect.top() + n.style.padding.top),
+                            );
+                            let idx = shaped.hit_byte_index(
+                                data.editor.text(),
+                                local,
+                                data.style.size * data.style.line_height,
+                            );
+                            data.editor.set_caret(idx, true);
+                            n.dirty.insert(DirtyFlags::PAINT);
+                        }
+                        true
+                    }
+                    NodeContent::Text(data) if data.selectable => {
+                        if !data.text.is_empty()
+                            && let Some(shaped) = data.cached.as_ref()
+                        {
+                            let local = Point::new(
+                                pos.x - (cap_rect.left() + n.style.padding.left),
+                                pos.y - (cap_rect.top() + n.style.padding.top),
+                            );
+                            let idx = shaped.hit_byte_index(
+                                &data.text,
+                                local,
+                                data.style.size * data.style.line_height,
+                            );
+                            data.selection_head = idx;
+                            n.dirty.insert(DirtyFlags::PAINT);
+                        }
+                        true
+                    }
+                    NodeContent::RichText(data) if data.selectable => {
+                        if !data.rich.text.is_empty()
+                            && let Some(shaped) = data.cached.as_ref()
+                        {
+                            let local = Point::new(
+                                pos.x - (cap_rect.left() + n.style.padding.left),
+                                pos.y - (cap_rect.top() + n.style.padding.top),
+                            );
+                            let idx = shaped.hit_byte_index(
+                                &data.rich.text,
+                                local,
+                                data.style.size * data.style.line_height,
+                            );
+                            data.selection_head = idx;
+                            n.dirty.insert(DirtyFlags::PAINT);
+                        }
+                        true
+                    }
+                    _ => false,
                 }
-                true
             } else {
                 false
             };
@@ -218,6 +467,11 @@ impl Scene {
                     && let Some(n) = self.node_mut(old_id)
                 {
                     n.interaction.set_hovered(false);
+                    if let NodeContent::RichText(data) = &mut n.content
+                        && data.hovered_link.take().is_some()
+                    {
+                        n.dirty.insert(DirtyFlags::PAINT);
+                    }
                     if let Some(cb) = n.rare.as_deref().and_then(|r| r.on_hover.clone()) {
                         leave_cbs.push(cb);
                     }
@@ -246,6 +500,41 @@ impl Scene {
             }
             self.cursor_shape = self.resolve_cursor_for_chain(&self.hovered_chain);
             self.needs_redraw = true;
+        }
+
+        // Update hovered link & cursor dynamically while moving within a RichText paragraph.
+        if let Some(hit_id) = next {
+            let rect = self.rect_unchecked(hit_id);
+            let link_changed = if let Some(n) = self.node_mut(hit_id)
+                && let NodeContent::RichText(data) = &mut n.content
+            {
+                let next_link = data.cached.as_ref().and_then(|shaped| {
+                    let local = Point::new(
+                        pos.x - (rect.left() + n.style.padding.left),
+                        pos.y - (rect.top() + n.style.padding.top),
+                    );
+                    let idx = shaped.hit_byte_index(
+                        &data.rich.text,
+                        local,
+                        data.style.size * data.style.line_height,
+                    );
+                    data.rich.link_at_byte(idx).map(str::to_owned)
+                });
+                if data.hovered_link == next_link {
+                    false
+                } else {
+                    data.hovered_link = next_link;
+                    n.dirty.insert(DirtyFlags::PAINT);
+                    true
+                }
+            } else {
+                false
+            };
+            let resolved = self.resolve_cursor_for_chain(&self.hovered_chain);
+            if link_changed || resolved != self.cursor_shape {
+                self.cursor_shape = resolved;
+                self.needs_redraw = true;
+            }
         }
     }
 
@@ -351,9 +640,51 @@ impl Scene {
                 self.pressed_chain = chain;
 
                 if let Some(tid) = target {
-                    // Focus nearest focusable ancestor (or clear focus).
-                    let focus_target = self.find_focusable_ancestor(tid);
+                    // Track single / double / triple click streak on the hit target (time <= 400ms & dist <= 8px).
+                    let now = Instant::now();
+                    let streak = if self.last_click.is_some_and(|(prev_t, prev_id, prev_pos)| {
+                        prev_id == tid
+                            && now.duration_since(prev_t) <= Duration::from_millis(400)
+                            && (pos.x - prev_pos.x).abs() <= 8.0
+                            && (pos.y - prev_pos.y).abs() <= 8.0
+                    }) {
+                        self.click_streak.saturating_add(1).min(3)
+                    } else {
+                        1
+                    };
+                    self.click_streak = streak;
+                    self.last_click = Some((now, tid, pos));
+
+                    // Focus nearest focusable ancestor (or the selectable text node itself).
+                    let is_selectable_text = self.node(tid).is_some_and(|n| {
+                        matches!(
+                            &n.content,
+                            NodeContent::Text(d) if d.selectable
+                        ) || matches!(&n.content, NodeContent::RichText(_))
+                    });
+                    let focus_target = if is_selectable_text {
+                        Some(tid)
+                    } else {
+                        self.find_focusable_ancestor(tid)
+                    };
                     self.set_focus(focus_target, false);
+
+                    // Fire `on_double_click` on nearest ancestor when double-clicked (e.g. split handle reset).
+                    if streak == 2 {
+                        let mut dcur = Some(tid);
+                        while let Some(did) = dcur {
+                            if let Some(cb) = self.node(did).and_then(|n| {
+                                n.rare.as_deref().and_then(|r| r.on_double_click.clone())
+                            }) {
+                                cb();
+                                self.last_click = None;
+                                self.click_streak = 0;
+                                self.needs_redraw = true;
+                                return;
+                            }
+                            dcur = self.node(did).and_then(|n| n.parent);
+                        }
+                    }
 
                     // Click inside a TextInput places the caret & starts drag-select; double-click selects all.
                     if let Some(fid) = focus_target
@@ -362,12 +693,7 @@ impl Scene {
                             .is_some_and(|n| matches!(n.content, NodeContent::TextInput(_)))
                     {
                         let frect = self.rect_unchecked(fid);
-                        let now = Instant::now();
-                        let is_double = self.last_click.is_some_and(|(prev_t, prev_id)| {
-                            prev_id == fid
-                                && now.duration_since(prev_t) <= Duration::from_millis(400)
-                        });
-                        if is_double {
+                        if streak >= 2 {
                             if let Some(n) = self.node_mut(fid)
                                 && let NodeContent::TextInput(data) = &mut n.content
                             {
@@ -375,6 +701,7 @@ impl Scene {
                                 n.dirty.insert(DirtyFlags::PAINT);
                             }
                             self.last_click = None;
+                            self.click_streak = 0;
                         } else {
                             if let Some(n) = self.node_mut(fid)
                                 && let NodeContent::TextInput(data) = &mut n.content
@@ -399,80 +726,262 @@ impl Scene {
                             }
                             self.drag_capture_node = Some(fid);
                             self.cursor_shape = CursorShape::Text;
-                            self.last_click = Some((now, fid));
                         }
-                    } else {
-                        self.last_click = None;
+                    } else if is_selectable_text {
+                        let trect = self.rect_unchecked(tid);
+                        let mut capture = false;
+                        let mut reset_streak = false;
+                        let mut text_cursor = false;
+                        if let Some(n) = self.node_mut(tid) {
+                            match &mut n.content {
+                                NodeContent::Text(data) if data.selectable => {
+                                    let idx = data.cached.as_ref().map_or(0, |shaped| {
+                                        let local = Point::new(
+                                            pos.x - (trect.left() + n.style.padding.left),
+                                            pos.y - (trect.top() + n.style.padding.top),
+                                        );
+                                        shaped.hit_byte_index(
+                                            &data.text,
+                                            local,
+                                            data.style.size * data.style.line_height,
+                                        )
+                                    });
+                                    match streak {
+                                        2 => {
+                                            let (a, b) = word_bounds_at(&data.text, idx);
+                                            data.selection_anchor = a;
+                                            data.selection_head = b;
+                                        }
+                                        3 => {
+                                            data.selection_anchor = 0;
+                                            data.selection_head = data.text.len();
+                                            reset_streak = true;
+                                        }
+                                        _ => {
+                                            data.selection_anchor = idx;
+                                            data.selection_head = idx;
+                                            capture = true;
+                                        }
+                                    }
+                                    n.dirty.insert(DirtyFlags::PAINT);
+                                    text_cursor = true;
+                                }
+                                NodeContent::RichText(data) => {
+                                    let idx = data.cached.as_ref().map_or(0, |shaped| {
+                                        let local = Point::new(
+                                            pos.x - (trect.left() + n.style.padding.left),
+                                            pos.y - (trect.top() + n.style.padding.top),
+                                        );
+                                        shaped.hit_byte_index(
+                                            &data.rich.text,
+                                            local,
+                                            data.style.size * data.style.line_height,
+                                        )
+                                    });
+                                    if data.selectable {
+                                        match streak {
+                                            2 => {
+                                                let (a, b) = word_bounds_at(&data.rich.text, idx);
+                                                data.selection_anchor = a;
+                                                data.selection_head = b;
+                                            }
+                                            3 => {
+                                                data.selection_anchor = 0;
+                                                data.selection_head = data.rich.text.len();
+                                                reset_streak = true;
+                                            }
+                                            _ => {
+                                                data.selection_anchor = idx;
+                                                data.selection_head = idx;
+                                                capture = true;
+                                            }
+                                        }
+                                    } else {
+                                        capture = true;
+                                    }
+                                    n.dirty.insert(DirtyFlags::PAINT);
+                                }
+                                _ => {}
+                            }
+                        }
+                        if capture {
+                            self.drag_capture_node = Some(tid);
+                        }
+                        if reset_streak {
+                            self.last_click = None;
+                            self.click_streak = 0;
+                        }
+                        if text_cursor {
+                            self.cursor_shape = CursorShape::Text;
+                        }
                     }
 
-                    // Invoke nearest `on_pointer_down` / `on_pointer_move` capture handler
-                    // (e.g. Slider scrub or titlebar drag). STOP bubbling past any interactive
-                    // control (e.g. `×` close button inside a draggable titlebar) so buttons are
-                    // NEVER hijacked by outer drag containers!
-                    let mut cur = tid;
-                    loop {
-                        let rect = self.rect_unchecked(cur);
-                        let action = self.node(cur).map(|n| {
-                            let interactive = n.has_click()
-                                || matches!(
-                                    n.semantics.role,
-                                    Role::Button
-                                        | Role::TextInput
-                                        | Role::Checkbox
-                                        | Role::Switch
-                                        | Role::Slider
-                                        | Role::Tab
-                                        | Role::MenuItem
-                                );
-                            let (on_down, has_drag) =
-                                n.rare.as_deref().map_or((None, false), |r| {
-                                    (r.on_pointer_down.clone(), r.on_pointer_move.is_some())
-                                });
-                            (
-                                n.semantics.disabled(),
+                    // Invoke nearest `on_pointer_down` / `on_pointer_move` capture handler OR arm
+                    // internal UI Drag & Drop (`draggable`), stopping at interactive buttons/inputs.
+                    if self.drag_capture_node.is_none() {
+                        let mut cur = tid;
+                        loop {
+                            let rect = self.rect_unchecked(cur);
+                            let action = self.node(cur).map(|n| {
+                                let interactive = n.has_click()
+                                    || matches!(
+                                        n.semantics.role,
+                                        Role::Button
+                                            | Role::TextInput
+                                            | Role::Checkbox
+                                            | Role::Switch
+                                            | Role::Slider
+                                            | Role::Tab
+                                            | Role::MenuItem
+                                    );
+                                let (on_down, has_drag, drag_fn) =
+                                    n.rare.as_deref().map_or((None, false, None), |r| {
+                                        (
+                                            r.on_pointer_down.clone(),
+                                            r.on_pointer_move.is_some(),
+                                            r.drag_payload.clone(),
+                                        )
+                                    });
+                                (
+                                    n.semantics.disabled(),
+                                    interactive,
+                                    on_down,
+                                    has_drag,
+                                    drag_fn,
+                                    n.cursor,
+                                    n.parent,
+                                )
+                            });
+                            let Some((
+                                disabled,
                                 interactive,
                                 on_down,
                                 has_drag,
-                                n.parent,
-                            )
-                        });
-                        let Some((disabled, interactive, on_down, has_drag, parent)) = action
-                        else {
-                            break;
-                        };
-                        if disabled {
-                            break;
-                        }
-                        if has_drag {
-                            self.drag_capture_node = Some(cur);
-                            self.cursor_shape = CursorShape::Grabbing;
-                        }
-                        if let Some(cb) = on_down {
-                            cb(pos, rect);
-                            break;
-                        }
-                        if interactive || has_drag {
-                            break;
-                        }
-                        match parent {
-                            Some(p) => cur = p,
-                            None => break,
+                                drag_fn,
+                                cursor,
+                                parent,
+                            )) = action
+                            else {
+                                break;
+                            };
+                            if disabled {
+                                break;
+                            }
+                            if has_drag {
+                                self.drag_capture_node = Some(cur);
+                                self.cursor_shape = match cursor {
+                                    CursorShape::EwResize
+                                    | CursorShape::NsResize
+                                    | CursorShape::NwseResize
+                                    | CursorShape::NeswResize => cursor,
+                                    _ => CursorShape::Grabbing,
+                                };
+                            }
+                            if let Some(cb) = on_down {
+                                cb(pos, rect);
+                                break;
+                            }
+                            if has_drag {
+                                break;
+                            }
+                            if let Some(payload_fn) = drag_fn {
+                                self.pending_ui_drag = Some((cur, pos, payload_fn()));
+                                break;
+                            }
+                            if interactive {
+                                break;
+                            }
+                            match parent {
+                                Some(p) => cur = p,
+                                None => break,
+                            }
                         }
                     }
                 } else {
                     self.set_focus(None, false);
                     self.last_click = None;
+                    self.click_streak = 0;
                 }
                 self.needs_redraw = true;
             }
         } else if button == MouseButton::Left {
-            let was_dragging = self.drag_capture_node.take().is_some();
+            self.pending_ui_drag = None;
+            if let Some(drag) = self.active_ui_drag.take() {
+                let target = drag.hovered_target;
+                self.set_drop_hover_target(target, None, false);
+                let pressed_ids = std::mem::take(&mut self.pressed_chain);
+                for id in pressed_ids {
+                    if let Some(n) = self.node_mut(id) {
+                        n.interaction.set_pressed(false);
+                    }
+                }
+                self.pressed_node = None;
+                if let Some(tid) = target {
+                    let trect = self.rect_unchecked(tid);
+                    if let Some(cb) = self
+                        .node(tid)
+                        .and_then(|n| n.rare.as_deref().and_then(|r| r.on_drop.clone()))
+                    {
+                        cb(&drag.payload, pos, trect);
+                    }
+                }
+                let cur_chain = self.ancestor_chain(self.hit_test(pos));
+                self.cursor_shape = self.resolve_cursor_for_chain(&cur_chain);
+                self.needs_redraw = true;
+                return;
+            }
+
+            let captured = self.drag_capture_node.take();
+            let was_dragging = captured.is_some();
             let pressed_ids = std::mem::take(&mut self.pressed_chain);
             for id in pressed_ids {
                 if let Some(n) = self.node_mut(id) {
                     n.interaction.set_pressed(false);
                 }
             }
+
+            // Click-without-drag inside RichText toggles spoilers or activates links!
+            if let Some(cap_id) = captured {
+                let cap_rect = self.rect_unchecked(cap_id);
+                let rich_click = if let Some(n) = self.node_mut(cap_id)
+                    && let NodeContent::RichText(data) = &mut n.content
+                    && data.selection_range().is_none()
+                    && let Some(shaped) = data.cached.as_ref()
+                {
+                    let local = Point::new(
+                        pos.x - (cap_rect.left() + n.style.padding.left),
+                        pos.y - (cap_rect.top() + n.style.padding.top),
+                    );
+                    let idx = shaped.hit_byte_index(
+                        &data.rich.text,
+                        local,
+                        data.style.size * data.style.line_height,
+                    );
+                    if let Some(spoiler_id) = data.rich.spoiler_at_byte(idx) {
+                        if let Some(pos_idx) = data
+                            .revealed_spoilers
+                            .iter()
+                            .position(|&id| id == spoiler_id)
+                        {
+                            data.revealed_spoilers.remove(pos_idx);
+                        } else {
+                            data.revealed_spoilers.push(spoiler_id);
+                        }
+                        n.dirty.insert(DirtyFlags::PAINT);
+                        None
+                    } else if let Some(url) = data.rich.link_at_byte(idx) {
+                        data.on_link.clone().map(|cb| (cb, url.to_owned()))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some((cb, url)) = rich_click {
+                    cb(&url);
+                }
+            }
+
             if let Some(prev) = self.pressed_node.take()
                 && !was_dragging
             {
@@ -586,8 +1095,12 @@ impl Scene {
         }
         self.needs_redraw = true;
 
-        // Escape dismisses topmost visible light-dismiss overlay (Dialog / Popover).
+        // Escape cancels an active UI drag or dismisses topmost visible light-dismiss overlay.
         if key == Key::Escape {
+            if self.active_ui_drag.is_some() {
+                self.cancel_ui_drag();
+                return;
+            }
             let overlays = self.visible_overlays();
             if let Some(&top_ov) = overlays.last() {
                 let cb = self
@@ -620,6 +1133,58 @@ impl Scene {
             && on_key(key, modifiers)
         {
             return;
+        }
+
+        // Handle Ctrl+C / Ctrl+A on focused selectable read-only Text or RichText nodes.
+        if modifiers.ctrl && matches!(key, Key::Character('c' | 'C' | 'a' | 'A')) {
+            let mut handled_selectable = false;
+            let mut copy_out: Option<String> = None;
+            if let Some(n) = self.node_mut(fid) {
+                match &mut n.content {
+                    NodeContent::Text(data) if data.selectable => {
+                        handled_selectable = true;
+                        match key {
+                            Key::Character('a' | 'A') => {
+                                data.selection_anchor = 0;
+                                data.selection_head = data.text.len();
+                                n.dirty.insert(DirtyFlags::PAINT);
+                            }
+                            Key::Character('c' | 'C') => {
+                                if let Some((lo, hi)) = data.selection_range()
+                                    && let Some(slice) = data.text.get(lo..hi)
+                                {
+                                    copy_out = Some(slice.to_owned());
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    NodeContent::RichText(data) if data.selectable => {
+                        handled_selectable = true;
+                        match key {
+                            Key::Character('a' | 'A') => {
+                                data.selection_anchor = 0;
+                                data.selection_head = data.rich.text.len();
+                                n.dirty.insert(DirtyFlags::PAINT);
+                            }
+                            Key::Character('c' | 'C') => {
+                                if let Some((lo, hi)) = data.selection_range() {
+                                    copy_out =
+                                        Some(data.rich.copy_range(lo, hi, &data.revealed_spoilers));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(clip) = copy_out {
+                self.pending_clipboard_write = Some(clip);
+            }
+            if handled_selectable {
+                return;
+            }
         }
 
         // Handle TextInput editing shortcuts + text insertion.
@@ -811,6 +1376,17 @@ impl Scene {
         {
             n.interaction.set_focused(false);
             n.interaction.set_focus_visible(false);
+            match &mut n.content {
+                NodeContent::Text(data) if data.selection_range().is_some() => {
+                    data.clear_selection();
+                    n.dirty.insert(DirtyFlags::PAINT);
+                }
+                NodeContent::RichText(data) if data.selection_range().is_some() => {
+                    data.clear_selection();
+                    n.dirty.insert(DirtyFlags::PAINT);
+                }
+                _ => {}
+            }
             n.rare.as_deref().and_then(|r| r.on_blur.clone())
         } else {
             None

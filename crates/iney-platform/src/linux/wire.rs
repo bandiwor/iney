@@ -303,6 +303,13 @@ impl MsgBuilder {
         self
     }
 
+    pub fn opt_string(&mut self, s: Option<&str>) -> &mut Self {
+        match s {
+            Some(v) => self.string(v),
+            None => self.u32(0),
+        }
+    }
+
     pub fn array(&mut self, data: &[u8]) -> &mut Self {
         self.u32(data.len() as u32);
         self.bytes.extend_from_slice(data);

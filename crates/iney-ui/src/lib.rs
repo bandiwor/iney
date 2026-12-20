@@ -10,15 +10,17 @@ pub mod theme;
 
 pub use chrome::titlebar;
 pub use components::{
-    AvatarStatus, ButtonSize, ButtonVariant, CommandItem, FileDialogConfig, FileDialogResult,
-    FileDialogState, FileEntry, FileFilter, FilePredicate, FileSelectionMode, FileSortKey,
-    MenuEntry, QuickPlace, SortOrder, ToastItem, ToastTone, accordion_item, adaptive_split,
-    alert_banner, anchored_popover, avatar, badge, breadcrumb, button, card, checkbox, chip,
-    command_palette, dialog, divider, field_input, file_dialog, glob_matches, icon_button, kbd,
-    menu, navigation_drawer, number_stepper, pagination, progress, progress_ring, radio_group,
-    rating, scroll_area, search_input, segmented_control, select, skeleton, skeleton_shimmer,
-    slider, spinner, spinner_animated, stat_card, switch, tabs, text_area, toast_banner,
-    toast_layer, with_hover_card, with_tooltip,
+    AvatarStatus, ButtonSize, ButtonVariant, ColumnSort, CommandItem, DataTableState,
+    FileDialogConfig, FileDialogResult, FileDialogState, FileEntry, FileFilter, FilePredicate,
+    FileSelectionMode, FileSortKey, FlatTreeRow, MenuEntry, QuickPlace, SortOrder, SplitConfig,
+    SplitOrientation, TableColumn, ToastItem, ToastTone, TreeDropHandler, TreeNode, TreeViewState,
+    accordion_item, adaptive_split, alert_banner, anchored_popover, avatar, badge, breadcrumb,
+    button, card, checkbox, chip, command_palette, data_table, dialog, divider, field_input,
+    file_dialog, file_drop_zone, glob_matches, icon_button, kbd, markdown_view, menu,
+    navigation_drawer, number_stepper, pagination, progress, progress_ring, radio_group, rating,
+    resizable_split, rich_palette, rich_text_view, scroll_area, search_input, segmented_control,
+    select, skeleton, skeleton_shimmer, slider, spinner, spinner_animated, stat_card, switch, tabs,
+    text_area, toast_banner, toast_layer, tree_view, with_hover_card, with_tooltip,
 };
 pub use theme::{Theme, ThemeMode, ThemeTokens};
 
@@ -561,5 +563,186 @@ mod tests {
             !pal_open.get(),
             "command palette must auto-close on execute"
         );
+    }
+
+    #[test]
+    fn desktop_controls_split_virtual_data_table_tree_view_markdown_and_dnd() {
+        #[derive(Clone)]
+        struct RowItem {
+            id: usize,
+            name: String,
+            ms: u32,
+        }
+
+        use iney_core::{HeadlessApp, Role, col};
+        use iney_math::{Color, Point};
+        use iney_platform::{Key, Modifiers};
+        use iney_reactive::{create_signal, reset_runtime};
+        use std::path::PathBuf;
+        use std::rc::Rc;
+
+        reset_runtime();
+        let theme = Theme::new(ThemeTokens::dark(false));
+        let split_w = create_signal(220.0_f32);
+        let clicked_link = create_signal(String::new());
+        let selected_tree = create_signal(String::new());
+        let moved_tree = create_signal(String::new());
+        let selected_row_id = create_signal(usize::MAX);
+        let dropped_files = create_signal(Vec::<PathBuf>::new());
+
+        // 10,000 rows in virtualized data_table to prove O(visible) memory & instant sorting!
+        let rows: Vec<RowItem> = (0..10_000_usize)
+            .map(|i| RowItem {
+                id: i,
+                name: format!("task-{:05}", 10_000 - i),
+                ms: ((i * 37) % 997) as u32,
+            })
+            .collect();
+        let cols = vec![
+            TableColumn::new("id", "ID", 76.0, |r: &RowItem| r.id.to_string())
+                .sort_by(|a, b| a.id.cmp(&b.id)),
+            TableColumn::new("name", "Name", 160.0, |r: &RowItem| r.name.clone())
+                .sort_by(|a, b| a.name.cmp(&b.name)),
+            TableColumn::new("ms", "Latency", 100.0, |r: &RowItem| format!("{} ms", r.ms))
+                .sort_by(|a, b| a.ms.cmp(&b.ms)),
+        ];
+        let table_state = DataTableState::new(rows, &cols);
+        let table_state_check = table_state.clone();
+
+        let tree_roots = create_signal(vec![TreeNode::branch(
+            "crates",
+            "crates",
+            vec![
+                TreeNode::leaf("core", "iney-core"),
+                TreeNode::leaf("ui", "iney-ui"),
+            ],
+        )]);
+        let tree_state = TreeViewState::with_expanded(["crates"]);
+        let tree_state_check = tree_state.clone();
+
+        let mut app = HeadlessApp::new(980, 620, 1.0, Color::BLACK, move |_, _| {
+            let left_tree = tree_view(
+                theme,
+                tree_roots,
+                tree_state,
+                move |id| selected_tree.set(id.to_owned()),
+                Some(Rc::new(move |src, dst| {
+                    moved_tree.set(format!("{src}->{dst}"));
+                })),
+            );
+            let right_table = data_table(theme, table_state, cols, 30.0, move |raw_idx| {
+                selected_row_id.set(raw_idx);
+            });
+            col()
+                .w_full()
+                .h_full()
+                .p(12.0)
+                .gap(12.0)
+                .child(
+                    col().w_full().h(280.0).child(resizable_split(
+                        theme,
+                        SplitOrientation::Horizontal,
+                        split_w,
+                        SplitConfig::default(),
+                        left_tree,
+                        right_table,
+                    )),
+                )
+                .child(markdown_view(
+                    theme,
+                    "## Notes\nRead **bold**, `code`, [docs](https://iney.dev), and ||spoiler||.\n> Quoted line",
+                    move |u| clicked_link.set(u.to_owned()),
+                ))
+                .child(file_drop_zone(
+                    theme,
+                    "Drop files",
+                    "Wayland wl_data_device",
+                    move |paths| dropped_files.set(paths.to_vec()),
+                ))
+        });
+
+        app.render_frame().expect("desktop controls frame 1");
+
+        // 1. Virtualized 10k-row data_table MUST materialize only visible rows (not 10,000!).
+        assert!(
+            app.scene().live_node_count() < 500,
+            "10,000-row virtualized data_table must stay O(visible), got {} nodes",
+            app.scene().live_node_count()
+        );
+
+        // 2. Drag the resizable_split handle by +60px and verify pane width updates smoothly.
+        let split_handle = app
+            .scene()
+            .iter_nodes()
+            .find(|(_, n)| n.semantics.label() == Some("Resize split pane"))
+            .map(|(id, _)| id)
+            .expect("split handle");
+        let sh_rect = app.scene().node_rect(split_handle);
+        app.drag(
+            sh_rect.center(),
+            Point::new(sh_rect.center().x + 60.0, sh_rect.center().y),
+        );
+        app.render_frame().expect("after split drag");
+        assert!(
+            (split_w.get() - 280.0).abs() < 4.0,
+            "expected split width ~280, got {}",
+            split_w.get()
+        );
+
+        // 3. Click "Sort by Name" header in data_table -> sorts ascending (`task-00001` first, raw idx 9999).
+        let sort_name_btn = app
+            .scene()
+            .iter_nodes()
+            .find(|(_, n)| n.semantics.label() == Some("Sort by Name"))
+            .map(|(id, _)| id)
+            .expect("sort name header");
+        let sort_rect = app.scene().node_rect(sort_name_btn);
+        app.click(sort_rect.center());
+        app.render_frame().expect("after sort");
+        assert_eq!(table_state_check.raw_index_at(0), Some(9999));
+
+        // 4. Drag "Resize Name column" by +40px -> column width grows smoothly.
+        let col_resizer = app
+            .scene()
+            .iter_nodes()
+            .find(|(_, n)| n.semantics.label() == Some("Resize Name column"))
+            .map(|(id, _)| id)
+            .expect("column resizer");
+        let cr_rect = app.scene().node_rect(col_resizer);
+        app.drag(
+            cr_rect.center(),
+            Point::new(cr_rect.center().x + 40.0, cr_rect.center().y),
+        );
+        app.render_frame().expect("after col resize");
+        let name_w = table_state_check.column_width(1).expect("col 1").get();
+        assert!(
+            (name_w - 200.0).abs() < 4.0,
+            "expected Name col width ~200, got {name_w}"
+        );
+
+        // 5. Tree view keyboard navigation & collapse.
+        let tree_id = app
+            .scene()
+            .iter_nodes()
+            .find(|(_, n)| n.semantics.role == Role::Tree)
+            .map(|(id, _)| id)
+            .expect("tree node");
+        app.scene_mut().set_focus(Some(tree_id), true);
+        app.press_key(Key::ArrowDown, Modifiers::default(), None);
+        assert_eq!(selected_tree.get(), "core");
+        app.press_key(Key::ArrowLeft, Modifiers::default(), None);
+        assert_eq!(selected_tree.get(), "crates");
+        app.press_key(Key::ArrowLeft, Modifiers::default(), None);
+        assert!(!tree_state_check.expanded.get().contains("crates"));
+
+        // 6. OS file drop onto file_drop_zone.
+        let drop_zone_rect = app
+            .scene()
+            .iter_nodes()
+            .find(|(_, n)| n.rare.as_deref().is_some_and(|r| r.on_file_drop.is_some()))
+            .map(|(id, _)| app.scene().node_rect(id))
+            .expect("file_drop_zone");
+        app.drop_files(drop_zone_rect.center(), &[PathBuf::from("/tmp/readme.md")]);
+        assert_eq!(dropped_files.get().len(), 1);
     }
 }

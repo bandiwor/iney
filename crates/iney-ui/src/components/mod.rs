@@ -2,14 +2,21 @@
 //! into fast, accessible, reactive Rust UI primitives.
 
 pub mod buttons;
+pub mod data_table;
+pub mod dnd;
 pub mod extras;
 pub mod feedback;
 pub mod file_dialog;
 pub mod forms;
+pub mod markdown;
 pub mod navigation;
 pub mod overlays;
+pub mod split;
+pub mod tree_view;
 
 pub use buttons::{ButtonSize, ButtonVariant, badge, button, icon_button};
+pub use data_table::{ColumnSort, DataTableState, TableColumn, data_table};
+pub use dnd::file_drop_zone;
 pub use extras::{
     AvatarStatus, CommandItem, alert_banner, avatar, breadcrumb, chip, command_palette, divider,
     kbd, number_stepper, pagination, rating, search_input, segmented_control, stat_card,
@@ -23,5 +30,8 @@ pub use file_dialog::{
     FileSelectionMode, FileSortKey, QuickPlace, SortOrder, file_dialog, glob_matches,
 };
 pub use forms::{checkbox, field_input, radio_group, select, slider, switch, text_area};
+pub use markdown::{markdown_view, rich_palette, rich_text_view};
 pub use navigation::{accordion_item, adaptive_split, card, navigation_drawer, tabs};
 pub use overlays::{MenuEntry, anchored_popover, dialog, menu, with_hover_card, with_tooltip};
+pub use split::{SplitConfig, SplitOrientation, resizable_split};
+pub use tree_view::{FlatTreeRow, TreeDropHandler, TreeNode, TreeViewState, tree_view};

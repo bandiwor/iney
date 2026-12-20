@@ -1,0 +1,658 @@
+//! Multi-style rich text spans (bold, italic, underline, strikethrough, inline code, links,
+//! interactive spoilers) shaped by `parley` and painted with SDF pills & selection highlights.
+
+use std::borrow::Cow;
+use std::ops::Range;
+
+use iney_math::{Color, Corners, Point, Rect, Size};
+use iney_render::{DisplayList, TexturedQuad};
+use parley::{
+    Alignment, AlignmentOptions, FontFamily, FontStyle, FontWeight, LineHeight,
+    PositionedLayoutItem, StyleProperty,
+};
+use swash::FontRef;
+
+use crate::{GlyphKey, ShapedText, TextAlign, TextBrush, TextEngine, TextStyle, TextWrap};
+
+/// Theme-aware colors applied when painting a [`RichText`] block (allows instant theme switches
+/// and spoiler toggles without rebuilding the parsed document).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RichTextPalette {
+    pub text: Color,
+    pub link: Color,
+    pub link_hover: Color,
+    pub code_fg: Color,
+    pub code_bg: Color,
+    pub code_border: Color,
+    pub spoiler_bg: Color,
+    pub spoiler_dot: Color,
+    pub selection: Color,
+}
+
+impl Default for RichTextPalette {
+    fn default() -> Self {
+        Self {
+            text: Color::WHITE,
+            link: Color::oklch(0.75, 0.16, 240.0),
+            link_hover: Color::oklch(0.84, 0.18, 240.0),
+            code_fg: Color::oklch(0.86, 0.12, 165.0),
+            code_bg: Color::oklch(0.24, 0.015, 255.0),
+            code_border: Color::oklch(0.36, 0.02, 255.0),
+            spoiler_bg: Color::oklch(0.32, 0.025, 255.0),
+            spoiler_dot: Color::oklch(0.68, 0.03, 255.0),
+            selection: Color::oklch(0.55, 0.18, 255.0).with_alpha(0.42),
+        }
+    }
+}
+
+/// Visual & semantic attributes attached to a UTF-8 byte range inside a [`RichText`] paragraph.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RichSpan {
+    pub range: Range<usize>,
+    pub weight: Option<u16>,
+    pub italic: bool,
+    pub monospace: bool,
+    pub code_pill: bool,
+    pub underline: bool,
+    pub strikethrough: bool,
+    pub color: Option<Color>,
+    pub font_size: Option<f32>,
+    pub link: Option<String>,
+    pub spoiler_id: Option<u32>,
+}
+
+impl RichSpan {
+    pub const fn new(range: Range<usize>) -> Self {
+        Self {
+            range,
+            weight: None,
+            italic: false,
+            monospace: false,
+            code_pill: false,
+            underline: false,
+            strikethrough: false,
+            color: None,
+            font_size: None,
+            link: None,
+            spoiler_id: None,
+        }
+    }
+}
+
+/// A single styled text paragraph with non-empty UTF-8 backing text and ranged style spans.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RichText {
+    pub text: String,
+    pub spans: Vec<RichSpan>,
+    next_spoiler_id: u32,
+}
+
+impl RichText {
+    pub const fn new() -> Self {
+        Self {
+            text: String::new(),
+            spans: Vec::new(),
+            next_spoiler_id: 1,
+        }
+    }
+
+    pub fn plain(s: impl Into<String>) -> Self {
+        Self {
+            text: s.into(),
+            spans: Vec::new(),
+            next_spoiler_id: 1,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.text.len()
+    }
+
+    pub fn push(&mut self, s: &str) -> &mut Self {
+        self.text.push_str(s);
+        self
+    }
+
+    pub fn push_span(&mut self, s: &str, mut span: RichSpan) -> &mut Self {
+        let start = self.text.len();
+        self.text.push_str(s);
+        let end = self.text.len();
+        if end > start {
+            span.range = start..end;
+            self.spans.push(span);
+        }
+        self
+    }
+
+    pub fn push_bold(&mut self, s: &str) -> &mut Self {
+        let mut span = RichSpan::new(0..0);
+        span.weight = Some(700);
+        self.push_span(s, span)
+    }
+
+    pub fn push_italic(&mut self, s: &str) -> &mut Self {
+        let mut span = RichSpan::new(0..0);
+        span.italic = true;
+        self.push_span(s, span)
+    }
+
+    pub fn push_code(&mut self, s: &str) -> &mut Self {
+        let mut span = RichSpan::new(0..0);
+        span.monospace = true;
+        span.code_pill = true;
+        self.push_span(s, span)
+    }
+
+    pub fn push_strike(&mut self, s: &str) -> &mut Self {
+        let mut span = RichSpan::new(0..0);
+        span.strikethrough = true;
+        self.push_span(s, span)
+    }
+
+    pub fn push_link(&mut self, label: &str, url: impl Into<String>) -> &mut Self {
+        let mut span = RichSpan::new(0..0);
+        span.link = Some(url.into());
+        span.weight = Some(500);
+        self.push_span(label, span)
+    }
+
+    pub fn push_spoiler(&mut self, secret: &str) -> &mut Self {
+        let id = self.alloc_spoiler_id();
+        let mut span = RichSpan::new(0..0);
+        span.spoiler_id = Some(id);
+        self.push_span(secret, span)
+    }
+
+    pub fn alloc_spoiler_id(&mut self) -> u32 {
+        let id = self.next_spoiler_id;
+        self.next_spoiler_id = self.next_spoiler_id.saturating_add(1);
+        id
+    }
+
+    /// Returns the URL of the link span covering `byte_idx`, if any.
+    pub fn link_at_byte(&self, byte_idx: usize) -> Option<&str> {
+        self.spans.iter().rev().find_map(|s| {
+            if byte_idx >= s.range.start && byte_idx < s.range.end {
+                s.link.as_deref()
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Returns the spoiler ID covering `byte_idx`, if any.
+    pub fn spoiler_at_byte(&self, byte_idx: usize) -> Option<u32> {
+        self.spans.iter().rev().find_map(|s| {
+            if byte_idx >= s.range.start && byte_idx < s.range.end {
+                s.spoiler_id
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Extracts plain text for `[start, end)`, masking any unrevealed spoilers as `"•••"`.
+    pub fn copy_range(&self, start: usize, end: usize, revealed_spoilers: &[u32]) -> String {
+        let lo = start.min(self.text.len());
+        let hi = end.min(self.text.len());
+        if lo >= hi {
+            return String::new();
+        }
+        let mut out = String::with_capacity(hi - lo);
+        let mut cur = lo;
+        while cur < hi {
+            if let Some(sp) = self.spans.iter().find(|s| {
+                s.spoiler_id
+                    .is_some_and(|id| !revealed_spoilers.contains(&id))
+                    && cur >= s.range.start
+                    && cur < s.range.end
+            }) {
+                out.push_str("•••");
+                cur = sp.range.end.min(hi);
+            } else {
+                let next_spoiler = self
+                    .spans
+                    .iter()
+                    .filter(|s| {
+                        s.spoiler_id
+                            .is_some_and(|id| !revealed_spoilers.contains(&id))
+                            && s.range.start > cur
+                            && s.range.start < hi
+                    })
+                    .map(|s| s.range.start)
+                    .min()
+                    .unwrap_or(hi);
+                if let Some(slice) = self.text.get(cur..next_spoiler) {
+                    out.push_str(slice);
+                }
+                cur = next_spoiler;
+            }
+        }
+        out
+    }
+}
+
+/// Finds UTF-8 word boundaries `(start, end)` around `byte_idx` for double-click selection.
+pub fn word_bounds_at(text: &str, byte_idx: usize) -> (usize, usize) {
+    if text.is_empty() {
+        return (0, 0);
+    }
+    let clamped = floor_char_boundary(text, byte_idx.min(text.len()));
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+
+    // Determine whether the clicked char (or preceding char at end-of-string) is a word char.
+    let anchor_idx = if clamped < text.len() {
+        clamped
+    } else {
+        text.char_indices().next_back().map_or(0, |(i, _)| i)
+    };
+    let Some(anchor_ch) = text[anchor_idx..].chars().next() else {
+        return (0, 0);
+    };
+    let match_word = is_word(anchor_ch);
+    let match_ws = anchor_ch.is_whitespace();
+    let same_class = |c: char| {
+        if match_word {
+            is_word(c)
+        } else if match_ws {
+            c.is_whitespace()
+        } else {
+            !is_word(c) && !c.is_whitespace()
+        }
+    };
+
+    let mut start = anchor_idx;
+    for (i, c) in text[..anchor_idx].char_indices().rev() {
+        if same_class(c) {
+            start = i;
+        } else {
+            break;
+        }
+    }
+    let mut end = anchor_idx;
+    for (rel_i, c) in text[anchor_idx..].char_indices() {
+        if same_class(c) {
+            end = anchor_idx + rel_i + c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (start, end)
+}
+
+#[inline]
+fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+impl TextEngine {
+    /// Shapes a [`RichText`] paragraph with per-span weights, italics, monospace fonts, sizes,
+    /// and theme-aware colors.
+    pub fn shape_rich(
+        &mut self,
+        rich: &RichText,
+        base_style: &TextStyle,
+        palette: &RichTextPalette,
+        max_width: Option<f32>,
+        scale_factor: f32,
+    ) -> ShapedText {
+        let scale = scale_factor.max(0.5);
+        let text = &rich.text;
+        let mut builder = self
+            .layout_cx
+            .ranged_builder(&mut self.font_cx, text, scale, true);
+
+        let default_family = resolve_family(base_style.family.as_ref());
+        builder.push_default(StyleProperty::FontFamily(FontFamily::Source(
+            Cow::Borrowed(default_family),
+        )));
+        builder.push_default(StyleProperty::FontSize(base_style.size));
+        builder.push_default(StyleProperty::FontWeight(FontWeight::new(f32::from(
+            base_style.weight,
+        ))));
+        builder.push_default(StyleProperty::LineHeight(LineHeight::FontSizeRelative(
+            base_style.line_height,
+        )));
+        builder.push_default(StyleProperty::Brush(TextBrush(palette.text)));
+
+        let mono_family = resolve_family("monospace");
+        for span in &rich.spans {
+            if span.range.start >= span.range.end || span.range.end > text.len() {
+                continue;
+            }
+            let r = span.range.clone();
+            if let Some(w) = span.weight {
+                builder.push(
+                    StyleProperty::FontWeight(FontWeight::new(f32::from(w))),
+                    r.clone(),
+                );
+            }
+            if span.italic {
+                builder.push(StyleProperty::FontStyle(FontStyle::Italic), r.clone());
+            }
+            if span.monospace {
+                builder.push(
+                    StyleProperty::FontFamily(FontFamily::Source(Cow::Borrowed(mono_family))),
+                    r.clone(),
+                );
+                builder.push(
+                    StyleProperty::FontSize(span.font_size.unwrap_or(base_style.size * 0.90)),
+                    r.clone(),
+                );
+            } else if let Some(sz) = span.font_size {
+                builder.push(StyleProperty::FontSize(sz), r.clone());
+            }
+            let span_color = if let Some(c) = span.color {
+                Some(c)
+            } else if span.link.is_some() {
+                Some(palette.link)
+            } else if span.code_pill {
+                Some(palette.code_fg)
+            } else {
+                None
+            };
+            if let Some(c) = span_color {
+                builder.push(StyleProperty::Brush(TextBrush(c)), r);
+            }
+        }
+
+        let mut layout = builder.build(text);
+        let align = match base_style.align {
+            TextAlign::Start => Alignment::Start,
+            TextAlign::Center => Alignment::Center,
+            TextAlign::End => Alignment::End,
+        };
+        layout.set_alignment(align, AlignmentOptions::default());
+
+        let phys_max = match base_style.wrap {
+            TextWrap::NoWrap => None,
+            _ => max_width
+                .filter(|w| w.is_finite() && *w > 0.0)
+                .map(|w| w * scale),
+        };
+        layout.break_all_lines(phys_max);
+
+        let inv_scale = 1.0 / scale;
+        let trim_top = if base_style.trim_vertical_box {
+            (base_style.size * (base_style.line_height - 1.0) * 0.35).max(0.0)
+        } else {
+            0.0
+        };
+        let logical_w = layout.width() * inv_scale;
+        let logical_h = (layout.height() * inv_scale - trim_top * 2.0)
+            .max(base_style.size * inv_scale.min(1.0));
+
+        ShapedText {
+            layout,
+            scale_factor: scale,
+            logical_size: Size::new(logical_w, logical_h),
+            trim_top,
+        }
+    }
+
+    /// Paints a shaped [`RichText`] block with inline-code pills, selection highlights,
+    /// glyphs, hover link underlines, strikethroughs, and interactive spoiler masks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_rich(
+        &mut self,
+        shaped: &ShapedText,
+        rich: &RichText,
+        origin: Point,
+        fallback_line_h: f32,
+        revealed_spoilers: &[u32],
+        hovered_link: Option<&str>,
+        selection: Option<(usize, usize)>,
+        palette: &RichTextPalette,
+        display_list: &mut DisplayList,
+    ) {
+        // 1. Inline-code background pills (drawn beneath selection & glyphs).
+        for span in &rich.spans {
+            if !span.code_pill {
+                continue;
+            }
+            for r in shaped.selection_rects(span.range.start, span.range.end, fallback_line_h) {
+                display_list.push_solid_quad(
+                    Rect::new(
+                        origin.x + r.x() - 3.0,
+                        origin.y + r.y() + 1.0,
+                        r.width() + 6.0,
+                        (r.height() - 2.0).max(4.0),
+                    ),
+                    Corners::all(4.5),
+                    palette.code_bg,
+                    palette.code_border,
+                    1.0,
+                );
+            }
+        }
+
+        // 2. Active text selection highlight rectangles.
+        if let Some((sel_start, sel_end)) = selection
+            && sel_start < sel_end
+        {
+            for r in shaped.selection_rects(sel_start, sel_end, fallback_line_h) {
+                display_list.push_solid_quad(
+                    Rect::new(origin.x + r.x(), origin.y + r.y(), r.width(), r.height()),
+                    Corners::all(3.0),
+                    palette.selection,
+                    Color::TRANSPARENT,
+                    0.0,
+                );
+            }
+        }
+
+        // 3. Shaped glyphs (skipping runs strictly inside unrevealed spoilers so zero text leaks).
+        let scale = shaped.scale_factor;
+        let inv_scale = 1.0 / scale;
+        let r8_tex = self.r8_texture_id();
+        let rgba_tex = self.rgba_texture_id();
+        let origin_px_x = (origin.x * scale).round();
+        let origin_px_y = ((origin.y - shaped.trim_top) * scale).round();
+
+        for line in shaped.layout.lines() {
+            for item in line.items() {
+                let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
+                    continue;
+                };
+                let run = glyph_run.run();
+                let run_range = run.text_range();
+                let hidden_by_spoiler = rich.spans.iter().any(|s| {
+                    s.spoiler_id
+                        .is_some_and(|id| !revealed_spoilers.contains(&id))
+                        && run_range.start >= s.range.start
+                        && run_range.end <= s.range.end
+                });
+                if hidden_by_spoiler {
+                    continue;
+                }
+
+                let hovered_run_link = hovered_link.is_some_and(|hl| {
+                    rich.spans.iter().any(|s| {
+                        s.link.as_deref() == Some(hl)
+                            && run_range.start < s.range.end
+                            && run_range.end > s.range.start
+                    })
+                });
+                let tint = if hovered_run_link {
+                    palette.link_hover
+                } else {
+                    glyph_run.style().brush.0
+                };
+
+                let font_data = run.font();
+                let font_size = run.font_size();
+                let Some(font_ref) =
+                    FontRef::from_index(font_data.data.as_ref(), font_data.index as usize)
+                else {
+                    continue;
+                };
+                let blob_id = font_data.data.id();
+                let font_index = font_data.index;
+                let mut coord_buf = [0_i16; 8];
+                let raw_coords = run.normalized_coords();
+                let coord_len = raw_coords.len().min(coord_buf.len());
+                for (dst, src) in coord_buf[..coord_len].iter_mut().zip(raw_coords) {
+                    *dst = src.to_bits();
+                }
+                let norm_coords = &coord_buf[..coord_len];
+                let coords_hash = crate::hash_coords(norm_coords);
+                let hinted = scale <= 1.5;
+
+                for glyph in glyph_run.positioned_glyphs() {
+                    let phys_x = origin_px_x + glyph.x;
+                    let phys_y = origin_px_y + glyph.y;
+                    let (base_x, subpx_x) = if hinted {
+                        (phys_x.round(), 0_u8)
+                    } else {
+                        let bx = phys_x.floor();
+                        let frac_x = phys_x - bx;
+                        (bx, ((frac_x * 4.0).floor() as u8).min(3))
+                    };
+                    let key = GlyphKey::new(
+                        blob_id,
+                        font_index,
+                        glyph.id as u16,
+                        (font_size * 4.0).round() as u32,
+                        subpx_x,
+                        coords_hash,
+                        hinted,
+                    );
+                    let Some(cg) =
+                        self.get_or_rasterize_glyph(key, font_ref, font_size, norm_coords)
+                    else {
+                        continue;
+                    };
+                    let gx = (base_x + f32::from(cg.offset_x)) * inv_scale;
+                    let gy = (phys_y.round() - f32::from(cg.offset_y)) * inv_scale;
+                    let gw = f32::from(cg.width) * inv_scale;
+                    let gh = f32::from(cg.height) * inv_scale;
+                    display_list.push_textured_quad(TexturedQuad {
+                        bounds: Rect::new(gx, gy, gw, gh),
+                        uv: cg.uv,
+                        texture: if cg.is_color { rgba_tex } else { r8_tex },
+                        tint: if cg.is_color { Color::WHITE } else { tint },
+                        corners: Corners::ZERO,
+                        is_alpha_mask: !cg.is_color,
+                    });
+                }
+            }
+        }
+
+        // 4. Underlines, strikethroughs, and Telegram-style masked spoiler pills.
+        for span in &rich.spans {
+            let is_unrevealed_spoiler = span
+                .spoiler_id
+                .is_some_and(|id| !revealed_spoilers.contains(&id));
+            let is_hovered_link =
+                span.link.as_deref().is_some() && span.link.as_deref() == hovered_link;
+            let draw_underline = !is_unrevealed_spoiler && (span.underline || span.link.is_some());
+            let draw_strike = !is_unrevealed_spoiler && span.strikethrough;
+
+            if !is_unrevealed_spoiler && !draw_underline && !draw_strike {
+                continue;
+            }
+            let rects = shaped.selection_rects(span.range.start, span.range.end, fallback_line_h);
+            for r in rects {
+                if is_unrevealed_spoiler {
+                    let pill = Rect::new(
+                        origin.x + r.x() - 2.0,
+                        origin.y + r.y() + 1.0,
+                        r.width() + 4.0,
+                        (r.height() - 2.0).max(6.0),
+                    );
+                    display_list.push_solid_quad(
+                        pill,
+                        Corners::all(4.5),
+                        palette.spoiler_bg,
+                        palette.spoiler_dot.with_alpha(0.35),
+                        1.0,
+                    );
+                    // Subtle deterministic sparkle dots across the spoiler mask pill.
+                    let step = 9.0_f32;
+                    let mut x = pill.left() + 5.0;
+                    let mut idx = 0_u32;
+                    while x + 2.5 < pill.right() - 3.0 {
+                        let y_frac = if idx.is_multiple_of(3) {
+                            0.32
+                        } else if idx % 3 == 1 {
+                            0.64
+                        } else {
+                            0.48
+                        };
+                        let dot_y = pill.top() + pill.height() * y_frac;
+                        display_list.push_solid_quad(
+                            Rect::new(x, dot_y, 2.2, 2.2),
+                            Corners::all(1.1),
+                            palette.spoiler_dot.with_alpha(0.72),
+                            Color::TRANSPARENT,
+                            0.0,
+                        );
+                        x += step;
+                        idx += 1;
+                    }
+                    continue;
+                }
+                if draw_underline {
+                    let color = if span.link.is_some() {
+                        if is_hovered_link {
+                            palette.link_hover
+                        } else {
+                            palette.link.with_alpha(0.55)
+                        }
+                    } else {
+                        span.color.unwrap_or(palette.text)
+                    };
+                    let thickness = if is_hovered_link { 1.5 } else { 1.0 };
+                    display_list.push_solid_quad(
+                        Rect::new(
+                            origin.x + r.x(),
+                            origin.y + r.bottom() - 2.5,
+                            r.width(),
+                            thickness,
+                        ),
+                        Corners::ZERO,
+                        color,
+                        Color::TRANSPARENT,
+                        0.0,
+                    );
+                }
+                if draw_strike {
+                    let color = span.color.unwrap_or(palette.text).with_alpha(0.8);
+                    display_list.push_solid_quad(
+                        Rect::new(
+                            origin.x + r.x(),
+                            origin.y + r.y() + r.height() * 0.52,
+                            r.width(),
+                            1.25,
+                        ),
+                        Corners::ZERO,
+                        color,
+                        Color::TRANSPARENT,
+                        0.0,
+                    );
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn resolve_family(family: &str) -> &str {
+    match family {
+        "" | "sans-serif" => {
+            "Inter, Adwaita Sans, SF Pro Text, Segoe UI, Noto Sans, Roboto, Liberation Sans, sans-serif"
+        }
+        "monospace" => {
+            "JetBrains Mono, Adwaita Mono, SF Mono, Cascadia Mono, Noto Sans Mono, Liberation Mono, monospace"
+        }
+        "serif" => "Noto Serif, Liberation Serif, Georgia, serif",
+        custom => custom,
+    }
+}

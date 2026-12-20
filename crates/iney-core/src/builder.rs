@@ -3,17 +3,19 @@
 //! `Signal<T>` reactive bindings and zero proc-macros.
 
 use std::borrow::Cow;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use iney_math::{Color, Corners, Edges, Point, Rect, Transform2D};
 use iney_platform::{CursorShape, Key, Modifiers};
 use iney_reactive::{ReadSignal, Signal, create_effect};
 use iney_render::Brush;
-use iney_text::{TextAlign, TextEditor, TextStyle, TextWrap};
+use iney_text::{RichText, RichTextPalette, TextAlign, TextEditor, TextStyle, TextWrap};
 
 use crate::scene::{
-    ImageFrame, ImageNodeData, NodeContent, NodePatch, NodeRare, PatchQueue, Scene, Semantics,
-    TextInputData, TextNodeData, VirtualItemBuilder, VirtualListData,
+    DragPayload, ImageFrame, ImageNodeData, NodeContent, NodePatch, NodeRare, PatchQueue,
+    RichTextNodeData, Scene, Semantics, TextInputData, TextNodeData, VirtualItemBuilder,
+    VirtualListData,
 };
 use crate::style::{
     Align, AnchorPlacement, BackdropBlurStyle, DisplayMode, GridTrack, Justify, Length, Overflow,
@@ -337,6 +339,7 @@ impl View {
     pub fn font_size(mut self, px: f32) -> Self {
         match &mut self.content {
             NodeContent::Text(d) => d.style.size = px,
+            NodeContent::RichText(d) => d.style.size = px,
             NodeContent::TextInput(d) => d.style.size = px,
             _ => {}
         }
@@ -346,7 +349,18 @@ impl View {
     pub fn font_weight(mut self, weight: u16) -> Self {
         match &mut self.content {
             NodeContent::Text(d) => d.style.weight = weight,
+            NodeContent::RichText(d) => d.style.weight = weight,
             NodeContent::TextInput(d) => d.style.weight = weight,
+            _ => {}
+        }
+        self
+    }
+
+    pub fn line_height(mut self, multiplier: f32) -> Self {
+        match &mut self.content {
+            NodeContent::Text(d) => d.style.line_height = multiplier,
+            NodeContent::RichText(d) => d.style.line_height = multiplier,
+            NodeContent::TextInput(d) => d.style.line_height = multiplier,
             _ => {}
         }
         self
@@ -356,6 +370,7 @@ impl View {
         let fam = family.into();
         match &mut self.content {
             NodeContent::Text(d) => d.style.family = fam,
+            NodeContent::RichText(d) => d.style.family = fam,
             NodeContent::TextInput(d) => d.style.family = fam,
             _ => {}
         }
@@ -365,6 +380,10 @@ impl View {
     pub fn text_color(mut self, color: Color) -> Self {
         match &mut self.content {
             NodeContent::Text(d) => d.style.color = color,
+            NodeContent::RichText(d) => {
+                d.style.color = color;
+                d.palette.text = color;
+            }
             NodeContent::TextInput(d) => d.style.color = color,
             _ => {}
         }
@@ -372,22 +391,64 @@ impl View {
     }
 
     pub fn text_wrap(mut self, wrap: TextWrap) -> Self {
-        if let NodeContent::Text(d) = &mut self.content {
-            d.style.wrap = wrap;
+        match &mut self.content {
+            NodeContent::Text(d) => d.style.wrap = wrap,
+            NodeContent::RichText(d) => d.style.wrap = wrap,
+            _ => {}
         }
         self
     }
 
     pub fn text_align(mut self, align: TextAlign) -> Self {
-        if let NodeContent::Text(d) = &mut self.content {
-            d.style.align = align;
+        match &mut self.content {
+            NodeContent::Text(d) => d.style.align = align,
+            NodeContent::RichText(d) => d.style.align = align,
+            _ => {}
         }
         self
     }
 
     pub fn trim_text_box(mut self) -> Self {
-        if let NodeContent::Text(d) = &mut self.content {
-            d.style.trim_vertical_box = true;
+        match &mut self.content {
+            NodeContent::Text(d) => d.style.trim_vertical_box = true,
+            NodeContent::RichText(d) => d.style.trim_vertical_box = true,
+            _ => {}
+        }
+        self
+    }
+
+    /// Enables mouse-drag selection, double-click word selection, triple-click select-all,
+    /// and `Ctrl+C` / `Ctrl+A` clipboard copy on read-only `text(...)` or `rich_text(...)` nodes.
+    pub fn selectable(mut self) -> Self {
+        match &mut self.content {
+            NodeContent::Text(d) => d.selectable = true,
+            NodeContent::RichText(d) => d.selectable = true,
+            _ => {}
+        }
+        self
+    }
+
+    pub fn selection_color(mut self, color: Color) -> Self {
+        match &mut self.content {
+            NodeContent::Text(d) => d.selection_color = color,
+            NodeContent::RichText(d) => d.palette.selection = color,
+            NodeContent::TextInput(d) => d.selection_color = color,
+            _ => {}
+        }
+        self
+    }
+
+    pub fn rich_palette(mut self, palette: RichTextPalette) -> Self {
+        if let NodeContent::RichText(d) = &mut self.content {
+            d.palette = palette;
+            d.style.color = palette.text;
+        }
+        self
+    }
+
+    pub fn on_link(mut self, f: impl Fn(&str) + 'static) -> Self {
+        if let NodeContent::RichText(d) = &mut self.content {
+            d.on_link = Some(Rc::new(f));
         }
         self
     }
@@ -444,6 +505,74 @@ impl View {
     pub fn on_click(mut self, f: impl Fn() + 'static) -> Self {
         self.semantics.set_focusable(true);
         self.rare_mut().on_click = Some(Rc::new(f));
+        self
+    }
+
+    pub fn on_double_click(mut self, f: impl Fn() + 'static) -> Self {
+        self.rare_mut().on_double_click = Some(Rc::new(f));
+        self
+    }
+
+    /// Marks this element as draggable for internal UI Drag & Drop (starts after moving > 5px).
+    pub fn draggable(
+        mut self,
+        kind: impl Into<String>,
+        data: impl Into<String>,
+        label: impl Into<String>,
+    ) -> Self {
+        let payload = DragPayload::new(kind, data, label);
+        self.rare_mut().drag_payload = Some(Rc::new(move || payload.clone()));
+        self
+    }
+
+    /// Dynamic payload variant of [`Self::draggable`].
+    pub fn draggable_fn(mut self, f: impl Fn() -> DragPayload + 'static) -> Self {
+        self.rare_mut().drag_payload = Some(Rc::new(f));
+        self
+    }
+
+    /// Registers this element as an internal UI drop target for payloads matching `accepts_kind`
+    /// (`"*"` or `""` accepts any kind).
+    pub fn drop_target(
+        mut self,
+        accepts_kind: impl Into<String>,
+        on_drop: impl Fn(&DragPayload, Point, Rect) + 'static,
+    ) -> Self {
+        let rare = self.rare_mut();
+        rare.drop_accepts = Some(accepts_kind.into());
+        rare.on_drop = Some(Rc::new(on_drop));
+        self
+    }
+
+    pub fn on_drop_hover(mut self, f: impl Fn(bool) + 'static) -> Self {
+        self.rare_mut().on_drop_hover = Some(Rc::new(f));
+        self
+    }
+
+    pub fn drop_bg(mut self, color: Color) -> Self {
+        self.rare_mut().drop_bg = Some(Brush::Solid(color));
+        self
+    }
+
+    pub fn bind_drop_bg(mut self, f: impl Fn() -> Color + 'static) -> Self {
+        self.rare_mut().drop_bg = Some(Brush::Solid(f()));
+        self.post_mount.push(Box::new(move |id, patches| {
+            create_effect(move || {
+                patches.push(NodePatch::SetDropBg(id, Some(Brush::Solid(f()))));
+            });
+        }));
+        self
+    }
+
+    /// Registers this element as an OS external file drop zone (Wayland `wl_data_device`).
+    pub fn on_file_drop(mut self, f: impl Fn(&[PathBuf], Point) + 'static) -> Self {
+        self.rare_mut().on_file_drop = Some(Rc::new(f));
+        self
+    }
+
+    /// Fires `true`/`false` when an OS file drag hovers over/leaves this drop zone.
+    pub fn on_file_drag_over(mut self, f: impl Fn(bool) + 'static) -> Self {
+        self.rare_mut().on_file_drag_over = Some(Rc::new(f));
         self
     }
 
@@ -591,6 +720,48 @@ impl View {
         self
     }
 
+    pub fn bind_rich_text(mut self, f: impl Fn() -> RichText + 'static) -> Self {
+        if let NodeContent::RichText(d) = &mut self.content {
+            d.rich = f();
+        }
+        self.post_mount.push(Box::new(move |id, patches| {
+            create_effect(move || {
+                patches.push(NodePatch::SetRichText(id, f()));
+            });
+        }));
+        self
+    }
+
+    pub fn bind_rich_palette(mut self, f: impl Fn() -> RichTextPalette + 'static) -> Self {
+        if let NodeContent::RichText(d) = &mut self.content {
+            let p = f();
+            d.palette = p;
+            d.style.color = p.text;
+        }
+        self.post_mount.push(Box::new(move |id, patches| {
+            create_effect(move || {
+                patches.push(NodePatch::SetRichPalette(id, f()));
+            });
+        }));
+        self
+    }
+
+    pub fn bind_selection_color(mut self, f: impl Fn() -> Color + 'static) -> Self {
+        let c = f();
+        match &mut self.content {
+            NodeContent::Text(d) => d.selection_color = c,
+            NodeContent::RichText(d) => d.palette.selection = c,
+            NodeContent::TextInput(d) => d.selection_color = c,
+            _ => {}
+        }
+        self.post_mount.push(Box::new(move |id, patches| {
+            create_effect(move || {
+                patches.push(NodePatch::SetSelectionColor(id, f()));
+            });
+        }));
+        self
+    }
+
     pub fn bind_border(mut self, width: f32, f: impl Fn() -> Color + 'static) -> Self {
         self.style.border_width = width;
         self.style.border_color = f();
@@ -619,6 +790,17 @@ impl View {
             create_effect(move || {
                 let _ = sig.get();
                 patches.push(NodePatch::RebuildVirtualVisible(id));
+            });
+        }));
+        self
+    }
+
+    /// Re-materializes visible virtual items when `sig` changes while preserving scroll position.
+    pub fn bind_virtual_refresh<T: Clone + 'static>(mut self, sig: Signal<T>) -> Self {
+        self.post_mount.push(Box::new(move |id, patches| {
+            create_effect(move || {
+                let _ = sig.get();
+                patches.push(NodePatch::RefreshVirtualVisible(id));
             });
         }));
         self
@@ -789,6 +971,30 @@ pub fn text(content: impl Into<String>) -> View {
     v.content = NodeContent::Text(Box::new(TextNodeData {
         text: content.into(),
         style: TextStyle::default(),
+        selectable: false,
+        selection_anchor: 0,
+        selection_head: 0,
+        selection_color: Color::oklch(0.55, 0.18, 255.0).with_alpha(0.42),
+        cached: None,
+        cached_width: -1.0,
+    }));
+    v
+}
+
+/// Multi-style rich text node supporting bold/italic/code/strikethrough, clickable links,
+/// interactive `||spoilers||`, and mouse selection + `Ctrl+C` copy.
+pub fn rich_text(rich: RichText) -> View {
+    let mut v = View::container(DisplayMode::FlexColumn);
+    v.content = NodeContent::RichText(Box::new(RichTextNodeData {
+        rich,
+        style: TextStyle::default(),
+        palette: RichTextPalette::default(),
+        selectable: true,
+        selection_anchor: 0,
+        selection_head: 0,
+        revealed_spoilers: Vec::new(),
+        hovered_link: None,
+        on_link: None,
         cached: None,
         cached_width: -1.0,
     }));

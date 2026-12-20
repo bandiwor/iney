@@ -14,8 +14,8 @@ use iney_math::Size;
 
 pub use app::{HeadlessApp, PerfTelemetry, current_rss_mb};
 pub use builder::{
-    View, col, grid, image_canvas, modal_dialog, popover, row, scroll_y, stack, text, text_input,
-    text_reactive, virtual_list,
+    View, col, grid, image_canvas, modal_dialog, popover, rich_text, row, scroll_y, stack, text,
+    text_input, text_reactive, virtual_list,
 };
 pub use motion::{
     ReducedMotionBehavior, SpringConfig, SpringValue, has_active_animations, reset_animations,
@@ -23,7 +23,8 @@ pub use motion::{
     use_spring_with_reduced_motion,
 };
 pub use scene::{
-    ImageFrame, LiveAnnouncement, NodePatch, PatchQueue, Scene, WindowCommand, WindowCommandQueue,
+    DragPayload, ImageFrame, LiveAnnouncement, NodePatch, PatchQueue, Scene, WindowCommand,
+    WindowCommandQueue,
 };
 pub use style::{
     Align, AnchorPlacement, BackdropBlurStyle, DisplayMode, GridTrack, Justify, Length, Overflow,
@@ -115,6 +116,10 @@ pub enum Role {
     ProgressBar,
     Image,
     Video,
+    Separator,
+    Table,
+    Tree,
+    TreeItem,
 }
 
 /// Live-region politeness for assistive technology announcements.
@@ -493,5 +498,122 @@ mod tests {
             offset.y, 0.0,
             "background scroll container must not scroll while modal is open"
         );
+    }
+
+    #[test]
+    fn rich_text_selection_copy_links_spoilers_and_ui_and_os_drag_drop() {
+        use iney_text::parse_inline_markdown;
+        use std::path::PathBuf;
+
+        reset_runtime();
+        let clicked_url = create_signal(String::new());
+        let dropped_card = create_signal(String::new());
+        let card_clicks = create_signal(0_u32);
+        let file_hover = create_signal(false);
+        let dropped_files = create_signal(Vec::<PathBuf>::new());
+
+        let rich_id = Rc::new(Cell::new(None));
+        let card_id = Rc::new(Cell::new(None));
+        let drop_id = Rc::new(Cell::new(None));
+        let file_zone_id = Rc::new(Cell::new(None));
+        let rich_cap = Rc::clone(&rich_id);
+        let card_cap = Rc::clone(&card_id);
+        let drop_cap = Rc::clone(&drop_id);
+        let file_cap = Rc::clone(&file_zone_id);
+
+        let mut app = HeadlessApp::new(720, 420, 1.0, Color::BLACK, move |_, _| {
+            let parsed =
+                parse_inline_markdown("Visit [iney](https://iney.dev) or reveal ||secret|| now");
+            col()
+                .w_full()
+                .h_full()
+                .p(16.0)
+                .gap(16.0)
+                .child(
+                    rich_text(parsed)
+                        .capture_id(move |id| rich_cap.set(Some(id)))
+                        .w(500.0)
+                        .on_link(move |url| clicked_url.set(url.to_owned())),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(16.0)
+                        .child(
+                            col()
+                                .capture_id(move |id| card_cap.set(Some(id)))
+                                .w(180.0)
+                                .h(80.0)
+                                .bg(Color::oklch(0.25, 0.02, 255.0))
+                                .draggable("card", "task-42", "Task #42")
+                                .on_click(move || card_clicks.update(|c| *c += 1))
+                                .child(text("Task #42")),
+                        )
+                        .child(
+                            col()
+                                .capture_id(move |id| drop_cap.set(Some(id)))
+                                .w(220.0)
+                                .h(80.0)
+                                .bg(Color::oklch(0.20, 0.02, 255.0))
+                                .drop_target("card", move |payload, _, _| {
+                                    dropped_card.set(payload.data.clone());
+                                })
+                                .child(text("Drop Column")),
+                        ),
+                )
+                .child(
+                    col()
+                        .capture_id(move |id| file_cap.set(Some(id)))
+                        .w(420.0)
+                        .h(90.0)
+                        .bg(Color::oklch(0.18, 0.02, 255.0))
+                        .on_file_drag_over(move |over| file_hover.set(over))
+                        .on_file_drop(move |paths, _| dropped_files.set(paths.to_vec()))
+                        .child(text("OS File Drop Zone")),
+                )
+        });
+        app.render_frame().expect("initial frame");
+
+        // 1. RichText: select all via Ctrl+A + Ctrl+C masks unrevealed spoiler, then reveal & copy!
+        let r_rect = app.scene().node_rect(rich_id.get().expect("rich"));
+        app.click(Point::new(r_rect.left() + 4.0, r_rect.center().y));
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        app.press_key(Key::Character('a'), ctrl, None);
+        app.press_key(Key::Character('c'), ctrl, None);
+        let copied_masked = app.take_clipboard_write().expect("masked copy");
+        assert!(copied_masked.contains("Visit iney"));
+        assert!(copied_masked.contains("•••"));
+        assert!(!copied_masked.contains("secret"));
+
+        // Click directly on the link word ("iney") to verify link callback fires.
+        let link_pt = Point::new(r_rect.left() + 52.0, r_rect.center().y);
+        app.click(link_pt);
+        assert_eq!(clicked_url.get(), "https://iney.dev");
+
+        // 2. Internal UI Drag & Drop: click fires on_click, drag > 5px drops payload without click!
+        let c_rect = app.scene().node_rect(card_id.get().expect("card"));
+        let d_rect = app.scene().node_rect(drop_id.get().expect("drop"));
+        app.click(c_rect.center());
+        assert_eq!(card_clicks.get(), 1);
+        app.drag(c_rect.center(), d_rect.center());
+        assert_eq!(dropped_card.get(), "task-42");
+        assert_eq!(card_clicks.get(), 1, "dragging must not trigger click");
+
+        // 3. OS File Drop Zone: hover sets state, drop delivers paths and clears hover.
+        let f_rect = app
+            .scene()
+            .node_rect(file_zone_id.get().expect("file zone"));
+        app.file_drag_move(f_rect.center());
+        assert!(file_hover.get());
+        app.render_frame().expect("drop hover frame");
+        app.drop_files(
+            f_rect.center(),
+            &[PathBuf::from("/tmp/hello.rs"), PathBuf::from("/tmp/doc.md")],
+        );
+        assert!(!file_hover.get());
+        assert_eq!(dropped_files.get().len(), 2);
     }
 }

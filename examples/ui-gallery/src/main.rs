@@ -7,6 +7,7 @@
 //! Run live:
 //!   `cargo run --release -p iney-ui-gallery`
 
+mod desktop_tab;
 mod file_picker_demo;
 mod i18n_demo;
 mod motion_tab;
@@ -406,6 +407,9 @@ fn build_gallery(telemetry: Signal<PerfTelemetry>, scene: &Scene) -> View {
     let tab_motion_extras =
         motion_tab::build_motion_and_extras_tab(theme, active_tab, palette_open, &push_toast);
 
+    // ---- Tab 4: Desktop Controls, Rich Text / Markdown, Drag & Drop ----
+    let tab_desktop_rich = desktop_tab::build_desktop_and_rich_tab(theme, &push_toast);
+
     // ---- Accent Hue & Accessibility Toolbar ----
     let theme_toolbar = row()
         .gap(6.0)
@@ -521,9 +525,16 @@ fn build_gallery(telemetry: Signal<PerfTelemetry>, scene: &Scene) -> View {
                                 "Overlays & Menus",
                                 "Adaptive & Status",
                                 "Motion & Extras",
+                                "Desktop & Rich",
                             ],
                             active_tab,
-                            vec![tab_controls, tab_overlays, tab_adaptive, tab_motion_extras],
+                            vec![
+                                tab_controls,
+                                tab_overlays,
+                                tab_adaptive,
+                                tab_motion_extras,
+                                tab_desktop_rich,
+                            ],
                         )),
                 )),
         )
@@ -639,6 +650,10 @@ fn build_gallery(telemetry: Signal<PerfTelemetry>, scene: &Scene) -> View {
                     String::from("Motion & Extras"),
                     Rc::new(move || active_tab.set(3)),
                 ),
+                (
+                    String::from("Desktop & Rich"),
+                    Rc::new(move || active_tab.set(4)),
+                ),
             ],
         ))
         .child(command_palette(
@@ -684,6 +699,12 @@ fn build_gallery(telemetry: Signal<PerfTelemetry>, scene: &Scene) -> View {
                     category: String::from("Navigation"),
                     shortcut: Some(String::from("4")),
                     on_run: Rc::new(move || active_tab.set(3)),
+                },
+                CommandItem {
+                    title: String::from("Jump to Desktop & Rich"),
+                    category: String::from("Navigation"),
+                    shortcut: Some(String::from("5")),
+                    on_run: Rc::new(move || active_tab.set(4)),
                 },
                 CommandItem {
                     title: String::from("Open Modal Dialog"),
@@ -1099,5 +1120,45 @@ mod tests {
             app.save_png(std::env::temp_dir().join(out_name))
                 .expect("save tab2 png");
         }
+    }
+
+    #[test]
+    fn gallery_desktop_and_rich_tab_renders_cleanly_and_handles_interactions() {
+        use iney_core::{Role, reset_animations};
+
+        reset_runtime();
+        reset_animations();
+        let mut app = HeadlessApp::new(1180, 960, 1.0, ThemeTokens::dark(false).bg, build_gallery);
+        app.render_frame().expect("frame 0");
+
+        let tab4 = app
+            .scene()
+            .iter_nodes()
+            .find(|(_, n)| {
+                n.is_visible()
+                    && n.semantics.role == Role::Tab
+                    && n.semantics.label() == Some("Desktop & Rich")
+            })
+            .map(|(id, _)| id)
+            .expect("Desktop & Rich tab");
+        let tab4_rect = app.scene().node_rect(tab4);
+        app.click(tab4_rect.center());
+        let stats = app.render_frame().expect("tab4 render");
+        assert!(stats.instances > 80);
+
+        // Verify 10,000-row virtual table + tree + markdown stays lean in total scene node count!
+        assert!(
+            app.scene().live_node_count() < 1500,
+            "gallery with 10k-row data_table must stay strictly virtualized, got {} nodes",
+            app.scene().live_node_count()
+        );
+        app.save_png(std::env::temp_dir().join("iney-gallery-desktop-rich.png"))
+            .expect("save desktop & rich png");
+
+        // Scroll down to inspect the Kanban UI Drag & Drop and OS File Drop Zone cards too.
+        app.scroll(Point::new(590.0, 200.0), 180.0);
+        app.render_frame().expect("tab4 scrolled render");
+        app.save_png(std::env::temp_dir().join("iney-gallery-desktop-rich-bottom.png"))
+            .expect("save desktop & rich bottom png");
     }
 }

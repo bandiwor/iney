@@ -23,6 +23,65 @@ impl Scene {
         for overlay_id in overlays {
             self.paint_overlay(overlay_id, viewport_clip, text_engine, list);
         }
+
+        // Paint active internal UI drag ghost pill floating above everything (including overlays).
+        if let Some(drag) = self.active_ui_drag.clone() {
+            let valid = drag.hovered_target.is_some();
+            let (bg, border, fg) = match self.preferences.color_scheme {
+                ColorScheme::Dark => (
+                    Color::oklch(0.24, 0.03, 255.0).with_alpha(0.94),
+                    if valid {
+                        Color::oklch(0.74, 0.17, 255.0)
+                    } else {
+                        Color::oklch(0.48, 0.02, 255.0)
+                    },
+                    Color::oklch(0.96, 0.01, 255.0),
+                ),
+                ColorScheme::Light => (
+                    Color::oklch(0.98, 0.01, 255.0).with_alpha(0.96),
+                    if valid {
+                        Color::oklch(0.48, 0.21, 255.0)
+                    } else {
+                        Color::oklch(0.72, 0.02, 255.0)
+                    },
+                    Color::oklch(0.18, 0.015, 255.0),
+                ),
+            };
+            let label = if drag.payload.label.is_empty() {
+                drag.payload.data.as_str()
+            } else {
+                drag.payload.label.as_str()
+            };
+            let style = iney_text::TextStyle {
+                size: 13.0,
+                weight: 600,
+                color: fg,
+                wrap: iney_text::TextWrap::NoWrap,
+                trim_vertical_box: true,
+                ..iney_text::TextStyle::default()
+            };
+            let shaped = text_engine.shape(label, &style, Some(240.0), self.scale_factor);
+            let pill_w = (shaped.logical_size.width + 22.0).clamp(64.0, 264.0);
+            let pill_h = (shaped.logical_size.height + 14.0).max(30.0);
+            let gx = (drag.pos.x + 14.0).clamp(4.0, (self.viewport.width - pill_w - 4.0).max(4.0));
+            let gy = (drag.pos.y + 14.0).clamp(4.0, (self.viewport.height - pill_h - 4.0).max(4.0));
+            let pill_rect = Rect::new(gx, gy, pill_w, pill_h);
+            list.push_shadow(BoxShadow {
+                bounds: pill_rect,
+                corners: Corners::all(9.0),
+                color: Color::BLACK.with_alpha(0.28),
+                blur_radius: 14.0,
+                spread: 0.0,
+                offset: Point::new(0.0, 6.0),
+            });
+            list.push_solid_quad(pill_rect, Corners::all(9.0), bg, border, 1.5);
+            text_engine.paint(
+                &shaped,
+                Point::new(gx + 11.0, gy + (pill_h - shaped.logical_size.height) * 0.5),
+                Some(fg),
+                list,
+            );
+        }
     }
 
     fn paint_overlay(
@@ -157,7 +216,9 @@ impl Scene {
 
             let interaction = n.interaction;
             let override_bg = n.rare.as_deref().and_then(|r| {
-                if interaction.pressed() && r.active_bg.is_some() {
+                if interaction.drop_hovered() && r.drop_bg.is_some() {
+                    r.drop_bg.as_ref()
+                } else if interaction.pressed() && r.active_bg.is_some() {
                     r.active_bg.as_ref()
                 } else if interaction.hovered() && r.hover_bg.is_some() {
                     r.hover_bg.as_ref()
@@ -165,6 +226,15 @@ impl Scene {
                     None
                 }
             });
+            let (effective_border_color, effective_border_w) = if interaction.drop_hovered() {
+                let drop_accent = match prefs.color_scheme {
+                    ColorScheme::Dark => Color::oklch(0.75, 0.18, 255.0),
+                    ColorScheme::Light => Color::oklch(0.46, 0.22, 255.0),
+                };
+                (drop_accent, effective_border_w.max(2.0))
+            } else {
+                (style.border_color, effective_border_w)
+            };
 
             if let Some(brush) = override_bg {
                 match brush {
@@ -172,14 +242,14 @@ impl Scene {
                         rect,
                         style.corners,
                         *c,
-                        style.border_color,
+                        effective_border_color,
                         effective_border_w,
                     ),
                     Brush::LinearGradient(g) => list.push_quad(Quad {
                         bounds: rect,
                         corners: style.corners,
                         fill: Brush::LinearGradient(g.clone()),
-                        border_color: style.border_color,
+                        border_color: effective_border_color,
                         border_width: effective_border_w,
                     }),
                 }
@@ -189,7 +259,7 @@ impl Scene {
                         bounds: rect,
                         corners: style.corners,
                         fill: Brush::LinearGradient(Box::new(grad)),
-                        border_color: style.border_color,
+                        border_color: effective_border_color,
                         border_width: effective_border_w,
                     });
                 } else {
@@ -197,7 +267,7 @@ impl Scene {
                         rect,
                         style.corners,
                         style.bg_color,
-                        style.border_color,
+                        effective_border_color,
                         effective_border_w,
                     );
                 }
@@ -206,7 +276,7 @@ impl Scene {
                     rect,
                     style.corners,
                     Color::TRANSPARENT,
-                    style.border_color,
+                    effective_border_color,
                     effective_border_w,
                 );
             }
@@ -255,7 +325,42 @@ impl Scene {
                 NodeContent::Container => None,
                 NodeContent::Text(data) => {
                     if let Some(shaped) = &data.cached {
+                        if let Some((start, end)) = data.selection_range() {
+                            let line_h = data.style.size * data.style.line_height;
+                            for r in shaped.selection_rects(start, end, line_h) {
+                                list.push_solid_quad(
+                                    Rect::new(
+                                        text_origin.x + r.x(),
+                                        text_origin.y + r.y(),
+                                        r.width(),
+                                        r.height(),
+                                    ),
+                                    Corners::all(3.0),
+                                    data.selection_color,
+                                    Color::TRANSPARENT,
+                                    0.0,
+                                );
+                            }
+                        }
                         text_engine.paint(shaped, text_origin, Some(data.style.color), list);
+                    }
+                    None
+                }
+                NodeContent::RichText(data) => {
+                    if let Some(shaped) = &data.cached {
+                        let line_h = data.style.size * data.style.line_height;
+                        let sel = data.selection_range();
+                        text_engine.paint_rich(
+                            shaped,
+                            &data.rich,
+                            text_origin,
+                            line_h,
+                            &data.revealed_spoilers,
+                            data.hovered_link.as_deref(),
+                            sel,
+                            &data.palette,
+                            list,
+                        );
                     }
                     None
                 }

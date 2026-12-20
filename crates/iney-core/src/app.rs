@@ -2,7 +2,7 @@
 //! and deterministic `HeadlessApp` test harness with real Linux RSS/FPS telemetry.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use iney_math::{Color, Point, Size};
@@ -153,6 +153,34 @@ impl HeadlessApp {
             .handle_pointer_button(MouseButton::Left, true, pos);
         self.scene
             .handle_pointer_button(MouseButton::Left, false, pos);
+    }
+
+    /// Simulates a mouse drag from `from` to `to` (interpolating intermediate steps past drag threshold).
+    pub fn drag(&mut self, from: Point, to: Point) {
+        self.scene.handle_pointer_move(from);
+        self.scene
+            .handle_pointer_button(MouseButton::Left, true, from);
+        let mid = Point::new(f32::midpoint(from.x, to.x), f32::midpoint(from.y, to.y));
+        self.scene.handle_pointer_move(mid);
+        self.scene.handle_pointer_move(to);
+        self.scene
+            .handle_pointer_button(MouseButton::Left, false, to);
+    }
+
+    pub fn file_drag_move(&mut self, pos: Point) {
+        self.scene.handle_file_drag_move(pos);
+    }
+
+    pub fn file_drag_leave(&mut self) {
+        self.scene.handle_file_drag_leave();
+    }
+
+    pub fn drop_files(&mut self, pos: Point, paths: &[PathBuf]) {
+        self.scene.handle_file_drop(pos, paths);
+    }
+
+    pub fn take_clipboard_write(&mut self) -> Option<String> {
+        self.scene.take_clipboard_write()
     }
 
     pub fn right_click(&mut self, pos: Point) {
@@ -464,6 +492,18 @@ pub mod desktop {
                     }
                     PlatformEvent::Ime { event, .. } => {
                         scene.handle_ime(event);
+                    }
+                    PlatformEvent::FileDragEntered { position, .. }
+                    | PlatformEvent::FileDragMoved { position, .. } => {
+                        scene.handle_file_drag_move(position);
+                    }
+                    PlatformEvent::FileDragLeft { .. } => {
+                        scene.handle_file_drag_leave();
+                    }
+                    PlatformEvent::FilesDropped {
+                        position, paths, ..
+                    } => {
+                        scene.handle_file_drop(position, &paths);
                     }
                     PlatformEvent::PreferencesChanged(prefs) => {
                         scene.set_preferences(prefs);

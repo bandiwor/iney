@@ -2,6 +2,8 @@
 //! built on `parley` (backed by `harfrust`) + `swash` + `fontique`.
 
 pub mod editor;
+pub mod markdown;
+pub mod rich;
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -20,6 +22,8 @@ use swash::scale::{Render, ScaleContext, Source, StrikeWith};
 use swash::zeno::{Format, Vector};
 
 pub use editor::TextEditor;
+pub use markdown::{MdBlock, parse_inline_markdown, parse_markdown};
+pub use rich::{RichSpan, RichText, RichTextPalette, word_bounds_at};
 
 /// Line-wrapping strategy mirroring Modern Web Guidance (`text-wrap: balance / pretty`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -377,16 +381,7 @@ impl TextEngine {
             .ranged_builder(&mut self.font_cx, text, scale, true);
 
         // Prefer modern crisp UI/variable fonts ahead of legacy generic fallbacks like FreeSans.
-        let family_str = match style.family.as_ref() {
-            "" | "sans-serif" => {
-                "Inter, Adwaita Sans, SF Pro Text, Segoe UI, Noto Sans, Roboto, Liberation Sans, sans-serif"
-            }
-            "monospace" => {
-                "JetBrains Mono, Adwaita Mono, SF Mono, Cascadia Mono, Noto Sans Mono, Liberation Mono, monospace"
-            }
-            "serif" => "Noto Serif, Liberation Serif, Georgia, serif",
-            custom => custom,
-        };
+        let family_str = rich::resolve_family(style.family.as_ref());
         builder.push_default(StyleProperty::FontFamily(FontFamily::Source(
             Cow::Borrowed(family_str),
         )));
@@ -672,5 +667,68 @@ mod tests {
             lit_pixels > 40,
             "expected visible rasterized text pixels, got {lit_pixels}"
         );
+    }
+
+    #[test]
+    fn markdown_parser_and_rich_text_paint_spoilers_links_code_and_selection() {
+        let md = "# Release Notes\n\nCheck **bold**, *italic*, ~~old~~, `cargo test`, [iney docs](https://iney.dev), and ||secret token||.\n\n> Quoted *insight*\n\n```rust\nfn main() {}\n```\n\n- First item\n1. Second item\n---";
+        let blocks = parse_markdown(md);
+        assert!(matches!(blocks[0], MdBlock::Heading { level: 1, .. }));
+        let MdBlock::Paragraph(ref para) = blocks[1] else {
+            panic!("expected paragraph");
+        };
+        assert!(para.text.contains("bold"));
+        assert!(para.text.contains("secret token"));
+        let link_pos = para.text.find("iney docs").expect("link text");
+        assert_eq!(para.link_at_byte(link_pos), Some("https://iney.dev"));
+        let sp_pos = para.text.find("secret token").expect("spoiler text");
+        let sp_id = para.spoiler_at_byte(sp_pos).expect("spoiler id");
+
+        // Unrevealed spoiler is masked when copied, revealed spoiler copies cleanly.
+        assert_eq!(para.copy_range(sp_pos, sp_pos + 12, &[]), "•••");
+        assert_eq!(
+            para.copy_range(sp_pos, sp_pos + 12, &[sp_id]),
+            "secret token"
+        );
+
+        // Word bounds selection handles UTF-8 / Cyrillic and Latin words.
+        assert_eq!(word_bounds_at("Привет мир!", 4), (0, "Привет".len()));
+
+        // Shape and paint RichText into CPU renderer with active selection & spoiler mask.
+        let mut engine = TextEngine::new();
+        let mut cpu = CpuRenderer::new(420, 120, 1.0);
+        let style = TextStyle::default();
+        let palette = RichTextPalette::default();
+        let shaped = engine.shape_rich(para, &style, &palette, Some(400.0), 1.0);
+        assert!(shaped.logical_size.width > 50.0);
+
+        let mut list = DisplayList::default();
+        list.clear(Color::BLACK);
+        engine.paint_rich(
+            &shaped,
+            para,
+            Point::new(8.0, 8.0),
+            style.size * style.line_height,
+            &[],
+            Some("https://iney.dev"),
+            Some((0, 12)),
+            &palette,
+            &mut list,
+        );
+        engine.sync_atlases(&mut cpu);
+        let stats = cpu.render(&list).expect("cpu render rich text");
+        assert!(stats.instances > 10);
+
+        assert!(matches!(blocks[2], MdBlock::Blockquote(_)));
+        assert!(matches!(blocks[3], MdBlock::CodeBlock { .. }));
+        assert!(matches!(blocks[4], MdBlock::ListItem { ordered: None, .. }));
+        assert!(matches!(
+            blocks[5],
+            MdBlock::ListItem {
+                ordered: Some(1),
+                ..
+            }
+        ));
+        assert!(matches!(blocks[6], MdBlock::HorizontalRule));
     }
 }

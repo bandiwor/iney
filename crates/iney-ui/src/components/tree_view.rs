@@ -1,0 +1,419 @@
+//! Collapsible virtualized desktop `tree_view` (IDE file explorer / Telegram folder tree)
+//! with WAI-ARIA keyboard navigation and optional internal drag-and-drop reparenting.
+
+use std::collections::HashSet;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use iney_core::{Role, View, col, row, text, virtual_list};
+use iney_math::{Color, Edges};
+use iney_platform::{CursorShape, Key};
+use iney_reactive::{Signal, create_effect, create_signal};
+use iney_text::TextWrap;
+
+use crate::theme::Theme;
+
+/// Hierarchical node displayed inside a [`tree_view`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeNode {
+    pub id: String,
+    pub label: String,
+    pub icon: Option<String>,
+    pub badge: Option<String>,
+    pub children: Vec<Self>,
+}
+
+impl TreeNode {
+    pub fn leaf(id: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            icon: None,
+            badge: None,
+            children: Vec::new(),
+        }
+    }
+
+    pub fn branch(id: impl Into<String>, label: impl Into<String>, children: Vec<Self>) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            icon: None,
+            badge: None,
+            children,
+        }
+    }
+
+    pub fn icon(mut self, icon: impl Into<String>) -> Self {
+        self.icon = Some(icon.into());
+        self
+    }
+
+    pub fn badge(mut self, badge: impl Into<String>) -> Self {
+        self.badge = Some(badge.into());
+        self
+    }
+}
+
+/// Flattened visible row produced from the expanded [`TreeNode`] forest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlatTreeRow {
+    pub id: String,
+    pub parent_id: Option<String>,
+    pub label: String,
+    pub icon: Option<String>,
+    pub badge: Option<String>,
+    pub depth: usize,
+    pub has_children: bool,
+    pub is_expanded: bool,
+}
+
+/// Reactive expansion & selection controller for [`tree_view`].
+#[derive(Debug, Clone)]
+pub struct TreeViewState {
+    pub expanded: Signal<HashSet<String>>,
+    pub selected: Signal<Option<String>>,
+}
+
+impl Default for TreeViewState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TreeViewState {
+    pub fn new() -> Self {
+        Self {
+            expanded: create_signal(HashSet::new()),
+            selected: create_signal(None),
+        }
+    }
+
+    pub fn with_expanded(ids: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        let set: HashSet<String> = ids.into_iter().map(Into::into).collect();
+        Self {
+            expanded: create_signal(set),
+            selected: create_signal(None),
+        }
+    }
+
+    pub fn toggle(&self, id: &str) {
+        self.expanded.update(|set| {
+            if !set.remove(id) {
+                set.insert(id.to_owned());
+            }
+        });
+    }
+
+    pub fn set_expanded(&self, id: &str, open: bool) {
+        self.expanded.update(|set| {
+            if open {
+                set.insert(id.to_owned());
+            } else {
+                set.remove(id);
+            }
+        });
+    }
+
+    pub fn expand_all(&self, roots: &[TreeNode]) {
+        let mut all = HashSet::new();
+        collect_branch_ids(roots, &mut all);
+        self.expanded.set(all);
+    }
+
+    pub fn collapse_all(&self) {
+        self.expanded.set(HashSet::new());
+    }
+
+    pub fn flatten(roots: &[TreeNode], expanded: &HashSet<String>) -> Vec<FlatTreeRow> {
+        let mut out = Vec::new();
+        flatten_rec(roots, None, 0, expanded, &mut out);
+        out
+    }
+}
+
+fn collect_branch_ids(nodes: &[TreeNode], out: &mut HashSet<String>) {
+    for n in nodes {
+        if !n.children.is_empty() {
+            out.insert(n.id.clone());
+            collect_branch_ids(&n.children, out);
+        }
+    }
+}
+
+fn flatten_rec(
+    nodes: &[TreeNode],
+    parent_id: Option<&str>,
+    depth: usize,
+    expanded: &HashSet<String>,
+    out: &mut Vec<FlatTreeRow>,
+) {
+    for n in nodes {
+        let has_children = !n.children.is_empty();
+        let is_expanded = has_children && expanded.contains(&n.id);
+        out.push(FlatTreeRow {
+            id: n.id.clone(),
+            parent_id: parent_id.map(str::to_owned),
+            label: n.label.clone(),
+            icon: n.icon.clone(),
+            badge: n.badge.clone(),
+            depth,
+            has_children,
+            is_expanded,
+        });
+        if is_expanded {
+            flatten_rec(&n.children, Some(&n.id), depth + 1, expanded, out);
+        }
+    }
+}
+
+/// Optional drop handler `(dragged_node_id, target_node_id)` for tree reparenting.
+pub type TreeDropHandler = Rc<dyn Fn(&str, &str)>;
+
+/// Virtualized collapsible desktop tree view with WAI-ARIA arrow-key navigation
+/// (`ArrowUp`/`Down`, `ArrowRight` expand/enter, `ArrowLeft` collapse/parent, `Enter`/`Space`)
+/// and optional drag-and-drop between nodes.
+pub fn tree_view(
+    theme: Theme,
+    roots: Signal<Vec<TreeNode>>,
+    state: TreeViewState,
+    on_select: impl Fn(&str) + 'static,
+    on_drop_into: Option<TreeDropHandler>,
+) -> View {
+    let initial_flat =
+        TreeViewState::flatten(&roots.get_untracked(), &state.expanded.get_untracked());
+    let initial_len = initial_flat.len();
+    let flat_rows = create_signal(Arc::new(initial_flat));
+    let flat_count = create_signal(initial_len);
+    let version = create_signal(0_u64);
+
+    let exp_sig = state.expanded;
+    create_effect(move || {
+        let r = roots.get();
+        let exp = exp_sig.get();
+        let next = TreeViewState::flatten(&r, &exp);
+        let len = next.len();
+        flat_rows.set(Arc::new(next));
+        flat_count.set(len);
+        version.update(|v| *v = v.wrapping_add(1));
+    });
+
+    let on_sel_rc: Rc<dyn Fn(&str)> = Rc::new(on_select);
+    let st_item = state.clone();
+    let sel_item_cb = Rc::clone(&on_sel_rc);
+
+    let list = virtual_list(initial_len, 30.0, false, move |idx| {
+        let rows = flat_rows.get_untracked();
+        let Some(entry) = rows.get(idx).cloned() else {
+            return row().w_full().h(30.0);
+        };
+        let row_id = entry.id.clone();
+        let row_id_sel = entry.id.clone();
+        let row_id_click = entry.id.clone();
+        let row_id_chev = entry.id.clone();
+        let label = entry.label.clone();
+        let has_children = entry.has_children;
+        let is_expanded = entry.is_expanded;
+        let indent = 8.0 + (entry.depth as f32) * 16.0;
+
+        let st_click = st_item.clone();
+        let st_chev = st_item.clone();
+        let sel_cb = Rc::clone(&sel_item_cb);
+        let sel_sig = st_item.selected;
+
+        let chevron = if has_children {
+            let glyph = if is_expanded { "▾" } else { "▸" };
+            row()
+                .w(20.0)
+                .h(20.0)
+                .rounded(4.0)
+                .align_center()
+                .justify_center()
+                .cursor(CursorShape::Pointer)
+                .aria_label(if is_expanded { "Collapse" } else { "Expand" })
+                .bind_hover_bg(move || theme.get().surface_active)
+                .on_click(move || st_chev.toggle(&row_id_chev))
+                .child(
+                    text(glyph)
+                        .font_size(12.0)
+                        .trim_text_box()
+                        .bind_text_color(move || theme.get().text_muted),
+                )
+        } else {
+            row().w(20.0).h(20.0)
+        };
+
+        let mut item = row()
+            .w_full()
+            .h(30.0)
+            .padding(Edges::new(0.0, 8.0, 0.0, indent))
+            .gap(6.0)
+            .align_center()
+            .rounded(6.0)
+            .cursor(CursorShape::Pointer)
+            .role(Role::TreeItem)
+            .clip()
+            .bind_bg(move || {
+                let t = theme.get();
+                if sel_sig.get().as_deref() == Some(row_id_sel.as_str()) {
+                    t.accent.with_alpha(0.20)
+                } else {
+                    Color::TRANSPARENT
+                }
+            })
+            .bind_hover_bg(move || theme.get().surface_hover)
+            .on_click(move || {
+                st_click.selected.set(Some(row_id_click.clone()));
+                sel_cb(&row_id_click);
+            })
+            .child(chevron);
+
+        if let Some(icon) = entry.icon {
+            item = item.child(
+                text(icon)
+                    .font_size(13.0)
+                    .text_wrap(TextWrap::NoWrap)
+                    .trim_text_box()
+                    .bind_text_color(move || theme.get().accent),
+            );
+        }
+
+        let id_text_col = row_id.clone();
+        item = item.child(
+            text(label.clone())
+                .flex_grow(1.0)
+                .min_w(0.0)
+                .font_size(13.0)
+                .font_weight(if has_children { 600 } else { 450 })
+                .text_wrap(TextWrap::NoWrap)
+                .trim_text_box()
+                .bind_text_color(move || {
+                    let t = theme.get();
+                    if sel_sig.get().as_deref() == Some(id_text_col.as_str()) {
+                        t.accent
+                    } else {
+                        t.text
+                    }
+                }),
+        );
+
+        if let Some(badge_txt) = entry.badge {
+            item = item.child(
+                row()
+                    .px(6.0)
+                    .py(2.0)
+                    .rounded(6.0)
+                    .bind_bg(move || theme.get().surface_elevated)
+                    .child(
+                        text(badge_txt)
+                            .font_size(10.5)
+                            .font_weight(600)
+                            .text_wrap(TextWrap::NoWrap)
+                            .trim_text_box()
+                            .bind_text_color(move || theme.get().text_muted),
+                    ),
+            );
+        }
+
+        if let Some(drop_cb) = &on_drop_into {
+            let drag_id = row_id.clone();
+            let target_id = row_id;
+            let cb = Rc::clone(drop_cb);
+            item = item
+                .draggable("tree/node", drag_id, label)
+                .bind_drop_bg(move || theme.get().accent.with_alpha(0.24))
+                .drop_target("tree/node", move |payload, _, _| {
+                    if payload.data != target_id {
+                        cb(&payload.data, &target_id);
+                    }
+                });
+        }
+
+        item
+    })
+    .w_full()
+    .flex_grow(1.0)
+    .bind_virtual_count(flat_count.read_only())
+    .bind_virtual_refresh(version);
+
+    let st_key = state;
+    let cb_key = on_sel_rc;
+    col()
+        .w_full()
+        .h_full()
+        .p(6.0)
+        .role(Role::Tree)
+        .aria_label("Tree view")
+        .focusable(true)
+        .rounded(theme.get_untracked().radius_md)
+        .bind_bg(move || theme.get().surface)
+        .bind_border(1.0, move || theme.get().border_subtle)
+        .clip()
+        .on_key(move |key, _| {
+            let rows = flat_rows.get_untracked();
+            if rows.is_empty() {
+                return false;
+            }
+            let cur_idx = st_key
+                .selected
+                .get_untracked()
+                .and_then(|sel| rows.iter().position(|r| r.id == sel))
+                .unwrap_or(0);
+            let cur = &rows[cur_idx];
+            match key {
+                Key::ArrowDown => {
+                    let next = &rows[(cur_idx + 1).min(rows.len() - 1)];
+                    st_key.selected.set(Some(next.id.clone()));
+                    cb_key(&next.id);
+                    true
+                }
+                Key::ArrowUp => {
+                    let prev = &rows[cur_idx.saturating_sub(1)];
+                    st_key.selected.set(Some(prev.id.clone()));
+                    cb_key(&prev.id);
+                    true
+                }
+                Key::ArrowRight => {
+                    if cur.has_children && !cur.is_expanded {
+                        st_key.set_expanded(&cur.id, true);
+                    } else if cur.has_children && cur_idx + 1 < rows.len() {
+                        let child = &rows[cur_idx + 1];
+                        st_key.selected.set(Some(child.id.clone()));
+                        cb_key(&child.id);
+                    }
+                    true
+                }
+                Key::ArrowLeft => {
+                    if cur.has_children && cur.is_expanded {
+                        st_key.set_expanded(&cur.id, false);
+                    } else if let Some(pid) = &cur.parent_id {
+                        st_key.selected.set(Some(pid.clone()));
+                        cb_key(pid);
+                    }
+                    true
+                }
+                Key::Enter | Key::Space => {
+                    if cur.has_children {
+                        st_key.toggle(&cur.id);
+                    } else {
+                        cb_key(&cur.id);
+                    }
+                    true
+                }
+                Key::Home => {
+                    let first = &rows[0];
+                    st_key.selected.set(Some(first.id.clone()));
+                    cb_key(&first.id);
+                    true
+                }
+                Key::End => {
+                    let tail = &rows[rows.len() - 1];
+                    st_key.selected.set(Some(tail.id.clone()));
+                    cb_key(&tail.id);
+                    true
+                }
+                _ => false,
+            }
+        })
+        .child(list)
+}

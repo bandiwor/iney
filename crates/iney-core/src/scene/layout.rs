@@ -92,7 +92,7 @@ impl Scene {
             cq(constraints.max.width, &mut n.style);
         }
 
-        let (style, children, is_text, is_input, is_virtual) = {
+        let (style, children, is_text, is_rich_text, is_input, is_virtual) = {
             let Some(n) = self.node(id) else {
                 return Size::ZERO;
             };
@@ -100,6 +100,7 @@ impl Scene {
                 n.style.clone(),
                 n.children.clone(),
                 matches!(n.content, NodeContent::Text(_)),
+                matches!(n.content, NodeContent::RichText(_)),
                 matches!(n.content, NodeContent::TextInput(_)),
                 matches!(n.content, NodeContent::VirtualList(_)),
             )
@@ -109,11 +110,14 @@ impl Scene {
             return Size::ZERO;
         }
 
-        // Enforce WCAG 2.5.8 / 2.5.5 pointer-aware minimum target size on interactive controls.
-        let min_target = if self
-            .node(id)
-            .is_some_and(|n| n.has_click() || n.semantics.focusable())
-        {
+        // Enforce WCAG 2.5.8 / 2.5.5 pointer-aware minimum target size on interactive controls,
+        // without artificially bloating slim separators/split handles or selectable text spans.
+        let min_target = if !is_text
+            && !is_rich_text
+            && self.node(id).is_some_and(|n| {
+                n.semantics.role != crate::Role::Separator
+                    && (n.has_click() || n.semantics.focusable())
+            }) {
             match self.preferences.pointer_kind {
                 PointerKind::Fine => 24.0_f32,
                 PointerKind::Coarse => 44.0_f32,
@@ -180,6 +184,8 @@ impl Scene {
 
         let content_size = if is_text {
             self.measure_text_node(id, inner_max_w, text_engine)
+        } else if is_rich_text {
+            self.measure_rich_text_node(id, inner_max_w, text_engine)
         } else if is_input {
             self.measure_text_input_node(id, inner_max_w, text_engine)
         } else if is_virtual {
@@ -313,6 +319,46 @@ impl Scene {
                 None
             };
             let shaped = text_engine.shape(&data.text, &effective, opt_max, scale);
+            let sz = shaped.logical_size;
+            data.cached = Some(shaped);
+            data.cached_width = max_width;
+            sz
+        } else {
+            data.cached.as_ref().map_or(Size::ZERO, |c| c.logical_size)
+        }
+    }
+
+    fn measure_rich_text_node(
+        &mut self,
+        id: NodeId,
+        max_width: f32,
+        text_engine: &mut TextEngine,
+    ) -> Size {
+        let scale = self.scale_factor;
+        let text_scale = self.preferences.text_scale;
+        let Some(n) = self.node_mut(id) else {
+            return Size::ZERO;
+        };
+        let NodeContent::RichText(data) = &mut n.content else {
+            return Size::ZERO;
+        };
+
+        let needs_reshape = data.cached.is_none()
+            || (data.cached_width - max_width).abs() > 0.5
+            || data
+                .cached
+                .as_ref()
+                .is_some_and(|c| (c.scale_factor - scale).abs() > 1e-3);
+        if needs_reshape {
+            let mut effective = data.style.clone();
+            effective.size *= text_scale;
+            let opt_max = if max_width.is_finite() {
+                Some(max_width)
+            } else {
+                None
+            };
+            let shaped =
+                text_engine.shape_rich(&data.rich, &effective, &data.palette, opt_max, scale);
             let sz = shaped.logical_size;
             data.cached = Some(shaped);
             data.cached_width = max_width;
