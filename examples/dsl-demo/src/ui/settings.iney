@@ -1,0 +1,31 @@
+// Screen 3 (`/settings`): Live `iney-storage` inspector (`KvStore` + `DiskCache` + `persisted_signal`).
+scroll_area
+    col(w = 100%, padding = 14px, gap = 12px)
+        col(gap = 4px)
+            row(gap = 8px, align = center)
+                text(@tr(lang, "storage.title"), font_size = 19px, font_weight = bold, color = @theme.get().text)
+                badge("iney-storage • Atomic KV + LRU Cache", accent = true)
+            text(@tr(lang, "storage.subtitle"), font_size = 12.5px, color = @theme.get().text_muted)
+
+        card(title = "Persistent KV Store & Disk LRU Cache", gap = 12px)
+            grid(w = 100%, auto_fit = 210px, gap = 10px)
+                col(padding = (10px, 12px), gap = 4px, rounded = 9px, bg = @theme.get().surface, border = @(1px, theme.get().border_subtle))
+                    text("Schema Version", font_size = 11px, font_weight = 650, color = @theme.get().text_muted)
+                    text(@format!("v{}", schema_ver), font_size = 18px, font_weight = 700, font_family = "monospace", color = @theme.get().accent)
+
+                col(padding = (10px, 12px), gap = 4px, rounded = 9px, bg = @theme.get().surface, border = @(1px, theme.get().border_subtle))
+                    text("DiskCache Entries", font_size = 11px, font_weight = 650, color = @theme.get().text_muted)
+                    text(@format!("{} {}", cache_entries.get(), if cache_entries.get() == 1 { "blob" } else { "blobs" }), font_size = 18px, font_weight = 700, font_family = "monospace", color = @theme.get().text)
+
+                col(padding = (10px, 12px), gap = 4px, rounded = 9px, bg = @theme.get().surface, border = @(1px, theme.get().border_subtle))
+                    text("DiskCache Size", font_size = 11px, font_weight = 650, color = @theme.get().text_muted)
+                    text(@format_cache_size(lang, cache_bytes.get()), font_size = 18px, font_weight = 700, font_family = "monospace", color = @theme.get().text)
+
+            col(w = 100%, padding = (10px, 12px), gap = 4px, rounded = 9px, bg = @theme.get().surface, border = @(1px, theme.get().border_subtle))
+                text("Config Path (XDG / AppDirs)", font_size = 11px, font_weight = 650, color = @theme.get().text_muted)
+                text(storage_path_label, font_size = 12px, font_family = "monospace", color = @theme.get().text)
+
+            row(w = 100%, gap = 8px, flex_wrap = true, align = center)
+                button("Write 4 KB Cache Blob", variant = primary, size = sm, aria_label = "Write cache blob", on_click = write_cache_blob)
+                button("Clear DiskCache", variant = secondary, size = sm, aria_label = "Clear disk cache", on_click = clear_disk_cache)
+                button("Reset Stored Prefs", variant = danger, size = sm, aria_label = "Reset stored prefs", on_click = reset_storage)

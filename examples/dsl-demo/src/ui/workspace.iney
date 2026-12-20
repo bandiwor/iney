@@ -1,0 +1,73 @@
+// Screen 1 (`/`): Main Workspace with persisted KPI tiles & Quick Composer.
+scroll_area
+    col(w = 100%, padding = 14px, gap = 12px)
+        col(gap = 4px)
+            row(gap = 8px, flex_wrap = true, align = center)
+                text(@tr(lang, "hero.title"), font_size = 19px, font_weight = bold, color = @theme.get().text)
+                badge("Sass .iney DSL", accent = true)
+                inline_macro_pill(theme)
+            text(@tr(lang, "hero.subtitle"), font_size = 12.5px, color = @theme.get().text_muted)
+
+        // 3-column adaptive KPI stat tiles (nested `.iney` component!)
+        grid(w = 100%, auto_fit = 210px, gap = 10px)
+            stat_tile(theme, lang, "stat.tasks", "stat.tasks_hint", #3b82f6, @format!("{}", tasks.get()))
+            stat_tile(theme, lang, "stat.files", "stat.files_hint", #10b981, @format!("{}", attached_count.get()))
+            stat_tile(theme, lang, "stat.frame", "stat.frame_hint", #f59e0b, @format!("{:.1} ms", telemetry.get().frame_ms))
+
+        // Interactive action card showcasing custom nested buttons, images, reactive text, `when`, `for`, router push
+        card(title = "Quick Composer (Persisted via iney-storage)", gap = 11px)
+            row(w = 100%, gap = 8px, flex_wrap = true, align = center)
+                button(
+                    "Add Task",
+                    bg = #2563eb,
+                    color = #fff,
+                    padding = (7px, 14px),
+                    rounded = 8px,
+                    aria_label = "Add task button",
+                    @click = tasks.update(|n| *n = (*n + 1).min(99))
+                )
+                    image(spark_icon, size = 16px, rounded = 4px)
+
+                button(
+                    "Attach Files...",
+                    variant = secondary,
+                    aria_label = "Attach files button",
+                    @click = picker_open.set(true)
+                )
+
+                button(
+                    "Inspect Task #42 →",
+                    variant = secondary,
+                    aria_label = "Open task 42",
+                    on_click = open_task_42
+                )
+
+                button(
+                    "Reset",
+                    variant = ghost,
+                    aria_label = "Reset tasks button",
+                    on_click = reset_all
+                )
+
+            // Live CLDR pluralized status bar (`iney-i18n`)
+            row(w = 100%, padding = (10px, 12px), gap = 10px, rounded = 9px, align = center, bg = @theme.get().surface, border = @(1px, theme.get().border_subtle))
+                text(@tr_tasks(lang, tasks.get()), font_size = 13.5px, font_weight = 650, color = @theme.get().text)
+                spacer
+                text(@attached_summary.get(), font_size = 12px, font_family = "monospace", color = @theme.get().text_muted)
+
+            // Reactive `when` block + zero-alloc `for` loop
+            when tasks.get() >= 3
+                row(w = 100%, padding = (9px, 12px), gap = 8px, flex_wrap = true, align = center, rounded = 9px, bg = #16a34a24, border = (1px, #22c55e88))
+                    text(@tr(lang, "milestone"), font_size = 12.5px, font_weight = 650, color = @theme.get().success)
+                    for tag in &tags
+                        badge(*tag, accent = false)
+
+            divider("Persisted Preferences")
+            row(w = 100%, gap = 18px, flex_wrap = true, align = center)
+                checkbox("Auto-save workspace", checked = autosave)
+                switch("Vulkan DMA-BUF", on = vulkan_on)
+
+            row(w = 100%, gap = 12px, align = center)
+                col(grow = 1.0)
+                    slider("Completion Target (%)", min = 0, max = 100, step = 5, value = target_pct)
+                progress_ring(target_ratio)

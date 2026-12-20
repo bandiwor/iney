@@ -1,0 +1,31 @@
+// Screen 2 (`/task/:id?tab=...`): Dynamic route params, query strings, and deep links (`iney-router`).
+scroll_area
+    col(w = 100%, padding = 14px, gap = 12px)
+        row(w = 100%, gap = 10px, flex_wrap = true, align = center, justify = between)
+            col(gap = 4px)
+                row(gap = 8px, align = center)
+                    text(@tr(lang, "task.title"), font_size = 19px, font_weight = bold, color = @theme.get().text)
+                    badge("iney-router • :id + ?query", accent = true)
+                text(@tr(lang, "task.subtitle"), font_size = 12.5px, color = @theme.get().text_muted)
+            button("← Back", variant = secondary, size = sm, aria_label = "Task back button", on_click = go_back)
+
+        card(title = "Live Matched Route Parameters", gap = 12px)
+            grid(w = 100%, auto_fit = 210px, gap = 10px)
+                col(padding = (10px, 12px), gap = 4px, rounded = 9px, bg = @theme.get().surface, border = @(1px, theme.get().border_subtle))
+                    text("Param `:id`", font_size = 11px, font_weight = 650, color = @theme.get().text_muted)
+                    text(@active_task_id(&loc_sig.get()), font_size = 18px, font_weight = 700, font_family = "monospace", color = @theme.get().accent)
+
+                col(padding = (10px, 12px), gap = 4px, rounded = 9px, bg = @theme.get().surface, border = @(1px, theme.get().border_subtle))
+                    text("Query `?tab`", font_size = 11px, font_weight = 650, color = @theme.get().text_muted)
+                    text(@active_task_tab(&loc_sig.get()), font_size = 18px, font_weight = 700, font_family = "monospace", color = @theme.get().text)
+
+                col(padding = (10px, 12px), gap = 4px, rounded = 9px, bg = @theme.get().surface, border = @(1px, theme.get().border_subtle))
+                    text("Full URI", font_size = 11px, font_weight = 650, color = @theme.get().text_muted)
+                    text(@loc_sig.get().to_uri_string(), font_size = 13px, font_weight = 600, font_family = "monospace", color = @theme.get().text)
+
+            divider("Deep-Link Navigation")
+            row(w = 100%, gap = 8px, flex_wrap = true, align = center)
+                button("iney://task/7?tab=files", variant = secondary, size = sm, aria_label = "Deep link task 7", on_click = open_task_7)
+                button("iney://task/42?tab=notes", variant = secondary, size = sm, aria_label = "Deep link task 42", on_click = open_task_42_notes)
+                button("iney://task/99?tab=activity", variant = secondary, size = sm, aria_label = "Deep link task 99", on_click = open_task_99)
+                button("Open Storage →", variant = primary, size = sm, aria_label = "Jump to storage", on_click = open_settings)

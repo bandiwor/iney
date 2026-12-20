@@ -361,6 +361,8 @@ dependencies = [
  "iney-math",
  "iney-platform",
  "iney-reactive",
+ "iney-router",
+ "iney-storage",
  "iney-text",
  "iney-ui",
 ]
