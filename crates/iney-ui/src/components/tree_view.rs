@@ -1,6 +1,7 @@
 //! Collapsible virtualized desktop `tree_view` (IDE file explorer / Telegram folder tree)
 //! with WAI-ARIA keyboard navigation and optional internal drag-and-drop reparenting.
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -8,7 +9,7 @@ use std::sync::Arc;
 use iney_core::{Role, View, col, row, text, virtual_list};
 use iney_math::{Color, Edges};
 use iney_platform::{CursorShape, Key};
-use iney_reactive::{Signal, create_effect, create_signal};
+use iney_reactive::{Signal, batch, create_effect, create_signal};
 use iney_text::TextWrap;
 
 use crate::theme::Theme;
@@ -180,23 +181,28 @@ pub fn tree_view(
     on_select: impl Fn(&str) + 'static,
     on_drop_into: Option<TreeDropHandler>,
 ) -> View {
-    let initial_flat =
-        TreeViewState::flatten(&roots.get_untracked(), &state.expanded.get_untracked());
-    let initial_len = initial_flat.len();
-    let flat_rows = create_signal(Arc::new(initial_flat));
-    let flat_count = create_signal(initial_len);
+    let flat_rows = create_signal(Arc::new(Vec::<FlatTreeRow>::new()));
+    let flat_count = create_signal(0_usize);
     let version = create_signal(0_u64);
+    let scroll_target = create_signal(None::<usize>);
 
+    // Borrow both `roots` and `expanded` in place (zero deep clone of collapsed subtrees)
+    // and perform a single flatten on mount rather than duplicating work.
     let exp_sig = state.expanded;
+    let first_run = Cell::new(true);
     create_effect(move || {
-        let r = roots.get();
-        let exp = exp_sig.get();
-        let next = TreeViewState::flatten(&r, &exp);
+        let next = roots.with(|r| exp_sig.with(|exp| TreeViewState::flatten(r, exp)));
         let len = next.len();
-        flat_rows.set(Arc::new(next));
-        flat_count.set(len);
-        version.update(|v| *v = v.wrapping_add(1));
+        let is_init = first_run.replace(false);
+        batch(|| {
+            flat_rows.set(Arc::new(next));
+            flat_count.set(len);
+            if !is_init {
+                version.update(|v| *v = v.wrapping_add(1));
+            }
+        });
     });
+    let initial_len = flat_count.get_untracked();
 
     let on_sel_rc: Rc<dyn Fn(&str)> = Rc::new(on_select);
     let st_item = state.clone();
@@ -334,7 +340,8 @@ pub fn tree_view(
     .w_full()
     .flex_grow(1.0)
     .bind_virtual_count(flat_count.read_only())
-    .bind_virtual_refresh(version);
+    .bind_virtual_refresh(version)
+    .bind_virtual_scroll_to(scroll_target);
 
     let st_key = state;
     let cb_key = on_sel_rc;
@@ -362,14 +369,34 @@ pub fn tree_view(
             let cur = &rows[cur_idx];
             match key {
                 Key::ArrowDown => {
-                    let next = &rows[(cur_idx + 1).min(rows.len() - 1)];
+                    let next_idx = (cur_idx + 1).min(rows.len() - 1);
+                    let next = &rows[next_idx];
                     st_key.selected.set(Some(next.id.clone()));
+                    scroll_target.set(Some(next_idx));
                     cb_key(&next.id);
                     true
                 }
                 Key::ArrowUp => {
-                    let prev = &rows[cur_idx.saturating_sub(1)];
+                    let prev_idx = cur_idx.saturating_sub(1);
+                    let prev = &rows[prev_idx];
                     st_key.selected.set(Some(prev.id.clone()));
+                    scroll_target.set(Some(prev_idx));
+                    cb_key(&prev.id);
+                    true
+                }
+                Key::PageDown => {
+                    let next_idx = (cur_idx + 10).min(rows.len() - 1);
+                    let next = &rows[next_idx];
+                    st_key.selected.set(Some(next.id.clone()));
+                    scroll_target.set(Some(next_idx));
+                    cb_key(&next.id);
+                    true
+                }
+                Key::PageUp => {
+                    let prev_idx = cur_idx.saturating_sub(10);
+                    let prev = &rows[prev_idx];
+                    st_key.selected.set(Some(prev.id.clone()));
+                    scroll_target.set(Some(prev_idx));
                     cb_key(&prev.id);
                     true
                 }
@@ -377,8 +404,10 @@ pub fn tree_view(
                     if cur.has_children && !cur.is_expanded {
                         st_key.set_expanded(&cur.id, true);
                     } else if cur.has_children && cur_idx + 1 < rows.len() {
-                        let child = &rows[cur_idx + 1];
+                        let child_idx = cur_idx + 1;
+                        let child = &rows[child_idx];
                         st_key.selected.set(Some(child.id.clone()));
+                        scroll_target.set(Some(child_idx));
                         cb_key(&child.id);
                     }
                     true
@@ -387,7 +416,11 @@ pub fn tree_view(
                     if cur.has_children && cur.is_expanded {
                         st_key.set_expanded(&cur.id, false);
                     } else if let Some(pid) = &cur.parent_id {
+                        let parent_idx = rows.iter().position(|r| r.id == *pid);
                         st_key.selected.set(Some(pid.clone()));
+                        if let Some(pidx) = parent_idx {
+                            scroll_target.set(Some(pidx));
+                        }
                         cb_key(pid);
                     }
                     true
@@ -403,12 +436,15 @@ pub fn tree_view(
                 Key::Home => {
                     let first = &rows[0];
                     st_key.selected.set(Some(first.id.clone()));
+                    scroll_target.set(Some(0));
                     cb_key(&first.id);
                     true
                 }
                 Key::End => {
-                    let tail = &rows[rows.len() - 1];
+                    let tail_idx = rows.len() - 1;
+                    let tail = &rows[tail_idx];
                     st_key.selected.set(Some(tail.id.clone()));
+                    scroll_target.set(Some(tail_idx));
                     cb_key(&tail.id);
                     true
                 }

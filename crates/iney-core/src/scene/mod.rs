@@ -262,6 +262,7 @@ pub type TextCallback = Rc<dyn Fn(&str)>;
 pub type KeyCallback = Rc<dyn Fn(Key, Modifiers) -> bool>;
 pub type ScrollStateCallback = Rc<dyn Fn(ScrollDirection, f32)>;
 pub type ContainerStyleFn = Rc<dyn Fn(f32, &mut Style)>;
+pub type LayoutSizeCallback = Rc<dyn Fn(Size)>;
 pub type VirtualItemBuilder = Rc<dyn Fn(usize) -> crate::builder::View>;
 pub type DragPayloadFn = Rc<dyn Fn() -> DragPayload>;
 pub type DropCallback = Rc<dyn Fn(&DragPayload, Point, Rect)>;
@@ -505,6 +506,7 @@ pub struct NodeRare {
     pub on_key: Option<KeyCallback>,
     pub on_scroll_state: Option<ScrollStateCallback>,
     pub container_query: Option<ContainerStyleFn>,
+    pub on_layout_size: Option<LayoutSizeCallback>,
     pub drag_payload: Option<DragPayloadFn>,
     pub drop_accepts: Option<String>,
     pub on_drop: Option<DropCallback>,
@@ -647,6 +649,7 @@ pub enum NodePatch {
     SetModalScrim(NodeId, Color),
     SetVirtualCount(NodeId, usize),
     ScrollVirtualToBottom(NodeId),
+    ScrollVirtualToIndex(NodeId, usize),
     ClearTextInput(NodeId),
     SetStyleFn(NodeId, Box<dyn FnOnce(&mut Style)>),
     SetAnchorPoint(NodeId, Point),
@@ -695,6 +698,11 @@ impl std::fmt::Debug for NodePatch {
             Self::ScrollVirtualToBottom(id) => {
                 f.debug_tuple("ScrollVirtualToBottom").field(id).finish()
             }
+            Self::ScrollVirtualToIndex(id, idx) => f
+                .debug_tuple("ScrollVirtualToIndex")
+                .field(id)
+                .field(idx)
+                .finish(),
             Self::ClearTextInput(id) => f.debug_tuple("ClearTextInput").field(id).finish(),
             Self::SetStyleFn(id, _) => f.debug_tuple("SetStyleFn").field(id).finish(),
             Self::SetAnchorPoint(id, p) => {
@@ -798,6 +806,7 @@ pub struct Scene {
     pointer_pos: Point,
     cursor_shape: CursorShape,
     dirty_node_count: u32,
+    pub(super) image_nodes: Vec<NodeId>,
     announcements: Vec<LiveAnnouncement>,
     needs_redraw: bool,
     pub(super) layout_dirty: bool,
@@ -842,6 +851,7 @@ impl Scene {
             pointer_pos: Point::ZERO,
             cursor_shape: CursorShape::Default,
             dirty_node_count: 0,
+            image_nodes: Vec::new(),
             announcements: Vec::new(),
             needs_redraw: true,
             layout_dirty: true,
@@ -895,7 +905,30 @@ impl Scene {
     }
 
     pub fn set_preferences(&mut self, prefs: SystemPreferences) {
+        let scale_changed = (self.preferences.text_scale - prefs.text_scale).abs() > 1e-4;
         self.preferences = prefs;
+        if scale_changed {
+            for n in &mut self.nodes {
+                if !n.is_alive() {
+                    continue;
+                }
+                match &mut n.content {
+                    NodeContent::Text(d) => {
+                        d.cached = None;
+                        d.cached_width = -1.0;
+                    }
+                    NodeContent::RichText(d) => {
+                        d.cached = None;
+                        d.cached_width = -1.0;
+                    }
+                    NodeContent::TextInput(d) => {
+                        d.cached = None;
+                        d.cached_width = -1.0;
+                    }
+                    _ => {}
+                }
+            }
+        }
         self.mark_all_dirty();
     }
 
@@ -1017,7 +1050,8 @@ impl Scene {
     /// Allocates a new node in the flat arena.
     pub fn alloc_node(&mut self, style: Style, content: NodeContent) -> NodeId {
         self.needs_redraw = true;
-        if let Some(index) = self.free_list.pop() {
+        let is_image = matches!(content, NodeContent::Image(_));
+        let id = if let Some(index) = self.free_list.pop() {
             let slot = &mut self.nodes[index as usize];
             let generation = slot.generation;
             *slot = SceneNode {
@@ -1055,7 +1089,11 @@ impl Scene {
                 index,
                 generation: NonZeroU32::MIN,
             }
+        };
+        if is_image {
+            self.image_nodes.push(id);
         }
+        id
     }
 
     pub fn node(&self, id: NodeId) -> Option<&SceneNode> {
@@ -1109,6 +1147,7 @@ impl Scene {
         };
         self.rects[id.index as usize] = Rect::ZERO;
         self.free_list.push(id.index);
+        self.image_nodes.retain(|&n| n != id);
         self.hovered_chain.retain(|&n| n != id);
         self.pressed_chain.retain(|&n| n != id);
         if self.pressed_node == Some(id) {
@@ -1359,7 +1398,8 @@ impl Scene {
                     }
                 }
                 NodePatch::SetVirtualCount(id, item_count) => {
-                    let vh = self.node_rect(id).height().max(400.0);
+                    let rect_h = self.node_rect(id).height();
+                    let vh = if rect_h > 1.0 { rect_h } else { 400.0 };
                     if let Some(n) = self.node_mut(id) {
                         if let NodeContent::VirtualList(vl) = &mut n.content {
                             vl.state.set_item_count(item_count, vh);
@@ -1369,12 +1409,27 @@ impl Scene {
                     }
                 }
                 NodePatch::ScrollVirtualToBottom(id) => {
-                    let vh = self.node_rect(id).height().max(400.0);
+                    let rect_h = self.node_rect(id).height();
+                    let vh = if rect_h > 1.0 { rect_h } else { 400.0 };
                     if let Some(n) = self.node_mut(id) {
                         if let NodeContent::VirtualList(vl) = &mut n.content {
                             vl.state.scroll_to_bottom(vh);
                             if let Some(cb) = vl.on_scroll_bottom_distance.clone() {
                                 cb(0.0);
+                            }
+                        }
+                        n.dirty = DirtyFlags::ALL;
+                        self.layout_dirty = true;
+                    }
+                }
+                NodePatch::ScrollVirtualToIndex(id, index) => {
+                    let rect_h = self.node_rect(id).height();
+                    let vh = if rect_h > 1.0 { rect_h } else { 400.0 };
+                    if let Some(n) = self.node_mut(id) {
+                        if let NodeContent::VirtualList(vl) = &mut n.content {
+                            vl.state.scroll_to_index(index, vh);
+                            if let Some(cb) = vl.on_scroll_bottom_distance.clone() {
+                                cb(vl.state.distance_from_bottom(vh));
                             }
                         }
                         n.dirty = DirtyFlags::ALL;

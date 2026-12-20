@@ -2,7 +2,7 @@
 
 use iney_math::{Corners, Rect, Transform2D};
 
-use super::{GpuInstance, MAX_INSTANCES, VulkanRenderer};
+use super::{GpuInstance, VulkanRenderer};
 use crate::{DisplayList, QuadFill, RenderCmd};
 
 impl VulkanRenderer {
@@ -21,11 +21,10 @@ impl VulkanRenderer {
         let mut batches: Vec<(usize, usize, Option<f32>)> = Vec::new();
         let mut batch_start = 0_usize;
         let mut pending_blur: Option<f32> = None;
+        // Consecutive non-overlapping backdrop blurs with the same radius share one Kawase pass.
+        let mut blur_group: Option<(f32, Vec<Rect>)> = None;
 
         for cmd in &list.commands {
-            if self.staged_instances.len() >= MAX_INSTANCES {
-                break;
-            }
             let (clip_rect, clip_corners) = *clip_stack.last().expect("clip");
             let transform = *transform_stack.last().expect("transform");
             let opacity = *opacity_stack.last().expect("opacity");
@@ -96,6 +95,7 @@ impl VulkanRenderer {
                             }
                         }
                     };
+                    blur_group = None;
                     self.staged_instances.push(GpuInstance {
                         bounds: [b.x(), b.y(), b.width(), b.height()],
                         corners: c.to_array(),
@@ -111,6 +111,7 @@ impl VulkanRenderer {
                     let Some(sh) = list.shadow(sh_id) else {
                         continue;
                     };
+                    blur_group = None;
                     let shifted = Rect::new(
                         sh.bounds.x() + sh.offset.x,
                         sh.bounds.y() + sh.offset.y,
@@ -138,6 +139,7 @@ impl VulkanRenderer {
                     is_alpha_mask,
                     ..
                 } => {
+                    blur_group = None;
                     let b = transform.transform_rect_bbox(bounds).scale(s);
                     let (bx, by, bw, bh) = if is_alpha_mask {
                         (
@@ -166,16 +168,27 @@ impl VulkanRenderer {
                     });
                 }
                 RenderCmd::BackdropBlur(blur) => {
-                    // Flush instances before the blur pass so the Kawase shader samples them!
-                    let count = self.staged_instances.len() - batch_start;
-                    if count > 0 || pending_blur.is_some() {
-                        batches.push((batch_start, count, pending_blur.take()));
-                        batch_start = self.staged_instances.len();
-                    }
-                    pending_blur = Some((blur.radius * s * 0.5).clamp(1.0, 16.0));
-
                     let b = transform.transform_rect_bbox(blur.bounds).scale(s);
                     let c = blur.corners.scale(s).clamp_to_size(b.size);
+                    let radius = (blur.radius * s * 0.5).clamp(1.0, 16.0);
+
+                    let can_share_blur = blur_group.as_ref().is_some_and(|(r, rects)| {
+                        (*r - radius).abs() <= 0.25
+                            && rects.iter().all(|prev| prev.intersection(b).is_empty())
+                    });
+                    if let Some((_, rects)) = blur_group.as_mut().filter(|_| can_share_blur) {
+                        rects.push(b);
+                    } else {
+                        // Flush instances before the blur pass so the Kawase shader samples them.
+                        let count = self.staged_instances.len() - batch_start;
+                        if count > 0 || pending_blur.is_some() {
+                            batches.push((batch_start, count, pending_blur.take()));
+                            batch_start = self.staged_instances.len();
+                        }
+                        pending_blur = Some(radius);
+                        blur_group = Some((radius, vec![b]));
+                    }
+
                     let inv_w = 1.0 / (self.width as f32);
                     let inv_h = 1.0 / (self.height as f32);
                     self.staged_instances.push(GpuInstance {

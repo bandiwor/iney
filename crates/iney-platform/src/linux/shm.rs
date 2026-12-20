@@ -89,14 +89,18 @@ impl ShmBuffer {
     /// Converts RGBA8 pixels into little-endian Wayland `ARGB8888` (`[B, G, R, A]`) directly into SHM.
     pub fn write_rgba8(&mut self, rgba: &[u8]) {
         let dst = self.bytes_mut();
-        let px_count = (rgba.len() / 4).min(dst.len() / 4);
-        for i in 0..px_count {
-            let base = i * 4;
-            dst[base] = rgba[base + 2]; // B
-            dst[base + 1] = rgba[base + 1]; // G
-            dst[base + 2] = rgba[base]; // R
-            dst[base + 3] = rgba[base + 3]; // A
+        let src_px = rgba.as_chunks::<4>().0;
+        let dst_px = dst.as_chunks_mut::<4>().0;
+        for (d, s) in dst_px.iter_mut().zip(src_px.iter()) {
+            *d = [s[2], s[1], s[0], s[3]];
         }
+    }
+
+    /// Copies little-endian Wayland `ARGB8888` (`[B, G, R, A]`) pixels directly into SHM.
+    pub fn write_bgra8(&mut self, bgra: &[u8]) {
+        let dst = self.bytes_mut();
+        let len = bgra.len().min(dst.len());
+        dst[..len].copy_from_slice(&bgra[..len]);
     }
 }
 

@@ -413,25 +413,61 @@ impl TextEngine {
         palette: &RichTextPalette,
         display_list: &mut DisplayList,
     ) {
-        // 1. Inline-code background pills (drawn beneath selection & glyphs).
-        for span in &rich.spans {
-            if !span.code_pill {
+        // Pre-classify active decoration categories in a single O(spans) scan so the
+        // glyph pass and decoration passes do zero redundant work when categories are absent.
+        let mut code_pill_indices: Vec<usize> = Vec::new();
+        let mut deco_indices: Vec<usize> = Vec::new();
+        let mut unrevealed_spoilers: Vec<Range<usize>> = Vec::new();
+        let mut hovered_link_ranges: Vec<Range<usize>> = Vec::new();
+
+        for (idx, span) in rich.spans.iter().enumerate() {
+            if span.range.start >= span.range.end {
                 continue;
             }
-            for r in shaped.selection_rects(span.range.start, span.range.end, fallback_line_h) {
-                display_list.push_solid_quad(
-                    Rect::new(
-                        origin.x + r.x() - 3.0,
-                        origin.y + r.y() + 1.0,
-                        r.width() + 6.0,
-                        (r.height() - 2.0).max(4.0),
-                    ),
-                    Corners::all(4.5),
-                    palette.code_bg,
-                    palette.code_border,
-                    1.0,
-                );
+            if span.code_pill {
+                code_pill_indices.push(idx);
             }
+            let is_unrevealed_spoiler = span
+                .spoiler_id
+                .is_some_and(|id| !revealed_spoilers.contains(&id));
+            if is_unrevealed_spoiler {
+                unrevealed_spoilers.push(span.range.clone());
+                deco_indices.push(idx);
+            } else {
+                if span.underline || span.link.is_some() || span.strikethrough {
+                    deco_indices.push(idx);
+                }
+                if let Some(hl) = hovered_link
+                    && span.link.as_deref() == Some(hl)
+                {
+                    hovered_link_ranges.push(span.range.clone());
+                }
+            }
+        }
+
+        // 1. Inline-code background pills (single O(lines + runs + pills) pass, drawn beneath selection & glyphs).
+        if !code_pill_indices.is_empty() {
+            sort_span_indices_if_needed(&mut code_pill_indices, &rich.spans);
+            for_each_span_rect(
+                shaped,
+                rich,
+                &code_pill_indices,
+                fallback_line_h,
+                |_span_idx, r| {
+                    display_list.push_solid_quad(
+                        Rect::new(
+                            origin.x + r.x() - 3.0,
+                            origin.y + r.y() + 1.0,
+                            r.width() + 6.0,
+                            (r.height() - 2.0).max(4.0),
+                        ),
+                        Corners::all(4.5),
+                        palette.code_bg,
+                        palette.code_border,
+                        1.0,
+                    );
+                },
+            );
         }
 
         // 2. Active text selection highlight rectangles.
@@ -456,6 +492,9 @@ impl TextEngine {
         let rgba_tex = self.rgba_texture_id();
         let origin_px_x = (origin.x * scale).round();
         let origin_px_y = ((origin.y - shaped.trim_top) * scale).round();
+        let has_spoilers = !unrevealed_spoilers.is_empty();
+        let has_hovered_links = !hovered_link_ranges.is_empty();
+        let hinted = scale <= 1.5;
 
         for line in shaped.layout.lines() {
             for item in line.items() {
@@ -463,24 +502,22 @@ impl TextEngine {
                     continue;
                 };
                 let run = glyph_run.run();
-                let run_range = run.text_range();
-                let hidden_by_spoiler = rich.spans.iter().any(|s| {
-                    s.spoiler_id
-                        .is_some_and(|id| !revealed_spoilers.contains(&id))
-                        && run_range.start >= s.range.start
-                        && run_range.end <= s.range.end
-                });
-                if hidden_by_spoiler {
-                    continue;
+                if has_spoilers {
+                    let run_range = run.text_range();
+                    if unrevealed_spoilers
+                        .iter()
+                        .any(|r| run_range.start >= r.start && run_range.end <= r.end)
+                    {
+                        continue;
+                    }
                 }
 
-                let hovered_run_link = hovered_link.is_some_and(|hl| {
-                    rich.spans.iter().any(|s| {
-                        s.link.as_deref() == Some(hl)
-                            && run_range.start < s.range.end
-                            && run_range.end > s.range.start
-                    })
-                });
+                let hovered_run_link = has_hovered_links && {
+                    let run_range = run.text_range();
+                    hovered_link_ranges
+                        .iter()
+                        .any(|r| run_range.start < r.end && run_range.end > r.start)
+                };
                 let tint = if hovered_run_link {
                     palette.link_hover
                 } else {
@@ -489,11 +526,7 @@ impl TextEngine {
 
                 let font_data = run.font();
                 let font_size = run.font_size();
-                let Some(font_ref) =
-                    FontRef::from_index(font_data.data.as_ref(), font_data.index as usize)
-                else {
-                    continue;
-                };
+                let size_q4 = (font_size * 4.0).round() as u32;
                 let blob_id = font_data.data.id();
                 let font_index = font_data.index;
                 let mut coord_buf = [0_i16; 8];
@@ -504,7 +537,7 @@ impl TextEngine {
                 }
                 let norm_coords = &coord_buf[..coord_len];
                 let coords_hash = crate::hash_coords(norm_coords);
-                let hinted = scale <= 1.5;
+                let mut cached_font_ref: Option<FontRef<'_>> = None;
 
                 for glyph in glyph_run.positioned_glyphs() {
                     let phys_x = origin_px_x + glyph.x;
@@ -520,15 +553,35 @@ impl TextEngine {
                         blob_id,
                         font_index,
                         glyph.id as u16,
-                        (font_size * 4.0).round() as u32,
+                        size_q4,
                         subpx_x,
                         coords_hash,
                         hinted,
                     );
-                    let Some(cg) =
-                        self.get_or_rasterize_glyph(key, font_ref, font_size, norm_coords)
-                    else {
-                        continue;
+                    let cg = if let Some(&cached) = self.glyph_cache.get(&key) {
+                        let Some(g) = cached else {
+                            continue;
+                        };
+                        g
+                    } else {
+                        let font_ref = if let Some(fr) = cached_font_ref {
+                            fr
+                        } else {
+                            let Some(fr) = FontRef::from_index(
+                                font_data.data.as_ref(),
+                                font_data.index as usize,
+                            ) else {
+                                break;
+                            };
+                            cached_font_ref = Some(fr);
+                            fr
+                        };
+                        let Some(g) =
+                            self.get_or_rasterize_glyph(key, font_ref, font_size, norm_coords)
+                        else {
+                            continue;
+                        };
+                        g
                     };
                     let gx = (base_x + f32::from(cg.offset_x)) * inv_scale;
                     let gy = (phys_y.round() - f32::from(cg.offset_y)) * inv_scale;
@@ -546,99 +599,222 @@ impl TextEngine {
             }
         }
 
-        // 4. Underlines, strikethroughs, and Telegram-style masked spoiler pills.
-        for span in &rich.spans {
-            let is_unrevealed_spoiler = span
-                .spoiler_id
-                .is_some_and(|id| !revealed_spoilers.contains(&id));
-            let is_hovered_link =
-                span.link.as_deref().is_some() && span.link.as_deref() == hovered_link;
-            let draw_underline = !is_unrevealed_spoiler && (span.underline || span.link.is_some());
-            let draw_strike = !is_unrevealed_spoiler && span.strikethrough;
-
-            if !is_unrevealed_spoiler && !draw_underline && !draw_strike {
-                continue;
-            }
-            let rects = shaped.selection_rects(span.range.start, span.range.end, fallback_line_h);
-            for r in rects {
-                if is_unrevealed_spoiler {
-                    let pill = Rect::new(
-                        origin.x + r.x() - 2.0,
-                        origin.y + r.y() + 1.0,
-                        r.width() + 4.0,
-                        (r.height() - 2.0).max(6.0),
-                    );
-                    display_list.push_solid_quad(
-                        pill,
-                        Corners::all(4.5),
-                        palette.spoiler_bg,
-                        palette.spoiler_dot.with_alpha(0.35),
-                        1.0,
-                    );
-                    // Subtle deterministic sparkle dots across the spoiler mask pill.
-                    let step = 9.0_f32;
-                    let mut x = pill.left() + 5.0;
-                    let mut idx = 0_u32;
-                    while x + 2.5 < pill.right() - 3.0 {
-                        let y_frac = if idx.is_multiple_of(3) {
-                            0.32
-                        } else if idx % 3 == 1 {
-                            0.64
-                        } else {
-                            0.48
-                        };
-                        let dot_y = pill.top() + pill.height() * y_frac;
+        // 4. Underlines, strikethroughs, and Telegram-style masked spoiler pills (single O(lines + runs + decos) pass).
+        if !deco_indices.is_empty() {
+            sort_span_indices_if_needed(&mut deco_indices, &rich.spans);
+            for_each_span_rect(
+                shaped,
+                rich,
+                &deco_indices,
+                fallback_line_h,
+                |span_idx, r| {
+                    let span = &rich.spans[span_idx];
+                    let is_unrevealed_spoiler = span
+                        .spoiler_id
+                        .is_some_and(|id| !revealed_spoilers.contains(&id));
+                    if is_unrevealed_spoiler {
+                        let pill = Rect::new(
+                            origin.x + r.x() - 2.0,
+                            origin.y + r.y() + 1.0,
+                            r.width() + 4.0,
+                            (r.height() - 2.0).max(6.0),
+                        );
                         display_list.push_solid_quad(
-                            Rect::new(x, dot_y, 2.2, 2.2),
-                            Corners::all(1.1),
-                            palette.spoiler_dot.with_alpha(0.72),
+                            pill,
+                            Corners::all(4.5),
+                            palette.spoiler_bg,
+                            palette.spoiler_dot.with_alpha(0.35),
+                            1.0,
+                        );
+                        // Subtle deterministic sparkle dots across the spoiler mask pill.
+                        let step = 9.0_f32;
+                        let mut x = pill.left() + 5.0;
+                        let mut idx = 0_u32;
+                        while x + 2.5 < pill.right() - 3.0 {
+                            let y_frac = if idx.is_multiple_of(3) {
+                                0.32
+                            } else if idx % 3 == 1 {
+                                0.64
+                            } else {
+                                0.48
+                            };
+                            let dot_y = pill.top() + pill.height() * y_frac;
+                            display_list.push_solid_quad(
+                                Rect::new(x, dot_y, 2.2, 2.2),
+                                Corners::all(1.1),
+                                palette.spoiler_dot.with_alpha(0.72),
+                                Color::TRANSPARENT,
+                                0.0,
+                            );
+                            x += step;
+                            idx += 1;
+                        }
+                        return;
+                    }
+                    let is_hovered_link =
+                        span.link.as_deref().is_some() && span.link.as_deref() == hovered_link;
+                    if span.underline || span.link.is_some() {
+                        let color = if span.link.is_some() {
+                            if is_hovered_link {
+                                palette.link_hover
+                            } else {
+                                palette.link.with_alpha(0.55)
+                            }
+                        } else {
+                            span.color.unwrap_or(palette.text)
+                        };
+                        let thickness = if is_hovered_link { 1.5 } else { 1.0 };
+                        display_list.push_solid_quad(
+                            Rect::new(
+                                origin.x + r.x(),
+                                origin.y + r.bottom() - 2.5,
+                                r.width(),
+                                thickness,
+                            ),
+                            Corners::ZERO,
+                            color,
                             Color::TRANSPARENT,
                             0.0,
                         );
-                        x += step;
-                        idx += 1;
                     }
+                    if span.strikethrough {
+                        let color = span.color.unwrap_or(palette.text).with_alpha(0.8);
+                        display_list.push_solid_quad(
+                            Rect::new(
+                                origin.x + r.x(),
+                                origin.y + r.y() + r.height() * 0.52,
+                                r.width(),
+                                1.25,
+                            ),
+                            Corners::ZERO,
+                            color,
+                            Color::TRANSPARENT,
+                            0.0,
+                        );
+                    }
+                },
+            );
+        }
+    }
+}
+
+fn sort_span_indices_if_needed(indices: &mut [usize], spans: &[RichSpan]) {
+    let already_sorted = indices
+        .windows(2)
+        .all(|w| spans[w[0]].range.start <= spans[w[1]].range.start);
+    if !already_sorted {
+        indices.sort_unstable_by_key(|&i| spans[i].range.start);
+    }
+}
+
+/// Computes logical per-line bounding rectangles for every span index in `sorted_indices`
+/// in a single linear sweep over `shaped.layout.lines()` and `line.runs()` (zero `primary_caret`
+/// calls and zero per-span heap allocations).
+fn for_each_span_rect(
+    shaped: &ShapedText,
+    rich: &RichText,
+    sorted_indices: &[usize],
+    fallback_line_h: f32,
+    mut emit: impl FnMut(usize, Rect),
+) {
+    let inv_scale = 1.0 / shaped.scale_factor;
+    let mut cursor = 0_usize;
+    let mut active: Vec<(usize, f32, f32)> = Vec::with_capacity(16);
+
+    for line in shaped.layout.lines() {
+        let line_range = line.text_range();
+        while cursor < sorted_indices.len()
+            && rich.spans[sorted_indices[cursor]].range.end <= line_range.start
+        {
+            cursor += 1;
+        }
+        if cursor >= sorted_indices.len() {
+            break;
+        }
+        if rich.spans[sorted_indices[cursor]].range.start >= line_range.end {
+            continue;
+        }
+
+        active.clear();
+        let mut scan = cursor;
+        while scan < sorted_indices.len() {
+            let s_idx = sorted_indices[scan];
+            let sr = &rich.spans[s_idx].range;
+            if sr.start >= line_range.end {
+                break;
+            }
+            if sr.end > line_range.start {
+                active.push((s_idx, f32::INFINITY, f32::NEG_INFINITY));
+            }
+            scan += 1;
+        }
+        if active.is_empty() {
+            continue;
+        }
+
+        let m = line.metrics();
+        let top = (m.block_min_coord * inv_scale - shaped.trim_top).max(0.0);
+        let h = (m.line_height * inv_scale).max(fallback_line_h);
+
+        let mut run_x = m.offset;
+        let mut first_active = 0_usize;
+        for run in line.runs() {
+            let r_adv = run.advance();
+            let r_x0 = run_x;
+            let r_x1 = run_x + r_adv;
+            run_x = r_x1;
+
+            let r_range = run.text_range();
+            if r_range.is_empty() {
+                continue;
+            }
+
+            let is_rtl = run.is_rtl();
+            if !is_rtl {
+                while first_active < active.len()
+                    && rich.spans[active[first_active].0].range.end <= r_range.start
+                {
+                    first_active += 1;
+                }
+            }
+            let start_i = if is_rtl { 0 } else { first_active };
+            for (s_idx, min_x, max_x) in &mut active[start_i..] {
+                let s_range = &rich.spans[*s_idx].range;
+                if !is_rtl && s_range.start >= r_range.end {
+                    break;
+                }
+                if s_range.end <= r_range.start || s_range.start >= r_range.end {
                     continue;
                 }
-                if draw_underline {
-                    let color = if span.link.is_some() {
-                        if is_hovered_link {
-                            palette.link_hover
-                        } else {
-                            palette.link.with_alpha(0.55)
+                if r_range.start >= s_range.start && r_range.end <= s_range.end {
+                    *min_x = min_x.min(r_x0);
+                    *max_x = max_x.max(r_x1);
+                } else {
+                    let mut cx = r_x0;
+                    for cl in run.visual_clusters() {
+                        let ca = cl.advance();
+                        let cr = cl.text_range();
+                        if cr.start < s_range.end && cr.end > s_range.start {
+                            *min_x = min_x.min(cx);
+                            *max_x = max_x.max(cx + ca);
                         }
-                    } else {
-                        span.color.unwrap_or(palette.text)
-                    };
-                    let thickness = if is_hovered_link { 1.5 } else { 1.0 };
-                    display_list.push_solid_quad(
-                        Rect::new(
-                            origin.x + r.x(),
-                            origin.y + r.bottom() - 2.5,
-                            r.width(),
-                            thickness,
-                        ),
-                        Corners::ZERO,
-                        color,
-                        Color::TRANSPARENT,
-                        0.0,
-                    );
+                        cx += ca;
+                    }
                 }
-                if draw_strike {
-                    let color = span.color.unwrap_or(palette.text).with_alpha(0.8);
-                    display_list.push_solid_quad(
-                        Rect::new(
-                            origin.x + r.x(),
-                            origin.y + r.y() + r.height() * 0.52,
-                            r.width(),
-                            1.25,
-                        ),
-                        Corners::ZERO,
-                        color,
-                        Color::TRANSPARENT,
-                        0.0,
-                    );
-                }
+            }
+        }
+
+        for &(s_idx, min_x, max_x) in &active {
+            if min_x.is_finite() && max_x.is_finite() {
+                emit(
+                    s_idx,
+                    Rect::new(
+                        min_x * inv_scale,
+                        top,
+                        ((max_x - min_x) * inv_scale).max(4.0),
+                        h,
+                    ),
+                );
             }
         }
     }

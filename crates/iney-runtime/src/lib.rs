@@ -203,13 +203,16 @@ impl Ord for TimerEntry {
 
 struct Task {
     future: RefCell<Option<Pin<Box<dyn Future<Output = ()>>>>>,
-    queued: AtomicBool,
+    queued: Arc<AtomicBool>,
     id: usize,
+    generation: u64,
 }
 
 struct TaskWaker {
     task_id: usize,
-    ready_queue: Arc<std::sync::Mutex<VecDeque<usize>>>,
+    generation: u64,
+    queued: Arc<AtomicBool>,
+    ready_queue: Arc<std::sync::Mutex<VecDeque<(usize, u64)>>>,
     reactor_waker: Option<WakerHandle>,
 }
 
@@ -219,11 +222,14 @@ impl Wake for TaskWaker {
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
-        if let Ok(mut q) = self.ready_queue.lock() {
-            q.push_back(self.task_id);
-        }
-        if let Some(w) = &self.reactor_waker {
-            w.wake();
+        // Coalesce duplicate wakes for the same task until it is polled again.
+        if !self.queued.swap(true, Ordering::AcqRel) {
+            if let Ok(mut q) = self.ready_queue.lock() {
+                q.push_back((self.task_id, self.generation));
+            }
+            if let Some(w) = &self.reactor_waker {
+                w.wake();
+            }
         }
     }
 }
@@ -232,7 +238,8 @@ impl Wake for TaskWaker {
 pub struct LocalExecutor {
     tasks: Vec<Option<Rc<Task>>>,
     free_slots: Vec<usize>,
-    ready: Arc<std::sync::Mutex<VecDeque<usize>>>,
+    next_generation: u64,
+    ready: Arc<std::sync::Mutex<VecDeque<(usize, u64)>>>,
     timers: RefCell<BinaryHeap<Reverse<TimerEntry>>>,
     next_timer_id: RefCell<u64>,
     reactor_waker: Option<WakerHandle>,
@@ -251,6 +258,7 @@ impl LocalExecutor {
         Self {
             tasks: Vec::new(),
             free_slots: Vec::new(),
+            next_generation: 1,
             ready: Arc::new(std::sync::Mutex::new(VecDeque::new())),
             timers: RefCell::new(BinaryHeap::new()),
             next_timer_id: RefCell::new(1),
@@ -271,14 +279,17 @@ impl LocalExecutor {
             self.tasks.push(None);
             id
         };
+        let generation = self.next_generation;
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
         let task = Rc::new(Task {
             future: RefCell::new(Some(Box::pin(fut))),
-            queued: AtomicBool::new(true),
+            queued: Arc::new(AtomicBool::new(true)),
             id,
+            generation,
         });
         self.tasks[id] = Some(task);
         if let Ok(mut q) = self.ready.lock() {
-            q.push_back(id);
+            q.push_back((id, generation));
         }
         if let Some(w) = &self.reactor_waker {
             w.wake();
@@ -306,20 +317,24 @@ impl LocalExecutor {
         Some(next.saturating_duration_since(now))
     }
 
-    /// Fires all expired timers and polls all ready tasks until quiescent.
+    /// Fires all expired timers and polls all ready tasks until quiescent (bounded per tick).
     /// Returns the number of tasks polled.
     pub fn tick(&mut self) -> usize {
+        const MAX_POLLS_PER_TICK: usize = 4096;
         self.fire_due_timers();
         let mut polled = 0;
 
-        loop {
-            let next_id = self.ready.lock().ok().and_then(|mut q| q.pop_front());
-            let Some(task_id) = next_id else {
+        while polled < MAX_POLLS_PER_TICK {
+            let next_entry = self.ready.lock().ok().and_then(|mut q| q.pop_front());
+            let Some((task_id, generation)) = next_entry else {
                 break;
             };
             let Some(task) = self.tasks.get(task_id).and_then(Option::as_ref).cloned() else {
                 continue;
             };
+            if task.generation != generation {
+                continue;
+            }
             task.queued.store(false, Ordering::Release);
 
             let Some(mut fut) = task.future.borrow_mut().take() else {
@@ -328,6 +343,8 @@ impl LocalExecutor {
 
             let waker = Waker::from(Arc::new(TaskWaker {
                 task_id: task.id,
+                generation: task.generation,
+                queued: Arc::clone(&task.queued),
                 ready_queue: Arc::clone(&self.ready),
                 reactor_waker: self.reactor_waker.clone(),
             }));

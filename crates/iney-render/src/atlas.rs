@@ -22,7 +22,7 @@ pub struct AtlasAlloc {
     pub uv: Rect,
 }
 
-/// CPU-mirrored shelf-packed texture atlas with incremental dirty tracking for GPU uploads.
+/// CPU-mirrored shelf-packed texture atlas with incremental dirty-rect tracking for GPU uploads.
 #[derive(Debug, Clone)]
 pub struct ShelfAtlas {
     width: u32,
@@ -31,6 +31,8 @@ pub struct ShelfAtlas {
     pixels: Vec<u8>,
     shelves: Vec<Shelf>,
     dirty: bool,
+    full_dirty: bool,
+    dirty_rect: Option<(u32, u32, u32, u32)>,
     generation: u64,
 }
 
@@ -47,6 +49,8 @@ impl ShelfAtlas {
             pixels: vec![0_u8; (width as usize) * (height as usize) * bpp],
             shelves: Vec::new(),
             dirty: true,
+            full_dirty: true,
+            dirty_rect: Some((0, 0, width, height)),
             generation: 1,
         }
     }
@@ -72,7 +76,53 @@ impl ShelfAtlas {
     }
 
     pub fn take_dirty(&mut self) -> bool {
-        std::mem::replace(&mut self.dirty, false)
+        let was_dirty = std::mem::replace(&mut self.dirty, false);
+        self.full_dirty = false;
+        self.dirty_rect = None;
+        was_dirty
+    }
+
+    /// Returns the bounding dirty rectangle `(x, y, width, height)` modified since the last upload,
+    /// or `None` if the atlas is clean. Clears dirty tracking.
+    pub fn take_dirty_rect(&mut self) -> Option<(u32, u32, u32, u32)> {
+        if !self.dirty {
+            return None;
+        }
+        self.dirty = false;
+        let full = std::mem::replace(&mut self.full_dirty, false);
+        let rect = self.dirty_rect.take();
+        if full {
+            Some((0, 0, self.width, self.height))
+        } else {
+            rect
+        }
+    }
+
+    fn mark_dirty_rect(&mut self, x: u32, y: u32, w: u32, h: u32) {
+        if w == 0 || h == 0 {
+            return;
+        }
+        self.dirty = true;
+        if self.full_dirty {
+            return;
+        }
+        let x0 = x.min(self.width);
+        let y0 = y.min(self.height);
+        let x1 = x.saturating_add(w).min(self.width);
+        let y1 = y.saturating_add(h).min(self.height);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        self.dirty_rect = Some(match self.dirty_rect {
+            Some((ox, oy, ow, oh)) => {
+                let nx0 = ox.min(x0);
+                let ny0 = oy.min(y0);
+                let nx1 = ox.saturating_add(ow).max(x1);
+                let ny1 = oy.saturating_add(oh).max(y1);
+                (nx0, ny0, nx1 - nx0, ny1 - ny0)
+            }
+            None => (x0, y0, x1 - x0, y1 - y0),
+        });
     }
 
     /// Clears the atlas and bumps its generation counter (used when glyph cache fills up).
@@ -80,6 +130,8 @@ impl ShelfAtlas {
         self.pixels.fill(0);
         self.shelves.clear();
         self.dirty = true;
+        self.full_dirty = true;
+        self.dirty_rect = Some((0, 0, self.width, self.height));
         self.generation += 1;
     }
 
@@ -119,7 +171,7 @@ impl ShelfAtlas {
         };
 
         self.blit(x, y, w, h, data);
-        self.dirty = true;
+        self.mark_dirty_rect(x, y, w, h);
 
         let inv_w = 1.0 / (self.width as f32);
         let inv_h = 1.0 / (self.height as f32);
@@ -141,7 +193,7 @@ impl ShelfAtlas {
     pub fn update_region(&mut self, alloc: AtlasAlloc, data: &[u8]) {
         if alloc.x + alloc.width <= self.width && alloc.y + alloc.height <= self.height {
             self.blit(alloc.x, alloc.y, alloc.width, alloc.height, data);
-            self.dirty = true;
+            self.mark_dirty_rect(alloc.x, alloc.y, alloc.width, alloc.height);
         }
     }
 

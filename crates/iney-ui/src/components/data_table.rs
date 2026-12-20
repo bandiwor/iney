@@ -220,6 +220,12 @@ impl<T: 'static> DataTableState<T> {
     }
 
     fn recompute_order(&self, columns: &[TableColumn<T>]) {
+        // Preserve the selected raw row entity across sorting rather than shifting to an unrelated row.
+        let prev_selected_raw = self
+            .selected_visual_row
+            .get_untracked()
+            .and_then(|v| self.raw_index_at(v));
+
         let rows = self.rows.get_untracked();
         let mut indices: Vec<usize> = (0..rows.len()).collect();
         if let Some((col_idx, dir)) = self.sort.get_untracked()
@@ -227,29 +233,28 @@ impl<T: 'static> DataTableState<T> {
             && let Some(col) = columns.get(col_idx)
         {
             if let Some(cmp) = &col.sort_cmp {
-                indices.sort_by(|&a, &b| {
-                    let ord = cmp(&rows[a], &rows[b]);
-                    if dir == ColumnSort::Desc {
-                        ord.reverse()
-                    } else {
-                        ord
-                    }
-                });
+                if dir == ColumnSort::Desc {
+                    indices.sort_by(|&a, &b| cmp(&rows[b], &rows[a]));
+                } else {
+                    indices.sort_by(|&a, &b| cmp(&rows[a], &rows[b]));
+                }
             } else {
                 let cell_fn = &col.cell_text;
                 let keys: Vec<String> = rows.iter().map(|r| cell_fn(r)).collect();
-                indices.sort_by(|&a, &b| {
-                    let ord = keys[a].cmp(&keys[b]);
-                    if dir == ColumnSort::Desc {
-                        ord.reverse()
-                    } else {
-                        ord
-                    }
-                });
+                if dir == ColumnSort::Desc {
+                    indices.sort_by(|&a, &b| keys[b].cmp(&keys[a]));
+                } else {
+                    indices.sort_by(|&a, &b| keys[a].cmp(&keys[b]));
+                }
             }
         }
+        let next_selected_visual =
+            prev_selected_raw.and_then(|raw| indices.iter().position(|&idx| idx == raw));
         self.sorted_indices.set(Arc::new(indices));
         self.version.update(|v| *v = v.wrapping_add(1));
+        if prev_selected_raw.is_some() {
+            self.selected_visual_row.set(next_selected_visual);
+        }
     }
 
     pub fn column_width(&self, col_idx: usize) -> Option<Signal<f32>> {
@@ -458,7 +463,8 @@ pub fn data_table<T: 'static>(
     .w_full()
     .flex_grow(1.0)
     .bind_virtual_count(state.row_count.read_only())
-    .bind_virtual_rebuild(state.version);
+    .bind_virtual_rebuild(state.version)
+    .bind_virtual_scroll_to(state.selected_visual_row);
 
     // Keyboard row navigation (`ArrowUp`/`ArrowDown`/`PageUp`/`PageDown`/`Home`/`End`)
     let st_key = state;

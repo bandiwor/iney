@@ -120,21 +120,53 @@ impl EpollBackend {
         timeout: Option<Duration>,
     ) -> io::Result<bool> {
         events.clear();
-        let timeout_ms: i32 = match timeout {
-            None => -1,
-            Some(d) => d.as_millis().min(i32::MAX as u128) as i32,
-        };
+        let deadline = timeout.map(|d| std::time::Instant::now() + d);
 
         let n = loop {
-            // SAFETY: valid epoll fd and writable buffer slice.
-            let rc = unsafe {
-                libc::epoll_wait(
+            let remaining =
+                deadline.map(|dl| dl.saturating_duration_since(std::time::Instant::now()));
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            let ts_ptr = match remaining {
+                None => ptr::null::<libc::timespec>(),
+                Some(d) => {
+                    ts.tv_sec = d.as_secs().min(i64::MAX as u64) as libc::time_t;
+                    ts.tv_nsec = libc::c_long::from(d.subsec_nanos());
+                    &raw const ts
+                }
+            };
+            // Prefer `epoll_pwait2` (Linux 5.11+) for exact nanosecond timeouts without ms truncation.
+            // SAFETY: valid epoll fd, writable event buffer, valid optional timespec pointer.
+            let mut rc = unsafe {
+                libc::syscall(
+                    libc::SYS_epoll_pwait2,
                     self.ep_fd,
                     self.buf.as_mut_ptr(),
                     self.buf.len() as i32,
-                    timeout_ms,
+                    ts_ptr,
+                    ptr::null::<libc::sigset_t>(),
+                    size_of::<libc::sigset_t>(),
                 )
-            };
+            } as i32;
+
+            if rc < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ENOSYS) {
+                let timeout_ms: i32 = match remaining {
+                    None => -1,
+                    Some(d) if d.is_zero() => 0,
+                    Some(d) => d.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32,
+                };
+                // SAFETY: valid epoll fd and writable buffer slice.
+                rc = unsafe {
+                    libc::epoll_wait(
+                        self.ep_fd,
+                        self.buf.as_mut_ptr(),
+                        self.buf.len() as i32,
+                        timeout_ms,
+                    )
+                };
+            }
             if rc >= 0 {
                 break rc as usize;
             }

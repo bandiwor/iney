@@ -162,6 +162,7 @@ pub(super) fn create_host_buffer(
     mem_props: &VkPhysicalDeviceMemoryProperties,
     size: u64,
     usage: u32,
+    prefer_cached: bool,
 ) -> io::Result<GpuBuffer> {
     let ci = VkBufferCreateInfo {
         s_type: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -183,12 +184,40 @@ pub(super) fn create_host_buffer(
     // SAFETY: querying buffer memory requirements.
     unsafe { (fns.get_buffer_memory_requirements)(device, buffer, &raw mut req) };
 
-    let mem_type = find_memory_type(
-        mem_props,
-        req.memory_type_bits,
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-    )
-    .ok_or_else(|| io::Error::other("no host-coherent Vulkan memory type"))?;
+    let (mem_type, coherent) = if prefer_cached {
+        // Prefer CPU-cached coherent system RAM for fast GPU->CPU readback (avoids uncached WC reads).
+        if let Some(idx) = find_memory_type(
+            mem_props,
+            req.memory_type_bits,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+                | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+                | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+        ) {
+            (idx, true)
+        } else if let Some(idx) = find_memory_type(
+            mem_props,
+            req.memory_type_bits,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+        ) {
+            (idx, false)
+        } else if let Some(idx) = find_memory_type(
+            mem_props,
+            req.memory_type_bits,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        ) {
+            (idx, true)
+        } else {
+            return Err(io::Error::other("no host-visible Vulkan memory type"));
+        }
+    } else {
+        let idx = find_memory_type(
+            mem_props,
+            req.memory_type_bits,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        )
+        .ok_or_else(|| io::Error::other("no host-coherent Vulkan memory type"))?;
+        (idx, true)
+    };
 
     let ai = VkMemoryAllocateInfo {
         s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
@@ -197,7 +226,7 @@ pub(super) fn create_host_buffer(
         memory_type_index: mem_type,
     };
     let mut memory = 0;
-    // SAFETY: allocating host-coherent memory.
+    // SAFETY: allocating host-visible memory.
     check("vkAllocateMemory(buffer)", unsafe {
         (fns.allocate_memory)(device, &raw const ai, ptr::null(), &raw mut memory)
     })?;
@@ -207,7 +236,7 @@ pub(super) fn create_host_buffer(
     })?;
 
     let mut mapped: *mut std::ffi::c_void = ptr::null_mut();
-    // SAFETY: persistently mapping host-coherent memory.
+    // SAFETY: persistently mapping host-visible memory.
     check("vkMapMemory", unsafe {
         (fns.map_memory)(device, memory, 0, size, 0, &raw mut mapped)
     })?;
@@ -217,6 +246,7 @@ pub(super) fn create_host_buffer(
         memory,
         size,
         mapped: mapped.cast::<u8>(),
+        coherent,
     })
 }
 

@@ -34,6 +34,7 @@ pub const VK_FALSE: VkBool32 = 0;
 pub const VK_SUCCESS: VkResult = 0;
 pub const VK_API_VERSION_1_3: u32 = (1 << 22) | (3 << 12);
 pub const VK_QUEUE_FAMILY_IGNORED: u32 = !0_u32;
+pub const VK_WHOLE_SIZE: VkDeviceSize = !0_u64;
 
 // VkStructureType
 pub const VK_STRUCTURE_TYPE_APPLICATION_INFO: u32 = 0;
@@ -42,6 +43,7 @@ pub const VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO: u32 = 2;
 pub const VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO: u32 = 3;
 pub const VK_STRUCTURE_TYPE_SUBMIT_INFO: u32 = 4;
 pub const VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO: u32 = 5;
+pub const VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE: u32 = 6;
 pub const VK_STRUCTURE_TYPE_FENCE_CREATE_INFO: u32 = 8;
 pub const VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO: u32 = 12;
 pub const VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO: u32 = 14;
@@ -87,6 +89,7 @@ pub const VK_QUEUE_GRAPHICS_BIT: VkFlags = 1 << 0;
 pub const VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT: VkFlags = 1 << 0;
 pub const VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT: VkFlags = 1 << 1;
 pub const VK_MEMORY_PROPERTY_HOST_COHERENT_BIT: VkFlags = 1 << 2;
+pub const VK_MEMORY_PROPERTY_HOST_CACHED_BIT: VkFlags = 1 << 3;
 
 pub const VK_BUFFER_USAGE_TRANSFER_SRC_BIT: VkFlags = 1 << 0;
 pub const VK_BUFFER_USAGE_TRANSFER_DST_BIT: VkFlags = 1 << 1;
@@ -283,6 +286,16 @@ impl Default for VkExtensionProperties {
             spec_version: 0,
         }
     }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkMappedMemoryRange {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub memory: VkDeviceMemory,
+    pub offset: VkDeviceSize,
+    pub size: VkDeviceSize,
 }
 
 #[repr(C)]

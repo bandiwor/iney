@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use iney_math::{Color, Corners, Edges, Point, Rect, Transform2D};
+use iney_math::{Color, Corners, Edges, Point, Rect, Size, Transform2D};
 use iney_platform::{CursorShape, Key, Modifiers};
 use iney_reactive::{ReadSignal, Signal, create_effect, create_scope};
 use iney_render::Brush;
@@ -634,6 +634,12 @@ impl View {
         self
     }
 
+    /// Invoked whenever this node's computed logical layout size changes (both width & height).
+    pub fn on_layout_size(mut self, f: impl Fn(Size) + 'static) -> Self {
+        self.rare_mut().on_layout_size = Some(Rc::new(f));
+        self
+    }
+
     // ---- Fine-Grained Reactive Bindings ----
 
     pub fn visible_when(mut self, cond: impl Fn() -> bool + 'static) -> Self {
@@ -809,6 +815,23 @@ impl View {
             create_effect(move || {
                 let _ = sig.get();
                 patches.push(NodePatch::RefreshVirtualVisible(id));
+            });
+        }));
+        self
+    }
+
+    /// Scrolls a `virtual_list` by the minimum offset needed to keep the target index visible
+    /// whenever `target_sig` updates to `Some(index)`.
+    pub fn bind_virtual_scroll_to(mut self, target_sig: Signal<Option<usize>>) -> Self {
+        self.post_mount.push(Box::new(move |id, patches| {
+            let initialized = std::cell::Cell::new(false);
+            create_effect(move || {
+                let target = target_sig.get();
+                if initialized.replace(true)
+                    && let Some(idx) = target
+                {
+                    patches.push(NodePatch::ScrollVirtualToIndex(id, idx));
+                }
             });
         }));
         self

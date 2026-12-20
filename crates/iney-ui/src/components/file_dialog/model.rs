@@ -562,11 +562,16 @@ pub fn scan_directory(dir: &Path) -> Result<Vec<FileEntry>, String> {
         let path = item.path();
         let name = item.file_name().to_string_lossy().into_owned();
         let is_hidden = name.starts_with('.');
+        // Query symlink metadata once; only issue a second `stat` syscall when the entry is actually a symlink.
         let symlink_meta = item.metadata().ok();
-        let follow_meta = std::fs::metadata(&path).ok();
         let is_symlink = symlink_meta
             .as_ref()
             .is_some_and(|m| m.file_type().is_symlink());
+        let follow_meta = if is_symlink {
+            std::fs::metadata(&path).ok()
+        } else {
+            None
+        };
         let meta = follow_meta.as_ref().or(symlink_meta.as_ref());
         let is_dir = meta.is_some_and(std::fs::Metadata::is_dir);
         let size_bytes = if is_dir {
@@ -581,7 +586,8 @@ pub fn scan_directory(dir: &Path) -> Result<Vec<FileEntry>, String> {
         let extension = if is_dir {
             None
         } else {
-            path.extension()
+            Path::new(&name)
+                .extension()
                 .map(|e| e.to_string_lossy().into_owned())
                 .filter(|s| !s.is_empty())
         };

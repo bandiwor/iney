@@ -368,34 +368,9 @@ pub(crate) fn flush_dirty_effects() {
     }
 
     loop {
-        // Pick the lowest-depth dirty effect first (memos at depth 0/1 before side effects at depth 2)
+        // O(1) pop of lowest-depth dirty effect (memos at depth 0/1 before side effects at depth 2)
         // so diamond dependencies settle glitch-free before user effects observe them.
-        let next = STORE.with(|s| {
-            let mut store = s.borrow_mut();
-            if store.dirty_effects.is_empty() {
-                return None;
-            }
-            let mut best_pos = None;
-            let mut best_depth = u16::MAX;
-            for (pos, &eff_id) in store.dirty_effects.iter().enumerate() {
-                if let Some(eff) = store.effects.get(eff_id.0.index as usize)
-                    && eff.is_alive()
-                    && eff.generation == eff_id.0.generation
-                    && eff.is_dirty()
-                    && eff.depth < best_depth
-                {
-                    best_depth = eff.depth;
-                    best_pos = Some(pos);
-                }
-            }
-            if let Some(pos) = best_pos {
-                Some(store.dirty_effects.swap_remove(pos))
-            } else {
-                store.dirty_effects.clear();
-                None
-            }
-        });
-
+        let next = STORE.with(|s| s.borrow_mut().pop_next_dirty());
         let Some(eff_id) = next else {
             break;
         };

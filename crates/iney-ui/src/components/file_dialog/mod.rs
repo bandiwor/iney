@@ -50,7 +50,11 @@ pub fn file_dialog(
     open: Signal<bool>,
     on_result: impl Fn(FileDialogResult) + 'static,
 ) -> View {
-    let state = FileDialogState::new(config);
+    let state = if open.get_untracked() {
+        FileDialogState::new(config)
+    } else {
+        FileDialogState::new_deferred(config)
+    };
     let on_result: Rc<dyn Fn(FileDialogResult)> = Rc::new(on_result);
 
     // Refresh directory and reset state each time the dialog opens.
@@ -738,7 +742,10 @@ fn build_entry_row(
     index: usize,
     on_confirm: Rc<dyn Fn(FileDialogResult)>,
 ) -> View {
-    let Some(entry) = state.filtered_entries.get_untracked().get(index).cloned() else {
+    let Some(entry) = state
+        .filtered_entries
+        .with_untracked(|v| v.get(index).cloned())
+    else {
         return row().h(32.0);
     };
 
@@ -826,13 +833,19 @@ fn build_entry_row(
                 true
             }
             Key::Space => {
-                if let Some(ent) = st_key.filtered_entries.get_untracked().get(index).cloned() {
+                if let Some(ent) = st_key
+                    .filtered_entries
+                    .with_untracked(|v| v.get(index).cloned())
+                {
                     st_key.toggle_path_selection(&ent);
                 }
                 true
             }
             Key::Enter => {
-                if let Some(ent) = st_key.filtered_entries.get_untracked().get(index).cloned() {
+                if let Some(ent) = st_key
+                    .filtered_entries
+                    .with_untracked(|v| v.get(index).cloned())
+                {
                     if ent.is_dir {
                         st_key.navigate_to(ent.path);
                     } else {

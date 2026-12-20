@@ -117,7 +117,7 @@ struct WaylandWindow {
     configured: bool,
     frame_callback_pending: bool,
     redraw_requested: bool,
-    shm_slots: [Option<ShmSlot>; 2],
+    shm_slots: [Option<ShmSlot>; 3],
 }
 
 #[derive(Default)]
@@ -159,6 +159,7 @@ pub struct WaylandPlatform {
     pointer_focus: Option<WindowId>,
     pointer_pos: Point,
     pointer_enter_serial: u32,
+    last_cursor: Option<(u32, CursorShape)>,
     last_input_serial: u32,
     keyboard_focus: Option<WindowId>,
     touch_focus: HashMap<i32, WindowId>,
@@ -218,6 +219,7 @@ impl WaylandPlatform {
             pointer_focus: None,
             pointer_pos: Point::ZERO,
             pointer_enter_serial: 0,
+            last_cursor: None,
             last_input_serial: 0,
             keyboard_focus: None,
             touch_focus: HashMap::new(),
@@ -494,7 +496,7 @@ impl WaylandPlatform {
         self.conn.flush()
     }
 
-    /// Double-buffered CPU software presentation via `wl_shm` (`memfd_create`).
+    /// Triple-buffered CPU software presentation via `wl_shm` (`memfd_create`).
     pub fn present_shm_rgba8(
         &mut self,
         window: WindowId,
@@ -502,26 +504,52 @@ impl WaylandPlatform {
         physical_height: u32,
         rgba: &[u8],
     ) -> io::Result<()> {
+        self.present_shm_with(window, physical_width, physical_height, |dst| {
+            let src_px = rgba.as_chunks::<4>().0;
+            let dst_px = dst.as_chunks_mut::<4>().0;
+            for (d, s) in dst_px.iter_mut().zip(src_px.iter()) {
+                *d = [s[2], s[1], s[0], s[3]];
+            }
+            Ok(())
+        })
+    }
+
+    /// Triple-buffered `wl_shm` presentation that lets the caller write directly into the mapped
+    /// BGRA8 (`WL_SHM_FORMAT_ARGB8888` / `XRGB8888`) buffer without intermediate allocations.
+    /// Checks all slots for a compositor-released buffer and skips the frame rather than
+    /// overwriting a buffer currently held by the compositor.
+    pub fn present_shm_with(
+        &mut self,
+        window: WindowId,
+        physical_width: u32,
+        physical_height: u32,
+        fill_bgra: impl FnOnce(&mut [u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
         let shm_id = self.globals.shm.ok_or_else(|| {
             io::Error::new(io::ErrorKind::Unsupported, "compositor missing wl_shm")
         })?;
         let w = physical_width.max(1);
         let h = physical_height.max(1);
 
-        let transparent = self.windows.get(&window).is_some_and(|win| win.transparent);
-        let format = if transparent {
-            WL_SHM_FORMAT_ARGB8888
-        } else {
-            WL_SHM_FORMAT_XRGB8888
-        };
-
-        // Pick a non-busy slot (or slot 0 if both busy) and reallocate if resized.
-        let slot_idx = {
+        let (transparent, slot_idx) = {
             let win = self
                 .windows
                 .get(&window)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown Wayland window"))?;
-            usize::from(win.shm_slots[0].as_ref().is_some_and(|s| s.busy))
+            let free_slot = win
+                .shm_slots
+                .iter()
+                .position(|s| s.as_ref().is_none_or(|slot| !slot.busy));
+            (win.transparent, free_slot)
+        };
+        let Some(slot_idx) = slot_idx else {
+            // All triple-buffered SHM slots are still held by the compositor; skip stale frame safely.
+            return Ok(());
+        };
+        let format = if transparent {
+            WL_SHM_FORMAT_ARGB8888
+        } else {
+            WL_SHM_FORMAT_XRGB8888
         };
 
         let needs_alloc = self.windows.get(&window).is_none_or(|win| {
@@ -545,7 +573,7 @@ impl WaylandPlatform {
             }
 
             let mut shm = ShmBuffer::new(w, h)?;
-            shm.write_rgba8(rgba);
+            fill_bgra(shm.bytes_mut())?;
 
             let pool_id = self.conn.alloc_id();
             self.objects.insert(pool_id, ObjectKind::ShmPool);
@@ -585,7 +613,7 @@ impl WaylandPlatform {
                 .get_mut(&window)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown window"))?;
             let slot = win.shm_slots[slot_idx].as_mut().expect("allocated slot");
-            slot.shm.write_rgba8(rgba);
+            fill_bgra(slot.shm.bytes_mut())?;
             slot.busy = true;
             slot.buffer_id
         };
@@ -822,7 +850,7 @@ impl PlatformBackend for WaylandPlatform {
                 configured: false,
                 frame_callback_pending: false,
                 redraw_requested: true,
-                shm_slots: [None, None],
+                shm_slots: [None, None, None],
             },
         );
 
@@ -840,6 +868,11 @@ impl PlatformBackend for WaylandPlatform {
 
     fn set_cursor(&mut self, _window: WindowId, shape: CursorShape) {
         if let Some(csd_id) = self.cursor_shape_device_id {
+            let key = (self.pointer_enter_serial, shape);
+            if self.last_cursor == Some(key) {
+                return;
+            }
+            self.last_cursor = Some(key);
             let code = match shape {
                 CursorShape::Default => 1,
                 CursorShape::Pointer => 4,

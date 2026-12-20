@@ -142,6 +142,10 @@ pub struct VkDeviceFns {
         *mut *mut c_void,
     ) -> VkResult,
     pub unmap_memory: unsafe extern "C" fn(VkDevice, VkDeviceMemory),
+    pub flush_mapped_memory_ranges:
+        unsafe extern "C" fn(VkDevice, u32, *const VkMappedMemoryRange) -> VkResult,
+    pub invalidate_mapped_memory_ranges:
+        unsafe extern "C" fn(VkDevice, u32, *const VkMappedMemoryRange) -> VkResult,
     pub create_image: unsafe extern "C" fn(
         VkDevice,
         *const VkImageCreateInfo,
@@ -310,6 +314,8 @@ impl VkDeviceFns {
             bind_buffer_memory: sym!(c"vkBindBufferMemory"),
             map_memory: sym!(c"vkMapMemory"),
             unmap_memory: sym!(c"vkUnmapMemory"),
+            flush_mapped_memory_ranges: sym!(c"vkFlushMappedMemoryRanges"),
+            invalidate_mapped_memory_ranges: sym!(c"vkInvalidateMappedMemoryRanges"),
             create_image: sym!(c"vkCreateImage"),
             destroy_image: sym!(c"vkDestroyImage"),
             get_image_memory_requirements: sym!(c"vkGetImageMemoryRequirements"),

@@ -16,22 +16,27 @@ impl Scene {
     /// Runs layout over the scene graph and top-layer overlays, skipping the entire tree walk
     /// when only paint-stage properties (hover color, opacity, transform) changed.
     pub fn layout(&mut self, text_engine: &mut TextEngine) {
-        self.apply_patches();
-        if !self.layout_dirty {
-            return;
-        }
-        let Some(root) = self.root else {
-            return;
-        };
-        self.layout_dirty = false;
-        let root_constraints = BoxConstraints::tight(self.viewport);
-        let mut overlays = Vec::new();
-        let size = self.layout_node(root, root_constraints, text_engine, &mut overlays);
-        self.position_node(root, Point::ZERO, size);
+        for _ in 0..2 {
+            self.apply_patches();
+            if !self.layout_dirty {
+                return;
+            }
+            let Some(root) = self.root else {
+                return;
+            };
+            self.layout_dirty = false;
+            let root_constraints = BoxConstraints::tight(self.viewport);
+            let mut overlays = Vec::new();
+            let size = self.layout_node(root, root_constraints, text_engine, &mut overlays);
+            self.position_node(root, Point::ZERO, size);
 
-        // Layout and position top-layer overlays (ModalDialog / Anchor-Positioned Popover) in viewport space.
-        for overlay_id in overlays {
-            self.layout_overlay(overlay_id, text_engine);
+            // Layout and position top-layer overlays (ModalDialog / Anchor-Positioned Popover) in viewport space.
+            for overlay_id in overlays {
+                self.layout_overlay(overlay_id, text_engine);
+            }
+            if self.patches.is_empty() {
+                break;
+            }
         }
     }
 
@@ -268,17 +273,28 @@ impl Scene {
             .clamp(min_h, max_h);
 
         let final_size = constraints.constrain(Size::new(out_w, out_h));
+        let prev_size = self.rect_unchecked(id).size;
         self.set_node_size(id, final_size);
         let is_scrollable = matches!(
             style.overflow,
             Overflow::ScrollY | Overflow::ScrollX | Overflow::ScrollBoth
         );
+        let layout_size_cb = self
+            .node(id)
+            .and_then(|n| n.rare.as_deref())
+            .and_then(|r| r.on_layout_size.clone());
         if let Some(n) = self.node_mut(id) {
             if is_scrollable {
                 n.scroll_mut().content_size =
                     Size::new(content_size.width + pad_x, content_size.height + pad_y);
             }
             n.dirty = DirtyFlags::NONE;
+        }
+        if let Some(cb) = layout_size_cb
+            && ((prev_size.width - final_size.width).abs() > 0.25
+                || (prev_size.height - final_size.height).abs() > 0.25)
+        {
+            cb(final_size);
         }
 
         // Materialize ONLY the visible items of a VirtualList once its viewport height is known!

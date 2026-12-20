@@ -432,5 +432,23 @@ pub trait RenderBackend {
         format: PixelFormat,
         pixels: &[u8],
     ) -> TextureId;
+    /// Uploads only the modified sub-rectangle `(x, y, width, height)` from a full-atlas buffer
+    /// `(atlas_width, atlas_height)`. Defaults to a full upload if the backend doesn't specialize it.
+    #[allow(clippy::too_many_arguments)]
+    fn upload_texture_subrect(
+        &mut self,
+        id: TextureId,
+        atlas_width: u32,
+        atlas_height: u32,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        atlas_pixels: &[u8],
+    ) {
+        let _ = (x, y, width, height);
+        let _ = self.upload_texture(Some(id), atlas_width, atlas_height, format, atlas_pixels);
+    }
     fn render(&mut self, list: &DisplayList) -> std::io::Result<FrameStats>;
 }

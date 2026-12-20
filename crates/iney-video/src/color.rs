@@ -31,6 +31,72 @@ pub fn nv12_to_rgba8(
 
     let uv_stride = width_px.div_ceil(2) * 2;
     let out_pixels = out_rgba.as_chunks_mut::<4>().0;
+    let full_y = y_plane.len() >= width_px * height_px;
+    let full_uv = uv_plane.len() >= height_px.div_ceil(2) * uv_stride;
+
+    // Fast path: process native 4:2:0 2x2 luma/chroma blocks with zero bounds checks so LLVM
+    // auto-vectorizes cleanly and computes chroma terms once per 4 pixels instead of 4 times.
+    if full_y && full_uv && width_px.is_multiple_of(2) && height_px.is_multiple_of(2) {
+        let pair_cols = width_px / 2;
+        for row_pair in 0..(height_px / 2) {
+            let y0_off = (row_pair * 2) * width_px;
+            let y1_off = y0_off + width_px;
+            let uv_off = row_pair * uv_stride;
+
+            let y0_pairs = y_plane[y0_off..y0_off + width_px].as_chunks::<2>().0;
+            let y1_pairs = y_plane[y1_off..y1_off + width_px].as_chunks::<2>().0;
+            let uv_pairs = uv_plane[uv_off..uv_off + uv_stride].as_chunks::<2>().0;
+            let (dst0, dst1) = out_pixels[y0_off..y0_off + width_px * 2].split_at_mut(width_px);
+            let dst0_pairs = dst0.as_chunks_mut::<2>().0;
+            let dst1_pairs = dst1.as_chunks_mut::<2>().0;
+
+            for i in 0..pair_cols {
+                let [u, v] = uv_pairs[i];
+                let cb = i32::from(u) - 128;
+                let cr = i32::from(v) - 128;
+                let r_add = ((rv * 291 * cr) >> 8) + 512;
+                let g_add = ((gu * 291 * cb + gv * 291 * cr) >> 8) + 512;
+                let b_add = ((bu * 291 * cb) >> 8) + 512;
+
+                let [y00, y01] = y0_pairs[i];
+                let l00 = (i32::from(y00) - 16).max(0) * Y_SCALE;
+                let l01 = (i32::from(y01) - 16).max(0) * Y_SCALE;
+                dst0_pairs[i] = [
+                    [
+                        ((l00 + r_add) >> 10).clamp(0, 255) as u8,
+                        ((l00 + g_add) >> 10).clamp(0, 255) as u8,
+                        ((l00 + b_add) >> 10).clamp(0, 255) as u8,
+                        255,
+                    ],
+                    [
+                        ((l01 + r_add) >> 10).clamp(0, 255) as u8,
+                        ((l01 + g_add) >> 10).clamp(0, 255) as u8,
+                        ((l01 + b_add) >> 10).clamp(0, 255) as u8,
+                        255,
+                    ],
+                ];
+
+                let [y10, y11] = y1_pairs[i];
+                let l10 = (i32::from(y10) - 16).max(0) * Y_SCALE;
+                let l11 = (i32::from(y11) - 16).max(0) * Y_SCALE;
+                dst1_pairs[i] = [
+                    [
+                        ((l10 + r_add) >> 10).clamp(0, 255) as u8,
+                        ((l10 + g_add) >> 10).clamp(0, 255) as u8,
+                        ((l10 + b_add) >> 10).clamp(0, 255) as u8,
+                        255,
+                    ],
+                    [
+                        ((l11 + r_add) >> 10).clamp(0, 255) as u8,
+                        ((l11 + g_add) >> 10).clamp(0, 255) as u8,
+                        ((l11 + b_add) >> 10).clamp(0, 255) as u8,
+                        255,
+                    ],
+                ];
+            }
+        }
+        return;
+    }
 
     for row in 0..height_px {
         let luma_row = row * width_px;

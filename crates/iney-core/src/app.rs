@@ -390,6 +390,7 @@ pub mod desktop {
         let mut running = true;
         let mut rendered_frames = 0_u64;
         let mut last_ime_focused = false;
+        let mut last_ime_rect: Option<iney_math::Rect> = None;
         let mut smoothed_fps = max_fps.map_or(60.0_f32, |f| f as f32);
         let mut last_present_instant: Option<Instant> = None;
         let mut last_telemetry_update = Instant::now();
@@ -571,11 +572,17 @@ pub mod desktop {
                 last_anim_tick = None;
             }
 
-            // Sync IME state with text input focus.
+            // Sync IME state with text input focus and cursor anchor geometry.
             let ime_focused = scene.is_text_input_focused();
-            if ime_focused != last_ime_focused {
-                platform.set_ime_state(ime_focused, scene.focused_rect());
+            let cur_ime_rect = if ime_focused {
+                scene.focused_rect()
+            } else {
+                None
+            };
+            if ime_focused != last_ime_focused || (ime_focused && cur_ime_rect != last_ime_rect) {
+                platform.set_ime_state(ime_focused, cur_ime_rect);
                 last_ime_focused = ime_focused;
+                last_ime_rect = cur_ime_rect;
             }
 
             let configured = platform.is_window_configured(window_id);
@@ -696,8 +703,9 @@ pub mod desktop {
                             vk.resize(Size::new(pw as f32, ph as f32), scale);
                             text_engine.sync_atlases(vk);
                             let stats = vk.render(&display_list)?;
-                            let rgba = vk.readback_rgba8()?;
-                            platform.present_shm_rgba8(window_id, pw, ph, &rgba)?;
+                            platform.present_shm_with(window_id, pw, ph, |dst| {
+                                vk.readback_bgra8_into(dst)
+                            })?;
                             stats
                         }
                         ActiveRenderer::Cpu { cpu } => {

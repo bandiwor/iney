@@ -1,7 +1,7 @@
 //! Thread-local generational arena storing signals, effects, and reactive scopes.
 
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
@@ -76,6 +76,8 @@ pub(crate) type WakeCallback = Arc<dyn Fn() + Send + Sync>;
 pub(crate) struct ReactiveStore {
     pub(crate) signals: Vec<SignalSlot>,
     pub(crate) free_signals: Vec<u32>,
+    /// O(1) subscriber lookup index populated lazily for signals with > 16 subscribers.
+    pub(crate) sub_indices: HashMap<u32, HashMap<EffectId, usize>>,
     pub(crate) effects: Vec<EffectSlot>,
     pub(crate) free_effects: Vec<u32>,
     pub(crate) scopes: Vec<ScopeSlot>,
@@ -85,7 +87,8 @@ pub(crate) struct ReactiveStore {
     pub(crate) current_scope: ScopeId,
     pub(crate) tracking_stack: Vec<Option<EffectId>>,
     pub(crate) batch_depth: u32,
-    pub(crate) dirty_effects: Vec<EffectId>,
+    /// O(1) priority buckets by effect depth (0 = memo compute, 1 = memo sync, 2 = user effect).
+    pub(crate) dirty_by_depth: [VecDeque<EffectId>; 3],
     pub(crate) flushing: bool,
     pub(crate) hub: Arc<CrossThreadHub>,
     pub(crate) ui_dirty_hook: Option<Box<dyn FnMut()>>,
@@ -108,6 +111,7 @@ impl ReactiveStore {
         Self {
             signals: Vec::new(),
             free_signals: Vec::new(),
+            sub_indices: HashMap::new(),
             effects: Vec::new(),
             free_effects: Vec::new(),
             scopes: vec![root_slot],
@@ -117,7 +121,7 @@ impl ReactiveStore {
             current_scope: root_id,
             tracking_stack: Vec::new(),
             batch_depth: 0,
-            dirty_effects: Vec::new(),
+            dirty_by_depth: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
             flushing: false,
             hub: Arc::new(CrossThreadHub::new()),
             ui_dirty_hook: None,
@@ -257,12 +261,32 @@ impl ReactiveStore {
         let Some(Some(effect_id)) = self.tracking_stack.last().copied() else {
             return;
         };
-        if let Some(sig) = self.signal_slot_mut(signal_id)
-            && !sig.subscribers.contains(&effect_id)
+        let mut added_sub = false;
+        if let Some(sig) = self.signals.get_mut(signal_id.index as usize)
+            && sig.alive
+            && sig.generation == signal_id.generation
         {
-            sig.subscribers.push(effect_id);
+            if let Some(idx_map) = self.sub_indices.get_mut(&signal_id.index) {
+                if let std::collections::hash_map::Entry::Vacant(e) = idx_map.entry(effect_id) {
+                    let pos = sig.subscribers.len();
+                    sig.subscribers.push(effect_id);
+                    e.insert(pos);
+                    added_sub = true;
+                }
+            } else if !sig.subscribers.contains(&effect_id) {
+                sig.subscribers.push(effect_id);
+                added_sub = true;
+                if sig.subscribers.len() > 16 {
+                    let mut idx_map = HashMap::with_capacity(sig.subscribers.len() * 2);
+                    for (pos, &eid) in sig.subscribers.iter().enumerate() {
+                        idx_map.insert(eid, pos);
+                    }
+                    self.sub_indices.insert(signal_id.index, idx_map);
+                }
+            }
         }
-        if let Some(eff) = self.effect_slot_mut(effect_id)
+        if added_sub
+            && let Some(eff) = self.effect_slot_mut(effect_id)
             && !eff.dependencies.contains(&signal_id)
         {
             eff.dependencies.push(signal_id);
@@ -277,9 +301,28 @@ impl ReactiveStore {
             std::mem::take(&mut eff.dependencies)
         };
         for sig_id in deps {
-            if let Some(sig) = self.signal_slot_mut(sig_id) {
-                sig.subscribers.retain(|sub| *sub != effect_id);
+            self.remove_subscriber(sig_id, effect_id);
+        }
+    }
+
+    pub(crate) fn remove_subscriber(&mut self, signal_id: SlotId, effect_id: EffectId) {
+        let Some(sig) = self.signals.get_mut(signal_id.index as usize) else {
+            return;
+        };
+        if !sig.alive || sig.generation != signal_id.generation {
+            return;
+        }
+        if let Some(idx_map) = self.sub_indices.get_mut(&signal_id.index) {
+            if let Some(pos) = idx_map.remove(&effect_id) {
+                let last_idx = sig.subscribers.len() - 1;
+                sig.subscribers.swap_remove(pos);
+                if pos < last_idx {
+                    let moved = sig.subscribers[pos];
+                    idx_map.insert(moved, pos);
+                }
             }
+        } else if let Some(pos) = sig.subscribers.iter().position(|&e| e == effect_id) {
+            sig.subscribers.swap_remove(pos);
         }
     }
 
@@ -292,14 +335,30 @@ impl ReactiveStore {
             if let Some(eff) = self.effect_slot_mut(sub)
                 && !eff.is_dirty()
             {
+                let bucket = usize::from(eff.depth).min(2);
                 eff.set_dirty(true);
-                self.dirty_effects.push(sub);
+                self.dirty_by_depth[bucket].push_back(sub);
             }
         }
         if let Some(mut hook) = self.ui_dirty_hook.take() {
             hook();
             self.ui_dirty_hook = Some(hook);
         }
+    }
+
+    pub(crate) fn pop_next_dirty(&mut self) -> Option<EffectId> {
+        for bucket in &mut self.dirty_by_depth {
+            while let Some(eff_id) = bucket.pop_front() {
+                if let Some(eff) = self.effects.get(eff_id.0.index as usize)
+                    && eff.is_alive()
+                    && eff.generation == eff_id.0.generation
+                    && eff.is_dirty()
+                {
+                    return Some(eff_id);
+                }
+            }
+        }
+        None
     }
 
     pub(crate) fn dispose_effect(&mut self, effect_id: EffectId) {
@@ -314,6 +373,7 @@ impl ReactiveStore {
     }
 
     pub(crate) fn dispose_signal(&mut self, signal_id: SlotId) {
+        self.sub_indices.remove(&signal_id.index);
         if let Some(sig) = self.signal_slot_mut(signal_id) {
             sig.alive = false;
             sig.value = None;

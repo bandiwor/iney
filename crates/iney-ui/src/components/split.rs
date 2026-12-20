@@ -61,21 +61,32 @@ pub fn resizable_split(
         let ext = Rc::clone(&container_extent);
         move |raw: f32| -> f32 {
             let total = ext.get();
-            let upper = if total > config.min_first + config.min_second + config.handle_size {
-                (total - config.min_second - config.handle_size)
+            if total <= 0.0 {
+                return raw.clamp(config.min_first, config.max_first.max(config.min_first));
+            }
+            let avail = (total - config.handle_size).max(0.0);
+            if avail >= config.min_first + config.min_second {
+                let upper = (avail - config.min_second)
                     .min(config.max_first)
-                    .max(config.min_first)
+                    .max(config.min_first);
+                raw.clamp(config.min_first, upper)
             } else {
-                config.max_first.max(config.min_first)
-            };
-            raw.clamp(config.min_first, upper)
+                // Container is narrower than min_first + min_second + handle: preserve handle & both panes.
+                let upper = (avail - config.min_second)
+                    .max(avail * 0.5)
+                    .min(config.max_first)
+                    .clamp(0.0, avail);
+                let lower = config.min_first.min(upper);
+                raw.clamp(lower, upper)
+            }
         }
     };
 
     let clamp_down = clamp_size.clone();
     let clamp_move = clamp_size.clone();
     let clamp_key = clamp_size.clone();
-    let clamp_dbl = clamp_size;
+    let clamp_dbl = clamp_size.clone();
+    let clamp_layout = clamp_size;
 
     let ds_down = Rc::clone(&drag_start);
     let ds_move = Rc::clone(&drag_start);
@@ -167,43 +178,53 @@ pub fn resizable_split(
         })
         .child(grip);
 
-    match orientation {
-        SplitOrientation::Horizontal => {
-            let ext_cq = Rc::clone(&container_extent);
-            row()
-                .w_full()
-                .h_full()
-                .clip()
-                .container_query(move |w, _| {
-                    if w.is_finite() && w > 0.0 {
-                        ext_cq.set(w);
-                    }
-                })
-                .child(
-                    col()
-                        .h_full()
-                        .bind_width(move || Length::Px(first_size.get().max(config.min_first)))
-                        .clip()
-                        .child(first),
-                )
-                .child(handle)
-                .child(
-                    col()
-                        .flex_grow(1.0)
-                        .min_w(0.0)
-                        .h_full()
-                        .clip()
-                        .child(second),
-                )
+    let ext_layout = Rc::clone(&container_extent);
+    let update_extent = move |size: iney_math::Size| {
+        let extent = match orientation {
+            SplitOrientation::Horizontal => size.width,
+            SplitOrientation::Vertical => size.height,
+        };
+        if extent.is_finite() && extent > 0.0 {
+            ext_layout.set(extent);
+            let cur = first_size.get_untracked();
+            let clamped = clamp_layout(cur);
+            if (clamped - cur).abs() > 0.25 {
+                first_size.set(clamped);
+            }
         }
+    };
+
+    match orientation {
+        SplitOrientation::Horizontal => row()
+            .w_full()
+            .h_full()
+            .clip()
+            .on_layout_size(update_extent)
+            .child(
+                col()
+                    .h_full()
+                    .bind_width(move || Length::Px(first_size.get().max(0.0)))
+                    .clip()
+                    .child(first),
+            )
+            .child(handle)
+            .child(
+                col()
+                    .flex_grow(1.0)
+                    .min_w(0.0)
+                    .h_full()
+                    .clip()
+                    .child(second),
+            ),
         SplitOrientation::Vertical => col()
             .w_full()
             .h_full()
             .clip()
+            .on_layout_size(update_extent)
             .child(
                 col()
                     .w_full()
-                    .bind_height(move || Length::Px(first_size.get().max(config.min_first)))
+                    .bind_height(move || Length::Px(first_size.get().max(0.0)))
                     .clip()
                     .child(first),
             )

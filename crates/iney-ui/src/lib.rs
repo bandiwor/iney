@@ -745,4 +745,104 @@ mod tests {
         app.drop_files(drop_zone_rect.center(), &[PathBuf::from("/tmp/readme.md")]);
         assert_eq!(dropped_files.get().len(), 1);
     }
+
+    #[test]
+    fn desktop_controls_vertical_split_clamp_table_sort_selection_and_keyboard_scroll() {
+        use iney_core::{Scene, col, scene::NodeContent};
+        use iney_math::Size;
+        use iney_platform::{Key, Modifiers};
+        use iney_reactive::{create_signal, reset_runtime};
+        use iney_text::TextEngine;
+
+        reset_runtime();
+        let theme = Theme::new(ThemeTokens::dark(false));
+        let mut engine = TextEngine::new();
+
+        // 1. Both Horizontal and Vertical splits clamp End cleanly to 292px (handle=8, second=200).
+        for axis in [SplitOrientation::Horizontal, SplitOrientation::Vertical] {
+            let mut scene = Scene::new(Size::new(500.0, 500.0), 1.0);
+            let first = create_signal(200.0_f32);
+            let root = resizable_split(theme, axis, first, SplitConfig::default(), col(), col())
+                .mount(&mut scene);
+            scene.set_root(root);
+            scene.layout(&mut engine);
+            let ids = scene.node(root).expect("root").children.clone();
+            scene.set_focus(Some(ids[1]), true);
+            scene.handle_key(Key::End, true, Modifiers::default(), None, None);
+            scene.layout(&mut engine);
+            assert!((first.get() - 292.0).abs() < 0.5, "axis={axis:?}");
+            let lens: Vec<f32> = ids
+                .iter()
+                .map(|&id| {
+                    let r = scene.node_rect(id);
+                    if axis == SplitOrientation::Horizontal {
+                        r.width()
+                    } else {
+                        r.height()
+                    }
+                })
+                .collect();
+            assert_eq!(lens, vec![292.0, 8.0, 200.0], "axis={axis:?}");
+
+            // Shrinking container below previous first_size re-clamps immediately.
+            scene.set_viewport(Size::new(380.0, 380.0), 1.0);
+            scene.layout(&mut engine);
+            assert!(
+                first.get() <= 172.5,
+                "must clamp on shrink: {}",
+                first.get()
+            );
+        }
+
+        // 2. DataTable preserves selected raw entity across sort AND scrolls End row into view.
+        let cols = vec![
+            TableColumn::new("id", "ID", 120.0, |v: &usize| v.to_string()).sort_by(usize::cmp),
+        ];
+        let state = DataTableState::new((0_usize..1000).rev().collect(), &cols);
+        state.selected_visual_row.set(Some(0));
+        let before_raw = state.raw_index_at(0);
+        state.toggle_sort(0, &cols);
+        let after_raw = state
+            .selected_visual_row
+            .get()
+            .and_then(|i| state.raw_index_at(i));
+        assert_eq!(before_raw, after_raw);
+
+        let mut scene = Scene::new(Size::new(480.0, 300.0), 1.0);
+        let root = data_table(theme, state.clone(), cols, 30.0, |_| {}).mount(&mut scene);
+        scene.set_root(root);
+        scene.layout(&mut engine);
+        scene.set_focus(Some(root), true);
+        scene.handle_key(Key::End, true, Modifiers::default(), None, None);
+        scene.layout(&mut engine);
+        let mounted_last = scene.iter_nodes().any(|(_, n)| match &n.content {
+            NodeContent::VirtualList(v) => v.visible_slots.contains_key(&999),
+            _ => false,
+        });
+        assert!(mounted_last, "pressing End must scroll row 999 into view");
+
+        // 3. TreeView scrolls End item into view via keyboard navigation.
+        let roots = create_signal(
+            (0_usize..200)
+                .map(|i| TreeNode::leaf(format!("n-{i}"), format!("Node {i}")))
+                .collect(),
+        );
+        let tv_state = TreeViewState::new();
+        let mut tscene = Scene::new(Size::new(360.0, 240.0), 1.0);
+        let troot = tree_view(theme, roots, tv_state.clone(), |_| {}, None).mount(&mut tscene);
+        tscene.set_root(troot);
+        tscene.layout(&mut engine);
+        tscene.set_focus(Some(troot), true);
+        tscene.handle_key(Key::End, true, Modifiers::default(), None, None);
+        tscene.layout(&mut engine);
+        assert_eq!(tv_state.selected.get().as_deref(), Some("n-199"));
+        let mounted_tree_last = tscene.iter_nodes().any(|(_, n)| match &n.content {
+            NodeContent::VirtualList(v) => v.visible_slots.contains_key(&199),
+            _ => false,
+        });
+        assert!(
+            mounted_tree_last,
+            "pressing End in tree_view must scroll node 199 into view"
+        );
+    }
 }

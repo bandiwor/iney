@@ -33,10 +33,50 @@ pub(super) fn effective_node_transform(rect: Rect, raw: Transform2D) -> Transfor
 }
 
 impl Scene {
+    /// Pre-allocates/upserts all visible image nodes into the RGBA8 atlas BEFORE emitting any
+    /// `TexturedQuad` commands so an atlas resize/growth never invalidates earlier quads in the same frame.
+    fn prepare_images(&mut self, text_engine: &mut TextEngine) {
+        if self.image_nodes.is_empty() {
+            return;
+        }
+        let ids = self.image_nodes.clone();
+        for _pass in 0..2 {
+            let start_gen = text_engine.rgba_atlas_generation();
+            for &id in &ids {
+                let Some(n) = self.node_mut(id) else {
+                    continue;
+                };
+                if !n.is_visible() {
+                    continue;
+                }
+                let NodeContent::Image(img) = &mut n.content else {
+                    continue;
+                };
+                if img.width == 0 || img.height == 0 {
+                    continue;
+                }
+                let stale = img
+                    .atlas_slot
+                    .is_none_or(|(_, g, _)| g != text_engine.rgba_atlas_generation());
+                if img.dirty || stale {
+                    let prev = img.atlas_slot.map(|(_, g, a)| (g, a));
+                    img.atlas_slot =
+                        text_engine.upsert_rgba_image(prev, img.width, img.height, &img.rgba);
+                    img.dirty = false;
+                }
+            }
+            if text_engine.rgba_atlas_generation() == start_gen {
+                break;
+            }
+        }
+    }
+
     pub fn paint(&mut self, text_engine: &mut TextEngine, list: &mut DisplayList) {
         let Some(root) = self.root else {
+            self.needs_redraw = false;
             return;
         };
+        self.prepare_images(text_engine);
         let viewport_clip = Rect::from_origin_size(Point::ZERO, self.viewport);
         let mut overlays = Vec::new();
         self.paint_node(root, viewport_clip, text_engine, list, &mut overlays);
@@ -103,6 +143,8 @@ impl Scene {
                 list,
             );
         }
+        // Current scene state has now been painted; only subsequent mutations/patches should request another frame.
+        self.needs_redraw = false;
     }
 
     fn paint_overlay(
@@ -515,31 +557,38 @@ impl Scene {
                     );
                 }
                 let track_pad = 4.0;
-                let track_h = (view_h - track_pad * 2.0).max(20.0);
-                let thumb_h = ((view_h / content_h) * track_h).clamp(28.0, track_h);
-                let thumb_y =
-                    rect.top() + track_pad + (scroll_y / max_scroll) * (track_h - thumb_h);
-                let thumb_w = if self.preferences.high_contrast {
-                    8.0
-                } else {
-                    6.0
-                };
-                let thumb_color = match (
-                    self.preferences.color_scheme,
-                    self.preferences.high_contrast,
-                ) {
-                    (ColorScheme::Dark, true) => Color::oklch(0.82, 0.02, 255.0),
-                    (ColorScheme::Dark, false) => Color::oklch(0.68, 0.02, 255.0).with_alpha(0.55),
-                    (ColorScheme::Light, true) => Color::oklch(0.28, 0.02, 255.0),
-                    (ColorScheme::Light, false) => Color::oklch(0.45, 0.02, 255.0).with_alpha(0.50),
-                };
-                list.push_solid_quad(
-                    Rect::new(rect.right() - thumb_w - 3.0, thumb_y, thumb_w, thumb_h),
-                    Corners::all(thumb_w * 0.5),
-                    thumb_color,
-                    Color::TRANSPARENT,
-                    0.0,
-                );
+                let track_h = view_h - track_pad * 2.0;
+                if track_h >= 10.0 {
+                    let min_thumb = 28.0_f32.min(track_h);
+                    let thumb_h = ((view_h / content_h) * track_h).clamp(min_thumb, track_h);
+                    let thumb_y =
+                        rect.top() + track_pad + (scroll_y / max_scroll) * (track_h - thumb_h);
+                    let thumb_w = if self.preferences.high_contrast {
+                        8.0
+                    } else {
+                        6.0
+                    };
+                    let thumb_color = match (
+                        self.preferences.color_scheme,
+                        self.preferences.high_contrast,
+                    ) {
+                        (ColorScheme::Dark, true) => Color::oklch(0.82, 0.02, 255.0),
+                        (ColorScheme::Dark, false) => {
+                            Color::oklch(0.68, 0.02, 255.0).with_alpha(0.55)
+                        }
+                        (ColorScheme::Light, true) => Color::oklch(0.28, 0.02, 255.0),
+                        (ColorScheme::Light, false) => {
+                            Color::oklch(0.45, 0.02, 255.0).with_alpha(0.50)
+                        }
+                    };
+                    list.push_solid_quad(
+                        Rect::new(rect.right() - thumb_w - 3.0, thumb_y, thumb_w, thumb_h),
+                        Corners::all(thumb_w * 0.5),
+                        thumb_color,
+                        Color::TRANSPARENT,
+                        0.0,
+                    );
+                }
             }
         }
 

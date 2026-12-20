@@ -56,6 +56,14 @@ impl std::fmt::Debug for FileDialogState {
 
 impl FileDialogState {
     pub fn new(config_sig: Signal<FileDialogConfig>) -> Self {
+        let state = Self::new_deferred(config_sig);
+        state.reload_current_dir();
+        state
+    }
+
+    /// Creates a dialog controller without immediately scanning the filesystem
+    /// (used by [`super::file_dialog`] when mounted closed so startup does zero disk I/O).
+    pub fn new_deferred(config_sig: Signal<FileDialogConfig>) -> Self {
         let cfg = config_sig.get_untracked();
         let initial_dir = cfg.resolved_initial_dir();
         let places = discover_quick_places(&cfg.custom_places);
@@ -64,7 +72,7 @@ impl FileDialogState {
             .initial_filter_index
             .min(filters.len().saturating_sub(1));
 
-        let state = Self {
+        Self {
             config: config_sig,
             current_dir: create_signal(initial_dir),
             raw_entries: create_signal(Vec::new()),
@@ -88,9 +96,7 @@ impl FileDialogState {
             history_back: Rc::new(RefCell::new(Vec::new())),
             history_fwd: Rc::new(RefCell::new(Vec::new())),
             last_click: Rc::new(RefCell::new(None)),
-        };
-        state.reload_current_dir();
-        state
+        }
     }
 
     /// Re-initializes dialog state from current `config` (called each time the dialog opens).
@@ -165,36 +171,36 @@ impl FileDialogState {
         let sort_key = self.sort_key.get_untracked();
         let sort_order = self.sort_order.get_untracked();
 
-        let mut list: Vec<FileEntry> = self
-            .raw_entries
-            .get_untracked()
-            .into_iter()
-            .filter(|entry| {
-                if !show_hidden && entry.is_hidden {
-                    return false;
-                }
-                // Live search box matches both substring and `*`/`?` glob expressions.
-                if !query_trimmed.is_empty() {
-                    let matched = if query_is_glob {
-                        glob_matches(query_trimmed, &entry.name, false)
-                    } else {
-                        entry.name.to_lowercase().contains(&query_lc)
-                    };
-                    if !matched {
+        let mut list: Vec<FileEntry> = self.raw_entries.with_untracked(|raw| {
+            raw.iter()
+                .filter(|entry| {
+                    if !show_hidden && entry.is_hidden {
                         return false;
                     }
-                }
-                if mode.is_folder_only() {
-                    // Folder picker focuses exclusively on directories (filtering folders if rules apply).
-                    return entry.is_dir && filter.matches(entry);
-                }
-                if entry.is_dir {
-                    // Directories stay visible in file & mixed modes so users can always navigate!
-                    return true;
-                }
-                filter.matches(entry)
-            })
-            .collect();
+                    // Live search box matches both substring and `*`/`?` glob expressions.
+                    if !query_trimmed.is_empty() {
+                        let matched = if query_is_glob {
+                            glob_matches(query_trimmed, &entry.name, false)
+                        } else {
+                            entry.name.to_lowercase().contains(&query_lc)
+                        };
+                        if !matched {
+                            return false;
+                        }
+                    }
+                    if mode.is_folder_only() {
+                        // Folder picker focuses exclusively on directories (filtering folders if rules apply).
+                        return entry.is_dir && filter.matches(entry);
+                    }
+                    if entry.is_dir {
+                        // Directories stay visible in file & mixed modes so users can always navigate!
+                        return true;
+                    }
+                    filter.matches(entry)
+                })
+                .cloned()
+                .collect()
+        });
 
         sort_entries(&mut list, sort_key, sort_order);
         let count = list.len();
@@ -307,7 +313,7 @@ impl FileDialogState {
     }
 
     pub fn is_path_selected(&self, path: &Path) -> bool {
-        self.selected.get().iter().any(|p| p == path)
+        self.selected.with(|sel| sel.iter().any(|p| p == path))
     }
 
     pub fn toggle_path_selection(&self, entry: &FileEntry) {
@@ -340,8 +346,9 @@ impl FileDialogState {
     /// - Double-click on a selectable file in single-file mode returns `Some(result)` to confirm immediately.
     /// - Single-click selects/toggles selectable items, or opens folders when in file-only modes.
     pub fn handle_row_click(&self, index: usize) -> Option<FileDialogResult> {
-        let entries = self.filtered_entries.get_untracked();
-        let entry = entries.get(index)?.clone();
+        let entry = self
+            .filtered_entries
+            .with_untracked(|v| v.get(index).cloned())?;
         self.focused_index.set(Some(index));
 
         let now = Instant::now();
@@ -387,18 +394,19 @@ impl FileDialogState {
         if !mode.allows_multiple() {
             return;
         }
-        let entries = self.filtered_entries.get_untracked();
-        self.selected.update(|sel| {
-            for entry in &entries {
-                let ok = if entry.is_dir {
-                    mode.allows_folders()
-                } else {
-                    mode.allows_files()
-                };
-                if ok && !sel.contains(&entry.path) {
-                    sel.push(entry.path.clone());
+        self.filtered_entries.with_untracked(|entries| {
+            self.selected.update(|sel| {
+                for entry in entries {
+                    let ok = if entry.is_dir {
+                        mode.allows_folders()
+                    } else {
+                        mode.allows_files()
+                    };
+                    if ok && !sel.contains(&entry.path) {
+                        sel.push(entry.path.clone());
+                    }
                 }
-            }
+            });
         });
     }
 

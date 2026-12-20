@@ -9,8 +9,8 @@ use super::resources::{create_gpu_image, create_host_buffer, create_render_targe
 use super::sys::*;
 use super::{
     BLUR_FRAG_SPV, BLUR_VERT_SPV, BlurPushConstants, FnCreateDevice, FnDestroyInstance,
-    FnEnumDevExt, FnEnumPhys, FnMemProps, FnQueueProps, GpuInstance, MAX_INSTANCES, SDF_FRAG_SPV,
-    SDF_VERT_SPV, SdfPushConstants, VulkanRenderer, check,
+    FnEnumDevExt, FnEnumPhys, FnMemProps, FnQueueProps, GpuInstance, INITIAL_INSTANCES,
+    SDF_FRAG_SPV, SDF_VERT_SPV, SdfPushConstants, VulkanRenderer, check,
 };
 
 impl VulkanRenderer {
@@ -431,13 +431,15 @@ impl VulkanRenderer {
         })?;
         let [sdf_desc_set, blur_desc_down, blur_desc_up] = desc_sets;
 
-        // Compact host-coherent instance SSBO (1 MB for 8k instances) + 512 KB growable staging buffer.
+        // Growable host-coherent instance SSBO (starts at 1 MiB for 8k instances) +
+        // CPU-cached growable staging buffer for fast atlas uploads and GPU->CPU readback.
         let instance_buf = create_host_buffer(
             device,
             &fns,
             &mem_props,
-            (MAX_INSTANCES * size_of::<GpuInstance>()) as u64,
+            (INITIAL_INSTANCES * size_of::<GpuInstance>()) as u64,
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            false,
         )?;
         let staging_buf = create_host_buffer(
             device,
@@ -445,6 +447,7 @@ impl VulkanRenderer {
             &mem_props,
             512 * 1024,
             VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            true,
         )?;
 
         let w = physical_width.max(1);

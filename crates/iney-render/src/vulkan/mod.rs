@@ -31,7 +31,7 @@ pub(super) const SDF_FRAG_SPV: &[u8] =
 pub(super) const BLUR_VERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/blur.vert.spv"));
 pub(super) const BLUR_FRAG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/blur.frag.spv"));
 
-pub(super) const MAX_INSTANCES: usize = 8_192;
+pub(super) const INITIAL_INSTANCES: usize = 8_192;
 
 /// 128-byte std430 instance record uploaded directly to the GPU SSBO.
 #[repr(C)]
@@ -96,6 +96,7 @@ pub(super) struct GpuBuffer {
     memory: VkDeviceMemory,
     size: u64,
     mapped: *mut u8,
+    coherent: bool,
 }
 
 /// Direct Vulkan 1.3+ GPU renderer supporting both zero-copy Wayland DMA-BUF presentation and
@@ -242,8 +243,41 @@ impl VulkanRenderer {
         self.active_target = slot % self.targets.len();
     }
 
-    /// Copies the last rendered target back to CPU RGBA8 bytes (used in GPU tests & screenshots).
-    pub fn readback_rgba8(&mut self) -> io::Result<Vec<u8>> {
+    fn flush_staging(&self) -> io::Result<()> {
+        if self.staging_buf.coherent {
+            return Ok(());
+        }
+        let range = VkMappedMemoryRange {
+            s_type: VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+            p_next: ptr::null(),
+            memory: self.staging_buf.memory,
+            offset: 0,
+            size: VK_WHOLE_SIZE,
+        };
+        // SAFETY: flushing non-coherent mapped staging memory before GPU transfer read.
+        check("vkFlushMappedMemoryRanges", unsafe {
+            (self.fns.flush_mapped_memory_ranges)(self.device, 1, &raw const range)
+        })
+    }
+
+    fn invalidate_staging(&self) -> io::Result<()> {
+        if self.staging_buf.coherent {
+            return Ok(());
+        }
+        let range = VkMappedMemoryRange {
+            s_type: VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+            p_next: ptr::null(),
+            memory: self.staging_buf.memory,
+            offset: 0,
+            size: VK_WHOLE_SIZE,
+        };
+        // SAFETY: invalidating non-coherent mapped staging memory before CPU readback.
+        check("vkInvalidateMappedMemoryRanges", unsafe {
+            (self.fns.invalidate_mapped_memory_ranges)(self.device, 1, &raw const range)
+        })
+    }
+
+    fn copy_active_target_to_staging(&mut self) -> io::Result<(usize, u32)> {
         let byte_len = u64::from(self.width) * u64::from(self.height) * 4;
         if byte_len > self.staging_buf.size {
             self.recreate_staging_buffer(byte_len)?;
@@ -299,18 +333,41 @@ impl VulkanRenderer {
             );
         })?;
         self.targets[self.active_target].layout = VK_IMAGE_LAYOUT_GENERAL;
+        self.invalidate_staging()?;
+        Ok((byte_len as usize, fmt))
+    }
 
-        let mut out = vec![0_u8; byte_len as usize];
-        // SAFETY: staging_buf is persistently mapped host-coherent memory of size >= byte_len.
-        unsafe {
-            ptr::copy_nonoverlapping(self.staging_buf.mapped, out.as_mut_ptr(), out.len());
-        }
+    /// Copies the last rendered target back to CPU RGBA8 bytes (used in GPU tests & screenshots).
+    pub fn readback_rgba8(&mut self) -> io::Result<Vec<u8>> {
+        let (byte_len, fmt) = self.copy_active_target_to_staging()?;
+        // SAFETY: staging_buf is persistently mapped and invalidated with size >= byte_len.
+        let src = unsafe { std::slice::from_raw_parts(self.staging_buf.mapped, byte_len) };
+        let mut out = src.to_vec();
         if fmt == VK_FORMAT_B8G8R8A8_SRGB {
             for px in out.as_chunks_mut::<4>().0 {
                 px.swap(0, 2);
             }
         }
         Ok(out)
+    }
+
+    /// Copies the last rendered target directly into a caller-owned BGRA8 buffer (e.g. `wl_shm`),
+    /// avoiding temporary heap allocations and redundant channel swaps.
+    pub fn readback_bgra8_into(&mut self, dst: &mut [u8]) -> io::Result<()> {
+        let (byte_len, fmt) = self.copy_active_target_to_staging()?;
+        let copy_len = byte_len.min(dst.len());
+        // SAFETY: staging_buf is persistently mapped and invalidated with size >= copy_len.
+        let src = unsafe { std::slice::from_raw_parts(self.staging_buf.mapped, copy_len) };
+        if fmt == VK_FORMAT_B8G8R8A8_SRGB {
+            dst[..copy_len].copy_from_slice(src);
+        } else {
+            let src_px = src.as_chunks::<4>().0;
+            let dst_px = dst[..copy_len].as_chunks_mut::<4>().0;
+            for (d, s) in dst_px.iter_mut().zip(src_px.iter()) {
+                *d = [s[2], s[1], s[0], s[3]];
+            }
+        }
+        Ok(())
     }
 
     fn recreate_staging_buffer(&mut self, min_size: u64) -> io::Result<()> {
@@ -323,6 +380,22 @@ impl VulkanRenderer {
             &self.mem_props,
             min_size.next_power_of_two(),
             VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            true,
+        )?;
+        Ok(())
+    }
+
+    fn recreate_instance_buffer(&mut self, min_size: u64) -> io::Result<()> {
+        // SAFETY: waiting idle before freeing instance SSBO.
+        unsafe { (self.fns.device_wait_idle)(self.device) };
+        destroy_gpu_buffer(self.device, &self.fns, &self.instance_buf);
+        self.instance_buf = create_host_buffer(
+            self.device,
+            &self.fns,
+            &self.mem_props,
+            min_size.next_power_of_two(),
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            false,
         )?;
         Ok(())
     }
@@ -656,6 +729,7 @@ impl RenderBackend for VulkanRenderer {
         unsafe {
             ptr::copy_nonoverlapping(pixels.as_ptr(), self.staging_buf.mapped, pixels.len());
         }
+        let _ = self.flush_staging();
 
         let cur = if is_r8 {
             &self.r8_atlas_img
@@ -745,15 +819,135 @@ impl RenderBackend for VulkanRenderer {
         tid
     }
 
+    fn upload_texture_subrect(
+        &mut self,
+        id: TextureId,
+        atlas_width: u32,
+        atlas_height: u32,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        atlas_pixels: &[u8],
+    ) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let is_r8 = format == PixelFormat::R8;
+        let cur = if is_r8 {
+            &self.r8_atlas_img
+        } else {
+            &self.rgba_atlas_img
+        };
+        if cur.width != atlas_width
+            || cur.height != atlas_height
+            || x.saturating_add(width) > atlas_width
+            || y.saturating_add(height) > atlas_height
+        {
+            let _ = self.upload_texture(Some(id), atlas_width, atlas_height, format, atlas_pixels);
+            return;
+        }
+
+        let bpp: usize = if is_r8 { 1 } else { 4 };
+        let sub_row_bytes = (width as usize) * bpp;
+        let sub_total = sub_row_bytes * (height as usize);
+        let atlas_stride = (atlas_width as usize) * bpp;
+        if (sub_total as u64) > self.staging_buf.size
+            && self.recreate_staging_buffer(sub_total as u64).is_err()
+        {
+            return;
+        }
+
+        for row in 0..(height as usize) {
+            let src_off = ((y as usize) + row) * atlas_stride + (x as usize) * bpp;
+            if src_off + sub_row_bytes <= atlas_pixels.len() {
+                // SAFETY: staging_buf is persistently mapped with size >= sub_total.
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        atlas_pixels.as_ptr().add(src_off),
+                        self.staging_buf.mapped.add(row * sub_row_bytes),
+                        sub_row_bytes,
+                    );
+                }
+            }
+        }
+        let _ = self.flush_staging();
+
+        let (img, old_layout) = if is_r8 {
+            (self.r8_atlas_img.image, self.r8_atlas_img.layout)
+        } else {
+            (self.rgba_atlas_img.image, self.rgba_atlas_img.layout)
+        };
+
+        let _ = self.record_and_submit(|fns, cmd| {
+            cmd_transition(
+                fns,
+                cmd,
+                img,
+                old_layout,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            );
+            let copy = VkBufferImageCopy {
+                buffer_offset: 0,
+                buffer_row_length: 0,
+                buffer_image_height: 0,
+                image_subresource: VkImageSubresourceLayers {
+                    aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                image_offset: VkOffset3D {
+                    x: x as i32,
+                    y: y as i32,
+                    z: 0,
+                },
+                image_extent: VkExtent3D {
+                    width,
+                    height,
+                    depth: 1,
+                },
+            };
+            // SAFETY: valid sub-rectangle buffer-to-image upload.
+            unsafe {
+                (fns.cmd_copy_buffer_to_image)(
+                    cmd,
+                    self.staging_buf.buffer,
+                    img,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    1,
+                    &raw const copy,
+                );
+            }
+            cmd_transition(
+                fns,
+                cmd,
+                img,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            );
+        });
+
+        if is_r8 {
+            self.r8_atlas_img.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        } else {
+            self.rgba_atlas_img.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        }
+    }
+
     fn render(&mut self, list: &DisplayList) -> io::Result<FrameStats> {
         let start = Instant::now();
         let batches = self.encode_display_list(list);
         let total_instances = self.staged_instances.len() as u32;
 
-        // Upload staged instances into persistent host-coherent SSBO.
+        // Upload staged instances into persistent host-coherent SSBO, growing dynamically if needed.
         if !self.staged_instances.is_empty() {
             let bytes = self.staged_instances.len() * size_of::<GpuInstance>();
-            // SAFETY: `instance_buf.mapped` is valid for MAX_INSTANCES * 128 bytes.
+            if (bytes as u64) > self.instance_buf.size {
+                self.recreate_instance_buffer(bytes as u64)?;
+            }
+            // SAFETY: `instance_buf.mapped` is valid for at least `bytes` bytes.
             unsafe {
                 ptr::copy_nonoverlapping(
                     self.staged_instances.as_ptr().cast::<u8>(),
@@ -1079,5 +1273,28 @@ mod tests {
         list.clear(Color::oklch(0.20, 0.02, 255.0));
         let stats = vk.render(&list).expect("dmabuf render");
         assert_eq!(stats.instances, 0);
+    }
+
+    #[test]
+    fn live_vulkan_grows_ssbo_past_initial_8192_instances() {
+        let Ok(mut vk) = VulkanRenderer::new(420, 380, 1.0, false) else {
+            return;
+        };
+        let mut list = DisplayList::default();
+        list.clear(Color::BLACK);
+        for i in 0..9_000_usize {
+            list.push_solid_quad(
+                Rect::new((i % 100) as f32 * 4.0, (i / 100) as f32 * 4.0, 4.0, 4.0),
+                Corners::ZERO,
+                Color::WHITE,
+                Color::TRANSPARENT,
+                0.0,
+            );
+        }
+        let stats = vk.render(&list).expect("render 9000 instances");
+        assert_eq!(stats.instances, 9_000);
+        let rgba = vk.readback_rgba8().expect("readback");
+        let idx = (358 * 420 + 398) * 4;
+        assert_eq!(&rgba[idx..idx + 4], &[255, 255, 255, 255]);
     }
 }

@@ -263,6 +263,8 @@ pub struct TextEngine {
     rgba_atlas: ShelfAtlas,
     r8_tex_id: Option<TextureId>,
     rgba_tex_id: Option<TextureId>,
+    r8_uploaded_size: (u32, u32),
+    rgba_uploaded_size: (u32, u32),
     glyph_cache: HashMap<GlyphKey, Option<CachedGlyph>>,
 }
 
@@ -290,31 +292,89 @@ impl TextEngine {
             rgba_atlas: ShelfAtlas::new(128, 128, PixelFormat::Rgba8),
             r8_tex_id: None,
             rgba_tex_id: None,
+            r8_uploaded_size: (0, 0),
+            rgba_uploaded_size: (0, 0),
             glyph_cache: HashMap::with_capacity(512),
         }
     }
 
-    /// Uploads dirty glyph atlas pages to the active `RenderBackend` (Vulkan or CPU).
+    /// Uploads dirty glyph/image atlas regions to the active `RenderBackend` (Vulkan or CPU),
+    /// using incremental sub-rectangle transfers whenever atlas dimensions are unchanged.
     pub fn sync_atlases(&mut self, backend: &mut dyn RenderBackend) {
-        if self.r8_atlas.take_dirty() || self.r8_tex_id.is_none() {
+        let r8_size = (self.r8_atlas.width(), self.r8_atlas.height());
+        if self.r8_tex_id.is_none() || self.r8_uploaded_size != r8_size {
+            let _ = self.r8_atlas.take_dirty_rect();
             let id = backend.upload_texture(
                 self.r8_tex_id,
-                self.r8_atlas.width(),
-                self.r8_atlas.height(),
+                r8_size.0,
+                r8_size.1,
                 PixelFormat::R8,
                 self.r8_atlas.pixels(),
             );
             self.r8_tex_id = Some(id);
+            self.r8_uploaded_size = r8_size;
+        } else if let Some((x, y, w, h)) = self.r8_atlas.take_dirty_rect()
+            && let Some(id) = self.r8_tex_id
+        {
+            if x == 0 && y == 0 && w == r8_size.0 && h == r8_size.1 {
+                backend.upload_texture(
+                    Some(id),
+                    r8_size.0,
+                    r8_size.1,
+                    PixelFormat::R8,
+                    self.r8_atlas.pixels(),
+                );
+            } else {
+                backend.upload_texture_subrect(
+                    id,
+                    r8_size.0,
+                    r8_size.1,
+                    x,
+                    y,
+                    w,
+                    h,
+                    PixelFormat::R8,
+                    self.r8_atlas.pixels(),
+                );
+            }
         }
-        if self.rgba_atlas.take_dirty() || self.rgba_tex_id.is_none() {
+
+        let rgba_size = (self.rgba_atlas.width(), self.rgba_atlas.height());
+        if self.rgba_tex_id.is_none() || self.rgba_uploaded_size != rgba_size {
+            let _ = self.rgba_atlas.take_dirty_rect();
             let id = backend.upload_texture(
                 self.rgba_tex_id,
-                self.rgba_atlas.width(),
-                self.rgba_atlas.height(),
+                rgba_size.0,
+                rgba_size.1,
                 PixelFormat::Rgba8,
                 self.rgba_atlas.pixels(),
             );
             self.rgba_tex_id = Some(id);
+            self.rgba_uploaded_size = rgba_size;
+        } else if let Some((x, y, w, h)) = self.rgba_atlas.take_dirty_rect()
+            && let Some(id) = self.rgba_tex_id
+        {
+            if x == 0 && y == 0 && w == rgba_size.0 && h == rgba_size.1 {
+                backend.upload_texture(
+                    Some(id),
+                    rgba_size.0,
+                    rgba_size.1,
+                    PixelFormat::Rgba8,
+                    self.rgba_atlas.pixels(),
+                );
+            } else {
+                backend.upload_texture_subrect(
+                    id,
+                    rgba_size.0,
+                    rgba_size.1,
+                    x,
+                    y,
+                    w,
+                    h,
+                    PixelFormat::Rgba8,
+                    self.rgba_atlas.pixels(),
+                );
+            }
         }
     }
 
@@ -326,8 +386,13 @@ impl TextEngine {
         self.rgba_tex_id.unwrap_or(TextureId::RGBA_DEFAULT)
     }
 
+    pub fn rgba_atlas_generation(&self) -> u64 {
+        self.rgba_atlas.generation()
+    }
+
     /// Uploads or updates an RGBA8 image/video frame inside the shared RGBA8 shelf atlas
-    /// (zero allocation churn when dimensions stay constant across frames).
+    /// (zero allocation churn when dimensions stay constant across frames, growing the atlas
+    /// cleanly up to `4096×4096` before ever recycling pages).
     pub fn upsert_rgba_image(
         &mut self,
         prev: Option<(u64, AtlasAlloc)>,
@@ -340,14 +405,7 @@ impl TextEngine {
             let new_h = (height + 4)
                 .next_power_of_two()
                 .max(self.rgba_atlas.height());
-            let next_gen = self.rgba_atlas.generation() + 1;
-            self.rgba_atlas = ShelfAtlas::new(new_w, new_h, PixelFormat::Rgba8);
-            // Bump generation past previous so callers detect re-allocation cleanly.
-            while self.rgba_atlas.generation() < next_gen {
-                self.rgba_atlas.clear();
-            }
-            self.glyph_cache
-                .retain(|_, v| v.is_none_or(|g| !g.is_color));
+            self.grow_rgba_atlas(new_w, new_h);
         }
         let cur_gen = self.rgba_atlas.generation();
         if let Some((gen_id, alloc)) = prev
@@ -358,13 +416,33 @@ impl TextEngine {
             self.rgba_atlas.update_region(alloc, rgba);
             return Some((self.rgba_texture_id(), cur_gen, alloc));
         }
-        let alloc = self.rgba_atlas.allocate(width, height, rgba).or_else(|| {
-            self.rgba_atlas.clear();
-            self.glyph_cache
-                .retain(|_, v| v.is_none_or(|g| !g.is_color));
-            self.rgba_atlas.allocate(width, height, rgba)
-        })?;
+        let alloc = if let Some(a) = self.rgba_atlas.allocate(width, height, rgba) {
+            a
+        } else {
+            let cur_w = self.rgba_atlas.width();
+            let cur_h = self.rgba_atlas.height();
+            let next_w = (cur_w * 2).min(4096).max((width + 4).next_power_of_two());
+            let next_h = (cur_h * 2).min(4096).max((height + 4).next_power_of_two());
+            if next_w > cur_w || next_h > cur_h {
+                self.grow_rgba_atlas(next_w, next_h);
+            } else {
+                self.rgba_atlas.clear();
+                self.glyph_cache
+                    .retain(|_, v| v.is_none_or(|g| !g.is_color));
+            }
+            self.rgba_atlas.allocate(width, height, rgba)?
+        };
         Some((self.rgba_texture_id(), self.rgba_atlas.generation(), alloc))
+    }
+
+    fn grow_rgba_atlas(&mut self, new_w: u32, new_h: u32) {
+        let next_gen = self.rgba_atlas.generation() + 1;
+        self.rgba_atlas = ShelfAtlas::new(new_w, new_h, PixelFormat::Rgba8);
+        while self.rgba_atlas.generation() < next_gen {
+            self.rgba_atlas.clear();
+        }
+        self.glyph_cache
+            .retain(|_, v| v.is_none_or(|g| !g.is_color));
     }
 
     /// Shapes, wraps, and aligns `text` at `scale_factor` inside an optional `max_width` (logical px).
@@ -473,13 +551,9 @@ impl TextEngine {
                 let run = glyph_run.run();
                 let font_data = run.font();
                 let font_size = run.font_size();
+                let size_q4 = (font_size * 4.0).round() as u32;
                 let tint = color_override.unwrap_or(glyph_run.style().brush.0);
 
-                let Some(font_ref) =
-                    FontRef::from_index(font_data.data.as_ref(), font_data.index as usize)
-                else {
-                    continue;
-                };
                 let blob_id = font_data.data.id();
                 let font_index = font_data.index;
                 let mut coord_buf = [0_i16; 8];
@@ -491,6 +565,7 @@ impl TextEngine {
                 let norm_coords = &coord_buf[..coord_len];
                 let coords_hash = hash_coords(norm_coords);
                 let hinted = scale <= 1.5;
+                let mut cached_font_ref: Option<FontRef<'_>> = None;
 
                 for glyph in glyph_run.positioned_glyphs() {
                     let phys_x = origin_px_x + glyph.x;
@@ -507,15 +582,36 @@ impl TextEngine {
                         blob_id,
                         font_index,
                         glyph.id as u16,
-                        (font_size * 4.0).round() as u32,
+                        size_q4,
                         subpx_x,
                         coords_hash,
                         hinted,
                     );
 
-                    let cached = self.get_or_rasterize_glyph(key, font_ref, font_size, norm_coords);
-                    let Some(cg) = cached else {
-                        continue;
+                    let cg = if let Some(&cached) = self.glyph_cache.get(&key) {
+                        let Some(g) = cached else {
+                            continue;
+                        };
+                        g
+                    } else {
+                        let font_ref = if let Some(fr) = cached_font_ref {
+                            fr
+                        } else {
+                            let Some(fr) = FontRef::from_index(
+                                font_data.data.as_ref(),
+                                font_data.index as usize,
+                            ) else {
+                                break;
+                            };
+                            cached_font_ref = Some(fr);
+                            fr
+                        };
+                        let Some(g) =
+                            self.get_or_rasterize_glyph(key, font_ref, font_size, norm_coords)
+                        else {
+                            continue;
+                        };
+                        g
                     };
 
                     // Snap final physical pixel position to exact integers so 1:1 atlas texels never blur.

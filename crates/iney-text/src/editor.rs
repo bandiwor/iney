@@ -1,17 +1,38 @@
 //! Interactive single-line / multi-line text editing state machine supporting selection,
-//! word navigation, clipboard, IME preedit/commit, and undo/redo history.
+//! word navigation, clipboard, IME preedit/commit, and memory-bounded delta undo/redo history.
 
+use std::collections::VecDeque;
 use std::ops::Range;
 
-/// Interactive text buffer with selection anchor, caret, IME composition, and undo stack.
+const MAX_UNDO_OPS: usize = 256;
+const MAX_UNDO_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+struct EditDelta {
+    start: usize,
+    deleted: String,
+    inserted: String,
+    caret_before: usize,
+    caret_after: usize,
+}
+
+impl EditDelta {
+    #[inline]
+    fn byte_cost(&self) -> usize {
+        self.deleted.len() + self.inserted.len() + size_of::<Self>()
+    }
+}
+
+/// Interactive text buffer with selection anchor, caret, IME composition, and delta undo/redo.
 #[derive(Debug, Clone)]
 pub struct TextEditor {
     text: String,
     caret: usize,
     anchor: usize,
     preedit: Option<String>,
-    undo_stack: Vec<(String, usize)>,
-    redo_stack: Vec<(String, usize)>,
+    undo_stack: VecDeque<EditDelta>,
+    undo_bytes: usize,
+    redo_stack: Vec<EditDelta>,
     pub multiline: bool,
 }
 
@@ -30,7 +51,8 @@ impl TextEditor {
             caret: len,
             anchor: len,
             preedit: None,
-            undo_stack: Vec::new(),
+            undo_stack: VecDeque::new(),
+            undo_bytes: 0,
             redo_stack: Vec::new(),
             multiline: false,
         }
@@ -71,19 +93,23 @@ impl TextEditor {
     }
 
     pub fn set_text(&mut self, next: impl Into<String>) {
-        self.push_undo();
-        self.text = next.into();
-        self.caret = self.text.len();
-        self.anchor = self.caret;
+        let next = next.into();
+        if next == self.text {
+            self.caret = self.text.len();
+            self.anchor = self.caret;
+            self.preedit = None;
+            return;
+        }
+        let len = self.text.len();
+        let next_len = next.len();
+        self.apply_delta(0..len, &next, next_len);
         self.preedit = None;
     }
 
     pub fn clear(&mut self) {
         if !self.text.is_empty() {
-            self.push_undo();
-            self.text.clear();
-            self.caret = 0;
-            self.anchor = 0;
+            let len = self.text.len();
+            self.apply_delta(0..len, "", 0);
             self.preedit = None;
         }
     }
@@ -109,19 +135,17 @@ impl TextEditor {
         if s.is_empty() {
             return;
         }
-        let filtered: String = if self.multiline {
-            s.to_owned()
+        let filtered: std::borrow::Cow<'_, str> = if self.multiline || !s.contains(['\n', '\r']) {
+            std::borrow::Cow::Borrowed(s)
         } else {
-            s.chars().filter(|&c| c != '\n' && c != '\r').collect()
+            std::borrow::Cow::Owned(s.chars().filter(|&c| c != '\n' && c != '\r').collect())
         };
         if filtered.is_empty() {
             return;
         }
-        self.push_undo();
         let range = self.selection();
-        self.text.replace_range(range.clone(), &filtered);
-        self.caret = range.start + filtered.len();
-        self.anchor = self.caret;
+        let new_caret = range.start + filtered.len();
+        self.apply_delta(range, &filtered, new_caret);
         self.preedit = None;
     }
 
@@ -147,15 +171,13 @@ impl TextEditor {
         if self.caret == 0 {
             return;
         }
-        self.push_undo();
         let prev = if word {
             prev_word_boundary(&self.text, self.caret)
         } else {
             prev_char_boundary(&self.text, self.caret)
         };
-        self.text.replace_range(prev..self.caret, "");
-        self.caret = prev;
-        self.anchor = prev;
+        let end = self.caret;
+        self.apply_delta(prev..end, "", prev);
     }
 
     pub fn delete_forward(&mut self, word: bool) {
@@ -166,25 +188,23 @@ impl TextEditor {
         if self.caret >= self.text.len() {
             return;
         }
-        self.push_undo();
         let next = if word {
             next_word_boundary(&self.text, self.caret)
         } else {
             next_char_boundary(&self.text, self.caret)
         };
-        self.text.replace_range(self.caret..next, "");
+        let start = self.caret;
+        self.apply_delta(start..next, "", start);
     }
 
     pub fn delete_selection(&mut self) -> String {
         if !self.has_selection() {
             return String::new();
         }
-        self.push_undo();
         let range = self.selection();
         let removed = self.text[range.clone()].to_owned();
-        self.text.replace_range(range.clone(), "");
-        self.caret = range.start;
-        self.anchor = range.start;
+        let start = range.start;
+        self.apply_delta(range, "", start);
         removed
     }
 
@@ -235,34 +255,64 @@ impl TextEditor {
     }
 
     pub fn undo(&mut self) -> bool {
-        let Some((prev_text, prev_caret)) = self.undo_stack.pop() else {
+        let Some(delta) = self.undo_stack.pop_back() else {
             return false;
         };
-        self.redo_stack.push((self.text.clone(), self.caret));
-        self.text = prev_text;
-        self.caret = prev_caret.min(self.text.len());
+        self.undo_bytes = self.undo_bytes.saturating_sub(delta.byte_cost());
+        let end = (delta.start + delta.inserted.len()).min(self.text.len());
+        self.text.replace_range(delta.start..end, &delta.deleted);
+        self.caret = delta.caret_before.min(self.text.len());
         self.anchor = self.caret;
+        self.redo_stack.push(delta);
         true
     }
 
     pub fn redo(&mut self) -> bool {
-        let Some((next_text, next_caret)) = self.redo_stack.pop() else {
+        let Some(delta) = self.redo_stack.pop() else {
             return false;
         };
-        self.undo_stack.push((self.text.clone(), self.caret));
-        self.text = next_text;
-        self.caret = next_caret.min(self.text.len());
+        let end = (delta.start + delta.deleted.len()).min(self.text.len());
+        self.text.replace_range(delta.start..end, &delta.inserted);
+        self.caret = delta.caret_after.min(self.text.len());
         self.anchor = self.caret;
+        self.push_undo_delta(delta);
         true
     }
 
-    fn push_undo(&mut self) {
-        const MAX_UNDO: usize = 64;
-        self.undo_stack.push((self.text.clone(), self.caret));
-        if self.undo_stack.len() > MAX_UNDO {
-            self.undo_stack.remove(0);
-        }
+    fn apply_delta(&mut self, range: Range<usize>, inserted: &str, new_caret: usize) {
+        let caret_before = self.caret;
+        let deleted = self.text[range.clone()].to_owned();
+        let start = range.start;
+        self.text.replace_range(range, inserted);
+        self.caret = new_caret.min(self.text.len());
+        self.anchor = self.caret;
         self.redo_stack.clear();
+        self.push_undo_delta(EditDelta {
+            start,
+            deleted,
+            inserted: inserted.to_owned(),
+            caret_before,
+            caret_after: self.caret,
+        });
+    }
+
+    fn push_undo_delta(&mut self, delta: EditDelta) {
+        let cost = delta.byte_cost();
+        // If a single massive replacement exceeds the entire undo budget, keep history bounded cleanly.
+        if cost > MAX_UNDO_BYTES {
+            self.undo_stack.clear();
+            self.undo_bytes = 0;
+            return;
+        }
+        self.undo_bytes = self.undo_bytes.saturating_add(cost);
+        self.undo_stack.push_back(delta);
+        while self.undo_stack.len() > MAX_UNDO_OPS || self.undo_bytes > MAX_UNDO_BYTES {
+            if let Some(evicted) = self.undo_stack.pop_front() {
+                self.undo_bytes = self.undo_bytes.saturating_sub(evicted.byte_cost());
+            } else {
+                break;
+            }
+        }
     }
 }
 

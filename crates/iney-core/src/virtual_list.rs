@@ -87,6 +87,71 @@ impl VirtualListState {
         self.sync_anchor_from_bottom(viewport_height);
     }
 
+    /// Scrolls by the minimum offset needed to bring `index` completely inside the viewport.
+    pub fn scroll_to_index(&mut self, index: usize, viewport_height: f32) {
+        if self.item_count == 0 {
+            return;
+        }
+        let target = index.min(self.item_count - 1);
+        let vh = viewport_height.max(1.0);
+
+        if self.pinned_to_bottom {
+            self.sync_anchor_from_bottom(vh);
+        }
+
+        // 1. Target lies above (or is clipped at) the top edge -> align flush with top edge.
+        if target < self.anchor_index || (target == self.anchor_index && self.anchor_offset > 0.5) {
+            self.pinned_to_bottom = false;
+            self.anchor_index = target;
+            self.anchor_offset = 0.0;
+            return;
+        }
+
+        // 2. Check if target is already completely visible within `[0.0, vh]`.
+        let mut cursor_y = -self.anchor_offset;
+        let mut idx = self.anchor_index;
+        while idx < self.item_count && cursor_y < vh {
+            let h = self.item_height(idx);
+            if idx == target {
+                if cursor_y >= -0.5 && cursor_y + h <= vh + 0.5 {
+                    return; // Already completely visible.
+                }
+                break;
+            }
+            cursor_y += h + self.item_gap;
+            idx += 1;
+        }
+
+        // 3. Target lies below (or is clipped at) the bottom edge -> align target flush with bottom.
+        let target_h = self.item_height(target);
+        if target_h >= vh {
+            self.pinned_to_bottom = false;
+            self.anchor_index = target;
+            self.anchor_offset = 0.0;
+            return;
+        }
+
+        let mut top_idx = target;
+        let mut top_y = vh - target_h;
+        while top_idx > 0 && top_y > 0.0 {
+            let prev = top_idx - 1;
+            let next_y = top_y - self.item_stride(prev);
+            top_idx = prev;
+            top_y = next_y;
+        }
+
+        if top_idx == 0 && top_y > 0.0 {
+            self.anchor_index = 0;
+            self.anchor_offset = 0.0;
+        } else {
+            self.anchor_index = top_idx;
+            self.anchor_offset = (-top_y).max(0.0);
+        }
+        self.pinned_to_bottom = self.reverse_anchor
+            && target + 1 == self.item_count
+            && self.distance_from_bottom(vh) <= 0.5;
+    }
+
     /// Approximate distance from the bottom edge in logical pixels (O(1) for far offsets).
     pub fn distance_from_bottom(&self, viewport_height: f32) -> f32 {
         if self.item_count == 0 || self.pinned_to_bottom {
@@ -348,5 +413,22 @@ mod tests {
         // Back at bottom -> automatically re-pinned!
         assert!(list.pinned_to_bottom);
         assert!(list.distance_from_bottom(vh) < 1.0);
+    }
+
+    #[test]
+    fn scroll_to_index_brings_far_end_and_home_items_into_view() {
+        let mut list = VirtualListState::new(1000, 30.0, false);
+        let vh = 266.0;
+        list.scroll_to_index(999, vh);
+        let win = list.layout_window(vh);
+        assert!(win.iter().any(|&(idx, _)| idx == 999));
+        let (_, y999) = win.iter().copied().find(|&(i, _)| i == 999).expect("999");
+        assert!(y999 >= 0.0 && y999 + 30.0 <= vh + 1.0);
+
+        list.scroll_to_index(0, vh);
+        let win0 = list.layout_window(vh);
+        assert!(win0.iter().any(|&(idx, _)| idx == 0));
+        let (_, y0) = win0.iter().copied().find(|&(i, _)| i == 0).expect("0");
+        assert!(y0.abs() < 1.0);
     }
 }

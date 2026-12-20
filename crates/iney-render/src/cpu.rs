@@ -430,15 +430,126 @@ impl CpuCanvas {
         let center = bounds.center();
         let clip_half = (clip_rect.width() * 0.5, clip_rect.height() * 0.5);
         let clip_center = clip_rect.center();
-        let grad_pre = grad_fill.map(|g| {
+        let w_usize = self.width as usize;
+
+        // Precompute a 512-entry OKLab ramp once per gradient quad (eliminating millions of cbrt/powf calls).
+        if let Some(g) = grad_fill {
+            const GRAD_STEPS: usize = 512;
+            const GRAD_MAX_F: f32 = (GRAD_STEPS - 1) as f32;
+
             let gs = transform.transform_point(g.start);
             let ge = transform.transform_point(g.end);
+            let gsx = gs.x * s;
+            let gsy = gs.y * s;
             let dx = (ge.x - gs.x) * s;
             let dy = (ge.y - gs.y) * s;
             let inv_denom = 1.0 / (dx * dx + dy * dy).max(1e-5);
-            (g, gs.x * s, gs.y * s, dx, dy, inv_denom)
-        });
-        let w_usize = self.width as usize;
+
+            let grad_opaque =
+                opacity >= 0.999 && g.color_start.a >= 0.999 && g.color_end.a >= 0.999;
+
+            // Ultra-fast scanline loop for opaque unrounded borderless gradients without rounded clip.
+            if grad_opaque && !has_clip_radius && max_r <= 0.01 && !has_border {
+                let ix0 = (bounds.left().ceil() as i32).max(x0 as i32) as usize;
+                let iy0 = (bounds.top().ceil() as i32).max(y0 as i32) as usize;
+                let ix1 = (bounds.right().floor() as i32).min(x1 as i32) as usize;
+                let iy1 = (bounds.bottom().floor() as i32).min(y1 as i32) as usize;
+                if ix0 == x0 && iy0 == y0 && ix1 == x1 && iy1 == y1 {
+                    let mut srgb_lut = [[0_u8; 4]; GRAD_STEPS];
+                    for (i, slot) in srgb_lut.iter_mut().enumerate() {
+                        let c = g
+                            .color_start
+                            .mix_oklab(g.color_end, (i as f32) / GRAD_MAX_F);
+                        *slot = [
+                            lin16_to_srgb8(luts, lin_f32_to_u16(c.r)),
+                            lin16_to_srgb8(luts, lin_f32_to_u16(c.g)),
+                            lin16_to_srgb8(luts, lin_f32_to_u16(c.b)),
+                            255,
+                        ];
+                    }
+                    let dt_x = dx * inv_denom * GRAD_MAX_F;
+                    let x0_f = (x0 as f32) + 0.5 - gsx;
+                    for py in y0..y1 {
+                        let fy = (py as f32) + 0.5;
+                        let mut t_scaled = (x0_f * dx + (fy - gsy) * dy) * inv_denom * GRAD_MAX_F;
+                        let row_start = (py * w_usize + x0) * 4;
+                        let row_end = (py * w_usize + x1) * 4;
+                        for px_out in self.rgba8[row_start..row_end].as_chunks_mut::<4>().0 {
+                            let idx = ((t_scaled + 0.5).clamp(0.0, GRAD_MAX_F) as usize)
+                                .min(GRAD_STEPS - 1);
+                            *px_out = srgb_lut[idx];
+                            t_scaled += dt_x;
+                        }
+                    }
+                    return;
+                }
+            }
+
+            // General gradient (rounded, translucent, or clipped-radius): 512-entry linear-16 LUT.
+            let mut lin_lut = [[0_u32; 4]; GRAD_STEPS];
+            for (i, slot) in lin_lut.iter_mut().enumerate() {
+                let c = g
+                    .color_start
+                    .mix_oklab(g.color_end, (i as f32) / GRAD_MAX_F);
+                *slot = [
+                    lin_f32_to_u16(c.r),
+                    lin_f32_to_u16(c.g),
+                    lin_f32_to_u16(c.b),
+                    lin_f32_to_u16(c.a * opacity),
+                ];
+            }
+            let dt_x = dx * inv_denom * GRAD_MAX_F;
+            let x0_f = (x0 as f32) + 0.5 - gsx;
+            for py in y0..y1 {
+                let fy = (py as f32) + 0.5;
+                let mut t_scaled = (x0_f * dx + (fy - gsy) * dy) * inv_denom * GRAD_MAX_F;
+                for px in x0..x1 {
+                    let fx = (px as f32) + 0.5;
+                    let idx =
+                        ((t_scaled + 0.5).clamp(0.0, GRAD_MAX_F) as usize).min(GRAD_STEPS - 1);
+                    t_scaled += dt_x;
+
+                    let clip_cov = if has_clip_radius {
+                        clip_coverage(fx, fy, clip_center, clip_half, clip_corners)
+                    } else {
+                        1.0
+                    };
+                    if clip_cov <= 0.001 {
+                        continue;
+                    }
+                    let dist =
+                        sd_rounded_box(fx - center.x, fy - center.y, half.0, half.1, corners);
+                    let fill_cov = (0.5 - dist).clamp(0.0, 1.0);
+                    if fill_cov <= 0.001 {
+                        continue;
+                    }
+                    let [sr, sg, sb, sa_base] = lin_lut[idx];
+                    let cov = lin_f32_to_u16(fill_cov * clip_cov);
+                    let sa = (sa_base * cov + 32768) >> 16;
+                    if sa > 32 {
+                        Self::blend_at_offset(
+                            &mut self.rgba8,
+                            (py * w_usize + px) * 4,
+                            sr,
+                            sg,
+                            sb,
+                            sa,
+                            luts,
+                        );
+                    }
+                }
+            }
+            return;
+        }
+
+        // Solid quad with rounded clip mask.
+        let fill = solid_fill.unwrap_or(Color::TRANSPARENT);
+        let sr = lin_f32_to_u16(fill.r);
+        let sg = lin_f32_to_u16(fill.g);
+        let sb = lin_f32_to_u16(fill.b);
+        let br = lin_f32_to_u16(border_color.r);
+        let bg = lin_f32_to_u16(border_color.g);
+        let bb = lin_f32_to_u16(border_color.b);
 
         for py in y0..y1 {
             let fy = (py as f32) + 0.5;
@@ -459,15 +570,6 @@ impl CpuCanvas {
                     continue;
                 }
 
-                let fill = if let Some(c) = solid_fill {
-                    c
-                } else if let Some((g, gsx, gsy, dx, dy, inv_denom)) = grad_pre {
-                    let t = (((fx - gsx) * dx + (fy - gsy) * dy) * inv_denom).clamp(0.0, 1.0);
-                    g.color_start.mix_oklab(g.color_end, t)
-                } else {
-                    Color::TRANSPARENT
-                };
-
                 let base = (py * w_usize + px) * 4;
                 if has_border {
                     let inner_cov = (0.5 - (dist + bw)).clamp(0.0, 1.0);
@@ -477,9 +579,9 @@ impl CpuCanvas {
                         Self::blend_at_offset(
                             &mut self.rgba8,
                             base,
-                            lin_f32_to_u16(fill.r),
-                            lin_f32_to_u16(fill.g),
-                            lin_f32_to_u16(fill.b),
+                            sr,
+                            sg,
+                            sb,
                             lin_f32_to_u16(fa),
                             luts,
                         );
@@ -489,9 +591,9 @@ impl CpuCanvas {
                         Self::blend_at_offset(
                             &mut self.rgba8,
                             base,
-                            lin_f32_to_u16(border_color.r),
-                            lin_f32_to_u16(border_color.g),
-                            lin_f32_to_u16(border_color.b),
+                            br,
+                            bg,
+                            bb,
                             lin_f32_to_u16(ba),
                             luts,
                         );
@@ -502,9 +604,9 @@ impl CpuCanvas {
                         Self::blend_at_offset(
                             &mut self.rgba8,
                             base,
-                            lin_f32_to_u16(fill.r),
-                            lin_f32_to_u16(fill.g),
-                            lin_f32_to_u16(fill.b),
+                            sr,
+                            sg,
+                            sb,
                             lin_f32_to_u16(a),
                             luts,
                         );
@@ -1397,6 +1499,49 @@ impl RenderBackend for CpuRenderer {
         tid
     }
 
+    fn upload_texture_subrect(
+        &mut self,
+        id: TextureId,
+        atlas_width: u32,
+        atlas_height: u32,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        atlas_pixels: &[u8],
+    ) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let Some(existing) = self.textures.get_mut(&id) else {
+            let _ = self.upload_texture(Some(id), atlas_width, atlas_height, format, atlas_pixels);
+            return;
+        };
+        if existing.width != atlas_width
+            || existing.height != atlas_height
+            || existing.format != format
+            || x.saturating_add(width) > atlas_width
+            || y.saturating_add(height) > atlas_height
+        {
+            let _ = self.upload_texture(Some(id), atlas_width, atlas_height, format, atlas_pixels);
+            return;
+        }
+        let bpp: usize = match format {
+            PixelFormat::R8 | PixelFormat::Nv12 => 1,
+            PixelFormat::Rgba8 => 4,
+        };
+        let row_bytes = (width as usize) * bpp;
+        let stride = (atlas_width as usize) * bpp;
+        for row in 0..(height as usize) {
+            let off = ((y as usize) + row) * stride + (x as usize) * bpp;
+            if off + row_bytes <= atlas_pixels.len() && off + row_bytes <= existing.pixels.len() {
+                existing.pixels[off..off + row_bytes]
+                    .copy_from_slice(&atlas_pixels[off..off + row_bytes]);
+            }
+        }
+    }
+
     fn render(&mut self, list: &DisplayList) -> io::Result<FrameStats> {
         let start = Instant::now();
         let full_clip = Rect::new(
@@ -1411,9 +1556,14 @@ impl RenderBackend for CpuRenderer {
             Some(RenderCmd::Quad {
                 bounds,
                 corners,
-                fill: QuadFill::Solid(c),
+                fill,
                 border: None,
-            }) if c.a >= 0.999
+            }) if match *fill {
+                    QuadFill::Solid(c) => c.a >= 0.999,
+                    QuadFill::Gradient(gid) => list
+                        .gradient(gid)
+                        .is_some_and(|g| g.color_start.a >= 0.999 && g.color_end.a >= 0.999),
+                }
                 && corners.max_radius() <= 0.01
                 && bounds.left() <= 0.0
                 && bounds.top() <= 0.0
