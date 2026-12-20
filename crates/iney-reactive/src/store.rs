@@ -1,6 +1,6 @@
 //! Thread-local generational arena storing signals, effects, and reactive scopes.
 
-use std::any::Any;
+use std::any::{Any, TypeId};
 use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -22,6 +22,7 @@ pub(crate) struct EffectSlot {
     pub(crate) generation: NonZeroU32,
     pub(crate) depth: u16,
     flags: u8,
+    pub(crate) owner_scope: ScopeId,
     pub(crate) callback: Option<Box<dyn FnMut()>>,
     pub(crate) dependencies: Vec<SlotId>,
 }
@@ -59,6 +60,7 @@ impl EffectSlot {
 pub(crate) struct ScopeSlot {
     pub(crate) generation: NonZeroU32,
     pub(crate) alive: bool,
+    pub(crate) has_context: bool,
     pub(crate) parent: Option<ScopeId>,
     pub(crate) children: Vec<ScopeId>,
     pub(crate) signals: Vec<SlotId>,
@@ -67,11 +69,13 @@ pub(crate) struct ScopeSlot {
 
 const _: () = {
     assert!(size_of::<SignalSlot>() == 48);
-    assert!(size_of::<EffectSlot>() == 48);
+    assert!(size_of::<EffectSlot>() == 56);
     assert!(size_of::<ScopeSlot>() == 88);
 };
 
 pub(crate) type WakeCallback = Arc<dyn Fn() + Send + Sync>;
+pub(crate) type CleanupFn = Box<dyn FnOnce()>;
+pub(crate) type ContextEntry = (TypeId, Box<dyn Any>);
 
 pub(crate) struct ReactiveStore {
     pub(crate) signals: Vec<SignalSlot>,
@@ -82,7 +86,9 @@ pub(crate) struct ReactiveStore {
     pub(crate) free_effects: Vec<u32>,
     pub(crate) scopes: Vec<ScopeSlot>,
     pub(crate) free_scopes: Vec<u32>,
-    pub(crate) scope_cleanups: HashMap<u32, Vec<Box<dyn FnOnce()>>>,
+    pub(crate) scope_cleanups: HashMap<u32, Vec<CleanupFn>>,
+    /// Lazy per-scope typed context storage (0 heap bytes for scopes without provided context).
+    pub(crate) scope_contexts: HashMap<u32, Vec<ContextEntry>>,
     pub(crate) root_scope: ScopeId,
     pub(crate) current_scope: ScopeId,
     pub(crate) tracking_stack: Vec<Option<EffectId>>,
@@ -103,6 +109,7 @@ impl ReactiveStore {
         let root_slot = ScopeSlot {
             generation: NonZeroU32::MIN,
             alive: true,
+            has_context: false,
             parent: None,
             children: Vec::new(),
             signals: Vec::new(),
@@ -117,6 +124,7 @@ impl ReactiveStore {
             scopes: vec![root_slot],
             free_scopes: Vec::new(),
             scope_cleanups: HashMap::new(),
+            scope_contexts: HashMap::new(),
             root_scope: root_id,
             current_scope: root_id,
             tracking_stack: Vec::new(),
@@ -158,10 +166,12 @@ impl ReactiveStore {
     }
 
     pub(crate) fn alloc_effect(&mut self, callback: Box<dyn FnMut()>, depth: u16) -> EffectId {
+        let owner_scope = self.current_scope;
         let id = if let Some(index) = self.free_effects.pop() {
             let slot = &mut self.effects[index as usize];
             slot.depth = depth;
             slot.flags = EFFECT_ALIVE;
+            slot.owner_scope = owner_scope;
             slot.callback = Some(callback);
             slot.dependencies.clear();
             EffectId::new(SlotId {
@@ -174,6 +184,7 @@ impl ReactiveStore {
                 generation: NonZeroU32::MIN,
                 depth,
                 flags: EFFECT_ALIVE,
+                owner_scope,
                 callback: Some(callback),
                 dependencies: Vec::new(),
             });
@@ -182,7 +193,7 @@ impl ReactiveStore {
                 generation: NonZeroU32::MIN,
             })
         };
-        if let Some(scope) = self.scope_mut(self.current_scope) {
+        if let Some(scope) = self.scope_mut(owner_scope) {
             scope.effects.push(id);
         }
         id
@@ -192,6 +203,7 @@ impl ReactiveStore {
         let id = if let Some(index) = self.free_scopes.pop() {
             let slot = &mut self.scopes[index as usize];
             slot.alive = true;
+            slot.has_context = false;
             slot.parent = Some(parent);
             slot.children.clear();
             slot.signals.clear();
@@ -205,6 +217,7 @@ impl ReactiveStore {
             self.scopes.push(ScopeSlot {
                 generation: NonZeroU32::MIN,
                 alive: true,
+                has_context: false,
                 parent: Some(parent),
                 children: Vec::new(),
                 signals: Vec::new(),
@@ -219,6 +232,15 @@ impl ReactiveStore {
             p.children.push(id);
         }
         id
+    }
+
+    pub(crate) fn scope(&self, id: ScopeId) -> Option<&ScopeSlot> {
+        let slot = self.scopes.get(id.0.index as usize)?;
+        if slot.alive && slot.generation == id.0.generation {
+            Some(slot)
+        } else {
+            None
+        }
     }
 
     pub(crate) fn scope_mut(&mut self, id: ScopeId) -> Option<&mut ScopeSlot> {
@@ -383,7 +405,7 @@ impl ReactiveStore {
         }
     }
 
-    pub(crate) fn add_cleanup(&mut self, scope_id: ScopeId, cb: Box<dyn FnOnce()>) {
+    pub(crate) fn add_cleanup(&mut self, scope_id: ScopeId, cb: CleanupFn) {
         if self.scope_mut(scope_id).is_some() {
             self.scope_cleanups
                 .entry(scope_id.0.index)
@@ -392,36 +414,83 @@ impl ReactiveStore {
         }
     }
 
-    pub(crate) fn dispose_scope(&mut self, scope_id: ScopeId) -> Vec<Box<dyn FnOnce()>> {
-        let mut cleanups = Vec::new();
-        self.dispose_scope_into(scope_id, &mut cleanups);
-        cleanups
+    pub(crate) fn provide_context<T: 'static>(
+        &mut self,
+        scope_id: ScopeId,
+        value: T,
+    ) -> Option<Box<dyn Any>> {
+        let scope = self.scope_mut(scope_id)?;
+        scope.has_context = true;
+        let tid = TypeId::of::<T>();
+        let entries = self.scope_contexts.entry(scope_id.0.index).or_default();
+        if let Some((_, existing)) = entries.iter_mut().find(|(id, _)| *id == tid) {
+            Some(std::mem::replace(existing, Box::new(value)))
+        } else {
+            entries.push((tid, Box::new(value)));
+            None
+        }
     }
 
-    fn dispose_scope_into(&mut self, scope_id: ScopeId, out_cleanups: &mut Vec<Box<dyn FnOnce()>>) {
+    pub(crate) fn get_context<T: Clone + 'static>(&self, mut cur: ScopeId) -> Option<T> {
+        let tid = TypeId::of::<T>();
+        loop {
+            let scope = self.scope(cur)?;
+            if scope.has_context
+                && let Some(entries) = self.scope_contexts.get(&cur.0.index)
+                && let Some((_, boxed)) = entries.iter().find(|(id, _)| *id == tid)
+                && let Some(val) = (<dyn Any>::downcast_ref::<T>(boxed.as_ref()))
+            {
+                return Some(val.clone());
+            }
+            cur = scope.parent?;
+        }
+    }
+
+    pub(crate) fn dispose_scope(
+        &mut self,
+        scope_id: ScopeId,
+    ) -> (Vec<CleanupFn>, Vec<Box<dyn Any>>) {
+        let mut cleanups = Vec::new();
+        let mut dropped_contexts = Vec::new();
+        self.dispose_scope_into(scope_id, &mut cleanups, &mut dropped_contexts);
+        (cleanups, dropped_contexts)
+    }
+
+    fn dispose_scope_into(
+        &mut self,
+        scope_id: ScopeId,
+        out_cleanups: &mut Vec<CleanupFn>,
+        out_contexts: &mut Vec<Box<dyn Any>>,
+    ) {
         if scope_id == self.root_scope {
             return;
         }
-        let (children, effects, signals, parent) = {
+        let (children, effects, signals, parent, had_context) = {
             let Some(scope) = self.scope_mut(scope_id) else {
                 return;
             };
+            let had_ctx = scope.has_context;
             scope.alive = false;
+            scope.has_context = false;
             scope.generation = next_generation(scope.generation);
             (
                 std::mem::take(&mut scope.children),
                 std::mem::take(&mut scope.effects),
                 std::mem::take(&mut scope.signals),
                 scope.parent.take(),
+                had_ctx,
             )
         };
         if let Some(mut cbs) = self.scope_cleanups.remove(&scope_id.0.index) {
             out_cleanups.append(&mut cbs);
         }
+        if had_context && let Some(entries) = self.scope_contexts.remove(&scope_id.0.index) {
+            out_contexts.extend(entries.into_iter().map(|(_, val)| val));
+        }
         self.free_scopes.push(scope_id.0.index);
 
         for child in children {
-            self.dispose_scope_into(child, out_cleanups);
+            self.dispose_scope_into(child, out_cleanups, out_contexts);
         }
         for eff in effects {
             self.dispose_effect(eff);

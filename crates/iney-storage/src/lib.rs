@@ -27,7 +27,7 @@ pub mod value;
 
 #[cfg(feature = "async")]
 pub use async_io::{read_opt_async, write_atomic_async};
-pub use atomic::{Durability, read_opt, write_atomic};
+pub use atomic::{Durability, read_opt, read_opt_bounded, write_atomic};
 pub use cache::{DiskCache, fnv1a_128_hex};
 pub use dirs::AppDirs;
 pub use kv::{KvStore, NamespaceView, StorageError, StorageFormat};

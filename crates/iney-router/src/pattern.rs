@@ -126,6 +126,136 @@ impl RouteParams {
     }
 }
 
+/// Security policy governing which external deep-link URI schemes and hosts are accepted by
+/// [`crate::Router::open_url`] and [`crate::TypedRouter::open_url`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeepLinkPolicy {
+    /// Allowed URI schemes (case-insensitive, e.g. `["iney", "https"]`).
+    /// When empty, explicit `scheme://` URIs are accepted except dangerous web-execution schemes
+    /// (`javascript`, `vbscript`, `data`, `file`).
+    pub allowed_schemes: Vec<String>,
+    /// Allowed hosts for `http`/`https` deep links (case-insensitive, e.g. `["app.iney.dev"]`).
+    /// When empty, any host is permitted for allowed `http`/`https` schemes.
+    pub allowed_hosts: Vec<String>,
+    /// Whether bare app-relative paths (e.g. `"/chat/42"`) without a URI scheme are accepted.
+    pub allow_relative_paths: bool,
+}
+
+impl Default for DeepLinkPolicy {
+    fn default() -> Self {
+        Self {
+            allowed_schemes: Vec::new(),
+            allowed_hosts: Vec::new(),
+            allow_relative_paths: true,
+        }
+    }
+}
+
+impl DeepLinkPolicy {
+    /// Creates a strict allowlist policy permitting only the specified URI schemes
+    /// (case-insensitive) and rejecting bare relative paths unless enabled via
+    /// [`Self::allow_relative_paths`].
+    pub fn allow_schemes<I, S>(schemes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            allowed_schemes: schemes.into_iter().map(Into::into).collect(),
+            allowed_hosts: Vec::new(),
+            allow_relative_paths: false,
+        }
+    }
+
+    /// Restricts `http`/`https` deep links to the specified hosts (case-insensitive).
+    pub fn with_allowed_hosts<I, S>(mut self, hosts: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.allowed_hosts = hosts.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Configures whether bare app-relative paths (`"/settings"`) are allowed without a scheme.
+    pub const fn allow_relative_paths(mut self, allow: bool) -> Self {
+        self.allow_relative_paths = allow;
+        self
+    }
+
+    /// Validates `uri` against this policy and returns the parsed [`RouteLocation`] if allowed.
+    pub fn parse_allowed(&self, uri: &str) -> Option<RouteLocation> {
+        let trimmed = uri.trim();
+        if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x1F || b == 0x7F) {
+            return None;
+        }
+        if let Some((scheme, rest)) = split_leading_scheme(trimmed) {
+            if self.allowed_schemes.is_empty() {
+                if scheme.eq_ignore_ascii_case("javascript")
+                    || scheme.eq_ignore_ascii_case("vbscript")
+                    || scheme.eq_ignore_ascii_case("data")
+                    || scheme.eq_ignore_ascii_case("file")
+                {
+                    return None;
+                }
+            } else if !self
+                .allowed_schemes
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(scheme))
+            {
+                return None;
+            }
+            if (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+                && !self.allowed_hosts.is_empty()
+            {
+                let authority = match rest.find(['/', '?', '#']) {
+                    Some(idx) => &rest[..idx],
+                    None => rest,
+                };
+                if authority.contains('@') {
+                    return None;
+                }
+                let host = extract_authority_host(authority)?;
+                if !self
+                    .allowed_hosts
+                    .iter()
+                    .any(|h| h.eq_ignore_ascii_case(host))
+                {
+                    return None;
+                }
+            }
+            return Some(RouteLocation::parse(trimmed));
+        }
+
+        // Reject opaque scheme URIs like `javascript:alert(1)` or `data:text/html,...`.
+        let head = match trimmed.find(['/', '?', '#']) {
+            Some(idx) => &trimmed[..idx],
+            None => trimmed,
+        };
+        if head.contains(':') {
+            return None;
+        }
+        if !self.allow_relative_paths {
+            return None;
+        }
+        Some(RouteLocation::parse(trimmed))
+    }
+}
+
+fn extract_authority_host(authority: &str) -> Option<&str> {
+    if authority.is_empty() {
+        return None;
+    }
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let end = after_open.find(']')?;
+        let host = &after_open[..end];
+        (!host.is_empty()).then_some(host)
+    } else {
+        let host = authority.rsplit_once(':').map_or(authority, |(h, _)| h);
+        (!host.is_empty()).then_some(host)
+    }
+}
+
 /// Normalized route location (`path` + `query` + optional `#hash`), supporting deep-link URIs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteLocation {
@@ -249,6 +379,9 @@ pub struct RoutePattern {
 
 impl RoutePattern {
     /// Compiles a route pattern (e.g. `"/"`, `"/chat/:id"`, `"/files/*path"`).
+    ///
+    /// Static segments are canonically percent-decoded at compile time so encoded patterns
+    /// (e.g. `"/my%20notes"`) match both their own [`Self::as_str`] and decoded paths consistently.
     pub fn compile(pattern: &str) -> Self {
         let norm = normalize_path(pattern);
         let mut segments = Vec::new();
@@ -269,7 +402,7 @@ impl RoutePattern {
                 has_wildcard = true;
                 break;
             } else {
-                segments.push(Segment::Static(part.to_owned()));
+                segments.push(Segment::Static(percent_decode(part, false)));
                 specificity += 100;
             }
         }

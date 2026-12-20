@@ -304,13 +304,16 @@ impl Catalog {
     /// Inserts or merges a compiled [`MessageBundle`] into the catalog.
     pub fn add_bundle(&mut self, locale: impl Into<LocaleId>, bundle: MessageBundle) {
         let loc = locale.into();
-        self.bundles
-            .entry(loc)
-            .and_modify(|existing| existing.merge(bundle.clone()))
-            .or_insert(bundle);
+        if let Some(existing) = self.bundles.get_mut(&loc) {
+            existing.merge(bundle);
+        } else {
+            self.bundles.insert(loc, bundle);
+        }
     }
 
     /// Inserts a single message (or `@term`) into a locale bundle.
+    ///
+    /// The template is compiled before mutating the catalog so errors never leave partial entries.
     pub fn add_message(
         &mut self,
         locale: impl Into<LocaleId>,
@@ -318,12 +321,16 @@ impl Catalog {
         pattern: &str,
     ) -> Result<&mut Self, I18nError> {
         let loc = locale.into();
-        let entry = self.bundles.entry(loc.clone()).or_default();
-        entry.insert_str(&loc, key, pattern)?;
+        let mut staged = MessageBundle::new();
+        staged.insert_str(&loc, key, pattern)?;
+        self.add_bundle(loc, staged);
         Ok(self)
     }
 
-    /// Parses and merges a JSON string (flat or nested objects) into `locale`, optionally scoped under `namespace`.
+    /// Atomically parses, compiles, and merges a JSON string (flat or nested objects) into
+    /// `locale`, optionally scoped under `namespace`.
+    ///
+    /// If parsing or compiling any message fails, the existing catalog remains untouched.
     pub fn add_json_str(
         &mut self,
         locale: impl Into<LocaleId>,
@@ -336,7 +343,10 @@ impl Catalog {
         Ok(self)
     }
 
-    /// Parses and merges a Fluent-like / `.ini` key-value string into `locale`.
+    /// Atomically parses, compiles, and merges a Fluent-like / `.ini` key-value string into
+    /// `locale`.
+    ///
+    /// If parsing or compiling any message fails, the existing catalog remains untouched.
     pub fn add_kv_str(
         &mut self,
         locale: impl Into<LocaleId>,
@@ -349,12 +359,14 @@ impl Catalog {
         Ok(self)
     }
 
-    /// Loads translation files from a directory on disk.
+    /// Atomically loads translation files from a directory on disk.
     ///
     /// Supports both flat layouts (`en-US.json`, `ru.ftl`, `de.i18n`) and namespaced subdirectories
-    /// (`en-US/common.json`, `ru/file_dialog.ftl`).
+    /// (`en-US/common.json`, `ru/file_dialog.ftl`). All files are parsed and compiled into a
+    /// staging map first so any I/O, syntax, or template error leaves the catalog unchanged.
     pub fn load_dir(&mut self, dir: impl AsRef<Path>) -> Result<&mut Self, I18nError> {
         let dir = dir.as_ref();
+        let mut staged: BTreeMap<LocaleId, MessageBundle> = BTreeMap::new();
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
             let path = entry.path();
@@ -366,7 +378,7 @@ impl Catalog {
                     for sub in std::fs::read_dir(&path)? {
                         let sub_path = sub?.path();
                         if sub_path.is_file() {
-                            self.load_file_for_locale(&locale, &sub_path, true)?;
+                            Self::stage_file_for_locale(&mut staged, &locale, &sub_path, true)?;
                         }
                     }
                 }
@@ -374,14 +386,17 @@ impl Catalog {
                 && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
                 && let Ok(locale) = LocaleId::parse(stem)
             {
-                self.load_file_for_locale(&locale, &path, false)?;
+                Self::stage_file_for_locale(&mut staged, &locale, &path, false)?;
             }
+        }
+        for (locale, bundle) in staged {
+            self.add_bundle(locale, bundle);
         }
         Ok(self)
     }
 
-    fn load_file_for_locale(
-        &mut self,
+    fn stage_file_for_locale(
+        staged: &mut BTreeMap<LocaleId, MessageBundle>,
         locale: &LocaleId,
         path: &Path,
         use_stem_as_namespace: bool,
@@ -397,16 +412,40 @@ impl Catalog {
             None
         };
         let content = std::fs::read_to_string(path)?;
-        if ext.eq_ignore_ascii_case("json") {
-            self.add_json_str(locale.clone(), ns, &content)?;
+        let pairs = if ext.eq_ignore_ascii_case("json") {
+            parse_json_messages(&content)?
         } else if ext.eq_ignore_ascii_case("ftl")
             || ext.eq_ignore_ascii_case("i18n")
             || ext.eq_ignore_ascii_case("properties")
             || ext.eq_ignore_ascii_case("ini")
         {
-            self.add_kv_str(locale.clone(), ns, &content)?;
+            parse_kv_messages(&content)?
+        } else {
+            return Ok(());
+        };
+        let compiled = Self::compile_pairs(locale, ns, pairs)?;
+        if let Some(existing) = staged.get_mut(locale) {
+            existing.merge(compiled);
+        } else {
+            staged.insert(locale.clone(), compiled);
         }
         Ok(())
+    }
+
+    fn compile_pairs(
+        locale: &LocaleId,
+        namespace: Option<&str>,
+        pairs: Vec<(String, String)>,
+    ) -> Result<MessageBundle, I18nError> {
+        let mut bundle = MessageBundle::new();
+        for (k, v) in pairs {
+            let full_key = match namespace {
+                Some(ns) if !ns.is_empty() && !k.starts_with('@') => format!("{ns}.{k}"),
+                _ => k,
+            };
+            bundle.insert_str(locale, full_key, &v)?;
+        }
+        Ok(bundle)
     }
 
     fn ingest_pairs(
@@ -415,14 +454,8 @@ impl Catalog {
         namespace: Option<&str>,
         pairs: Vec<(String, String)>,
     ) -> Result<(), I18nError> {
-        let bundle = self.bundles.entry(locale.clone()).or_default();
-        for (k, v) in pairs {
-            let full_key = match namespace {
-                Some(ns) if !ns.is_empty() && !k.starts_with('@') => format!("{ns}.{k}"),
-                _ => k,
-            };
-            bundle.insert_str(locale, full_key, &v)?;
-        }
+        let compiled = Self::compile_pairs(locale, namespace, pairs)?;
+        self.add_bundle(locale.clone(), compiled);
         Ok(())
     }
 

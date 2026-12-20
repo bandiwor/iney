@@ -204,6 +204,41 @@ pub fn drain_cross_thread_updates() -> usize {
     count
 }
 
+struct ScopeRestoreGuard(ScopeId);
+
+impl Drop for ScopeRestoreGuard {
+    fn drop(&mut self) {
+        STORE.with(|s| {
+            s.borrow_mut().current_scope = self.0;
+        });
+    }
+}
+
+struct UntrackGuard;
+
+impl Drop for UntrackGuard {
+    fn drop(&mut self) {
+        STORE.with(|s| {
+            s.borrow_mut().tracking_stack.pop();
+        });
+    }
+}
+
+struct BatchGuard;
+
+impl Drop for BatchGuard {
+    fn drop(&mut self) {
+        let should_flush = STORE.with(|s| {
+            let mut store = s.borrow_mut();
+            store.batch_depth = store.batch_depth.saturating_sub(1);
+            store.batch_depth == 0 && !std::thread::panicking()
+        });
+        if should_flush {
+            flush_dirty_effects();
+        }
+    }
+}
+
 /// Creates a child lifetime scope and executes `f` inside it.
 pub fn create_scope<R>(f: impl FnOnce(ScopeId) -> R) -> (ScopeId, R) {
     let (scope_id, prev_scope) = STORE.with(|s| {
@@ -213,10 +248,8 @@ pub fn create_scope<R>(f: impl FnOnce(ScopeId) -> R) -> (ScopeId, R) {
         store.current_scope = id;
         (id, parent)
     });
+    let _restore = ScopeRestoreGuard(prev_scope);
     let result = f(scope_id);
-    STORE.with(|s| {
-        s.borrow_mut().current_scope = prev_scope;
-    });
     (scope_id, result)
 }
 
@@ -228,11 +261,52 @@ pub fn with_scope<R>(scope_id: ScopeId, f: impl FnOnce() -> R) -> R {
         store.current_scope = scope_id;
         prev
     });
-    let result = f();
-    STORE.with(|s| {
-        s.borrow_mut().current_scope = prev;
+    let _restore = ScopeRestoreGuard(prev);
+    f()
+}
+
+/// Returns the currently active reactive [`ScopeId`].
+pub fn current_scope() -> ScopeId {
+    STORE.with(|s| s.borrow().current_scope)
+}
+
+/// Provides a typed context value in the current reactive scope for all descendant scopes,
+/// views, and effects created within it.
+///
+/// Providing a value of the same type in a nested scope shadows the outer value locally until
+/// that scope is disposed, at which point the context value is automatically dropped.
+pub fn provide_context<T: 'static>(value: T) {
+    // Drop any replaced context value outside the `STORE` borrow so its `Drop` impl can safely
+    // interact with signals or scopes.
+    let replaced = STORE.with(|s| {
+        let mut store = s.borrow_mut();
+        let scope = store.current_scope;
+        store.provide_context(scope, value)
     });
-    result
+    drop(replaced);
+}
+
+/// Looks up the nearest ancestor (or current) scope context value of type `T`, returning `None`
+/// if no context of type `T` has been provided.
+pub fn try_use_context<T: Clone + 'static>() -> Option<T> {
+    STORE.with(|s| {
+        let store = s.borrow();
+        store.get_context::<T>(store.current_scope)
+    })
+}
+
+/// Looks up the nearest ancestor (or current) scope context value of type `T`.
+///
+/// # Panics
+/// Panics with a diagnostic message if no context of type `T` was provided in the current or any
+/// enclosing reactive scope.
+pub fn use_context<T: Clone + 'static>() -> T {
+    try_use_context::<T>().unwrap_or_else(|| {
+        panic!(
+            "iney_reactive::use_context<{}>: no context of this type was provided in the current or any enclosing scope",
+            std::any::type_name::<T>()
+        )
+    })
 }
 
 /// Registers a cleanup callback executed automatically when the current reactive scope is disposed.
@@ -244,12 +318,13 @@ pub fn on_cleanup(f: impl FnOnce() + 'static) {
     });
 }
 
-/// Disposes `scope_id` and all signals, effects, cleanups, and child scopes owned by it.
+/// Disposes `scope_id` and all signals, effects, cleanups, contexts, and child scopes owned by it.
 pub fn dispose_scope(scope_id: ScopeId) {
-    let cleanups = STORE.with(|s| s.borrow_mut().dispose_scope(scope_id));
+    let (cleanups, dropped_contexts) = STORE.with(|s| s.borrow_mut().dispose_scope(scope_id));
     for cleanup in cleanups {
         cleanup();
     }
+    drop(dropped_contexts);
 }
 
 /// Creates a reactive `Signal<T>` in the current scope.
@@ -308,11 +383,8 @@ fn create_effect_with_depth(depth: u16, f: impl FnMut() + 'static) -> EffectId {
 /// Executes `f` without tracking any signal reads in the enclosing effect.
 pub fn untrack<R>(f: impl FnOnce() -> R) -> R {
     STORE.with(|s| s.borrow_mut().tracking_stack.push(None));
-    let out = f();
-    STORE.with(|s| {
-        s.borrow_mut().tracking_stack.pop();
-    });
-    out
+    let _guard = UntrackGuard;
+    f()
 }
 
 /// Groups multiple signal writes so downstream memos and effects execute once after `f` completes.
@@ -320,42 +392,63 @@ pub fn batch<R>(f: impl FnOnce() -> R) -> R {
     STORE.with(|s| {
         s.borrow_mut().batch_depth += 1;
     });
-    let out = f();
-    let should_flush = STORE.with(|s| {
-        let mut store = s.borrow_mut();
-        store.batch_depth -= 1;
-        store.batch_depth == 0
-    });
-    if should_flush {
-        flush_dirty_effects();
+    let _guard = BatchGuard;
+    f()
+}
+
+struct EffectRunGuard {
+    effect_id: EffectId,
+    prev_scope: ScopeId,
+    cb: Option<Box<dyn FnMut()>>,
+}
+
+impl Drop for EffectRunGuard {
+    fn drop(&mut self) {
+        let cb = self.cb.take();
+        STORE.with(|s| {
+            let mut store = s.borrow_mut();
+            store.tracking_stack.pop();
+            store.current_scope = self.prev_scope;
+            if let Some(cb) = cb
+                && let Some(eff) = store.effect_slot_mut(self.effect_id)
+            {
+                eff.callback = Some(cb);
+            }
+        });
     }
-    out
 }
 
 fn run_effect(effect_id: EffectId) {
-    let cb = STORE.with(|s| {
+    let setup = STORE.with(|s| {
         let mut store = s.borrow_mut();
         store.clear_effect_deps(effect_id);
-        let eff = store.effect_slot_mut(effect_id)?;
-        eff.set_dirty(false);
-        let cb = eff.callback.take()?;
+        let (owner_scope, cb) = {
+            let eff = store.effect_slot_mut(effect_id)?;
+            eff.set_dirty(false);
+            let owner = eff.owner_scope;
+            let cb = eff.callback.take()?;
+            (owner, cb)
+        };
+        let prev_scope = store.current_scope;
+        if store.scope(owner_scope).is_some() {
+            store.current_scope = owner_scope;
+        }
         store.tracking_stack.push(Some(effect_id));
-        Some(cb)
+        Some((prev_scope, cb))
     });
 
-    let Some(mut cb) = cb else {
+    let Some((prev_scope, cb)) = setup else {
         return;
     };
 
-    cb();
-
-    STORE.with(|s| {
-        let mut store = s.borrow_mut();
-        store.tracking_stack.pop();
-        if let Some(eff) = store.effect_slot_mut(effect_id) {
-            eff.callback = Some(cb);
-        }
-    });
+    let mut guard = EffectRunGuard {
+        effect_id,
+        prev_scope,
+        cb: Some(cb),
+    };
+    if let Some(cb_ref) = guard.cb.as_deref_mut() {
+        cb_ref();
+    }
 }
 
 pub(crate) fn flush_dirty_effects() {
@@ -610,5 +703,183 @@ mod tests {
         }
         assert_eq!(action.get(), ActionState::Success(5));
         assert!(!action.is_pending());
+    }
+
+    #[test]
+    fn resource_and_action_cancel_keep_state_and_flags_consistent() {
+        reset_runtime();
+        iney_runtime::reset_local_executor();
+
+        // Resource: cancelling while Loading transitions atomically to Cancelled + is_loading == false.
+        let res = create_resource_ok(std::future::pending::<u32>);
+        let observed_res = Rc::new(RefCell::new(Vec::new()));
+        {
+            let obs = Rc::clone(&observed_res);
+            let r = res.clone();
+            create_effect(move || {
+                obs.borrow_mut().push((r.get(), r.is_loading()));
+            });
+        }
+        iney_runtime::tick_local();
+        assert_eq!(res.get(), ResourceState::Loading);
+        assert!(res.is_loading());
+
+        res.cancel();
+        assert_eq!(res.get(), ResourceState::Cancelled);
+        assert!(res.get().is_cancelled());
+        assert!(!res.is_loading());
+        assert_eq!(res.get().is_loading(), res.is_loading());
+        assert_eq!(iney_runtime::active_local_task_count(), 0);
+        // Effect must never have observed a torn state where state.is_loading() != is_loading().
+        for (st, flag) in observed_res.borrow().iter() {
+            assert_eq!(st.is_loading(), *flag);
+        }
+
+        // AsyncAction: cancelling while Pending transitions atomically to Idle + is_pending == false.
+        let action = create_async_action(|()| std::future::pending::<Result<u32, ()>>());
+        let observed_act = Rc::new(RefCell::new(Vec::new()));
+        {
+            let obs = Rc::clone(&observed_act);
+            let a = action.clone();
+            create_effect(move || {
+                obs.borrow_mut().push((a.get(), a.is_pending()));
+            });
+        }
+        action.dispatch(());
+        iney_runtime::tick_local();
+        assert_eq!(action.get(), ActionState::Pending);
+        assert!(action.is_pending());
+
+        action.cancel();
+        assert_eq!(action.get(), ActionState::Idle);
+        assert!(!action.is_pending());
+        assert_eq!(action.get().is_pending(), action.is_pending());
+        assert_eq!(iney_runtime::active_local_task_count(), 0);
+        for (st, flag) in observed_act.borrow().iter() {
+            assert_eq!(st.is_pending(), *flag);
+        }
+
+        // Cancelling an already-settled Success action keeps its result intact (use reset() to clear).
+        let fast = create_async_action(|x: u32| async move { Ok::<u32, ()>(x + 1) });
+        fast.dispatch(41);
+        iney_runtime::tick_local();
+        assert_eq!(fast.get(), ActionState::Success(42));
+        fast.cancel();
+        assert_eq!(fast.get(), ActionState::Success(42));
+        assert!(!fast.is_pending());
+        fast.reset();
+        assert_eq!(fast.get(), ActionState::Idle);
+        assert!(!fast.is_pending());
+    }
+
+    #[test]
+    fn nested_signal_update_defers_effects_glitch_free_and_survives_unwind() {
+        reset_runtime();
+        let a = create_signal(1_i32);
+        let b = create_signal(1_i32);
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        {
+            let obs = Rc::clone(&observed);
+            create_effect(move || {
+                obs.borrow_mut().push((a.get(), b.get()));
+            });
+        }
+        assert_eq!(*observed.borrow(), vec![(1, 1)]);
+
+        // Mutating `b` inside `a.update` must neither panic on re-entrant read of `a`
+        // nor expose a half-updated `(1, 2)` glitch; effect runs once seeing `(2, 2)`.
+        a.update(|x| {
+            *x += 1;
+            b.set(2);
+        });
+        assert_eq!((a.get(), b.get()), (2, 2));
+        assert_eq!(*observed.borrow(), vec![(1, 1), (2, 2)]);
+
+        // Verify unwind recovery of slot & batch_depth when compiled with panic = "unwind".
+        #[cfg(panic = "unwind")]
+        {
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                a.update(|x| {
+                    *x = 99;
+                    panic!("simulated unwind");
+                });
+            }));
+            assert!(panicked.is_err());
+            assert_eq!(a.get(), 99, "slot value must be restored even after panic");
+
+            // Subsequent updates flush normally (batch_depth was restored to 0).
+            b.set(3);
+            assert_eq!(observed.borrow().last().copied(), Some((99, 3)));
+        }
+    }
+
+    #[test]
+    fn scoped_context_di_supports_shadowing_effects_and_disposal_cleanup() {
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        struct ThemeName(&'static str);
+
+        #[derive(Clone)]
+        struct DropTracker(Arc<AtomicUsize>);
+        impl Drop for DropTracker {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        reset_runtime();
+        assert_eq!(try_use_context::<ThemeName>(), None);
+
+        // Root scope context.
+        provide_context(ThemeName("dark"));
+        assert_eq!(use_context::<ThemeName>(), ThemeName("dark"));
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let trigger = create_signal(0_i32);
+        let seen_in_effect = Rc::new(RefCell::new(Vec::new()));
+        let seen_cap = Rc::clone(&seen_in_effect);
+
+        // Nested scope shadows ThemeName and owns a DropTracker context + an effect reading context!
+        let (child_scope, ()) = create_scope(|_| {
+            assert_eq!(use_context::<ThemeName>(), ThemeName("dark"));
+            provide_context(ThemeName("light-preview"));
+            provide_context(DropTracker(Arc::clone(&drops)));
+            assert_eq!(use_context::<ThemeName>(), ThemeName("light-preview"));
+
+            create_effect(move || {
+                let tick = trigger.get();
+                let theme = use_context::<ThemeName>();
+                seen_cap.borrow_mut().push((tick, theme));
+            });
+
+            // Grandchild inherits shadowed context from child scope.
+            let (_, grand_seen) = create_scope(|_| use_context::<ThemeName>());
+            assert_eq!(grand_seen, ThemeName("light-preview"));
+        });
+
+        // Back in root scope: outer context is completely untouched!
+        assert_eq!(use_context::<ThemeName>(), ThemeName("dark"));
+        assert_eq!(
+            *seen_in_effect.borrow(),
+            vec![(0, ThemeName("light-preview"))]
+        );
+
+        // Triggering the effect FROM THE ROOT SCOPE must still see the effect's owner scope context!
+        trigger.set(1);
+        assert_eq!(
+            *seen_in_effect.borrow(),
+            vec![
+                (0, ThemeName("light-preview")),
+                (1, ThemeName("light-preview")),
+            ]
+        );
+
+        // Disposing child_scope drops its owned context value and disposes its effect.
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        dispose_scope(child_scope);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+        // Effect no longer runs after disposal.
+        trigger.set(2);
+        assert_eq!(seen_in_effect.borrow().len(), 2);
     }
 }

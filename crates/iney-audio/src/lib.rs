@@ -11,7 +11,10 @@ pub mod stubs;
 use std::io;
 use std::sync::Arc;
 
-pub use decode::{DecodedAudio, decode_audio_bytes, encode_wav_pcm16};
+pub use decode::{
+    AudioDecoderStream, DecodeLimits, DecodedAudio, decode_audio_bytes,
+    decode_audio_bytes_with_limits, encode_wav_pcm16,
+};
 pub use dsp::{AtomicLevelMeter, LinearResampler};
 #[cfg(target_os = "linux")]
 pub use pipewire::PipeWireBackend;

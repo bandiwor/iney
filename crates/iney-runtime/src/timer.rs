@@ -11,17 +11,47 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use crate::executor::register_local_timer;
+use crate::executor::{current_local_executor_id, register_local_timer};
 
 /// Unique timer identifier inside `LocalExecutor`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TimerId(pub(crate) u64);
 
+/// Shared state between a [`Sleep`] future and its registered timer entry, allowing waker updates
+/// and cancellation in place without re-pushing onto the timer heap.
+pub(crate) struct TimerSlot {
+    pub(crate) cancelled: AtomicBool,
+    pub(crate) waker: Mutex<Option<Waker>>,
+}
+
+impl TimerSlot {
+    pub(crate) fn new(waker: Option<Waker>) -> Self {
+        Self {
+            cancelled: AtomicBool::new(false),
+            waker: Mutex::new(waker),
+        }
+    }
+
+    pub(crate) fn update_waker(&self, waker: &Waker) {
+        if let Ok(mut guard) = self.waker.lock() {
+            let needs_replace = guard
+                .as_ref()
+                .is_none_or(|existing| !existing.will_wake(waker));
+            if needs_replace {
+                *guard = Some(waker.clone());
+            }
+        }
+    }
+
+    pub(crate) fn take_waker(&self) -> Option<Waker> {
+        self.waker.lock().ok().and_then(|mut g| g.take())
+    }
+}
+
 pub(crate) struct TimerEntry {
     pub(crate) deadline: Instant,
     pub(crate) id: TimerId,
-    pub(crate) waker: Waker,
-    pub(crate) cancelled: Arc<AtomicBool>,
+    pub(crate) slot: Arc<TimerSlot>,
 }
 
 impl PartialEq for TimerEntry {
@@ -64,22 +94,23 @@ impl std::error::Error for Elapsed {}
 /// threads it falls back transparently to a single lazily spawned timer thread.
 pub struct Sleep {
     deadline: Instant,
-    registered: bool,
-    cancelled: Arc<AtomicBool>,
+    /// `None` = not registered yet, `Some(0)` = background timer driver, `Some(id)` = local executor `id`.
+    registered_target: Option<u64>,
+    slot: Arc<TimerSlot>,
 }
 
 impl fmt::Debug for Sleep {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Sleep")
             .field("deadline", &self.deadline)
-            .field("registered", &self.registered)
+            .field("registered", &self.registered_target.is_some())
             .finish_non_exhaustive()
     }
 }
 
 impl Drop for Sleep {
     fn drop(&mut self) {
-        self.cancelled.store(true, Ordering::Release);
+        self.slot.cancelled.store(true, Ordering::Release);
     }
 }
 
@@ -88,13 +119,27 @@ impl Future for Sleep {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         if Instant::now() >= self.deadline {
+            self.slot.cancelled.store(true, Ordering::Release);
             return Poll::Ready(());
         }
-        if !self.registered {
-            self.registered = true;
-            let cancel = Arc::clone(&self.cancelled);
-            if !register_local_timer(self.deadline, cx.waker().clone(), Arc::clone(&cancel)) {
-                global_bg_timers().register(self.deadline, cx.waker().clone(), cancel);
+        let target = current_local_executor_id().unwrap_or(0);
+        if self.registered_target == Some(target) {
+            // Update waker in place on the existing timer entry without changing deadline.
+            self.slot.update_waker(cx.waker());
+        } else {
+            // Either first poll or migrated to a different executor: cancel any prior registration
+            // and register a fresh slot on the current executor/driver keeping the same deadline.
+            if self.registered_target.is_some() {
+                self.slot.cancelled.store(true, Ordering::Release);
+                self.slot = Arc::new(TimerSlot::new(Some(cx.waker().clone())));
+            } else {
+                self.slot.update_waker(cx.waker());
+            }
+            if target != 0 && register_local_timer(self.deadline, Arc::clone(&self.slot)) {
+                self.registered_target = Some(target);
+            } else {
+                global_bg_timers().register(self.deadline, Arc::clone(&self.slot));
+                self.registered_target = Some(0);
             }
         }
         Poll::Pending
@@ -110,8 +155,8 @@ pub fn sleep(duration: Duration) -> Sleep {
 pub fn sleep_until(deadline: Instant) -> Sleep {
     Sleep {
         deadline,
-        registered: false,
-        cancelled: Arc::new(AtomicBool::new(false)),
+        registered_target: None,
+        slot: Arc::new(TimerSlot::new(None)),
     }
 }
 
@@ -195,18 +240,13 @@ struct BgTimerDriver {
 }
 
 impl BgTimerDriver {
-    fn register(&self, deadline: Instant, waker: Waker, cancelled: Arc<AtomicBool>) {
+    fn register(&self, deadline: Instant, slot: Arc<TimerSlot>) {
         let id = TimerId(self.next_id.fetch_add(1, Ordering::Relaxed));
         if let Ok(mut heap) = self.state.lock() {
             let earlier = heap
                 .peek()
                 .is_none_or(|Reverse(top)| deadline < top.deadline);
-            heap.push(Reverse(TimerEntry {
-                deadline,
-                id,
-                waker,
-                cancelled,
-            }));
+            heap.push(Reverse(TimerEntry { deadline, id, slot }));
             if earlier {
                 self.cond.notify_one();
             }
@@ -234,7 +274,7 @@ fn global_bg_timers() -> &'static Arc<BgTimerDriver> {
                     };
                     loop {
                         while let Some(Reverse(top)) = heap.peek() {
-                            if top.cancelled.load(Ordering::Acquire) {
+                            if top.slot.cancelled.load(Ordering::Acquire) {
                                 let _ = heap.pop();
                             } else {
                                 break;
@@ -252,9 +292,10 @@ fn global_bg_timers() -> &'static Arc<BgTimerDriver> {
                             while let Some(Reverse(entry)) = heap.peek() {
                                 if entry.deadline <= now {
                                     if let Some(Reverse(e)) = heap.pop()
-                                        && !e.cancelled.load(Ordering::Acquire)
+                                        && !e.slot.cancelled.load(Ordering::Acquire)
+                                        && let Some(w) = e.slot.take_waker()
                                     {
-                                        due.push(e.waker);
+                                        due.push(w);
                                     }
                                 } else {
                                     break;

@@ -34,7 +34,20 @@ pub struct Url {
 
 impl Url {
     pub fn parse(raw: &str) -> io::Result<Self> {
-        let (scheme_str, rest) = raw
+        if raw
+            .bytes()
+            .any(|b| b <= 0x1F || b == 0x7F || b == b' ' || b == b'\t')
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "URL must not contain control characters or whitespace",
+            ));
+        }
+
+        // Strip any client-side fragment (`#...`) before building the HTTP request target.
+        let without_fragment = raw.split_once('#').map_or(raw, |(head, _)| head);
+
+        let (scheme_str, rest) = without_fragment
             .split_once("://")
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing URL scheme"))?;
         let scheme = match scheme_str.to_ascii_lowercase().as_str() {
@@ -50,10 +63,17 @@ impl Url {
             }
         };
 
-        let (authority, path_and_query) = match rest.find('/') {
-            Some(i) => (&rest[..i], rest[i..].to_owned()),
+        let (authority, path_and_query) = match rest.find(['/', '?']) {
+            Some(i) if rest.as_bytes()[i] == b'/' => (&rest[..i], rest[i..].to_owned()),
+            Some(i) => (&rest[..i], format!("/{}", &rest[i..])),
             None => (rest, String::from("/")),
         };
+        if authority.contains('@') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "URL userinfo is not supported",
+            ));
+        }
 
         let (host, port) = if authority.starts_with('[') {
             let end = authority.find(']').ok_or_else(|| {
@@ -126,5 +146,13 @@ mod tests {
         assert_eq!(ws.host, "::1");
         assert_eq!(ws.port, 8443);
         assert_eq!(ws.socket_addr_string(), "[::1]:8443");
+
+        // Reject CR/LF, control characters, and whitespace (HTTP header/request-splitting defense).
+        assert!(Url::parse("http://example.com/a\r\nX-Evil: 1").is_err());
+        assert!(Url::parse("http://example.com/a b").is_err());
+        assert!(Url::parse("http://evil.com\r\nHost: good.com/").is_err());
+        let q = Url::parse("https://example.com?k=v#frag").expect("query without slash");
+        assert_eq!(q.host, "example.com");
+        assert_eq!(q.path_and_query, "/?k=v");
     }
 }

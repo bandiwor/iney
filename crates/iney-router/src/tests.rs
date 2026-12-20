@@ -650,3 +650,142 @@ fn router_async_guards_redirect_cancel_navigating_flag_and_stale_guard() {
     assert_eq!(router.location().path, "/fast");
     assert!(!router.navigating());
 }
+
+#[test]
+fn encoded_static_route_pattern_matches_self_and_decoded_path() {
+    let encoded = RoutePattern::compile("/my%20notes/100%25");
+    assert!(
+        encoded.matches(encoded.as_str()).is_some(),
+        "compiled pattern must match its own normalized string"
+    );
+    assert!(encoded.matches("/my%20notes/100%25").is_some());
+    assert!(encoded.matches("/my notes/100%").is_some());
+    assert!(encoded.matches("/my_notes/100%").is_none());
+
+    // Encoded slash stays inside a single segment rather than matching two segments.
+    let slash = RoutePattern::compile("/a%2Fb");
+    assert!(slash.matches("/a%2Fb").is_some());
+    assert!(slash.matches("/a/b").is_none());
+}
+
+#[test]
+fn max_history_trims_existing_stack_immediately_and_syncs_signals() {
+    #[cfg(feature = "reactive")]
+    iney_reactive::reset_runtime();
+
+    let r = Router::new("/a");
+    r.push("/b");
+    r.push("/c");
+    r.back();
+    assert_eq!(r.location().path, "/b");
+    assert_eq!(r.history_len(), 3);
+    assert!(r.can_back());
+    assert!(r.can_forward());
+
+    let seq_before = r.nav_seq();
+    r.max_history(1);
+    assert_eq!(r.history_len(), 1);
+    assert_eq!(r.location().path, "/b");
+    assert!(!r.can_back());
+    assert!(!r.can_forward());
+    assert_eq!(r.snapshot().entries, vec!["/b"]);
+    assert_eq!(r.snapshot().index, 0);
+    assert!(r.nav_seq() > seq_before);
+
+    // Trimming to 2 while positioned in the middle preserves active entry and valid neighbor.
+    let r2 = Router::new("/a");
+    r2.push("/b");
+    r2.push("/c");
+    r2.push("/d");
+    r2.go(-2); // at /b (index 1)
+    r2.max_history(2);
+    assert_eq!(r2.history_len(), 2);
+    assert_eq!(r2.location().path, "/b");
+    assert!(r2.can_back());
+    assert!(!r2.can_forward());
+}
+
+#[test]
+fn history_redirect_does_not_reinvoke_guards_on_approved_target() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let archive_hits = Arc::new(AtomicUsize::new(0));
+    let archive_hits_g = Arc::clone(&archive_hits);
+
+    let r = Router::new("/old");
+    r.push("/current");
+    r.before_each(move |_from, to| {
+        if to.path == "/old" {
+            GuardDecision::Redirect(RouteLocation::new("/archive"))
+        } else if to.path == "/archive" {
+            archive_hits_g.fetch_add(1, Ordering::SeqCst);
+            GuardDecision::Allow
+        } else {
+            GuardDecision::Allow
+        }
+    });
+
+    let outcome = r.back();
+    assert_eq!(
+        outcome,
+        NavOutcome::Committed(RouteLocation::new("/archive"))
+    );
+    assert_eq!(r.location().path, "/archive");
+    assert_eq!(
+        archive_hits.load(Ordering::SeqCst),
+        1,
+        "guard for already-approved redirect target must fire exactly once"
+    );
+}
+
+#[test]
+fn deep_link_policy_blocks_disallowed_schemes_hosts_and_opaque_uris() {
+    #[cfg(feature = "reactive")]
+    iney_reactive::reset_runtime();
+
+    let r = Router::new("/home");
+    // Default policy rejects javascript:/file:/data: even without custom allowlist.
+    assert_eq!(r.open_url("javascript:alert(1)"), NavOutcome::Blocked);
+    assert_eq!(r.open_url("file:///etc/passwd"), NavOutcome::Blocked);
+    assert_eq!(r.open_url("data:text/html,hi"), NavOutcome::Blocked);
+    assert_eq!(r.location().path, "/home");
+
+    // Strict allowlist for custom scheme + trusted HTTPS host.
+    r.set_deep_link_policy(
+        crate::DeepLinkPolicy::allow_schemes(["iney", "https"])
+            .with_allowed_hosts(["app.iney.dev"]),
+    );
+    assert_eq!(
+        r.open_url("https://evil.example/chat/1"),
+        NavOutcome::Blocked
+    );
+    assert_eq!(
+        r.open_url("http://app.iney.dev/chat/1"),
+        NavOutcome::Blocked
+    );
+    assert_eq!(r.open_url("/relative/blocked"), NavOutcome::Blocked);
+    assert_eq!(
+        r.open_url("https://app.iney.dev/chat/42?tab=media"),
+        NavOutcome::Committed(RouteLocation::parse("/chat/42?tab=media"))
+    );
+    assert_eq!(
+        r.open_url("iney://settings"),
+        NavOutcome::Committed(RouteLocation::new("/settings"))
+    );
+
+    // TypedRouter enforces the same policy and returns Blocked without navigating to fallback.
+    let typed = TypedRouter::new(AppRoute::Home).with_deep_link_policy(
+        crate::DeepLinkPolicy::allow_schemes(["iney"]).with_allowed_hosts(["app.iney.dev"]),
+    );
+    assert_eq!(
+        typed.open_url("https://evil.com/chat/9"),
+        NavOutcome::Blocked
+    );
+    assert_eq!(typed.current(), AppRoute::Home);
+    assert!(matches!(
+        typed.open_url("iney://chat/9"),
+        NavOutcome::Committed(_)
+    ));
+    assert_eq!(typed.current(), AppRoute::Chat { id: 9, tab: None });
+}

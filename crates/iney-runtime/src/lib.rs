@@ -442,4 +442,198 @@ mod tests {
         assert_eq!(spawned_hits.load(Ordering::SeqCst), 1);
         assert_eq!(h.try_take(), Some(Ok(7)));
     }
+
+    #[test]
+    fn cancel_handle_respects_executor_ownership_and_works_cross_thread() {
+        let mut a = LocalExecutor::new(None);
+        let mut b = LocalExecutor::new(None);
+        let aa = a.spawn(std::future::pending::<()>());
+        let bb = b.spawn(async { 42_u32 });
+
+        // Cancelling task `aa` while inside executor `b` must never touch `bb` in `b`.
+        {
+            let _g = b.enter();
+            aa.cancel();
+        }
+        b.tick();
+        a.tick();
+        assert_eq!(b.active_task_count(), 0);
+        assert_eq!(a.active_task_count(), 0);
+        assert_eq!(bb.try_take(), Some(Ok(42)));
+        assert!(aa.is_cancelled());
+
+        // Sending a `CancelHandle` to another thread wakes the owning reactor & cancels cleanly.
+        let mut reactor = Reactor::new().expect("reactor");
+        let mut exec = LocalExecutor::new(Some(reactor.waker()));
+        let task = exec.spawn(std::future::pending::<()>());
+        let cancel = task.cancel_handle();
+        exec.tick();
+        assert_eq!(exec.active_task_count(), 1);
+
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            cancel.cancel();
+        });
+        let mut events = Vec::new();
+        let woke = reactor
+            .poll(&mut events, Some(Duration::from_secs(2)))
+            .expect("poll");
+        canceller.join().expect("join canceller");
+        assert!(woke);
+        exec.tick();
+        assert_eq!(exec.active_task_count(), 0);
+        assert!(task.is_cancelled());
+    }
+
+    #[test]
+    fn thread_pool_wake_during_poll_and_yield_now_stress_never_lose_wakes() {
+        use std::sync::mpsc;
+
+        let pool = Arc::new(ThreadPoolExecutor::new(2));
+        let p = Arc::clone(&pool);
+        let (tx, rx) = mpsc::channel();
+        let (tx2, rx2) = mpsc::channel();
+        let mut first = true;
+        let mut tx = Some(tx);
+        let mut tx2 = Some(tx2);
+
+        let task = spawn_on(
+            &*pool,
+            std::future::poll_fn(move |cx| {
+                if first {
+                    first = false;
+                    cx.waker().wake_by_ref();
+                    let ping = tx.take().expect("tx");
+                    p.spawn(Box::pin(async move {
+                        let _ = ping.send(());
+                    }));
+                    rx.recv_timeout(Duration::from_secs(2)).expect("sync ping");
+                    let _ = tx2.take().expect("tx2").send(());
+                    std::task::Poll::Pending
+                } else {
+                    std::task::Poll::Ready(42_u32)
+                }
+            }),
+        );
+
+        rx2.recv_timeout(Duration::from_secs(3))
+            .expect("first poll done");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !task.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(task.try_take(), Some(Ok(42)));
+
+        // Stress test: 64 concurrent tasks each yielding 32 times on a 4-worker pool.
+        let stress_pool = ThreadPoolExecutor::new(4);
+        let completed = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::with_capacity(64);
+        for _ in 0..64 {
+            let done = Arc::clone(&completed);
+            handles.push(spawn_on(&stress_pool, async move {
+                for _ in 0..32 {
+                    yield_now().await;
+                }
+                done.fetch_add(1, Ordering::SeqCst);
+            }));
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while completed.load(Ordering::SeqCst) < 64 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(completed.load(Ordering::SeqCst), 64);
+        for h in handles {
+            assert_eq!(h.try_take(), Some(Ok(())));
+        }
+    }
+
+    #[test]
+    fn sleep_wakes_latest_waker_when_repolled() {
+        use std::future::Future as _;
+        use std::task::{Context, Wake, Waker};
+
+        struct CountWaker(AtomicUsize);
+        impl Wake for CountWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let mut ex = LocalExecutor::new(None);
+        let _g = ex.enter();
+        let mut timer = Box::pin(sleep(Duration::from_millis(25)));
+        let first = Arc::new(CountWaker(AtomicUsize::new(0)));
+        let latest = Arc::new(CountWaker(AtomicUsize::new(0)));
+
+        for w in [&first, &latest] {
+            let waker = Waker::from(Arc::clone(w));
+            assert!(
+                timer
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(45));
+        ex.tick();
+        assert_eq!(first.0.load(Ordering::SeqCst), 0);
+        assert_eq!(latest.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn thread_pool_drop_shuts_down_workers_including_self_drop() {
+        use std::sync::mpsc;
+
+        // 1. Dropping a pool from outside joins and exits all worker threads cleanly.
+        #[cfg(target_os = "linux")]
+        let count_async_threads = || {
+            std::fs::read_dir("/proc/self/task")
+                .expect("read /proc/self/task")
+                .flatten()
+                .filter(|e| {
+                    std::fs::read_to_string(e.path().join("comm"))
+                        .unwrap_or_default()
+                        .starts_with("iney-async-")
+                })
+                .count()
+        };
+
+        // Ensure the lazy global executor (if used by parallel tests) is already initialized
+        // before sampling `/proc/self/task` so parallel test threads cannot skew `before`.
+        let _ = background_executor();
+
+        #[cfg(target_os = "linux")]
+        let before = count_async_threads();
+
+        for _ in 0..3 {
+            let pool = ThreadPoolExecutor::new(2);
+            let (tx, rx) = mpsc::channel();
+            pool.spawn(Box::pin(async move {
+                let _ = tx.send(());
+            }));
+            rx.recv_timeout(Duration::from_secs(2)).expect("task ran");
+            drop(pool);
+        }
+
+        // 2. Dropping the last `Arc<ThreadPoolExecutor>` from inside its own worker never deadlocks.
+        let self_pool = Arc::new(ThreadPoolExecutor::new(2));
+        let moved_pool = Arc::clone(&self_pool);
+        let (tx, rx) = mpsc::channel();
+        self_pool.spawn(Box::pin(async move {
+            let _ = tx.send(());
+            drop(moved_pool);
+        }));
+        drop(self_pool);
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("self-drop task ran");
+
+        #[cfg(target_os = "linux")]
+        {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while count_async_threads() > before && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(count_async_threads(), before);
+        }
+    }
 }

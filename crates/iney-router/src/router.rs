@@ -5,7 +5,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 
-use crate::pattern::{RouteLocation, RouteParams, RoutePattern, normalize_path};
+use crate::pattern::{DeepLinkPolicy, RouteLocation, RouteParams, RoutePattern, normalize_path};
 
 /// Direction of the most recent navigation (drives directional slide/fade UI transitions).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -74,6 +74,7 @@ struct RouterCore {
     fallback_id: Option<String>,
     guards: Vec<BeforeGuard>,
     async_guards: Vec<AsyncBeforeGuard>,
+    deep_link_policy: DeepLinkPolicy,
     history: Vec<RouteLocation>,
     index: usize,
     max_history: usize,
@@ -133,6 +134,7 @@ impl Router {
             fallback_id: None,
             guards: Vec::new(),
             async_guards: Vec::new(),
+            deep_link_policy: DeepLinkPolicy::default(),
             history: vec![initial_loc.clone()],
             index: 0,
             max_history: 128,
@@ -190,8 +192,36 @@ impl Router {
     }
 
     /// Caps the maximum retained history depth (default `128`).
+    ///
+    /// Applied immediately: if existing history exceeds `max.max(1)`, entries are trimmed around
+    /// the current active entry and reactive history flags (`can_back`, `can_forward`, `nav_seq`)
+    /// are updated in sync.
     pub fn max_history(&self, max: usize) -> &Self {
-        self.core.write().expect("router lock poisoned").max_history = max.max(1);
+        let trimmed = {
+            let mut guard = self.core.write().expect("router lock poisoned");
+            let cap = max.max(1);
+            guard.max_history = cap;
+            let mut idx = guard.index;
+            if trim_history_window(&mut guard.history, &mut idx, cap) {
+                guard.index = idx;
+                guard.nav_seq = guard.nav_seq.wrapping_add(1);
+                let can_b = guard.index > 0;
+                let can_f = guard.index + 1 < guard.history.len();
+                Some((guard.nav_seq, can_b, can_f))
+            } else {
+                None
+            }
+        };
+        #[cfg(feature = "reactive")]
+        if let Some((seq, can_b, can_f)) = trimmed {
+            iney_reactive::batch(|| {
+                self.can_back_sig.set(can_b);
+                self.can_forward_sig.set(can_f);
+                self.nav_seq_sig.set(seq);
+            });
+        }
+        #[cfg(not(feature = "reactive"))]
+        let _ = trimmed;
         self
     }
 
@@ -224,6 +254,30 @@ impl Router {
             .async_guards
             .push(Arc::new(move |from, to| Box::pin(guard_fn(from, to))));
         self
+    }
+
+    /// Configures the [`DeepLinkPolicy`] enforced by [`Self::open_url`].
+    pub fn set_deep_link_policy(&self, policy: DeepLinkPolicy) -> &Self {
+        self.core
+            .write()
+            .expect("router lock poisoned")
+            .deep_link_policy = policy;
+        self
+    }
+
+    /// Validates an external deep-link URI against the active [`DeepLinkPolicy`] and navigates to
+    /// it if permitted, returning [`NavOutcome::Blocked`] for disallowed schemes or hosts.
+    pub fn open_url(&self, uri: &str) -> NavOutcome {
+        let policy = self
+            .core
+            .read()
+            .expect("router lock poisoned")
+            .deep_link_policy
+            .clone();
+        let Some(loc) = policy.parse_allowed(uri) else {
+            return NavOutcome::Blocked;
+        };
+        self.push(loc)
     }
 
     /// Returns `true` while an asynchronous navigation guard is currently pending
@@ -452,7 +506,10 @@ impl Router {
         let Some(resolved) = self.evaluate_guards(&target_loc) else {
             return NavOutcome::Blocked;
         };
+        self.commit_replace_resolved(resolved)
+    }
 
+    fn commit_replace_resolved(&self, resolved: RouteLocation) -> NavOutcome {
         let (loc_out, dir, seq, can_b, can_f) = {
             let mut guard = self.core.write().expect("router lock poisoned");
             guard.async_nav_seq = guard.async_nav_seq.wrapping_add(1);
@@ -564,6 +621,9 @@ impl Router {
                 guard.index = target_idx.min(guard.history.len().saturating_sub(1));
             } else {
                 let idx = guard.index;
+                if guard.history[idx] == resolved {
+                    return NavOutcome::NoOp;
+                }
                 guard.history[idx] = resolved.clone();
             }
             guard.last_direction = dir;
@@ -598,9 +658,10 @@ impl Router {
             return NavOutcome::Blocked;
         };
 
-        // If a guard redirected us during back/forward, commit as replace/push on resolved location.
+        // If a guard redirected us during back/forward, commit the already-approved target
+        // directly without re-running the entire guard chain a second time.
         if resolved != target_loc {
-            return self.replace(resolved);
+            return self.commit_replace_resolved(resolved);
         }
 
         let dir = if delta < 0 {
@@ -659,31 +720,21 @@ impl Router {
         if snap.entries.is_empty() {
             return;
         }
-        let parsed: Vec<RouteLocation> = snap
+        let mut parsed: Vec<RouteLocation> = snap
             .entries
             .iter()
             .map(|s| RouteLocation::parse(s))
             .collect();
-        let raw_idx = snap.index.min(parsed.len() - 1);
+        let mut idx = snap.index.min(parsed.len() - 1);
         let (active, can_b, can_f, seq) = {
             let mut guard = self.core.write().expect("router lock poisoned");
             guard.async_nav_seq = guard.async_nav_seq.wrapping_add(1);
             let max_hist = guard.max_history.max(1);
-            let (entries, idx) = if parsed.len() > max_hist {
-                let start = if raw_idx + 1 >= max_hist {
-                    (raw_idx + 1 - max_hist).min(parsed.len() - max_hist)
-                } else {
-                    0
-                };
-                let end = (start + max_hist).min(parsed.len());
-                (parsed[start..end].to_vec(), raw_idx - start)
-            } else {
-                (parsed, raw_idx)
-            };
-            let active = entries[idx].clone();
+            let _ = trim_history_window(&mut parsed, &mut idx, max_hist);
+            let active = parsed[idx].clone();
             let can_b = idx > 0;
-            let can_f = idx + 1 < entries.len();
-            guard.history = entries;
+            let can_f = idx + 1 < parsed.len();
+            guard.history = parsed;
             guard.index = idx;
             guard.last_direction = NavDirection::Initial;
             guard.nav_seq = guard.nav_seq.wrapping_add(1);
@@ -882,6 +933,12 @@ impl<R: TypedRoute> TypedRouter<R> {
         self
     }
 
+    /// Configures the [`DeepLinkPolicy`] enforced by [`Self::open_url`].
+    pub fn with_deep_link_policy(self, policy: DeepLinkPolicy) -> Self {
+        self.inner.set_deep_link_policy(policy);
+        self
+    }
+
     pub const fn raw(&self) -> &Router {
         &self.inner
     }
@@ -911,9 +968,19 @@ impl<R: TypedRoute> TypedRouter<R> {
         self.inner.navigating()
     }
 
-    /// Opens an external deep link string (e.g. `"iney://chat/42?tab=media"`).
+    /// Opens an external deep link string (e.g. `"iney://chat/42?tab=media"`), validating it
+    /// against the configured [`DeepLinkPolicy`] and returning [`NavOutcome::Blocked`] when rejected.
     pub fn open_url(&self, uri: &str) -> NavOutcome {
-        let loc = RouteLocation::parse(uri);
+        let policy = self
+            .inner
+            .core
+            .read()
+            .expect("router lock poisoned")
+            .deep_link_policy
+            .clone();
+        let Some(loc) = policy.parse_allowed(uri) else {
+            return NavOutcome::Blocked;
+        };
         if let Some(parsed) = R::from_location(&loc) {
             self.inner.push(parsed.to_location())
         } else {
@@ -956,4 +1023,28 @@ impl<R: TypedRoute> TypedRouter<R> {
     pub fn restore(&self, snap: &RouterSnapshot) {
         self.inner.restore(snap);
     }
+}
+
+/// Trims `entries` to at most `max_hist` items while preserving `entries[*index]`.
+/// Returns `true` if `entries` was modified.
+fn trim_history_window(
+    entries: &mut Vec<RouteLocation>,
+    index: &mut usize,
+    max_hist: usize,
+) -> bool {
+    let cap = max_hist.max(1);
+    if entries.len() <= cap {
+        return false;
+    }
+    let raw_idx = (*index).min(entries.len() - 1);
+    let start = if raw_idx + 1 >= cap {
+        (raw_idx + 1 - cap).min(entries.len() - cap)
+    } else {
+        0
+    };
+    let end = (start + cap).min(entries.len());
+    entries.drain(end..);
+    entries.drain(..start);
+    *index = raw_idx - start;
+    true
 }

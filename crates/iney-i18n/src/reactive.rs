@@ -120,17 +120,24 @@ impl I18n {
         self.update_catalog(|c| c.add_bundle(locale, bundle));
     }
 
-    /// Hot-loads a JSON translation bundle at runtime and refreshes all subscribed UI nodes.
+    /// Atomically hot-loads a JSON translation bundle at runtime and refreshes subscribed UI nodes.
+    ///
+    /// If parsing or compiling any message fails, the active catalog and UI revision remain
+    /// untouched.
     pub fn load_json_str(
         &self,
         locale: impl Into<LocaleId>,
         namespace: Option<&str>,
         json: &str,
     ) -> Result<(), I18nError> {
-        self.update_catalog(|c| {
+        let res = self.catalog.write(|c| {
             c.add_json_str(locale, namespace, json)?;
             Ok(())
-        })
+        });
+        if res.is_ok() {
+            self.bump_revision();
+        }
+        res
     }
 
     /// Returns a cloned handle to the thread-safe [`SharedCatalog`].

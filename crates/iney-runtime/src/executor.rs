@@ -9,13 +9,15 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
 use crate::WakerHandle;
-use crate::timer::{TimerEntry, TimerId};
+use crate::timer::{TimerEntry, TimerId, TimerSlot};
+
+static NEXT_EXECUTOR_ID: AtomicU64 = AtomicU64::new(1);
 
 // =========================================================================
 // Task Cancellation & Join Handles
@@ -69,8 +71,9 @@ type CancelCallbackSlot = Arc<Mutex<Option<Box<dyn FnOnce(bool) + Send>>>>;
 pub struct CancelHandle {
     cancelled: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
-    /// Optional `(task_id, generation)` for synchronous cancellation when called on the UI thread.
-    local_slot: Option<(usize, u64)>,
+    /// Optional `(executor_id, task_id, generation)` for synchronous cancellation when called on
+    /// the exact owning UI-thread executor.
+    local_slot: Option<(u64, usize, u64)>,
     /// Callback invoked on cancellation (marks `JoinState` cancelled & wakes the task for immediate drop).
     on_cancel: CancelCallbackSlot,
 }
@@ -92,7 +95,9 @@ impl CancelHandle {
         }
         let dropped_locally = self
             .local_slot
-            .is_some_and(|(task_id, generation)| cancel_current_local_slot(task_id, generation));
+            .is_some_and(|(executor_id, task_id, generation)| {
+                cancel_current_local_slot(executor_id, task_id, generation, &self.cancelled)
+            });
         if let Ok(mut slot) = self.on_cancel.lock()
             && let Some(cb) = slot.take()
         {
@@ -271,6 +276,7 @@ impl Wake for TaskWaker {
 }
 
 struct LocalExecutorInner {
+    executor_id: u64,
     tasks: RefCell<Vec<Option<Rc<LocalTask>>>>,
     free_slots: RefCell<Vec<usize>>,
     next_generation: RefCell<u64>,
@@ -282,7 +288,9 @@ struct LocalExecutorInner {
 
 impl LocalExecutorInner {
     fn new(reactor_waker: Option<WakerHandle>) -> Self {
+        let executor_id = NEXT_EXECUTOR_ID.fetch_add(1, Ordering::Relaxed);
         Self {
+            executor_id,
             tasks: RefCell::new(Vec::new()),
             free_slots: RefCell::new(Vec::new()),
             next_generation: RefCell::new(1),
@@ -366,13 +374,14 @@ impl LocalExecutorInner {
         let cancel = CancelHandle {
             cancelled,
             finished,
-            local_slot: Some((id, generation)),
+            local_slot: Some((self.executor_id, id, generation)),
             on_cancel: Arc::new(Mutex::new(Some(Box::new(move |dropped_locally| {
                 let w = join_waker_cancel.lock().ok().and_then(|mut g| g.take());
                 if let Some(waker) = w {
                     waker.wake();
                 }
-                // Only wake the executor if the task was cancelled from another thread or mid-poll.
+                // Only wake the executor if the task was cancelled from another executor, another
+                // thread, or mid-poll.
                 if !dropped_locally {
                     waker_for_cancel.wake_by_ref();
                 }
@@ -386,8 +395,17 @@ impl LocalExecutorInner {
         TaskHandle { join, cancel }
     }
 
-    fn cancel_slot(&self, task_id: usize, generation: u64) -> bool {
-        // Drop the future synchronously if the slot matches and is not currently being polled.
+    fn cancel_slot(
+        &self,
+        executor_id: u64,
+        task_id: usize,
+        generation: u64,
+        cancelled_flag: &Arc<AtomicBool>,
+    ) -> bool {
+        if self.executor_id != executor_id {
+            return false;
+        }
+        // Drop the future synchronously if the slot matches the exact owner and is not mid-poll.
         let removed = {
             let Ok(mut tasks) = self.tasks.try_borrow_mut() else {
                 return false;
@@ -395,7 +413,9 @@ impl LocalExecutorInner {
             let matches = tasks
                 .get(task_id)
                 .and_then(Option::as_ref)
-                .is_some_and(|t| t.generation == generation);
+                .is_some_and(|t| {
+                    t.generation == generation && Arc::ptr_eq(&t.cancelled, cancelled_flag)
+                });
             if !matches {
                 return false;
             }
@@ -420,21 +440,13 @@ impl LocalExecutorInner {
         was_removed
     }
 
-    fn register_timer(
-        &self,
-        deadline: Instant,
-        waker: Waker,
-        cancelled: Arc<AtomicBool>,
-    ) -> TimerId {
+    fn register_timer(&self, deadline: Instant, slot: Arc<TimerSlot>) -> TimerId {
         let mut next = self.next_timer_id.borrow_mut();
         let id = TimerId(*next);
         *next += 1;
-        self.timers.borrow_mut().push(Reverse(TimerEntry {
-            deadline,
-            id,
-            waker,
-            cancelled,
-        }));
+        self.timers
+            .borrow_mut()
+            .push(Reverse(TimerEntry { deadline, id, slot }));
         id
     }
 
@@ -442,7 +454,7 @@ impl LocalExecutorInner {
         let now = Instant::now();
         let mut timers = self.timers.borrow_mut();
         while let Some(Reverse(top)) = timers.peek() {
-            if top.cancelled.load(Ordering::Acquire) {
+            if top.slot.cancelled.load(Ordering::Acquire) {
                 let _ = timers.pop();
             } else {
                 return Some(top.deadline.saturating_duration_since(now));
@@ -528,11 +540,13 @@ impl LocalExecutorInner {
         {
             let mut heap = self.timers.borrow_mut();
             while let Some(Reverse(top)) = heap.peek() {
-                if top.cancelled.load(Ordering::Acquire) {
+                if top.slot.cancelled.load(Ordering::Acquire) {
                     let _ = heap.pop();
                 } else if top.deadline <= now {
-                    if let Some(Reverse(entry)) = heap.pop() {
-                        due.push(entry.waker);
+                    if let Some(Reverse(entry)) = heap.pop()
+                        && let Some(waker) = entry.slot.take_waker()
+                    {
+                        due.push(waker);
                     }
                 } else {
                     break;
@@ -604,7 +618,7 @@ impl LocalExecutor {
     /// Schedules a timer waker to fire at `deadline`.
     pub fn register_timer(&self, deadline: Instant, waker: Waker) -> TimerId {
         self.inner
-            .register_timer(deadline, waker, Arc::new(AtomicBool::new(false)))
+            .register_timer(deadline, Arc::new(TimerSlot::new(Some(waker))))
     }
 
     /// Returns the duration until the next live timer fires, or `None` if no timers are pending.
@@ -650,15 +664,15 @@ fn current_local_inner() -> Rc<LocalExecutorInner> {
     })
 }
 
-pub(crate) fn register_local_timer(
-    deadline: Instant,
-    waker: Waker,
-    cancelled: Arc<AtomicBool>,
-) -> bool {
+pub(crate) fn current_local_executor_id() -> Option<u64> {
+    CURRENT_LOCAL.with(|cell| cell.borrow().as_ref().map(|e| e.executor_id))
+}
+
+pub(crate) fn register_local_timer(deadline: Instant, slot: Arc<TimerSlot>) -> bool {
     CURRENT_LOCAL.with(|cell| {
-        let slot = cell.borrow();
-        if let Some(inner) = slot.as_ref() {
-            inner.register_timer(deadline, waker, cancelled);
+        let current = cell.borrow();
+        if let Some(inner) = current.as_ref() {
+            inner.register_timer(deadline, slot);
             true
         } else {
             false
@@ -666,10 +680,15 @@ pub(crate) fn register_local_timer(
     })
 }
 
-fn cancel_current_local_slot(task_id: usize, generation: u64) -> bool {
+fn cancel_current_local_slot(
+    executor_id: u64,
+    task_id: usize,
+    generation: u64,
+    cancelled_flag: &Arc<AtomicBool>,
+) -> bool {
     CURRENT_LOCAL.with(|cell| {
         let inner = cell.borrow().clone();
-        inner.is_some_and(|exec| exec.cancel_slot(task_id, generation))
+        inner.is_some_and(|exec| exec.cancel_slot(executor_id, task_id, generation, cancelled_flag))
     })
 }
 
@@ -783,37 +802,61 @@ where
 
 // ---- Built-in lazy zero-dependency multi-threaded future executor ----
 
+const TASK_IDLE: u8 = 0;
+const TASK_QUEUED: u8 = 1;
+const TASK_RUNNING: u8 = 2;
+const TASK_RUNNING_NOTIFIED: u8 = 3;
+const TASK_COMPLETED: u8 = 4;
+
 struct SendTask {
     future: Mutex<Option<Pin<Box<dyn Future<Output = ()> + Send + 'static>>>>,
-    queued: AtomicBool,
+    state: AtomicU8,
     queue: Arc<SendQueue>,
 }
 
+struct SendQueueState {
+    tasks: VecDeque<Arc<SendTask>>,
+    shutdown: bool,
+}
+
 struct SendQueue {
-    tasks: Mutex<VecDeque<Arc<SendTask>>>,
+    state: Mutex<SendQueueState>,
     cond: Condvar,
 }
 
 impl SendQueue {
     fn push(&self, task: Arc<SendTask>) {
-        if let Ok(mut q) = self.tasks.lock() {
-            q.push_back(task);
+        if let Ok(mut st) = self.state.lock() {
+            if st.shutdown {
+                return;
+            }
+            st.tasks.push_back(task);
             self.cond.notify_one();
         }
     }
 
     fn pop_blocking(&self) -> Option<Arc<SendTask>> {
-        let Ok(mut q) = self.tasks.lock() else {
+        let Ok(mut st) = self.state.lock() else {
             return None;
         };
         loop {
-            if let Some(t) = q.pop_front() {
+            if let Some(t) = st.tasks.pop_front() {
                 return Some(t);
             }
-            let Ok(next) = self.cond.wait(q) else {
+            if st.shutdown {
+                return None;
+            }
+            let Ok(next) = self.cond.wait(st) else {
                 return None;
             };
-            q = next;
+            st = next;
+        }
+    }
+
+    fn shutdown(&self) {
+        if let Ok(mut st) = self.state.lock() {
+            st.shutdown = true;
+            self.cond.notify_all();
         }
     }
 }
@@ -824,18 +867,67 @@ impl Wake for SendTask {
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
-        if !self.queued.swap(true, Ordering::AcqRel) {
-            self.queue.push(Arc::clone(self));
+        loop {
+            match self.state.load(Ordering::Acquire) {
+                TASK_IDLE => {
+                    if self
+                        .state
+                        .compare_exchange_weak(
+                            TASK_IDLE,
+                            TASK_QUEUED,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        self.queue.push(Arc::clone(self));
+                        return;
+                    }
+                }
+                TASK_RUNNING => {
+                    if self
+                        .state
+                        .compare_exchange_weak(
+                            TASK_RUNNING,
+                            TASK_RUNNING_NOTIFIED,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        // Worker currently polling this task will re-enqueue once the future
+                        // is returned to `self.future`.
+                        return;
+                    }
+                }
+                TASK_QUEUED | TASK_RUNNING_NOTIFIED | TASK_COMPLETED => return,
+                _ => unreachable!(),
+            }
+        }
+    }
+}
+
+/// Ensures a panicking `poll` marks the task completed rather than leaving it stuck in `RUNNING`.
+struct SendPollGuard<'a> {
+    state: &'a AtomicU8,
+    disarmed: bool,
+}
+
+impl Drop for SendPollGuard<'_> {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.state.store(TASK_COMPLETED, Ordering::Release);
         }
     }
 }
 
 /// Built-in zero-dependency multi-threaded async [`Executor`].
 ///
-/// Workers sleep on a kernel condvar (**0.0% idle CPU**) and are spawned lazily only when the
-/// first background task is submitted.
+/// Workers sleep on a kernel condvar (**0.0% idle CPU**) and shut down cleanly when dropped
+/// (draining already-queued work and joining non-self worker threads without leaking threads).
 pub struct ThreadPoolExecutor {
     queue: Arc<SendQueue>,
+    workers: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 
 impl fmt::Debug for ThreadPoolExecutor {
@@ -848,33 +940,106 @@ impl ThreadPoolExecutor {
     pub fn new(worker_count: usize) -> Self {
         let count = worker_count.clamp(1, 16);
         let queue = Arc::new(SendQueue {
-            tasks: Mutex::new(VecDeque::new()),
+            state: Mutex::new(SendQueueState {
+                tasks: VecDeque::new(),
+                shutdown: false,
+            }),
             cond: Condvar::new(),
         });
+        let mut handles = Vec::with_capacity(count);
         for idx in 0..count {
             let q = Arc::clone(&queue);
-            let _ = std::thread::Builder::new()
+            if let Ok(handle) = std::thread::Builder::new()
                 .name(format!("iney-async-{idx}"))
                 .spawn(move || {
                     while let Some(task) = q.pop_blocking() {
-                        task.queued.store(false, Ordering::Release);
-                        let mut fut_opt = match task.future.lock() {
-                            Ok(mut guard) => guard.take(),
-                            Err(_) => continue,
+                        if task
+                            .state
+                            .compare_exchange(
+                                TASK_QUEUED,
+                                TASK_RUNNING,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            )
+                            .is_err()
+                        {
+                            continue;
+                        }
+                        let mut fut_opt = if let Ok(mut guard) = task.future.lock() {
+                            guard.take()
+                        } else {
+                            task.state.store(TASK_COMPLETED, Ordering::Release);
+                            continue;
                         };
-                        if let Some(mut fut) = fut_opt.take() {
-                            let waker = Waker::from(Arc::clone(&task));
-                            let mut cx = Context::from_waker(&waker);
-                            if fut.as_mut().poll(&mut cx).is_pending()
-                                && let Ok(mut guard) = task.future.lock()
-                            {
+                        let Some(mut fut) = fut_opt.take() else {
+                            task.state.store(TASK_COMPLETED, Ordering::Release);
+                            continue;
+                        };
+                        let mut poll_guard = SendPollGuard {
+                            state: &task.state,
+                            disarmed: false,
+                        };
+                        let waker = Waker::from(Arc::clone(&task));
+                        let mut cx = Context::from_waker(&waker);
+                        let is_pending = fut.as_mut().poll(&mut cx).is_pending();
+                        poll_guard.disarmed = true;
+                        drop(poll_guard);
+                        if is_pending {
+                            // Restore future BEFORE transitioning out of RUNNING so any worker
+                            // observing the re-enqueued task is guaranteed to find `Some(fut)`.
+                            if let Ok(mut guard) = task.future.lock() {
                                 *guard = Some(fut);
+                            } else {
+                                task.state.store(TASK_COMPLETED, Ordering::Release);
+                                continue;
                             }
+                            if task
+                                .state
+                                .compare_exchange(
+                                    TASK_RUNNING,
+                                    TASK_IDLE,
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                )
+                                .is_err()
+                            {
+                                // Woken while polling (`TASK_RUNNING_NOTIFIED`): re-queue immediately.
+                                task.state.store(TASK_QUEUED, Ordering::Release);
+                                q.push(task);
+                            }
+                        } else {
+                            drop(fut);
+                            task.state.store(TASK_COMPLETED, Ordering::Release);
                         }
                     }
-                });
+                })
+            {
+                handles.push(handle);
+            }
         }
-        Self { queue }
+        Self {
+            queue,
+            workers: Mutex::new(handles),
+        }
+    }
+}
+
+impl Drop for ThreadPoolExecutor {
+    fn drop(&mut self) {
+        self.queue.shutdown();
+        let current = std::thread::current().id();
+        let handles: Vec<_> = self
+            .workers
+            .lock()
+            .map(|mut w| std::mem::take(&mut *w))
+            .unwrap_or_default();
+        for handle in handles {
+            // Avoid self-join deadlock when the last `Arc<ThreadPoolExecutor>` drops inside one
+            // of its own worker threads; that worker will exit immediately after returning.
+            if handle.thread().id() != current {
+                let _ = handle.join();
+            }
+        }
     }
 }
 
@@ -882,7 +1047,7 @@ impl Executor for ThreadPoolExecutor {
     fn spawn(&self, future: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) {
         let task = Arc::new(SendTask {
             future: Mutex::new(Some(future)),
-            queued: AtomicBool::new(true),
+            state: AtomicU8::new(TASK_QUEUED),
             queue: Arc::clone(&self.queue),
         });
         self.queue.push(task);

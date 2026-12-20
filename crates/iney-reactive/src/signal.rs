@@ -1,10 +1,41 @@
 //! Reactive handle implementations (`Signal<T>`, `ReadSignal<T>`, `Memo<T>`).
 
+use std::any::Any;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
 use crate::sender::SignalSender;
-use crate::{Memo, ReadSignal, STORE, Signal, flush_dirty_effects};
+use crate::{Memo, ReadSignal, STORE, Signal, SlotId, flush_dirty_effects};
+
+/// RAII guard holding a temporarily extracted signal value while deferring downstream effect
+/// flushes until the value is restored to its slot (also restores slot & `batch_depth` on unwind).
+struct SignalLoanGuard {
+    id: SlotId,
+    boxed: Option<Box<dyn Any>>,
+    notify_on_drop: bool,
+}
+
+impl Drop for SignalLoanGuard {
+    fn drop(&mut self) {
+        let should_flush = STORE.with(|s| {
+            let mut store = s.borrow_mut();
+            if let Some(boxed) = self.boxed.take()
+                && let Some(slot) = store.signal_slot_mut(self.id)
+                && slot.value.is_none()
+            {
+                slot.value = Some(boxed);
+            }
+            if self.notify_on_drop && !std::thread::panicking() {
+                store.notify_signal(self.id);
+            }
+            store.batch_depth = store.batch_depth.saturating_sub(1);
+            store.batch_depth == 0 && !std::thread::panicking()
+        });
+        if should_flush {
+            flush_dirty_effects();
+        }
+    }
+}
 
 impl<T: 'static> Signal<T> {
     #[inline]
@@ -51,28 +82,32 @@ impl<T: 'static> Signal<T> {
     }
 
     /// Borrows the value without subscribing.
+    ///
+    /// Nested writes to other signals inside `f` are batched and flushed after this signal's value
+    /// is restored to its slot, preventing re-entrant read panics in dependent effects.
     pub fn with_untracked<R>(self, f: impl FnOnce(&T) -> R) -> R {
-        // Temporarily take the boxed value so re-entrant reads inside `f` never hit RefCell borrow conflicts.
+        // Temporarily take the boxed value so re-entrant borrows never hit RefCell conflicts,
+        // while bumping `batch_depth` so effects never observe the transiently empty slot.
         let boxed = STORE.with(|s| {
             let mut store = s.borrow_mut();
             let slot = store
                 .signal_slot_mut(self.id)
                 .expect("attempted to read a disposed Signal");
-            slot.value.take().expect("re-entrant read of same Signal")
+            let val = slot.value.take().expect("re-entrant read of same Signal");
+            store.batch_depth += 1;
+            val
         });
-        let val_ref = boxed
-            .downcast_ref::<T>()
+        let guard = SignalLoanGuard {
+            id: self.id,
+            boxed: Some(boxed),
+            notify_on_drop: false,
+        };
+        let val_ref = guard
+            .boxed
+            .as_deref()
+            .and_then(<dyn Any>::downcast_ref::<T>)
             .expect("Signal type mismatch in arena");
-        let out = f(val_ref);
-        STORE.with(|s| {
-            let mut store = s.borrow_mut();
-            if let Some(slot) = store.signal_slot_mut(self.id)
-                && slot.value.is_none()
-            {
-                slot.value = Some(boxed);
-            }
-        });
-        out
+        f(val_ref)
     }
 
     /// Replaces the signal's value and schedules dependent memos/effects.
@@ -110,30 +145,30 @@ impl<T: 'static> Signal<T> {
     }
 
     /// Mutates the stored value in place if the signal is still alive, returning `None` if disposed.
+    ///
+    /// Nested writes to other signals inside `f` are batched until `self`'s mutated value is
+    /// restored, so dependent effects execute once and observe all updated values glitch-free.
     pub fn try_update<R>(self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
-        let mut boxed = STORE.with(|s| {
+        let boxed = STORE.with(|s| {
             let mut store = s.borrow_mut();
             let slot = store.signal_slot_mut(self.id)?;
-            Some(slot.value.take().expect("re-entrant update of same Signal"))
+            let val = slot.value.take().expect("re-entrant update of same Signal");
+            store.batch_depth += 1;
+            Some(val)
         })?;
-        let val_mut = boxed
-            .downcast_mut::<T>()
+        let mut guard = SignalLoanGuard {
+            id: self.id,
+            boxed: Some(boxed),
+            notify_on_drop: false,
+        };
+        let val_mut = guard
+            .boxed
+            .as_deref_mut()
+            .and_then(<dyn Any>::downcast_mut::<T>)
             .expect("Signal type mismatch in arena");
         let out = f(val_mut);
-        let should_flush = STORE.with(|s| {
-            let mut store = s.borrow_mut();
-            let Some(slot) = store.signal_slot_mut(self.id) else {
-                return false;
-            };
-            if slot.value.is_none() {
-                slot.value = Some(boxed);
-            }
-            store.notify_signal(self.id);
-            store.batch_depth == 0
-        });
-        if should_flush {
-            flush_dirty_effects();
-        }
+        guard.notify_on_drop = true;
+        drop(guard);
         Some(out)
     }
 }

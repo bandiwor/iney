@@ -3,8 +3,9 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::atomic::{Durability, read_opt, write_atomic};
 use crate::value::{
@@ -16,6 +17,9 @@ use crate::value::{
 pub enum StorageError {
     Io(std::io::Error),
     Codec(CodecError),
+    /// A concurrent write or deletion modified the store while an isolated operation (such as
+    /// [`KvStore::migrate`]) was running. No data was overwritten; retry with fresh state.
+    Conflict,
 }
 
 impl fmt::Display for StorageError {
@@ -23,6 +27,9 @@ impl fmt::Display for StorageError {
         match self {
             Self::Io(e) => write!(f, "storage I/O error: {e}"),
             Self::Codec(e) => write!(f, "storage codec error: {e}"),
+            Self::Conflict => {
+                f.write_str("storage write conflict: store was modified concurrently")
+            }
         }
     }
 }
@@ -76,264 +83,21 @@ struct StoreInner {
     records: BTreeMap<String, StoredRecord>,
 }
 
-/// Thread-safe, crash-safe persistent key-value store.
-///
-/// Cheap to clone (`Arc<RwLock<...>>`), supports both JSON and CRC32 binary formats,
-/// optional per-key TTL expiration, namespace prefixes, and atomic schema migrations.
-#[derive(Debug, Clone)]
-pub struct KvStore {
-    inner: Arc<RwLock<StoreInner>>,
-    flush_lock: Arc<Mutex<()>>,
+#[derive(Debug)]
+struct StoreCore {
+    inner: RwLock<StoreInner>,
+    flush_lock: Mutex<()>,
 }
 
-impl KvStore {
-    /// Opens (or creates on first write) a pretty JSON key-value store at `path`.
-    pub fn open_json(path: impl AsRef<Path>) -> Result<Self, StorageError> {
-        Self::open_with(path.as_ref(), StorageFormat::Json, Durability::Strict)
-    }
-
-    /// Opens (or creates on first write) a compact CRC32-verified binary store at `path`.
-    pub fn open_binary(path: impl AsRef<Path>) -> Result<Self, StorageError> {
-        Self::open_with(path.as_ref(), StorageFormat::Binary, Durability::Strict)
-    }
-
-    /// Creates an ephemeral in-memory store (zero disk writes).
-    pub fn in_memory() -> Self {
+impl StoreCore {
+    fn new(inner: StoreInner) -> Self {
         Self {
-            inner: Arc::new(RwLock::new(StoreInner {
-                path: None,
-                format: StorageFormat::Memory,
-                durability: Durability::Fast,
-                auto_flush: false,
-                revision: 0,
-                flushed_revision: 0,
-                schema_version: 0,
-                records: BTreeMap::new(),
-            })),
-            flush_lock: Arc::new(Mutex::new(())),
+            inner: RwLock::new(inner),
+            flush_lock: Mutex::new(()),
         }
     }
 
-    /// Opens a store with explicit format and flush durability policy.
-    pub fn open_with(
-        path: &Path,
-        format: StorageFormat,
-        durability: Durability,
-    ) -> Result<Self, StorageError> {
-        let mut schema_version = 0_u32;
-        let mut records = BTreeMap::new();
-
-        if let Some(raw_bytes) = read_opt(path)? {
-            let root = match format {
-                StorageFormat::Json => {
-                    let s = std::str::from_utf8(&raw_bytes)
-                        .map_err(|_| CodecError::new("storage JSON file is not valid UTF-8"))?;
-                    decode_json(s)?
-                }
-                StorageFormat::Binary => decode_binary(&raw_bytes)?,
-                StorageFormat::Memory => StorageValue::Null,
-            };
-            unpack_envelope(&root, &mut schema_version, &mut records);
-        }
-
-        let now = now_epoch_ms();
-        records.retain(|_, rec| !rec.is_expired(now));
-
-        Ok(Self {
-            inner: Arc::new(RwLock::new(StoreInner {
-                path: Some(path.to_path_buf()),
-                format,
-                durability,
-                auto_flush: true,
-                revision: 0,
-                flushed_revision: 0,
-                schema_version,
-                records,
-            })),
-            flush_lock: Arc::new(Mutex::new(())),
-        })
-    }
-
-    /// Enables or disables automatic atomic flush after every write (`true` by default).
-    /// Disable temporarily when writing many keys in a batch, then call [`Self::flush`].
-    pub fn set_auto_flush(&self, enabled: bool) {
-        let mut guard = self.inner.write().expect("kv store lock poisoned");
-        guard.auto_flush = enabled;
-    }
-
-    /// Returns the stored schema version (defaults to `0` for new stores).
-    pub fn schema_version(&self) -> u32 {
-        self.inner
-            .read()
-            .expect("kv store lock poisoned")
-            .schema_version
-    }
-
-    /// Runs an atomic forward migration closure whenever `self.schema_version() < target_version`.
-    ///
-    /// Executes `migrate_fn` against an isolated staging copy so partial mutations are rolled back
-    /// automatically if `migrate_fn` returns `Err(_)`. Data and the new schema version are published
-    /// together only on success.
-    pub fn migrate(
-        &self,
-        target_version: u32,
-        migrate_fn: impl FnOnce(u32, &Self) -> Result<(), StorageError>,
-    ) -> Result<bool, StorageError> {
-        let (current, staged_records) = {
-            let guard = self.inner.read().expect("kv store lock poisoned");
-            if guard.schema_version >= target_version {
-                return Ok(false);
-            }
-            (guard.schema_version, guard.records.clone())
-        };
-
-        let staging = Self {
-            inner: Arc::new(RwLock::new(StoreInner {
-                path: None,
-                format: StorageFormat::Memory,
-                durability: Durability::Fast,
-                auto_flush: false,
-                revision: 0,
-                flushed_revision: 0,
-                schema_version: current,
-                records: staged_records,
-            })),
-            flush_lock: Arc::new(Mutex::new(())),
-        };
-
-        migrate_fn(current, &staging)?;
-
-        let final_records = staging
-            .inner
-            .read()
-            .expect("staging kv lock poisoned")
-            .records
-            .clone();
-        {
-            let mut guard = self.inner.write().expect("kv store lock poisoned");
-            if guard.schema_version >= target_version {
-                return Ok(false);
-            }
-            guard.records = final_records;
-            guard.schema_version = target_version;
-            guard.revision = guard.revision.wrapping_add(1);
-        }
-        self.flush()?;
-        Ok(true)
-    }
-
-    /// Retrieves and decodes a typed value by key, returning `None` if absent, expired, or mismatched type.
-    pub fn get<T: StorageCodec>(&self, key: &str) -> Option<T> {
-        let now = now_epoch_ms();
-        let guard = self.inner.read().expect("kv store lock poisoned");
-        let rec = guard.records.get(key)?;
-        if rec.is_expired(now) {
-            return None;
-        }
-        T::from_storage(&rec.value)
-    }
-
-    /// Retrieves a typed value or returns `default` if absent/expired.
-    pub fn get_or<T: StorageCodec>(&self, key: &str, default: T) -> T {
-        self.get(key).unwrap_or(default)
-    }
-
-    /// Stores a typed value persistently (flushing immediately if `auto_flush` is enabled).
-    pub fn set<T: StorageCodec>(
-        &self,
-        key: impl Into<String>,
-        value: &T,
-    ) -> Result<(), StorageError> {
-        self.set_raw(key.into(), value.to_storage(), None)
-    }
-
-    /// Stores a typed value that automatically expires after `ttl`.
-    pub fn set_with_ttl<T: StorageCodec>(
-        &self,
-        key: impl Into<String>,
-        value: &T,
-        ttl: Duration,
-    ) -> Result<(), StorageError> {
-        let expires_at = now_epoch_ms().saturating_add(ttl.as_millis() as u64);
-        self.set_raw(key.into(), value.to_storage(), Some(expires_at))
-    }
-
-    /// Stores a [`StorageValue`] directly.
-    pub fn set_value(
-        &self,
-        key: impl Into<String>,
-        value: impl Into<StorageValue>,
-    ) -> Result<(), StorageError> {
-        self.set_raw(key.into(), value.into(), None)
-    }
-
-    /// Removes `key`, returning `true` only if a live (non-expired) entry was removed.
-    pub fn remove(&self, key: &str) -> Result<bool, StorageError> {
-        let now = now_epoch_ms();
-        let (was_live, should_flush) = {
-            let mut guard = self.inner.write().expect("kv store lock poisoned");
-            let removed = guard.records.remove(key);
-            let live = removed.as_ref().is_some_and(|rec| !rec.is_expired(now));
-            if removed.is_some() {
-                guard.revision = guard.revision.wrapping_add(1);
-            }
-            (live, removed.is_some() && guard.auto_flush)
-        };
-        if should_flush {
-            self.flush()?;
-        }
-        Ok(was_live)
-    }
-
-    /// Returns `true` if `key` exists and is not expired.
-    pub fn contains(&self, key: &str) -> bool {
-        let now = now_epoch_ms();
-        let guard = self.inner.read().expect("kv store lock poisoned");
-        guard
-            .records
-            .get(key)
-            .is_some_and(|rec| !rec.is_expired(now))
-    }
-
-    /// Returns all non-expired keys matching `prefix` in sorted order.
-    pub fn keys_with_prefix(&self, prefix: &str) -> Vec<String> {
-        let now = now_epoch_ms();
-        let guard = self.inner.read().expect("kv store lock poisoned");
-        guard
-            .records
-            .iter()
-            .filter(|(k, rec)| k.starts_with(prefix) && !rec.is_expired(now))
-            .map(|(k, _)| k.clone())
-            .collect()
-    }
-
-    /// Removes all entries in the store.
-    pub fn clear(&self) -> Result<(), StorageError> {
-        let should_flush = {
-            let mut guard = self.inner.write().expect("kv store lock poisoned");
-            guard.records.clear();
-            guard.revision = guard.revision.wrapping_add(1);
-            guard.auto_flush
-        };
-        if should_flush {
-            self.flush()?;
-        }
-        Ok(())
-    }
-
-    /// Creates a scoped view prefixing every key with `"{prefix}."` (e.g. `store.namespace("ui")`).
-    pub fn namespace(&self, prefix: impl Into<String>) -> NamespaceView {
-        NamespaceView {
-            store: self.clone(),
-            prefix: prefix.into(),
-        }
-    }
-
-    /// Atomically flushes pending changes to disk (no-op for `Memory` stores or clean stores).
-    ///
-    /// Serialized across concurrent clones; if an I/O error occurs, pending revisions remain
-    /// marked dirty so a subsequent [`Self::flush`] retry reliably persists them.
-    pub fn flush(&self) -> Result<(), StorageError> {
+    fn flush(&self) -> Result<(), StorageError> {
         let _flush_guard = self.flush_lock.lock().expect("kv flush lock poisoned");
         loop {
             let now = now_epoch_ms();
@@ -368,6 +132,554 @@ impl KvStore {
             }
         }
     }
+}
+
+type FlushErrorHandler = Box<dyn Fn(StorageError) + Send + Sync>;
+
+struct BgState {
+    dirty: bool,
+    shutdown: bool,
+    coalesce_delay: Duration,
+    deadline: Option<Instant>,
+    worker: Option<JoinHandle<()>>,
+    on_error: Option<FlushErrorHandler>,
+    last_error: Option<String>,
+}
+
+struct BgFlusher {
+    state: Mutex<BgState>,
+    cond: Condvar,
+}
+
+impl fmt::Debug for BgFlusher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BgFlusher").finish_non_exhaustive()
+    }
+}
+
+impl BgFlusher {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(BgState {
+                dirty: false,
+                shutdown: false,
+                coalesce_delay: Duration::from_millis(20),
+                deadline: None,
+                worker: None,
+                on_error: None,
+                last_error: None,
+            }),
+            cond: Condvar::new(),
+        }
+    }
+
+    fn schedule(self: &Arc<Self>, core: &Arc<StoreCore>) {
+        let mut st = self.state.lock().expect("kv bg lock poisoned");
+        if st.shutdown {
+            return;
+        }
+        st.dirty = true;
+        st.deadline = Some(Instant::now() + st.coalesce_delay);
+        if st.worker.is_none() {
+            let core_w = Arc::clone(core);
+            let bg_w = Arc::clone(self);
+            let handle = std::thread::Builder::new()
+                .name(String::from("iney-kv-flush"))
+                .spawn(move || bg_w.run_worker(&core_w))
+                .ok();
+            st.worker = handle;
+        }
+        self.cond.notify_one();
+    }
+
+    fn run_worker(&self, core: &StoreCore) {
+        loop {
+            let should_flush = {
+                let Ok(mut st) = self.state.lock() else {
+                    return;
+                };
+                loop {
+                    if st.shutdown {
+                        let dirty = st.dirty;
+                        st.dirty = false;
+                        st.deadline = None;
+                        break (dirty, true);
+                    }
+                    if !st.dirty {
+                        let Ok(next) = self.cond.wait(st) else {
+                            return;
+                        };
+                        st = next;
+                        continue;
+                    }
+                    if let Some(deadline) = st.deadline {
+                        let now = Instant::now();
+                        if now < deadline {
+                            let wait = deadline.saturating_duration_since(now);
+                            let Ok((next, _)) = self.cond.wait_timeout(st, wait) else {
+                                return;
+                            };
+                            st = next;
+                            continue;
+                        }
+                    }
+                    st.dirty = false;
+                    st.deadline = None;
+                    break (true, false);
+                }
+            };
+
+            let (do_flush, exiting) = should_flush;
+            if do_flush {
+                if let Err(err) = core.flush() {
+                    let msg = err.to_string();
+                    let mut st = self.state.lock().expect("kv bg lock poisoned");
+                    st.last_error = Some(msg);
+                    if let Some(cb) = st.on_error.as_ref() {
+                        cb(err);
+                    }
+                } else if let Ok(mut st) = self.state.lock() {
+                    st.last_error = None;
+                }
+            }
+            if exiting {
+                return;
+            }
+        }
+    }
+
+    fn shutdown_and_join(&self, core: &StoreCore) {
+        let worker = {
+            let mut st = self.state.lock().expect("kv bg lock poisoned");
+            st.shutdown = true;
+            st.deadline = None;
+            self.cond.notify_all();
+            st.worker.take()
+        };
+        if let Some(handle) = worker {
+            let _ = handle.join();
+        }
+        // Final best-effort flush in case a write raced right before shutdown without spawning.
+        let _ = core.flush();
+    }
+}
+
+#[derive(Debug)]
+struct KvStoreShared {
+    core: Arc<StoreCore>,
+    bg: Arc<BgFlusher>,
+}
+
+impl Drop for KvStoreShared {
+    fn drop(&mut self) {
+        self.bg.shutdown_and_join(&self.core);
+    }
+}
+
+/// Thread-safe, crash-safe persistent key-value store.
+///
+/// Cheap to clone (`Arc<...>`), supports both JSON and CRC32 binary formats,
+/// optional per-key TTL expiration, namespace prefixes, atomic schema migrations,
+/// and coalesced non-blocking background persistence with guaranteed flush on drop.
+#[derive(Debug, Clone)]
+pub struct KvStore {
+    shared: Arc<KvStoreShared>,
+}
+
+impl KvStore {
+    fn from_inner(inner: StoreInner) -> Self {
+        Self {
+            shared: Arc::new(KvStoreShared {
+                core: Arc::new(StoreCore::new(inner)),
+                bg: Arc::new(BgFlusher::new()),
+            }),
+        }
+    }
+
+    /// Opens (or creates on first write) a pretty JSON key-value store at `path`.
+    pub fn open_json(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        Self::open_with(path.as_ref(), StorageFormat::Json, Durability::Strict)
+    }
+
+    /// Opens (or creates on first write) a compact CRC32-verified binary store at `path`.
+    pub fn open_binary(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        Self::open_with(path.as_ref(), StorageFormat::Binary, Durability::Strict)
+    }
+
+    /// Creates an ephemeral in-memory store (zero disk writes).
+    pub fn in_memory() -> Self {
+        Self::from_inner(StoreInner {
+            path: None,
+            format: StorageFormat::Memory,
+            durability: Durability::Fast,
+            auto_flush: false,
+            revision: 0,
+            flushed_revision: 0,
+            schema_version: 0,
+            records: BTreeMap::new(),
+        })
+    }
+
+    /// Opens a store with explicit format and flush durability policy.
+    ///
+    /// When `format` is [`StorageFormat::Memory`], `path` is completely ignored and no filesystem
+    /// I/O is performed.
+    pub fn open_with(
+        path: &Path,
+        format: StorageFormat,
+        durability: Durability,
+    ) -> Result<Self, StorageError> {
+        if matches!(format, StorageFormat::Memory) {
+            return Ok(Self::in_memory());
+        }
+
+        let mut schema_version = 0_u32;
+        let mut records = BTreeMap::new();
+
+        if let Some(raw_bytes) = read_opt(path)? {
+            let root = match format {
+                StorageFormat::Json => {
+                    let s = std::str::from_utf8(&raw_bytes)
+                        .map_err(|_| CodecError::new("storage JSON file is not valid UTF-8"))?;
+                    decode_json(s)?
+                }
+                StorageFormat::Binary => decode_binary(&raw_bytes)?,
+                StorageFormat::Memory => StorageValue::Null,
+            };
+            unpack_envelope(&root, &mut schema_version, &mut records);
+        }
+
+        let now = now_epoch_ms();
+        records.retain(|_, rec| !rec.is_expired(now));
+
+        Ok(Self::from_inner(StoreInner {
+            path: Some(path.to_path_buf()),
+            format,
+            durability,
+            auto_flush: true,
+            revision: 0,
+            flushed_revision: 0,
+            schema_version,
+            records,
+        }))
+    }
+
+    /// Enables or disables automatic atomic flush after every write (`true` by default).
+    /// Disable temporarily when writing many keys in a batch, then call [`Self::flush`].
+    pub fn set_auto_flush(&self, enabled: bool) {
+        let mut guard = self
+            .shared
+            .core
+            .inner
+            .write()
+            .expect("kv store lock poisoned");
+        guard.auto_flush = enabled;
+    }
+
+    /// Configures the debounce/coalescing window used by background writes
+    /// ([`Self::set_deferred`] and `persisted_signal`). Defaults to `20ms`.
+    pub fn set_coalesce_delay(&self, delay: Duration) {
+        let mut st = self.shared.bg.state.lock().expect("kv bg lock poisoned");
+        st.coalesce_delay = delay;
+    }
+
+    /// Registers a callback invoked when a coalesced background flush encounters an I/O error.
+    pub fn set_background_error_handler(
+        &self,
+        handler: impl Fn(StorageError) + Send + Sync + 'static,
+    ) {
+        let mut st = self.shared.bg.state.lock().expect("kv bg lock poisoned");
+        st.on_error = Some(Box::new(handler));
+    }
+
+    /// Returns the last background flush error message, if any.
+    pub fn last_background_error(&self) -> Option<String> {
+        self.shared
+            .bg
+            .state
+            .lock()
+            .expect("kv bg lock poisoned")
+            .last_error
+            .clone()
+    }
+
+    /// Returns the stored schema version (defaults to `0` for new stores).
+    pub fn schema_version(&self) -> u32 {
+        self.shared
+            .core
+            .inner
+            .read()
+            .expect("kv store lock poisoned")
+            .schema_version
+    }
+
+    /// Runs an atomic forward migration closure whenever `self.schema_version() < target_version`.
+    ///
+    /// Executes `migrate_fn` against an isolated staging copy so partial mutations are rolled back
+    /// automatically if `migrate_fn` returns `Err(_)`. Before committing, verifies under lock that
+    /// no concurrent writes or deletions modified the store (returning [`StorageError::Conflict`]
+    /// without losing the concurrent change) and persists the migrated state to disk *before*
+    /// advancing the in-memory schema version, so a retry after a transient I/O error succeeds.
+    pub fn migrate(
+        &self,
+        target_version: u32,
+        migrate_fn: impl FnOnce(u32, &Self) -> Result<(), StorageError>,
+    ) -> Result<bool, StorageError> {
+        let (current, start_rev, staged_records) = {
+            let guard = self
+                .shared
+                .core
+                .inner
+                .read()
+                .expect("kv store lock poisoned");
+            if guard.schema_version >= target_version {
+                return Ok(false);
+            }
+            (guard.schema_version, guard.revision, guard.records.clone())
+        };
+
+        let staging = Self::from_inner(StoreInner {
+            path: None,
+            format: StorageFormat::Memory,
+            durability: Durability::Fast,
+            auto_flush: false,
+            revision: 0,
+            flushed_revision: 0,
+            schema_version: current,
+            records: staged_records,
+        });
+
+        migrate_fn(current, &staging)?;
+
+        let mut final_records = staging
+            .shared
+            .core
+            .inner
+            .read()
+            .expect("staging kv lock poisoned")
+            .records
+            .clone();
+        let now = now_epoch_ms();
+        final_records.retain(|_, rec| !rec.is_expired(now));
+
+        let _flush_guard = self
+            .shared
+            .core
+            .flush_lock
+            .lock()
+            .expect("kv flush lock poisoned");
+        let mut guard = self
+            .shared
+            .core
+            .inner
+            .write()
+            .expect("kv store lock poisoned");
+        if guard.schema_version >= target_version {
+            return Ok(false);
+        }
+        if guard.revision != start_rev {
+            return Err(StorageError::Conflict);
+        }
+
+        // Persist to disk *before* mutating in-memory schema_version/records so an I/O failure
+        // leaves memory completely clean and retryable without returning false `Ok(false)`.
+        if !matches!(guard.format, StorageFormat::Memory)
+            && let Some(path) = guard.path.clone()
+        {
+            let envelope = pack_envelope(target_version, &final_records);
+            let bytes = match guard.format {
+                StorageFormat::Json => encode_json(&envelope).into_bytes(),
+                StorageFormat::Binary => encode_binary(&envelope),
+                StorageFormat::Memory => Vec::new(),
+            };
+            write_atomic(&path, &bytes, guard.durability)?;
+        }
+
+        guard.records = final_records;
+        guard.schema_version = target_version;
+        guard.revision = guard.revision.wrapping_add(1);
+        guard.flushed_revision = guard.revision;
+        Ok(true)
+    }
+
+    /// Retrieves and decodes a typed value by key, returning `None` if absent, expired, or mismatched type.
+    pub fn get<T: StorageCodec>(&self, key: &str) -> Option<T> {
+        let now = now_epoch_ms();
+        let guard = self
+            .shared
+            .core
+            .inner
+            .read()
+            .expect("kv store lock poisoned");
+        let rec = guard.records.get(key)?;
+        if rec.is_expired(now) {
+            return None;
+        }
+        T::from_storage(&rec.value)
+    }
+
+    /// Retrieves a typed value or returns `default` if absent/expired.
+    pub fn get_or<T: StorageCodec>(&self, key: &str, default: T) -> T {
+        self.get(key).unwrap_or(default)
+    }
+
+    /// Stores a typed value persistently (flushing immediately if `auto_flush` is enabled).
+    pub fn set<T: StorageCodec>(
+        &self,
+        key: impl Into<String>,
+        value: &T,
+    ) -> Result<(), StorageError> {
+        self.set_raw(key.into(), value.to_storage(), None)
+    }
+
+    /// Stores a typed value in memory immediately and schedules a coalesced background flush
+    /// without blocking the calling (UI) thread.
+    ///
+    /// Call [`Self::flush`] to explicitly confirm persistence before exit; dropping the last
+    /// [`KvStore`] handle also flushes any pending writes automatically before shutdown.
+    pub fn set_deferred<T: StorageCodec>(&self, key: impl Into<String>, value: &T) {
+        let should_bg = {
+            let mut guard = self
+                .shared
+                .core
+                .inner
+                .write()
+                .expect("kv store lock poisoned");
+            guard.records.insert(
+                key.into(),
+                StoredRecord {
+                    value: value.to_storage(),
+                    expires_at_ms: None,
+                },
+            );
+            guard.revision = guard.revision.wrapping_add(1);
+            guard.auto_flush
+                && !matches!(guard.format, StorageFormat::Memory)
+                && guard.path.is_some()
+        };
+        if should_bg {
+            self.shared.bg.schedule(&self.shared.core);
+        }
+    }
+
+    /// Stores a typed value that automatically expires after `ttl`.
+    pub fn set_with_ttl<T: StorageCodec>(
+        &self,
+        key: impl Into<String>,
+        value: &T,
+        ttl: Duration,
+    ) -> Result<(), StorageError> {
+        let expires_at = now_epoch_ms().saturating_add(ttl.as_millis() as u64);
+        self.set_raw(key.into(), value.to_storage(), Some(expires_at))
+    }
+
+    /// Stores a [`StorageValue`] directly.
+    pub fn set_value(
+        &self,
+        key: impl Into<String>,
+        value: impl Into<StorageValue>,
+    ) -> Result<(), StorageError> {
+        self.set_raw(key.into(), value.into(), None)
+    }
+
+    /// Removes `key`, returning `true` only if a live (non-expired) entry was removed.
+    pub fn remove(&self, key: &str) -> Result<bool, StorageError> {
+        let now = now_epoch_ms();
+        let (was_live, should_flush) = {
+            let mut guard = self
+                .shared
+                .core
+                .inner
+                .write()
+                .expect("kv store lock poisoned");
+            let removed = guard.records.remove(key);
+            let live = removed.as_ref().is_some_and(|rec| !rec.is_expired(now));
+            if removed.is_some() {
+                guard.revision = guard.revision.wrapping_add(1);
+            }
+            (live, removed.is_some() && guard.auto_flush)
+        };
+        if should_flush {
+            self.flush()?;
+        }
+        Ok(was_live)
+    }
+
+    /// Returns `true` if `key` exists and is not expired.
+    pub fn contains(&self, key: &str) -> bool {
+        let now = now_epoch_ms();
+        let guard = self
+            .shared
+            .core
+            .inner
+            .read()
+            .expect("kv store lock poisoned");
+        guard
+            .records
+            .get(key)
+            .is_some_and(|rec| !rec.is_expired(now))
+    }
+
+    /// Returns all non-expired keys matching `prefix` in sorted order.
+    pub fn keys_with_prefix(&self, prefix: &str) -> Vec<String> {
+        let now = now_epoch_ms();
+        let guard = self
+            .shared
+            .core
+            .inner
+            .read()
+            .expect("kv store lock poisoned");
+        guard
+            .records
+            .iter()
+            .filter(|(k, rec)| k.starts_with(prefix) && !rec.is_expired(now))
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
+    /// Removes all entries in the store.
+    pub fn clear(&self) -> Result<(), StorageError> {
+        let should_flush = {
+            let mut guard = self
+                .shared
+                .core
+                .inner
+                .write()
+                .expect("kv store lock poisoned");
+            guard.records.clear();
+            guard.revision = guard.revision.wrapping_add(1);
+            guard.auto_flush
+        };
+        if should_flush {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Creates a scoped view prefixing every key with `"{prefix}."` (e.g. `store.namespace("ui")`).
+    pub fn namespace(&self, prefix: impl Into<String>) -> NamespaceView {
+        NamespaceView {
+            store: self.clone(),
+            prefix: prefix.into(),
+        }
+    }
+
+    /// Atomically flushes pending changes to disk (no-op for `Memory` stores or clean stores).
+    ///
+    /// Serialized across concurrent clones and the background flusher; if an I/O error occurs,
+    /// pending revisions remain marked dirty so a subsequent [`Self::flush`] retry reliably
+    /// persists them.
+    pub fn flush(&self) -> Result<(), StorageError> {
+        let res = self.shared.core.flush();
+        if res.is_ok()
+            && let Ok(mut st) = self.shared.bg.state.lock()
+        {
+            st.dirty = false;
+            st.deadline = None;
+            st.last_error = None;
+        }
+        res
+    }
 
     fn set_raw(
         &self,
@@ -376,7 +688,12 @@ impl KvStore {
         expires_at_ms: Option<u64>,
     ) -> Result<(), StorageError> {
         let should_flush = {
-            let mut guard = self.inner.write().expect("kv store lock poisoned");
+            let mut guard = self
+                .shared
+                .core
+                .inner
+                .write()
+                .expect("kv store lock poisoned");
             guard.records.insert(
                 key,
                 StoredRecord {

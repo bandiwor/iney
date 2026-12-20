@@ -1,13 +1,18 @@
 //! RFC 6455 WebSocket client (`ws://` and `wss://` over TLS 1.3) with zero extra dependencies
 //! (includes compact pure-Rust SHA-1 + Base64 for `Sec-WebSocket-Accept` verification).
 
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::http::read_line_bounded;
 use crate::tls::NetStream;
 use crate::url::Url;
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+/// Default maximum incoming WebSocket frame payload size (16 MiB).
+pub const DEFAULT_MAX_WS_FRAME_BYTES: usize = 16 * 1024 * 1024;
+const MAX_WS_HANDSHAKE_LINE_BYTES: usize = 8 * 1024;
+const MAX_WS_HANDSHAKE_HEADERS: usize = 128;
 
 /// Decoded WebSocket message frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +29,7 @@ pub enum WsMessage {
 pub struct WebSocketClient {
     reader: BufReader<NetStream>,
     mask_seed: u64,
+    max_frame_bytes: usize,
 }
 
 impl WebSocketClient {
@@ -58,8 +64,12 @@ impl WebSocketClient {
         stream.flush()?;
 
         let mut reader = BufReader::new(stream);
-        let mut status = String::new();
-        reader.read_line(&mut status)?;
+        let Some(status) = read_line_bounded(&mut reader, MAX_WS_HANDSHAKE_LINE_BYTES)? else {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "connection closed before WebSocket handshake status line",
+            ));
+        };
         if !status.contains("101") {
             return Err(io::Error::new(
                 io::ErrorKind::ConnectionRefused,
@@ -68,11 +78,17 @@ impl WebSocketClient {
         }
 
         let mut accept_ok = false;
-        loop {
-            let mut line = String::new();
-            let n = reader.read_line(&mut line)?;
-            if n == 0 || line == "\r\n" || line == "\n" {
+        let mut header_count = 0_usize;
+        while let Some(line) = read_line_bounded(&mut reader, MAX_WS_HANDSHAKE_LINE_BYTES)? {
+            if line == "\r\n" || line == "\n" {
                 break;
+            }
+            header_count += 1;
+            if header_count > MAX_WS_HANDSHAKE_HEADERS {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "WebSocket handshake exceeded header count limit",
+                ));
             }
             if let Some((k, v)) = line.split_once(':')
                 && k.trim().eq_ignore_ascii_case("sec-websocket-accept")
@@ -92,7 +108,24 @@ impl WebSocketClient {
         Ok(Self {
             reader,
             mask_seed: nanos ^ 0xA5A5_5A5A_1357_9BDF,
+            max_frame_bytes: DEFAULT_MAX_WS_FRAME_BYTES,
         })
+    }
+
+    /// Configures the maximum accepted incoming WebSocket frame payload size in bytes.
+    pub const fn with_max_frame_bytes(mut self, limit: usize) -> Self {
+        self.max_frame_bytes = limit;
+        self
+    }
+
+    /// Updates the maximum accepted incoming WebSocket frame payload size in bytes.
+    pub fn set_max_frame_bytes(&mut self, limit: usize) {
+        self.max_frame_bytes = limit;
+    }
+
+    /// Returns the currently configured maximum incoming frame payload size in bytes.
+    pub const fn max_frame_bytes(&self) -> usize {
+        self.max_frame_bytes
     }
 
     /// Sends a masked RFC 6455 WebSocket frame.
@@ -126,49 +159,9 @@ impl WebSocketClient {
         writer.flush()
     }
 
-    /// Reads the next RFC 6455 WebSocket message frame.
+    /// Reads the next RFC 6455 WebSocket message frame, enforcing [`Self::max_frame_bytes`].
     pub fn recv(&mut self) -> io::Result<WsMessage> {
-        let mut hdr = [0_u8; 2];
-        self.reader.read_exact(&mut hdr)?;
-        let opcode = hdr[0] & 0x0F;
-        let masked = (hdr[1] & 0x80) != 0;
-        let mut len = u64::from(hdr[1] & 0x7F);
-        if len == 126 {
-            let mut ext = [0_u8; 2];
-            self.reader.read_exact(&mut ext)?;
-            len = u64::from(u16::from_be_bytes(ext));
-        } else if len == 127 {
-            let mut ext = [0_u8; 8];
-            self.reader.read_exact(&mut ext)?;
-            len = u64::from_be_bytes(ext);
-        }
-        let mask = if masked {
-            let mut m = [0_u8; 4];
-            self.reader.read_exact(&mut m)?;
-            Some(m)
-        } else {
-            None
-        };
-        let mut payload = vec![0_u8; len as usize];
-        self.reader.read_exact(&mut payload)?;
-        if let Some(m) = mask {
-            for (i, b) in payload.iter_mut().enumerate() {
-                *b ^= m[i & 3];
-            }
-        }
-        match opcode {
-            0x1 => String::from_utf8(payload)
-                .map(WsMessage::Text)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
-            0x2 => Ok(WsMessage::Binary(payload)),
-            0x8 => Ok(WsMessage::Close),
-            0x9 => Ok(WsMessage::Ping(payload)),
-            0xA => Ok(WsMessage::Pong(payload)),
-            other => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("unsupported WebSocket opcode: {other:#x}"),
-            )),
-        }
+        read_ws_frame(&mut self.reader, self.max_frame_bytes)
     }
 
     fn next_mask(&mut self) -> [u8; 4] {
@@ -179,6 +172,79 @@ impl WebSocketClient {
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^= z >> 31;
         (z as u32).to_be_bytes()
+    }
+}
+
+pub(crate) fn read_ws_frame<R: Read>(
+    reader: &mut R,
+    max_frame_bytes: usize,
+) -> io::Result<WsMessage> {
+    let mut hdr = [0_u8; 2];
+    reader.read_exact(&mut hdr)?;
+    let opcode = hdr[0] & 0x0F;
+    let masked = (hdr[1] & 0x80) != 0;
+    let mut len = u64::from(hdr[1] & 0x7F);
+    if len == 126 {
+        let mut ext = [0_u8; 2];
+        reader.read_exact(&mut ext)?;
+        len = u64::from(u16::from_be_bytes(ext));
+    } else if len == 127 {
+        let mut ext = [0_u8; 8];
+        reader.read_exact(&mut ext)?;
+        len = u64::from_be_bytes(ext);
+        if (len & (1_u64 << 63)) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid RFC 6455 64-bit WebSocket length (MSB set)",
+            ));
+        }
+    }
+    if opcode >= 0x8 && len > 125 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "WebSocket control frame payload exceeds 125 bytes",
+        ));
+    }
+    let payload_len = usize::try_from(len).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "WebSocket frame length overflows usize",
+        )
+    })?;
+    if payload_len > max_frame_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "WebSocket frame payload ({payload_len} bytes) exceeds limit ({max_frame_bytes} bytes)"
+            ),
+        ));
+    }
+    let mask = if masked {
+        let mut m = [0_u8; 4];
+        reader.read_exact(&mut m)?;
+        Some(m)
+    } else {
+        None
+    };
+    let mut payload = vec![0_u8; payload_len];
+    reader.read_exact(&mut payload)?;
+    if let Some(m) = mask {
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= m[i & 3];
+        }
+    }
+    match opcode {
+        0x1 => String::from_utf8(payload)
+            .map(WsMessage::Text)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
+        0x2 => Ok(WsMessage::Binary(payload)),
+        0x8 => Ok(WsMessage::Close),
+        0x9 => Ok(WsMessage::Ping(payload)),
+        0xA => Ok(WsMessage::Pong(payload)),
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unsupported WebSocket opcode: {other:#x}"),
+        )),
     }
 }
 
@@ -274,6 +340,7 @@ fn base64_encode(input: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::BufRead;
     use std::net::TcpListener;
 
     #[test]
@@ -335,5 +402,34 @@ mod tests {
         let reply = ws.recv().expect("ws recv");
         assert_eq!(reply, WsMessage::Text(String::from("ping-iney")));
         server.join().expect("server join");
+    }
+
+    #[test]
+    fn websocket_rejects_oversized_or_msb_set_frames_before_allocating() {
+        // Frame claiming 1 GiB payload against a 64-byte limit must reject with InvalidData (no OOM!).
+        let mut big_hdr = vec![0x82_u8, 127];
+        big_hdr.extend_from_slice(&(1_u64 << 30).to_be_bytes());
+        let mut cur = io::Cursor::new(big_hdr);
+        let err = read_ws_frame(&mut cur, 64).expect_err("oversized ws frame must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // Frame with RFC 6455 illegal MSB set (u64::MAX) must fail before allocation.
+        let mut msb_hdr = vec![0x82_u8, 127];
+        msb_hdr.extend_from_slice(&u64::MAX.to_be_bytes());
+        let mut cur2 = io::Cursor::new(msb_hdr);
+        let err2 = read_ws_frame(&mut cur2, DEFAULT_MAX_WS_FRAME_BYTES)
+            .expect_err("MSB-set 64-bit length must fail");
+        assert_eq!(err2.kind(), io::ErrorKind::InvalidData);
+
+        // Oversized Ping control frame (> 125 bytes) must be rejected.
+        let mut ping_hdr = vec![0x89_u8, 126];
+        ping_hdr.extend_from_slice(&200_u16.to_be_bytes());
+        let mut cur3 = io::Cursor::new(ping_hdr);
+        assert_eq!(
+            read_ws_frame(&mut cur3, 1024)
+                .expect_err("control frame > 125 bytes")
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 }

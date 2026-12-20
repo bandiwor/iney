@@ -46,6 +46,8 @@ pub enum ResourceState<T, E = String> {
     Loading,
     Ready(T),
     Error(E),
+    /// The in-flight load was explicitly cancelled via [`Resource::cancel`].
+    Cancelled,
 }
 
 impl<T, E> ResourceState<T, E> {
@@ -62,6 +64,11 @@ impl<T, E> ResourceState<T, E> {
     #[inline]
     pub const fn is_error(&self) -> bool {
         matches!(self, Self::Error(_))
+    }
+
+    #[inline]
+    pub const fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Cancelled)
     }
 
     #[inline]
@@ -87,6 +94,7 @@ pub struct Resource<T: 'static, E: 'static = String> {
     state: Signal<ResourceState<T, E>>,
     loading: Signal<bool>,
     trigger: Signal<u64>,
+    latest_req: Rc<Cell<u64>>,
     active_cancel: Rc<RefCell<Option<CancelHandle>>>,
 }
 
@@ -96,6 +104,7 @@ impl<T: 'static, E: 'static> Clone for Resource<T, E> {
             state: self.state,
             loading: self.loading,
             trigger: self.trigger,
+            latest_req: Rc::clone(&self.latest_req),
             active_cancel: Rc::clone(&self.active_cancel),
         }
     }
@@ -163,13 +172,27 @@ impl<T: 'static, E: 'static> Resource<T, E> {
         self.trigger.update(|v| *v = v.wrapping_add(1));
     }
 
-    /// Cancels the currently active request (if any) and clears `loading`.
+    /// Cancels the currently active request (if any).
+    ///
+    /// If a load is currently in flight, transitions atomically to [`ResourceState::Cancelled`]
+    /// and sets `loading` to `false` so [`Self::state`] and [`Self::is_loading`] never diverge.
+    /// Already settled (`Ready`/`Error`/`Cancelled`) resources remain unchanged.
     pub fn cancel(&self) {
         let prev = self.active_cancel.borrow_mut().take();
         if let Some(prev) = prev {
             prev.cancel();
         }
-        self.loading.set(false);
+        let was_loading =
+            self.state.with_untracked(ResourceState::is_loading) || self.loading.get_untracked();
+        if was_loading {
+            self.latest_req.set(self.latest_req.get().wrapping_add(1));
+            batch(|| {
+                if self.state.with_untracked(ResourceState::is_loading) {
+                    self.state.set(ResourceState::Cancelled);
+                }
+                self.loading.set(false);
+            });
+        }
     }
 }
 
@@ -252,6 +275,7 @@ where
         state,
         loading,
         trigger,
+        latest_req,
         active_cancel,
     }
 }
@@ -310,6 +334,7 @@ type ActionRunner<I> = Rc<dyn Fn(I)>;
 pub struct AsyncAction<I: 'static, T: 'static = (), E: 'static = String> {
     state: Signal<ActionState<T, E>>,
     pending: Signal<bool>,
+    latest_req: Rc<Cell<u64>>,
     active_cancel: Rc<RefCell<Option<CancelHandle>>>,
     runner: ActionRunner<I>,
 }
@@ -319,6 +344,7 @@ impl<I: 'static, T: 'static, E: 'static> Clone for AsyncAction<I, T, E> {
         Self {
             state: self.state,
             pending: self.pending,
+            latest_req: Rc::clone(&self.latest_req),
             active_cancel: Rc::clone(&self.active_cancel),
             runner: Rc::clone(&self.runner),
         }
@@ -376,19 +402,41 @@ impl<I: 'static, T: 'static, E: 'static> AsyncAction<I, T, E> {
         self.state.get()
     }
 
-    /// Cancels any active invocation and resets `pending` to `false`.
+    /// Cancels any active invocation.
+    ///
+    /// If an invocation is currently [`ActionState::Pending`], transitions atomically back to
+    /// [`ActionState::Idle`] and sets `pending` to `false` so [`Self::state`] and
+    /// [`Self::is_pending`] never diverge. Already completed (`Success`/`Error`) states are
+    /// preserved (use [`Self::reset`] to clear a completed result back to `Idle`).
     pub fn cancel(&self) {
         let prev = self.active_cancel.borrow_mut().take();
         if let Some(prev) = prev {
             prev.cancel();
         }
-        self.pending.set(false);
+        let was_pending =
+            self.state.with_untracked(ActionState::is_pending) || self.pending.get_untracked();
+        if was_pending {
+            self.latest_req.set(self.latest_req.get().wrapping_add(1));
+            batch(|| {
+                if self.state.with_untracked(ActionState::is_pending) {
+                    self.state.set(ActionState::Idle);
+                }
+                self.pending.set(false);
+            });
+        }
     }
 
-    /// Cancels any active invocation and returns to [`ActionState::Idle`].
+    /// Cancels any active invocation and returns atomically to [`ActionState::Idle`].
     pub fn reset(&self) {
-        self.cancel();
-        self.state.set(ActionState::Idle);
+        let prev = self.active_cancel.borrow_mut().take();
+        if let Some(prev) = prev {
+            prev.cancel();
+        }
+        self.latest_req.set(self.latest_req.get().wrapping_add(1));
+        batch(|| {
+            self.state.set(ActionState::Idle);
+            self.pending.set(false);
+        });
     }
 }
 
@@ -469,6 +517,7 @@ where
     AsyncAction {
         state,
         pending,
+        latest_req,
         active_cancel,
         runner,
     }

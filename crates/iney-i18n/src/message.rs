@@ -56,6 +56,40 @@ impl ArgValue<'_> {
         }
     }
 
+    /// Returns an exact integer value only when the argument has zero fractional part
+    /// (used for ICU exact `=N` plural matching so `0.5` never matches `=0`).
+    pub fn as_exact_i64(&self) -> Option<i64> {
+        const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+        match self {
+            Self::Int(v) => Some(*v),
+            Self::Uint(v) => i64::try_from(*v).ok(),
+            Self::Float(v)
+                if v.is_finite()
+                    && v.fract() == 0.0
+                    && *v >= i64::MIN as f64
+                    && *v < TWO_POW_63 =>
+            {
+                Some(*v as i64)
+            }
+            Self::Str(s) => {
+                let trimmed = s.trim();
+                if let Ok(iv) = trimmed.parse::<i64>() {
+                    Some(iv)
+                } else if let Ok(fv) = trimmed.parse::<f64>()
+                    && fv.is_finite()
+                    && fv.fract() == 0.0
+                    && fv >= i64::MIN as f64
+                    && fv < TWO_POW_63
+                {
+                    Some(fv as i64)
+                } else {
+                    None
+                }
+            }
+            Self::Float(_) | Self::Bool(_) => None,
+        }
+    }
+
     pub fn as_u64(&self) -> Option<u64> {
         match self {
             Self::Uint(v) => Some(*v),
@@ -252,12 +286,12 @@ pub enum MessageNode {
         offset: i64,
         exact: Vec<(i64, Vec<Self>)>,
         branches: Vec<(PluralCategory, Vec<Self>)>,
-        fallback: Vec<Self>,
+        fallback_idx: Option<usize>,
     },
     Select {
         var: String,
         branches: Vec<(String, Vec<Self>)>,
-        fallback: Vec<Self>,
+        fallback_idx: Option<usize>,
     },
 }
 
@@ -308,9 +342,23 @@ impl fmt::Debug for FormatContext<'_> {
     }
 }
 
+const MAX_TEMPLATE_BYTES: usize = 64 * 1024;
+const MAX_AST_DEPTH: usize = 16;
+const MAX_AST_NODES: usize = 4_096;
+
 impl MessageTemplate {
-    /// Compiles a message pattern string into a reusable AST.
+    /// Compiles a message pattern string into a reusable AST while enforcing defensive size,
+    /// nesting-depth, and node-count budgets.
     pub fn parse(source: &str) -> Result<Self, MessageParseError> {
+        if source.len() > MAX_TEMPLATE_BYTES {
+            return Err(MessageParseError {
+                offset: MAX_TEMPLATE_BYTES,
+                message: format!(
+                    "message template exceeds maximum length ({} > {MAX_TEMPLATE_BYTES} bytes)",
+                    source.len()
+                ),
+            });
+        }
         let mut parser = Parser::new(source);
         let nodes = parser.parse_nodes(false, false)?;
         if !parser.is_eof() {
@@ -369,7 +417,6 @@ fn collect_vars(nodes: &[MessageNode], out: &mut Vec<String>) {
                 var,
                 exact,
                 branches,
-                fallback,
                 ..
             } => {
                 out.push(var.clone());
@@ -379,18 +426,12 @@ fn collect_vars(nodes: &[MessageNode], out: &mut Vec<String>) {
                 for (_, body) in branches {
                     collect_vars(body, out);
                 }
-                collect_vars(fallback, out);
             }
-            MessageNode::Select {
-                var,
-                branches,
-                fallback,
-            } => {
+            MessageNode::Select { var, branches, .. } => {
                 out.push(var.clone());
                 for (_, body) in branches {
                     collect_vars(body, out);
                 }
-                collect_vars(fallback, out);
             }
             MessageNode::Literal(_) | MessageNode::TermRef(_) | MessageNode::Hash => {}
         }
@@ -447,10 +488,10 @@ fn eval_nodes(
                 offset,
                 exact,
                 branches,
-                fallback,
+                fallback_idx,
             } => {
                 let raw_val = args.get(var);
-                let exact_int = raw_val.and_then(ArgValue::as_i64);
+                let exact_int = raw_val.and_then(ArgValue::as_exact_i64);
 
                 // Exact value match (`=0`, `=1`, ...) checks the ORIGINAL value before `offset`.
                 if let Some(ev) = exact_int
@@ -502,13 +543,14 @@ fn eval_nodes(
                 let chosen = branches
                     .iter()
                     .find(|(c, _)| *c == cat)
-                    .map_or(fallback.as_slice(), |(_, body)| body.as_slice());
+                    .or_else(|| fallback_idx.and_then(|idx| branches.get(idx)))
+                    .map_or(&[][..], |(_, body)| body.as_slice());
                 eval_nodes(chosen, ctx, args, Some(&hash_str), depth, out);
             }
             MessageNode::Select {
                 var,
                 branches,
-                fallback,
+                fallback_idx,
             } => {
                 let key = args
                     .get(var)
@@ -516,7 +558,8 @@ fn eval_nodes(
                 let chosen = branches
                     .iter()
                     .find(|(k, _)| k == key.as_ref())
-                    .map_or(fallback.as_slice(), |(_, body)| body.as_slice());
+                    .or_else(|| fallback_idx.and_then(|idx| branches.get(idx)))
+                    .map_or(&[][..], |(_, body)| body.as_slice());
                 eval_nodes(chosen, ctx, args, plural_hash, depth, out);
             }
         }
@@ -577,11 +620,28 @@ fn format_arg<'a>(locale: &LocaleId, val: &'a ArgValue<'a>, fmt: &VarFormat) -> 
 struct Parser<'a> {
     src: &'a str,
     pos: usize,
+    depth: usize,
+    node_count: usize,
 }
 
 impl<'a> Parser<'a> {
     const fn new(src: &'a str) -> Self {
-        Self { src, pos: 0 }
+        Self {
+            src,
+            pos: 0,
+            depth: 0,
+            node_count: 0,
+        }
+    }
+
+    fn count_node(&mut self) -> Result<(), MessageParseError> {
+        self.node_count += 1;
+        if self.node_count > MAX_AST_NODES {
+            return Err(self.err(format!(
+                "message template exceeds maximum AST node budget ({MAX_AST_NODES})"
+            )));
+        }
+        Ok(())
     }
 
     const fn is_eof(&self) -> bool {
@@ -650,8 +710,13 @@ impl<'a> Parser<'a> {
                         lit.push('{');
                         continue;
                     }
-                    flush_lit(&mut lit, &mut nodes);
-                    nodes.push(self.parse_placeholder()?);
+                    if !lit.is_empty() {
+                        self.count_node()?;
+                        flush_lit(&mut lit, &mut nodes);
+                    }
+                    let node = self.parse_placeholder(in_plural)?;
+                    self.count_node()?;
+                    nodes.push(node);
                 }
                 '}' => {
                     if !stop_at_brace && self.rest().starts_with("}}") {
@@ -665,8 +730,12 @@ impl<'a> Parser<'a> {
                     return Err(self.err("unmatched closing '}'"));
                 }
                 '#' if in_plural => {
-                    flush_lit(&mut lit, &mut nodes);
+                    if !lit.is_empty() {
+                        self.count_node()?;
+                        flush_lit(&mut lit, &mut nodes);
+                    }
                     self.bump();
+                    self.count_node()?;
                     nodes.push(MessageNode::Hash);
                 }
                 _ => {
@@ -676,11 +745,14 @@ impl<'a> Parser<'a> {
             }
         }
 
-        flush_lit(&mut lit, &mut nodes);
+        if !lit.is_empty() {
+            self.count_node()?;
+            flush_lit(&mut lit, &mut nodes);
+        }
         Ok(nodes)
     }
 
-    fn parse_placeholder(&mut self) -> Result<MessageNode, MessageParseError> {
+    fn parse_placeholder(&mut self, in_plural: bool) -> Result<MessageNode, MessageParseError> {
         // Consume `{`.
         self.bump();
         self.skip_ws();
@@ -773,7 +845,7 @@ impl<'a> Parser<'a> {
                     }
                     "plural" => self.parse_plural(name, PluralKind::Cardinal),
                     "selectordinal" => self.parse_plural(name, PluralKind::Ordinal),
-                    "select" => self.parse_select(name),
+                    "select" => self.parse_select(name, in_plural),
                     other => Err(self.err(format!("unknown placeholder formatter `{other}`"))),
                 }
             }
@@ -786,6 +858,11 @@ impl<'a> Parser<'a> {
         var: String,
         kind: PluralKind,
     ) -> Result<MessageNode, MessageParseError> {
+        if self.depth >= MAX_AST_DEPTH {
+            return Err(self.err(format!(
+                "message template exceeds maximum nesting depth ({MAX_AST_DEPTH})"
+            )));
+        }
         if self.bump() != Some(',') {
             return Err(self.err("expected ',' before plural branches"));
         }
@@ -804,8 +881,9 @@ impl<'a> Parser<'a> {
 
         let mut exact = Vec::new();
         let mut branches = Vec::new();
-        let mut fallback = None;
+        let mut fallback_idx = None;
 
+        self.depth += 1;
         while !self.is_eof() && self.peek() != Some('}') {
             self.skip_ws();
             if self.peek() == Some('}') {
@@ -813,37 +891,47 @@ impl<'a> Parser<'a> {
             }
             let selector = self.read_token_until_ws_or_brace();
             if selector.is_empty() {
+                self.depth -= 1;
                 return Err(self.err("expected plural branch selector"));
             }
             self.skip_ws();
             if self.bump() != Some('{') {
+                self.depth -= 1;
                 return Err(self.err(format!("expected '{{' after plural selector `{selector}`")));
             }
-            let body = self.parse_nodes(true, true)?;
+            let body = match self.parse_nodes(true, true) {
+                Ok(b) => b,
+                Err(e) => {
+                    self.depth -= 1;
+                    return Err(e);
+                }
+            };
             if self.bump() != Some('}') {
+                self.depth -= 1;
                 return Err(self.err("unterminated plural branch body"));
             }
             self.skip_ws();
 
             if let Some(exact_str) = selector.strip_prefix('=') {
-                let n = exact_str
-                    .parse::<i64>()
-                    .map_err(|_| self.err(format!("invalid exact plural match `{selector}`")))?;
+                let n = exact_str.parse::<i64>().map_err(|_| {
+                    self.depth -= 1;
+                    self.err(format!("invalid exact plural match `{selector}`"))
+                })?;
                 exact.push((n, body));
             } else if let Some(cat) = PluralCategory::parse(&selector) {
                 if cat == PluralCategory::Other {
-                    fallback = Some(body.clone());
+                    fallback_idx = Some(branches.len());
                 }
                 branches.push((cat, body));
             } else {
+                self.depth -= 1;
                 return Err(self.err(format!("invalid plural category `{selector}`")));
             }
         }
+        self.depth -= 1;
 
         self.expect_close_brace()?;
-        let fallback = fallback
-            .or_else(|| branches.last().map(|(_, b)| b.clone()))
-            .unwrap_or_default();
+        let fallback_idx = fallback_idx.or_else(|| branches.len().checked_sub(1));
 
         Ok(MessageNode::Plural {
             var,
@@ -851,19 +939,29 @@ impl<'a> Parser<'a> {
             offset,
             exact,
             branches,
-            fallback,
+            fallback_idx,
         })
     }
 
-    fn parse_select(&mut self, var: String) -> Result<MessageNode, MessageParseError> {
+    fn parse_select(
+        &mut self,
+        var: String,
+        in_plural: bool,
+    ) -> Result<MessageNode, MessageParseError> {
+        if self.depth >= MAX_AST_DEPTH {
+            return Err(self.err(format!(
+                "message template exceeds maximum nesting depth ({MAX_AST_DEPTH})"
+            )));
+        }
         if self.bump() != Some(',') {
             return Err(self.err("expected ',' before select branches"));
         }
         self.skip_ws();
 
         let mut branches = Vec::new();
-        let mut fallback = None;
+        let mut fallback_idx = None;
 
+        self.depth += 1;
         while !self.is_eof() && self.peek() != Some('}') {
             self.skip_ws();
             if self.peek() == Some('}') {
@@ -871,33 +969,41 @@ impl<'a> Parser<'a> {
             }
             let key = self.read_token_until_ws_or_brace();
             if key.is_empty() {
+                self.depth -= 1;
                 return Err(self.err("expected select branch key"));
             }
             self.skip_ws();
             if self.bump() != Some('{') {
+                self.depth -= 1;
                 return Err(self.err(format!("expected '{{' after select key `{key}`")));
             }
-            let body = self.parse_nodes(true, false)?;
+            let body = match self.parse_nodes(true, in_plural) {
+                Ok(b) => b,
+                Err(e) => {
+                    self.depth -= 1;
+                    return Err(e);
+                }
+            };
             if self.bump() != Some('}') {
+                self.depth -= 1;
                 return Err(self.err("unterminated select branch body"));
             }
             self.skip_ws();
 
             if key == "other" {
-                fallback = Some(body.clone());
+                fallback_idx = Some(branches.len());
             }
             branches.push((key, body));
         }
+        self.depth -= 1;
 
         self.expect_close_brace()?;
-        let fallback = fallback
-            .or_else(|| branches.last().map(|(_, b)| b.clone()))
-            .unwrap_or_default();
+        let fallback_idx = fallback_idx.or_else(|| branches.len().checked_sub(1));
 
         Ok(MessageNode::Select {
             var,
             branches,
-            fallback,
+            fallback_idx,
         })
     }
 

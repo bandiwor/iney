@@ -21,7 +21,9 @@ mod tests;
 #[cfg(feature = "ui")]
 pub mod view;
 
-pub use pattern::{QueryParams, RouteLocation, RouteParams, RoutePattern, normalize_path};
+pub use pattern::{
+    DeepLinkPolicy, QueryParams, RouteLocation, RouteParams, RoutePattern, normalize_path,
+};
 pub use router::{
     AsyncBeforeGuard, BeforeGuard, GuardDecision, GuardFuture, NavDirection, NavOutcome, RouteDef,
     RouteMatch, Router, RouterSnapshot, TypedRoute, TypedRouter,

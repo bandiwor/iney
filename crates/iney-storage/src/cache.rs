@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::atomic::{Durability, read_opt, write_atomic};
+use crate::atomic::{Durability, read_opt_bounded, write_atomic};
 use crate::kv::{StorageError, now_epoch_ms};
 
 const CACHE_MAGIC: &[u8; 4] = b"INYC";
@@ -107,14 +107,15 @@ impl DiskCache {
     pub fn get(&self, key: &str) -> Result<Option<Vec<u8>>, StorageError> {
         let hash_key = fnv1a_128_hex(key);
         let now = now_epoch_ms();
-        let path_opt = {
+        let path_and_limit = {
             let mut guard = self.inner.lock().expect("disk cache lock poisoned");
             if let Some(meta) = guard.entries.get(&hash_key).cloned() {
                 if meta.expires_at_ms != 0 && now >= meta.expires_at_ms {
                     let path = guard.dir.join(&meta.file_name);
-                    guard.entries.remove(&hash_key);
-                    guard.total_bytes = guard.total_bytes.saturating_sub(meta.size_bytes);
-                    let _ = fs::remove_file(path);
+                    if remove_file_if_exists(&path).is_ok() {
+                        guard.entries.remove(&hash_key);
+                        guard.total_bytes = guard.total_bytes.saturating_sub(meta.size_bytes);
+                    }
                     return Ok(None);
                 }
                 guard.access_seq += 1;
@@ -122,16 +123,16 @@ impl DiskCache {
                 if let Some(m) = guard.entries.get_mut(&hash_key) {
                     m.last_access_seq = seq;
                 }
-                Some(guard.dir.join(&meta.file_name))
+                Some((guard.dir.join(&meta.file_name), guard.max_bytes))
             } else {
                 None
             }
         };
 
-        let Some(path) = path_opt else {
+        let Some((path, max_bytes)) = path_and_limit else {
             return Ok(None);
         };
-        let Some(raw) = read_opt(&path)? else {
+        let Some(raw) = read_opt_bounded(&path, max_bytes)? else {
             let mut guard = self.inner.lock().expect("disk cache lock poisoned");
             if let Some(m) = guard.entries.remove(&hash_key) {
                 guard.total_bytes = guard.total_bytes.saturating_sub(m.size_bytes);
@@ -196,77 +197,99 @@ impl DiskCache {
         self.evict_to_budget()
     }
 
-    /// Removes a specific cached entry.
+    /// Removes a specific cached entry from disk and the in-memory index.
+    ///
+    /// If removing the backing file fails (for any reason other than `NotFound`), the index and
+    /// byte counter remain consistent with disk and the I/O error is returned.
     pub fn remove(&self, key: &str) -> Result<bool, StorageError> {
         let hash_key = fnv1a_128_hex(key);
-        let path_opt = {
-            let mut guard = self.inner.lock().expect("disk cache lock poisoned");
-            guard.entries.remove(&hash_key).map(|m| {
-                guard.total_bytes = guard.total_bytes.saturating_sub(m.size_bytes);
-                guard.dir.join(m.file_name)
-            })
+        let mut guard = self.inner.lock().expect("disk cache lock poisoned");
+        let Some(meta) = guard.entries.get(&hash_key).cloned() else {
+            return Ok(false);
         };
-        if let Some(path) = path_opt {
-            let _ = fs::remove_file(path);
-            Ok(true)
-        } else {
-            Ok(false)
+        let path = guard.dir.join(&meta.file_name);
+        remove_file_if_exists(&path)?;
+        if let Some(removed) = guard.entries.remove(&hash_key) {
+            guard.total_bytes = guard.total_bytes.saturating_sub(removed.size_bytes);
         }
+        Ok(true)
     }
 
     /// Evicts least-recently-used entries until `total_bytes <= max_bytes`.
+    ///
+    /// Entries whose files fail to unlink stay accounted for in the index and byte counter,
+    /// and the first I/O error is returned after attempting remaining evictions.
     pub fn evict_to_budget(&self) -> Result<(), StorageError> {
-        let to_delete: Vec<PathBuf> = {
-            let mut guard = self.inner.lock().expect("disk cache lock poisoned");
+        let mut guard = self.inner.lock().expect("disk cache lock poisoned");
+        if guard.total_bytes <= guard.max_bytes {
+            return Ok(());
+        }
+        let mut ordered: Vec<(String, u64, u64, String)> = guard
+            .entries
+            .iter()
+            .map(|(k, m)| {
+                (
+                    k.clone(),
+                    m.last_access_seq,
+                    m.size_bytes,
+                    m.file_name.clone(),
+                )
+            })
+            .collect();
+        ordered.sort_by_key(|(_, seq, _, _)| *seq);
+
+        let dir = guard.dir.clone();
+        let mut first_err: Option<std::io::Error> = None;
+        for (key, _, sz, fname) in ordered {
             if guard.total_bytes <= guard.max_bytes {
-                return Ok(());
+                break;
             }
-            let mut ordered: Vec<(String, u64, u64, String)> = guard
-                .entries
-                .iter()
-                .map(|(k, m)| {
-                    (
-                        k.clone(),
-                        m.last_access_seq,
-                        m.size_bytes,
-                        m.file_name.clone(),
-                    )
-                })
-                .collect();
-            ordered.sort_by_key(|(_, seq, _, _)| *seq);
-
-            let mut paths = Vec::new();
-            for (key, _, sz, fname) in ordered {
-                if guard.total_bytes <= guard.max_bytes {
-                    break;
+            match remove_file_if_exists(&dir.join(&fname)) {
+                Ok(()) => {
+                    guard.entries.remove(&key);
+                    guard.total_bytes = guard.total_bytes.saturating_sub(sz);
                 }
-                guard.entries.remove(&key);
-                guard.total_bytes = guard.total_bytes.saturating_sub(sz);
-                paths.push(guard.dir.join(fname));
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
             }
-            paths
-        };
-
-        for p in to_delete {
-            let _ = fs::remove_file(p);
+        }
+        if let Some(err) = first_err {
+            return Err(err.into());
         }
         Ok(())
     }
 
     /// Clears all cached files from disk.
+    ///
+    /// Any file that fails to delete remains tracked in the index and `total_bytes`, and the
+    /// first I/O error is returned.
     pub fn clear(&self) -> Result<(), StorageError> {
-        let paths: Vec<PathBuf> = {
-            let mut guard = self.inner.lock().expect("disk cache lock poisoned");
-            guard.total_bytes = 0;
-            let dir = guard.dir.clone();
-            guard
-                .entries
-                .drain()
-                .map(|(_, m)| dir.join(m.file_name))
-                .collect()
-        };
-        for p in paths {
-            let _ = fs::remove_file(p);
+        let mut guard = self.inner.lock().expect("disk cache lock poisoned");
+        let dir = guard.dir.clone();
+        let snapshot: Vec<(String, u64, String)> = guard
+            .entries
+            .iter()
+            .map(|(k, m)| (k.clone(), m.size_bytes, m.file_name.clone()))
+            .collect();
+        let mut first_err: Option<std::io::Error> = None;
+        for (key, sz, fname) in snapshot {
+            match remove_file_if_exists(&dir.join(&fname)) {
+                Ok(()) => {
+                    guard.entries.remove(&key);
+                    guard.total_bytes = guard.total_bytes.saturating_sub(sz);
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err.into());
         }
         Ok(())
     }
@@ -284,6 +307,14 @@ impl DiskCache {
             .expect("disk cache lock poisoned")
             .entries
             .len()
+    }
+}
+
+fn remove_file_if_exists(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
     }
 }
 

@@ -508,4 +508,210 @@ fn reactive_i18n_updates_effects_on_locale_switch_hot_reload_and_pseudo_toggle()
     i18n.set_pseudo_locale(true);
     let latest = observed.borrow().last().cloned().unwrap();
     assert!(latest.starts_with('[') && latest.ends_with(']'));
+
+    // Failed hot-reload must be completely atomic: existing translations & revision stay intact.
+    let before_count = observed.borrow().len();
+    i18n.set_pseudo_locale(false);
+    let after_unpseudo = observed.borrow().len();
+    assert!(after_unpseudo > before_count);
+
+    let err = i18n.load_json_str(
+        "ru-RU",
+        Some("dialog"),
+        r#"{"title": "Черновик", "broken": "{unclosed"}"#,
+    );
+    assert!(err.is_err());
+    assert_eq!(i18n.t("dialog.title"), "Выбрать файл");
+    assert_eq!(
+        observed.borrow().len(),
+        after_unpseudo,
+        "failed load_json_str must not bump reactive revision"
+    );
+}
+
+#[test]
+fn failed_catalog_loads_are_atomic_across_json_kv_and_dir() {
+    let ru = LocaleId::new("ru");
+    let mut cat = Catalog::new(ru.clone());
+    cat.add_message(ru.clone(), "title", "Заголовок")
+        .expect("seed title");
+
+    // Failed JSON batch must not partially overwrite `title` or register a brand-new locale.
+    assert!(
+        cat.add_json_str(
+            ru.clone(),
+            None,
+            r#"{"title": "Черновик", "footer": "{missing"}"#
+        )
+        .is_err()
+    );
+    assert_eq!(cat.translate(&ru, "title"), "Заголовок");
+
+    let de = LocaleId::new("de");
+    assert!(
+        cat.add_kv_str(de.clone(), None, "a = ok\nb = {bad")
+            .is_err()
+    );
+    assert!(
+        !cat.available_locales().contains(&de),
+        "failed load must not insert empty locale entry"
+    );
+
+    // Failed load_dir across multiple files must leave catalog completely unchanged.
+    let tmp = std::env::temp_dir().join(format!("iney-i18n-atomic-dir-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir");
+    std::fs::write(tmp.join("ru.json"), r#"{"title": "Новый"}"#).expect("write ok");
+    std::fs::write(tmp.join("fr.json"), r#"{"bad": "{broken"}"#).expect("write bad");
+    assert!(cat.load_dir(&tmp).is_err());
+    assert_eq!(cat.translate(&ru, "title"), "Заголовок");
+    assert!(!cat.available_locales().contains(&LocaleId::new("fr")));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn phase2_i18n_fractional_exact_plural_nested_hash_and_relative_time() {
+    let ru = LocaleId::new("ru");
+    let en = LocaleId::new("en");
+
+    // R2-14: fractional floats must NOT truncate and match exact `=0` / `=1` branches.
+    let mut cat = Catalog::new(en.clone());
+    cat.add_message(
+        en.clone(),
+        "hours",
+        "{n, plural, =0 {none} =1 {exactly one} one {# hour} other {# hours}}",
+    )
+    .expect("compile hours");
+    assert_eq!(
+        cat.translate_args(&en, "hours", &i18n_args!("n" => 0.5_f64)),
+        "0.5 hours"
+    );
+    assert_eq!(
+        cat.translate_args(&en, "hours", &i18n_args!("n" => -0.5_f64)),
+        "-0.5 hours"
+    );
+    assert_eq!(
+        cat.translate_args(&en, "hours", &i18n_args!("n" => 1.5_f64)),
+        "1.5 hours"
+    );
+    assert_eq!(
+        cat.translate_args(&en, "hours", &i18n_args!("n" => 1.0_f64)),
+        "exactly one"
+    );
+    assert_eq!(
+        cat.translate_args(&en, "hours", &i18n_args!("n" => 0.0_f64)),
+        "none"
+    );
+
+    // R2-15: `#` inside a `select` nested within a `plural` substitutes the outer plural count,
+    // while `#` inside a top-level `select` remains a literal `#`.
+    cat.add_message(
+        ru.clone(),
+        "media",
+        "{n, plural, other {{kind, select, photo {# фото} other {# шт.}}}}",
+    )
+    .expect("compile nested plural+select");
+    cat.add_message(en.clone(), "tag", "{kind, select, issue {#1} other {#2}}")
+        .expect("compile top-level select");
+    assert_eq!(
+        cat.translate_args(&ru, "media", &i18n_args!("n" => 5, "kind" => "photo")),
+        "5 фото"
+    );
+    assert_eq!(
+        cat.translate_args(&ru, "media", &i18n_args!("n" => 5, "kind" => "doc")),
+        "5 шт."
+    );
+    assert_eq!(
+        cat.translate_args(&en, "tag", &i18n_args!("kind" => "issue")),
+        "#1"
+    );
+
+    // R2-16: Ukrainian, French, Spanish relative time use localized units (never mixed languages),
+    // and unsupported locales fall back atomically to English.
+    let uk = LocaleId::new("uk");
+    let fr = LocaleId::new("fr");
+    let es = LocaleId::new("es");
+    let de = LocaleId::new("de");
+    let it = LocaleId::new("it");
+
+    assert_eq!(
+        format_relative_time(&uk, 7_200, RelativeStyle::Long),
+        "через 2 години"
+    );
+    assert_eq!(
+        format_relative_time(&uk, -3_600, RelativeStyle::Long),
+        "1 годину тому"
+    );
+    assert_eq!(
+        format_relative_time(&uk, -18_000, RelativeStyle::Long),
+        "5 годин тому"
+    );
+    assert_eq!(
+        format_relative_time(&uk, 120, RelativeStyle::Short),
+        "через 2 хв"
+    );
+    assert_eq!(
+        format_relative_time(&fr, 7_200, RelativeStyle::Long),
+        "dans 2 heures"
+    );
+    assert_eq!(
+        format_relative_time(&fr, -3_600, RelativeStyle::Long),
+        "il y a 1 heure"
+    );
+    assert_eq!(
+        format_relative_time(&es, 7_200, RelativeStyle::Long),
+        "dentro de 2 horas"
+    );
+    assert_eq!(
+        format_relative_time(&es, -3_600, RelativeStyle::Long),
+        "hace 1 hora"
+    );
+    assert_eq!(
+        format_relative_time(&de, 7_200, RelativeStyle::Long),
+        "in 2 Stunden"
+    );
+    assert_eq!(
+        format_relative_time(&it, 7_200, RelativeStyle::Long),
+        "in 2 hours"
+    );
+
+    // S9: Nested `select` with `other` branches does NOT exponentially clone AST, and parser
+    // rejects excessive nesting depth, oversized templates, and node-budget abuse cleanly.
+    let nested_ok = format!(
+        "{}leaf{}",
+        "{k, select, other {".repeat(12),
+        "}}".repeat(12)
+    );
+    let tpl_ok =
+        crate::MessageTemplate::parse(&nested_ok).expect("12-deep nested select parses fast");
+    let ctx = crate::FormatContext {
+        locale: &en,
+        bidi_isolate: false,
+        custom_cardinal: None,
+        custom_ordinal: None,
+        term_resolver: None,
+    };
+    assert_eq!(tpl_ok.format(&ctx, &i18n_args!("k" => "x")), "leaf");
+
+    let nested_too_deep = format!(
+        "{}leaf{}",
+        "{k, select, other {".repeat(24),
+        "}}".repeat(24)
+    );
+    assert!(
+        crate::MessageTemplate::parse(&nested_too_deep).is_err(),
+        "depth > 16 must be rejected without exponential blowup"
+    );
+
+    let huge_template = "a".repeat(70 * 1024);
+    assert!(
+        crate::MessageTemplate::parse(&huge_template).is_err(),
+        "template > 64 KiB must be rejected"
+    );
+
+    let many_vars = "{x}".repeat(5_000);
+    assert!(
+        crate::MessageTemplate::parse(&many_vars).is_err(),
+        "node count > 4096 must be rejected"
+    );
 }
