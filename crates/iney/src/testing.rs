@@ -10,6 +10,7 @@ use iney_core::{NodeId, Role};
 #[cfg(feature = "i18n")]
 use iney_i18n::{AuditReport, I18n, LocaleId};
 use iney_math::Point;
+use iney_platform::WindowId;
 #[cfg(feature = "router")]
 use iney_router::Router;
 #[cfg(feature = "storage")]
@@ -188,6 +189,59 @@ impl TestApp {
     /// Returns `true` if any visible `Text` node contains `needle`.
     pub fn has_text(&self, needle: &str) -> bool {
         self.all_texts().iter().any(|s| s.contains(needle))
+    }
+
+    /// Finds the first visible `Role::Button` with accessible `aria_label == label` inside `window`.
+    pub fn find_button_in(&self, window: WindowId, label: &str) -> Option<NodeId> {
+        self.inner
+            .window_scene(window)?
+            .iter_nodes()
+            .find_map(|(id, n)| {
+                (n.is_visible()
+                    && n.semantics.role == Role::Button
+                    && n.semantics.label() == Some(label))
+                .then_some(id)
+            })
+    }
+
+    /// Clicks the center of the first visible button with `aria_label == label` inside `window`,
+    /// steps active spring animations, and renders all open windows.
+    pub fn click_button_in(&mut self, window: WindowId, label: &str) -> bool {
+        let Some(id) = self.find_button_in(window, label) else {
+            return false;
+        };
+        let Some(scene) = self.inner.window_scene(window) else {
+            return false;
+        };
+        let pt: Point = scene.node_rect(id).center();
+        self.inner.click_in(window, pt);
+        self.step_until_settled(60);
+        let _ = self.inner.render_all_windows();
+        true
+    }
+
+    /// Collects all visible `Text` node strings currently rendered inside `window`.
+    pub fn all_texts_in(&self, window: WindowId) -> Vec<String> {
+        let Some(scene) = self.inner.window_scene(window) else {
+            return Vec::new();
+        };
+        scene
+            .iter_nodes()
+            .filter_map(|(_, n)| {
+                if !n.is_visible() {
+                    return None;
+                }
+                match &n.content {
+                    NodeContent::Text(t) => Some(t.text.clone()),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    /// Returns `true` if any visible `Text` node inside `window` contains `needle`.
+    pub fn has_text_in(&self, window: WindowId, needle: &str) -> bool {
+        self.all_texts_in(window).iter().any(|s| s.contains(needle))
     }
 
     /// Audits the configured translation catalog against `base_locale` for missing keys and

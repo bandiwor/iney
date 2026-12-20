@@ -4,7 +4,10 @@
 //! types along with whichever optional subsystems (`ui`, `dsl`, `router`, `i18n`, `storage`) are
 //! enabled in `Cargo.toml`.
 
-pub use crate::app::{App, AppContext, PerfTelemetry, Shell, WindowConfig};
+pub use crate::app::{
+    App, AppContext, PerfTelemetry, Shell, WindowConfig, WindowHandle, WindowId, WindowKind,
+    WindowManager,
+};
 
 pub use iney_core::headless::{
     Disclosure, FieldValidation, NavOrientation, RovingAction, RovingNav, SelectionKind,

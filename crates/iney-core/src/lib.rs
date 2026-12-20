@@ -13,7 +13,9 @@ use std::num::NonZeroU32;
 
 use iney_math::Size;
 
-pub use app::{App, HeadlessApp, PerfTelemetry, current_rss_mb};
+pub use app::{
+    App, HeadlessApp, PerfTelemetry, WindowHandle, WindowManager, WindowOpenRequest, current_rss_mb,
+};
 pub use builder::{
     Component, View, col, context_provider, grid, image_canvas, modal_dialog, popover,
     render_component, rich_text, row, scoped_view, scroll_x, scroll_y, stack, text, text_input,
@@ -1270,5 +1272,142 @@ mod tests {
             before + 1,
             "removing context_provider subtree must dispose owned context scope"
         );
+    }
+
+    #[test]
+    fn multi_window_shares_root_context_and_isolates_child_scene_and_scope() {
+        use iney_platform::{WindowConfig, WindowKind};
+        use iney_reactive::{Signal, on_cleanup, provide_context, use_context};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Clone)]
+        struct SharedCounter(Signal<u32>);
+
+        reset_runtime();
+        let primary_cleanups = Arc::new(AtomicUsize::new(0));
+        let child_cleanups = Arc::new(AtomicUsize::new(0));
+        let root_cleanups = Arc::new(AtomicUsize::new(0));
+        let p_clean = Arc::clone(&primary_cleanups);
+        let c_clean = Arc::clone(&child_cleanups);
+        let r_clean = Arc::clone(&root_cleanups);
+        let child_handle_slot: Rc<std::cell::RefCell<Option<WindowHandle>>> =
+            Rc::new(std::cell::RefCell::new(None));
+        let child_handle_cap = Rc::clone(&child_handle_slot);
+        let open_btn_id = Rc::new(Cell::new(None));
+        let open_btn_cap = Rc::clone(&open_btn_id);
+        let child_btn_id = Rc::new(Cell::new(None));
+        let child_btn_cap = Rc::clone(&child_btn_id);
+
+        let mut app = HeadlessApp::new_with_setup(
+            320,
+            200,
+            1.0,
+            Color::BLACK,
+            move |primary_id, _, _| {
+                let shared = SharedCounter(create_signal(1_u32));
+                provide_context(shared.clone());
+                on_cleanup(move || {
+                    r_clean.fetch_add(1, Ordering::SeqCst);
+                });
+                (primary_id, shared)
+            },
+            move |(primary_id, shared), _| {
+                on_cleanup(move || {
+                    p_clean.fetch_add(1, Ordering::SeqCst);
+                });
+                let wm = use_context::<WindowManager>();
+                col().w_full().h_full().p(12.0).child(
+                    col()
+                        .capture_id(move |id| open_btn_cap.set(Some(id)))
+                        .w(160.0)
+                        .h(40.0)
+                        .bg(Color::WHITE)
+                        .on_click(move || {
+                            let c_clean = Arc::clone(&c_clean);
+                            let child_btn_cap = Rc::clone(&child_btn_cap);
+                            let cfg = WindowConfig {
+                                title: String::from("Inspector"),
+                                size: Size::new(220.0, 140.0),
+                                kind: WindowKind::Utility,
+                                parent: Some(primary_id),
+                                ..WindowConfig::default()
+                            };
+                            let handle = wm.open_window(cfg, Color::BLACK, move |_cid, _, _| {
+                                // Child window inherits root context (`SharedCounter`)!
+                                let inherited = use_context::<SharedCounter>();
+                                on_cleanup(move || {
+                                    c_clean.fetch_add(1, Ordering::SeqCst);
+                                });
+                                col().w_full().h_full().p(8.0).child(
+                                    col()
+                                        .capture_id(move |id| child_btn_cap.set(Some(id)))
+                                        .w(120.0)
+                                        .h(36.0)
+                                        .bg(Color::WHITE)
+                                        .on_click(move || inherited.0.update(|v| *v += 10))
+                                        .child(text_reactive(move || {
+                                            format!("Shared={}", inherited.0.get())
+                                        })),
+                                )
+                            });
+                            *child_handle_cap.borrow_mut() = Some(handle);
+                        })
+                        .child(text_reactive(move || format!("Primary={}", shared.0.get()))),
+                )
+            },
+        );
+
+        app.render_frame().expect("primary frame 1");
+        assert_eq!(app.window_count(), 1);
+
+        // Click button in primary window to open Utility child window via WindowManager.
+        let open_rect = app.scene().node_rect(open_btn_id.get().expect("open btn"));
+        app.click(open_rect.center());
+        assert_eq!(app.window_count(), 2);
+
+        let handle = child_handle_slot
+            .borrow()
+            .clone()
+            .expect("child handle created");
+        let child_id = handle.id().expect("child window id resolved");
+        assert!(handle.is_open());
+        assert_eq!(app.window_title(child_id), Some("Inspector"));
+        assert_eq!(
+            app.window_config(child_id).map(|c| (c.kind, c.parent)),
+            Some((WindowKind::Utility, Some(app.primary_window_id())))
+        );
+
+        // Render both windows using the single shared TextEngine.
+        let all_stats = app.render_all_windows().expect("render all windows");
+        assert_eq!(all_stats.len(), 2);
+
+        // Clicking inside child window mutates the shared root signal!
+        let c_rect = app
+            .window_scene(child_id)
+            .expect("child scene")
+            .node_rect(child_btn_id.get().expect("child btn"));
+        app.click_in(child_id, c_rect.center());
+        app.render_all_windows().expect("render after child click");
+
+        // Retitling via WindowHandle updates the child window title.
+        handle.set_title("Inspector (Updated)");
+        app.process_window_commands();
+        assert_eq!(app.window_title(child_id), Some("Inspector (Updated)"));
+
+        // Closing ONLY the child window disposes ONLY the child's scope; primary & root stay live!
+        handle.close();
+        app.process_window_commands();
+        assert_eq!(app.window_count(), 1);
+        assert!(!handle.is_open());
+        assert_eq!(child_cleanups.load(Ordering::SeqCst), 1);
+        assert_eq!(primary_cleanups.load(Ordering::SeqCst), 0);
+        assert_eq!(root_cleanups.load(Ordering::SeqCst), 0);
+
+        // Primary window continues rendering cleanly after child closes; dropping app cleans up primary + root.
+        app.render_frame().expect("primary still healthy");
+        drop(app);
+        assert_eq!(primary_cleanups.load(Ordering::SeqCst), 1);
+        assert_eq!(root_cleanups.load(Ordering::SeqCst), 1);
     }
 }

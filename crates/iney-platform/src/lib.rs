@@ -17,6 +17,7 @@ pub mod android;
 #[cfg(target_os = "linux")]
 pub mod linux;
 pub mod macos;
+pub mod os;
 pub mod windows;
 
 /// Unique non-zero handle to a native OS window (`Option<WindowId>` is 4 bytes via niche optimization).
@@ -108,6 +109,18 @@ pub enum CursorShape {
     Wait,
 }
 
+/// Semantic role of an OS window (primary top-level, floating utility palette, or modal dialog).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WindowKind {
+    /// Standard top-level application window.
+    #[default]
+    Normal,
+    /// Floating tool / inspector window associated with a parent window (omitted from taskbar on Windows).
+    Utility,
+    /// Modal dialog window owned by a parent window (disables parent interaction while open on Windows).
+    Modal,
+}
+
 /// Configuration for creating a new window.
 #[derive(Debug, Clone)]
 pub struct WindowConfig {
@@ -119,6 +132,10 @@ pub struct WindowConfig {
     pub transparent: bool,
     /// Optional frame-rate cap (`None` = monitor vsync via Wayland `wl_surface::frame`).
     pub max_fps: Option<u32>,
+    /// Semantic window role (top-level, utility palette, or modal dialog).
+    pub kind: WindowKind,
+    /// Optional owner/parent window for child, utility, or modal windows.
+    pub parent: Option<WindowId>,
 }
 
 impl Default for WindowConfig {
@@ -131,12 +148,14 @@ impl Default for WindowConfig {
             prefer_client_decorations: true,
             transparent: false,
             max_fps: None,
+            kind: WindowKind::Normal,
+            parent: None,
         }
     }
 }
 
 /// Keyboard modifier bitmask.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct Modifiers {
     pub shift: bool,
     pub ctrl: bool,
@@ -308,6 +327,34 @@ pub enum PlatformEvent {
     },
     PreferencesChanged(SystemPreferences),
     Lifecycle(AppLifecycle),
+}
+
+impl PlatformEvent {
+    /// Returns the target [`WindowId`] for window-scoped events, or `None` for global events
+    /// (`PreferencesChanged`, `Lifecycle`).
+    #[must_use]
+    pub const fn window_id(&self) -> Option<WindowId> {
+        match *self {
+            Self::Resized { window, .. }
+            | Self::SafeAreaChanged { window, .. }
+            | Self::DecorationModeChanged { window, .. }
+            | Self::FocusChanged { window, .. }
+            | Self::CloseRequested { window }
+            | Self::RedrawRequested { window, .. }
+            | Self::PointerMoved { window, .. }
+            | Self::PointerLeft { window }
+            | Self::PointerButton { window, .. }
+            | Self::Scroll { window, .. }
+            | Self::Touch { window, .. }
+            | Self::KeyInput { window, .. }
+            | Self::Ime { window, .. }
+            | Self::FileDragEntered { window, .. }
+            | Self::FileDragMoved { window, .. }
+            | Self::FileDragLeft { window }
+            | Self::FilesDropped { window, .. } => Some(window),
+            Self::PreferencesChanged(_) | Self::Lifecycle(_) => None,
+        }
+    }
 }
 
 /// Parses an RFC 2483 `text/uri-list` payload (used by Wayland/X11/Freedesktop file drops)

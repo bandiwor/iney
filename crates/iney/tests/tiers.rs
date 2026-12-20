@@ -297,3 +297,161 @@ fn tier1_quick_start_app_routes_persists_syncs_os_theme_and_switches_locales() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[cfg(all(feature = "ui", feature = "i18n"))]
+#[test]
+fn multi_window_child_and_modal_inherit_theme_i18n_and_dispose_independently() {
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Clone)]
+    struct AppCounter(Signal<u32>);
+
+    iney::reactive::reset_runtime();
+    reset_animations();
+
+    let child_cleanups = Arc::new(AtomicUsize::new(0));
+    let child_clean_cap = Arc::clone(&child_cleanups);
+    let root_shutdowns = Arc::new(AtomicUsize::new(0));
+    let root_shut_cap = Arc::clone(&root_shutdowns);
+    let child_handle_slot: std::rc::Rc<std::cell::RefCell<Option<WindowHandle>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(None));
+    let child_handle_cap = std::rc::Rc::clone(&child_handle_slot);
+
+    {
+        let mut app = App::new("dev.example.multiwin")
+            .title("Main Studio")
+            .theme(ThemeMode::Dark)
+            .i18n(|b| {
+                b.default_locale("en-US")
+                    .json("en-US", r#"{"inspector": "Inspector", "bump": "Bump +1"}"#)
+                    .json(
+                        "ru-RU",
+                        r#"{"inspector": "Инспектор", "bump": "Увеличить +1"}"#,
+                    )
+            })
+            .provide_with(|_| AppCounter(create_signal(1_u32)))
+            .on_shutdown(move || {
+                root_shut_cap.fetch_add(1, Ordering::SeqCst);
+            })
+            .shell(Shell::desktop())
+            .into_headless_view(640, 420, move |ctx| {
+                let counter = use_context::<AppCounter>();
+                let theme = ctx.theme();
+                let ctx_open = ctx.clone();
+                let child_clean = Arc::clone(&child_clean_cap);
+                let handle_cap = std::rc::Rc::clone(&child_handle_cap);
+
+                col()
+                    .w_full()
+                    .h_full()
+                    .p(16.0)
+                    .gap(12.0)
+                    .child(text_reactive(move || {
+                        format!("Main count: {}", counter.0.get())
+                    }))
+                    .child(
+                        button(
+                            theme,
+                            "Open Inspector",
+                            ButtonVariant::Primary,
+                            ButtonSize::Md,
+                            move || {
+                                let child_clean = Arc::clone(&child_clean);
+                                let handle = ctx_open.open_utility_window(
+                                    "Inspector",
+                                    Size::new(320.0, 220.0),
+                                    move |child| {
+                                        // Child AppContext inherits Theme, I18n, and root AppCounter!
+                                        let inherited_theme = child.theme();
+                                        let inherited_counter = use_context::<AppCounter>();
+                                        let inherited_i18n =
+                                            child.i18n().expect("child inherits i18n").clone();
+                                        let child_close = child.clone();
+                                        on_cleanup(move || {
+                                            child_clean.fetch_add(1, Ordering::SeqCst);
+                                        });
+                                        col()
+                                            .w_full()
+                                            .h_full()
+                                            .p(12.0)
+                                            .gap(8.0)
+                                            .child(text_reactive(move || {
+                                                inherited_i18n.t("inspector")
+                                            }))
+                                            .child(text_reactive(move || {
+                                                format!(
+                                                    "Child count: {}",
+                                                    inherited_counter.0.get()
+                                                )
+                                            }))
+                                            .child(
+                                                button(
+                                                    inherited_theme,
+                                                    "Bump",
+                                                    ButtonVariant::Primary,
+                                                    ButtonSize::Sm,
+                                                    move || {
+                                                        inherited_counter.0.update(|v| *v += 1);
+                                                    },
+                                                )
+                                                .aria_label("Bump"),
+                                            )
+                                            .child(
+                                                button(
+                                                    inherited_theme,
+                                                    "Close Child",
+                                                    ButtonVariant::Secondary,
+                                                    ButtonSize::Sm,
+                                                    move || {
+                                                        child_close.close_self();
+                                                    },
+                                                )
+                                                .aria_label("Close Child"),
+                                            )
+                                    },
+                                );
+                                *handle_cap.borrow_mut() = Some(handle);
+                            },
+                        )
+                        .aria_label("Open Inspector"),
+                    )
+            })
+            .expect("multiwin headless");
+
+        app.render_all_windows().expect("initial frame");
+        assert_eq!(app.window_count(), 1);
+        assert!(app.has_text("Main count: 1"));
+
+        // 1. Open utility child window from primary UI button.
+        assert!(app.click_button("Open Inspector"));
+        app.render_all_windows().expect("both windows");
+        assert_eq!(app.window_count(), 2);
+
+        let handle = child_handle_slot
+            .borrow()
+            .clone()
+            .expect("child handle populated");
+        let child_id = handle.id().expect("child window id");
+        assert!(app.has_text_in(child_id, "Inspector"));
+        assert!(app.has_text_in(child_id, "Child count: 1"));
+
+        // 2. Switching locale in root updates the child window reactively!
+        app.i18n().expect("i18n").set_locale("ru-RU");
+        app.render_all_windows().expect("after locale switch");
+        assert!(app.has_text_in(child_id, "Инспектор"));
+
+        // 3. Clicking button inside child window mutates shared state visible in primary window!
+        assert!(app.click_button_in(child_id, "Bump"));
+        assert!(app.has_text("Main count: 2"));
+        assert!(app.has_text_in(child_id, "Child count: 2"));
+
+        // 4. Closing child window disposes ONLY child's reactive scope; root shutdown hasn't fired!
+        assert!(app.click_button_in(child_id, "Close Child"));
+        assert_eq!(app.window_count(), 1);
+        assert!(!handle.is_open());
+        assert_eq!(child_cleanups.load(Ordering::SeqCst), 1);
+        assert_eq!(root_shutdowns.load(Ordering::SeqCst), 0);
+    }
+
+    assert_eq!(root_shutdowns.load(Ordering::SeqCst), 1);
+}

@@ -766,7 +766,15 @@ impl PlatformBackend for WaylandPlatform {
         get_top.u32(xdg_toplevel_id).finish();
         self.conn.send_msg(&get_top);
 
-        // Set title, app_id, and minimum size.
+        // Set title, app_id, optional parent (`xdg_toplevel::set_parent`), and minimum size.
+        if let Some(parent_id) = config.parent
+            && let Some(parent_win) = self.windows.get(&parent_id)
+        {
+            let mut set_parent = MsgBuilder::new(xdg_toplevel_id, 1);
+            set_parent.u32(parent_win.xdg_toplevel_id).finish();
+            self.conn.send_msg(&set_parent);
+        }
+
         let mut set_title = MsgBuilder::new(xdg_toplevel_id, 2);
         set_title.string(&config.title).finish();
         self.conn.send_msg(&set_title);

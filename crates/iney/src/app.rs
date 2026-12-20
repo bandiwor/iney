@@ -5,10 +5,12 @@ use std::cell::RefCell;
 use std::io;
 #[cfg(feature = "storage")]
 use std::path::PathBuf;
+#[cfg(feature = "router")]
+use std::rc::Rc;
 use std::sync::Arc;
 
 use iney_core::app::App as CoreApp;
-pub use iney_core::app::PerfTelemetry;
+pub use iney_core::app::{PerfTelemetry, WindowHandle, WindowManager};
 #[cfg(feature = "ui")]
 use iney_core::col;
 use iney_core::{HeadlessApp, PatchQueue, Scene, View, WindowCommandQueue};
@@ -17,15 +19,13 @@ use iney_i18n::{Catalog, I18n, LocaleId, MissingKeyPolicy};
 use iney_math::{Color, Size};
 #[cfg(feature = "ui")]
 use iney_platform::ColorScheme;
-pub use iney_platform::WindowConfig;
 use iney_platform::{DecorationMode, SystemPreferences};
+pub use iney_platform::{WindowConfig, WindowId, WindowKind};
 #[cfg(any(feature = "ui", all(feature = "router", feature = "storage")))]
 use iney_reactive::create_effect;
 #[cfg(feature = "ui")]
 use iney_reactive::create_signal;
-#[cfg(feature = "i18n")]
-use iney_reactive::use_context;
-use iney_reactive::{Signal, on_cleanup, provide_context};
+use iney_reactive::{Signal, on_cleanup, provide_context, use_context};
 #[cfg(all(feature = "router", feature = "storage"))]
 use iney_router::RouterSnapshot;
 #[cfg(feature = "router")]
@@ -219,8 +219,9 @@ impl Shell {
         self
     }
 
+    /// Wraps `content` in this shell's window chrome (can also be reused inside child windows).
     #[allow(unused_variables)]
-    fn wrap(self, ctx: &AppContext, content: View) -> View {
+    pub fn wrap(self, ctx: &AppContext, content: View) -> View {
         match self.kind {
             ShellKind::None => content,
             #[cfg(feature = "ui")]
@@ -518,8 +519,11 @@ impl RoutesBuilder {
 }
 
 /// Live application context handed to `.provide_with(...)`, `.on_start(...)`, `.screen_ctx(...)`,
-/// `.run_view(...)`, and [`Shell`] slot builders.
+/// `.run_view(...)`, [`AppContext::open_window`], and [`Shell`] slot builders.
+#[derive(Clone)]
 pub struct AppContext {
+    window_id: WindowId,
+    windows: WindowManager,
     app_id: String,
     title: String,
     subtitle: Option<String>,
@@ -543,12 +547,13 @@ pub struct AppContext {
     #[cfg(feature = "router")]
     router: Option<Router>,
     #[cfg(feature = "router")]
-    outlet: RefCell<Option<View>>,
+    outlet: Rc<RefCell<Option<View>>>,
 }
 
 impl std::fmt::Debug for AppContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AppContext")
+            .field("window_id", &self.window_id)
             .field("app_id", &self.app_id)
             .field("title", &self.title)
             .field("decoration_mode", &self.decoration_mode)
@@ -557,6 +562,140 @@ impl std::fmt::Debug for AppContext {
 }
 
 impl AppContext {
+    /// OS [`WindowId`] of the window associated with this context.
+    pub const fn window_id(&self) -> WindowId {
+        self.window_id
+    }
+
+    /// Multi-window manager handle for opening, retitling, or closing windows dynamically.
+    pub fn windows(&self) -> WindowManager {
+        self.windows.clone()
+    }
+
+    /// Opens a secondary OS window (child, utility palette, or modal dialog) sharing the app's
+    /// GPU device, font/glyph atlas, `Theme`, `I18n`, `Storage`, `Router`, and all root-scoped
+    /// contexts, while owning an isolated `Scene` and reactive `ScopeId`.
+    pub fn open_window(
+        &self,
+        mut config: WindowConfig,
+        build: impl FnOnce(&Self) -> View + 'static,
+    ) -> WindowHandle {
+        if config.app_id.is_empty() || config.app_id == "dev.iney.app" {
+            config.app_id.clone_from(&self.app_id);
+        }
+        let child_title = config.title.clone();
+        let app_id = self.app_id.clone();
+        let windows = self.windows.clone();
+        #[cfg(feature = "ui")]
+        let theme = self.theme;
+        #[cfg(feature = "ui")]
+        let clear_color = theme.get_untracked().bg;
+        #[cfg(not(feature = "ui"))]
+        let clear_color = Color::from_hex(0x000F_121A);
+        #[cfg(feature = "ui")]
+        let toasts = self.toasts;
+        #[cfg(feature = "i18n")]
+        let i18n = self.i18n.clone();
+        #[cfg(feature = "storage")]
+        let storage = self.storage.clone();
+        #[cfg(feature = "storage")]
+        let app_dirs = self.app_dirs.clone();
+        #[cfg(feature = "storage")]
+        let disk_cache = self.disk_cache.clone();
+        #[cfg(feature = "router")]
+        let router = self.router.clone();
+
+        self.windows
+            .open_window(config, clear_color, move |child_id, telemetry, scene| {
+                let child_ctx = Self {
+                    window_id: child_id,
+                    windows,
+                    app_id,
+                    title: child_title,
+                    subtitle: None,
+                    telemetry,
+                    patches: scene.patches(),
+                    decoration_mode: scene.decoration_mode(),
+                    window_commands: scene.window_commands(),
+                    preferences: scene.preferences(),
+                    #[cfg(feature = "ui")]
+                    theme,
+                    #[cfg(feature = "ui")]
+                    toasts,
+                    #[cfg(feature = "i18n")]
+                    i18n,
+                    #[cfg(feature = "storage")]
+                    storage,
+                    #[cfg(feature = "storage")]
+                    app_dirs,
+                    #[cfg(feature = "storage")]
+                    disk_cache,
+                    #[cfg(feature = "router")]
+                    router,
+                    #[cfg(feature = "router")]
+                    outlet: Rc::new(RefCell::new(None)),
+                };
+                build(&child_ctx)
+            })
+    }
+
+    /// Convenience helper opening a floating [`WindowKind::Utility`] window owned by this window.
+    pub fn open_utility_window(
+        &self,
+        title: impl Into<String>,
+        size: Size,
+        build: impl FnOnce(&Self) -> View + 'static,
+    ) -> WindowHandle {
+        self.open_window(
+            WindowConfig {
+                title: title.into(),
+                app_id: self.app_id.clone(),
+                size,
+                min_size: Some(Size::new(220.0, 140.0)),
+                kind: WindowKind::Utility,
+                parent: Some(self.window_id),
+                ..WindowConfig::default()
+            },
+            build,
+        )
+    }
+
+    /// Convenience helper opening a [`WindowKind::Modal`] dialog window owned by this window.
+    pub fn open_modal_window(
+        &self,
+        title: impl Into<String>,
+        size: Size,
+        build: impl FnOnce(&Self) -> View + 'static,
+    ) -> WindowHandle {
+        self.open_window(
+            WindowConfig {
+                title: title.into(),
+                app_id: self.app_id.clone(),
+                size,
+                min_size: Some(Size::new(260.0, 160.0)),
+                kind: WindowKind::Modal,
+                parent: Some(self.window_id),
+                ..WindowConfig::default()
+            },
+            build,
+        )
+    }
+
+    /// Closes the window identified by `id` (disposing its isolated reactive scope).
+    pub fn close_window(&self, id: WindowId) {
+        self.windows.close_window(id);
+    }
+
+    /// Closes the window represented by this [`AppContext`].
+    pub fn close_self(&self) {
+        self.windows.close_window(self.window_id);
+    }
+
+    /// Updates the native OS title of the window represented by this [`AppContext`].
+    pub fn set_window_title(&self, title: impl Into<String>) {
+        self.windows.set_title(self.window_id, title);
+    }
+
     pub fn app_id(&self) -> &str {
         &self.app_id
     }
@@ -1039,10 +1178,12 @@ impl App {
         if let Some(exec) = self.executor.take() {
             core_app = core_app.executor_arc(exec);
         }
-        core_app.run_with_telemetry(move |telemetry, scene| {
-            let (view, _) = self.mount_inside_scope(pre, telemetry, scene, custom_build);
-            view
-        })
+        core_app.run_with_setup(
+            move |window_id, telemetry, scene| {
+                self.setup_root_scope(pre, window_id, telemetry, scene)
+            },
+            move |(mounted, _handles), scene| mounted.build_primary_view(scene, custom_build),
+        )
     }
 
     #[allow(unused_variables)]
@@ -1059,12 +1200,19 @@ impl App {
         }
 
         let captured = RefCell::new(None::<CapturedHandles>);
-        let headless = HeadlessApp::new(width, height, 1.0, clear_color, |telemetry, scene| {
-            let (view, handles) = self.mount_inside_scope(pre, telemetry, scene, custom_build);
-            *captured.borrow_mut() = Some(handles);
-            view
-        });
-        let handles = captured.into_inner().expect("mount_inside_scope ran");
+        let headless = HeadlessApp::new_with_setup(
+            width,
+            height,
+            1.0,
+            clear_color,
+            |window_id, telemetry, scene| {
+                let (mounted, handles) = self.setup_root_scope(pre, window_id, telemetry, scene);
+                *captured.borrow_mut() = Some(handles);
+                mounted
+            },
+            |mounted, scene| mounted.build_primary_view(scene, custom_build),
+        );
+        let handles = captured.into_inner().expect("setup_root_scope ran");
         Ok(TestApp::from_parts(
             headless,
             #[cfg(feature = "ui")]
@@ -1079,14 +1227,15 @@ impl App {
     }
 
     #[allow(unused_variables, clippy::needless_pass_by_value)]
-    fn mount_inside_scope(
+    fn setup_root_scope(
         self,
         pre: PrevalidatedSubsystems,
+        window_id: WindowId,
         telemetry: Signal<PerfTelemetry>,
         scene: &Scene,
-        custom_build: Option<ViewBuilderFn>,
-    ) -> (View, CapturedHandles) {
+    ) -> (MountedAppState, CapturedHandles) {
         let prefs = scene.preferences();
+        let windows = use_context::<WindowManager>();
 
         // 1. Theme (feature = "ui") with live OS preference synchronization for ThemeMode::System.
         #[cfg(feature = "ui")]
@@ -1117,7 +1266,7 @@ impl App {
             None
         };
 
-        // 3. Storage contexts + automatic flush on scope disposal.
+        // 3. Storage contexts + automatic flush on root scope disposal.
         #[cfg(feature = "storage")]
         let (storage, app_dirs, disk_cache) = {
             if let Some(ref store) = pre.storage {
@@ -1185,8 +1334,11 @@ impl App {
             None => (None, None),
         };
 
-        // 6. Build AppContext and run user `.provide(...)` / `.provide_with(...)` hooks.
+        // 6. Build AppContext and run user `.provide(...)` / `.provide_with(...)` hooks in root_scope
+        //    so ALL secondary windows inherit these services automatically!
         let ctx = AppContext {
+            window_id,
+            windows,
             app_id: self.config.app_id,
             title: self.config.title,
             subtitle: self.subtitle,
@@ -1210,37 +1362,74 @@ impl App {
             #[cfg(feature = "router")]
             router: router.clone(),
             #[cfg(feature = "router")]
-            outlet: RefCell::new(None),
+            outlet: Rc::new(RefCell::new(None)),
         };
 
         for setup in self.setup_hooks {
             setup(&ctx);
         }
 
-        // 7. Register shutdown hooks inside `app_scope` so they run on exit and `TestApp` drop.
+        // 7. Register shutdown hooks inside `root_scope` so they run on app exit and `TestApp` drop.
         for hook in self.shutdown_hooks {
             on_cleanup(hook);
         }
 
-        // 8. Run startup hooks now that all contexts are installed.
+        // 8. Run startup hooks now that all root contexts are installed.
         for start in self.start_hooks {
             start(&ctx);
         }
 
-        // 9. Build animated route outlet if `.routes(...)` was configured.
+        let handles = CapturedHandles {
+            #[cfg(feature = "ui")]
+            theme: Some(theme),
+            #[cfg(feature = "i18n")]
+            i18n,
+            #[cfg(feature = "router")]
+            router: router.clone(),
+            #[cfg(feature = "storage")]
+            storage,
+        };
+        let mounted = MountedAppState {
+            ctx,
+            shell: self.shell,
+            #[cfg(feature = "router")]
+            router,
+            #[cfg(feature = "router")]
+            route_spec,
+        };
+        (mounted, handles)
+    }
+}
+
+struct MountedAppState {
+    ctx: AppContext,
+    shell: Shell,
+    #[cfg(feature = "router")]
+    router: Option<Router>,
+    #[cfg(feature = "router")]
+    route_spec: Option<RoutesBuilder>,
+}
+
+impl MountedAppState {
+    #[allow(unused_variables)]
+    fn build_primary_view(self, scene: &Scene, custom_build: Option<ViewBuilderFn>) -> View {
+        // 9. Build animated route outlet inside the primary window's child scope.
         #[cfg(feature = "router")]
-        if let (Some(router_ref), Some(spec)) = (&router, route_spec) {
+        if let (Some(router_ref), Some(spec)) = (&self.router, self.route_spec) {
             let mut panels = Vec::with_capacity(spec.screens.len());
             for screen in spec.screens {
-                let view = (screen.builder)(&ctx);
+                let view = (screen.builder)(&self.ctx);
                 panels.push(RoutePanel::new(screen.name, view));
             }
             let transition_kind = spec.transition;
             let transition_sig = spec
                 .transition_signal
-                .or_else(|| spec.transition_signal_factory.map(|f| f(&ctx)));
+                .or_else(|| spec.transition_signal_factory.map(|f| f(&self.ctx)));
             #[cfg(feature = "ui")]
-            let reduced_fn = move || theme.get().reduced_motion;
+            let reduced_fn = {
+                let theme = self.ctx.theme;
+                move || theme.get().reduced_motion
+            };
             #[cfg(not(feature = "ui"))]
             let reduced_fn = {
                 let prefs_sig = scene.preferences_signal();
@@ -1252,16 +1441,17 @@ impl App {
                 reduced_fn,
                 panels,
             );
-            *ctx.outlet.borrow_mut() = Some(outlet_view);
+            *self.ctx.outlet.borrow_mut() = Some(outlet_view);
         }
 
         // 10. Build root content view (either custom `run_view` or the routes outlet) and apply Shell.
         let content = if let Some(build_fn) = custom_build {
-            build_fn(&ctx)
+            build_fn(&self.ctx)
         } else {
             #[cfg(feature = "router")]
             {
-                ctx.take_outlet()
+                self.ctx
+                    .take_outlet()
                     .expect("App::run() pre-checked routes configuration")
             }
             #[cfg(not(feature = "router"))]
@@ -1272,19 +1462,7 @@ impl App {
             }
         };
 
-        let root_view = self.shell.wrap(&ctx, content);
-
-        let handles = CapturedHandles {
-            #[cfg(feature = "ui")]
-            theme: Some(theme),
-            #[cfg(feature = "i18n")]
-            i18n,
-            #[cfg(feature = "router")]
-            router,
-            #[cfg(feature = "storage")]
-            storage,
-        };
-        (root_view, handles)
+        self.shell.wrap(&self.ctx, content)
     }
 }
 

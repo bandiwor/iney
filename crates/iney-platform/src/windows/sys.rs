@@ -57,6 +57,7 @@ pub const WS_MAXIMIZEBOX: DWORD = 0x0001_0000;
 pub const WS_OVERLAPPEDWINDOW: DWORD =
     WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
 
+pub const WS_EX_TOOLWINDOW: DWORD = 0x0000_0080;
 pub const WS_EX_APPWINDOW: DWORD = 0x0004_0000;
 pub const WS_EX_ACCEPTFILES: DWORD = 0x0000_0010;
 pub const WS_EX_NOREDIRECTIONBITMAP: DWORD = 0x0020_0000;
@@ -185,6 +186,33 @@ pub const HCF_HIGHCONTRASTON: DWORD = 0x0000_0001;
 // Registry
 pub const HKEY_CURRENT_USER: HKEY = 0x8000_0001_u32 as i32 as isize;
 pub const RRF_RT_REG_DWORD: DWORD = 0x0000_0010;
+pub const KEY_WRITE: DWORD = 0x0002_0006;
+pub const REG_SZ: DWORD = 1;
+
+// Native Win32 Menu flags & Tray Icon constants
+pub const WM_APP: UINT = 0x8000;
+pub const MF_STRING: UINT = 0x0000_0000;
+pub const MF_GRAYED: UINT = 0x0000_0001;
+pub const MF_CHECKED: UINT = 0x0000_0008;
+pub const MF_POPUP: UINT = 0x0000_0010;
+pub const MF_SEPARATOR: UINT = 0x0000_0800;
+
+pub const NIM_ADD: DWORD = 0x0000_0000;
+pub const NIM_MODIFY: DWORD = 0x0000_0001;
+pub const NIM_DELETE: DWORD = 0x0000_0002;
+pub const NIF_MESSAGE: UINT = 0x0000_0001;
+pub const NIF_TIP: UINT = 0x0000_0004;
+
+#[repr(C)]
+pub struct NOTIFYICONDATAW {
+    pub cbSize: DWORD,
+    pub hWnd: HWND,
+    pub uID: UINT,
+    pub uFlags: UINT,
+    pub uCallbackMessage: UINT,
+    pub hIcon: HICON,
+    pub szTip: [u16; 128],
+}
 
 // Clipboard & GlobalAlloc
 pub const CF_UNICODETEXT: UINT = 13;
@@ -414,6 +442,8 @@ unsafe extern "system" {
         lpParam: *mut c_void,
     ) -> HWND;
     pub fn DestroyWindow(hWnd: HWND) -> BOOL;
+    pub fn EnableWindow(hWnd: HWND, bEnable: BOOL) -> BOOL;
+    pub fn SetForegroundWindow(hWnd: HWND) -> BOOL;
     pub fn ShowWindow(hWnd: HWND, nCmdShow: i32) -> BOOL;
     pub fn UpdateWindow(hWnd: HWND) -> BOOL;
     pub fn IsZoomed(hWnd: HWND) -> BOOL;
@@ -479,6 +509,19 @@ unsafe extern "system" {
     pub fn EmptyClipboard() -> BOOL;
     pub fn GetClipboardData(uFormat: UINT) -> HANDLE;
     pub fn SetClipboardData(uFormat: UINT, hMem: HANDLE) -> HANDLE;
+    pub fn CreateMenu() -> HMENU;
+    pub fn CreatePopupMenu() -> HMENU;
+    pub fn DestroyMenu(hMenu: HMENU) -> BOOL;
+    pub fn AppendMenuW(
+        hMenu: HMENU,
+        uFlags: UINT,
+        uIDNewItem: usize,
+        lpNewItem: *const u16,
+    ) -> BOOL;
+    pub fn SetMenu(hWnd: HWND, hMenu: HMENU) -> BOOL;
+    pub fn DrawMenuBar(hWnd: HWND) -> BOOL;
+    pub fn RegisterHotKey(hWnd: HWND, id: i32, fsModifiers: UINT, vk: UINT) -> BOOL;
+    pub fn UnregisterHotKey(hWnd: HWND, id: i32) -> BOOL;
 }
 
 #[link(name = "kernel32")]
@@ -531,6 +574,26 @@ unsafe extern "system" {
         pvData: *mut c_void,
         pcbData: *mut DWORD,
     ) -> LONG;
+    pub fn RegCreateKeyExW(
+        hKey: HKEY,
+        lpSubKey: *const u16,
+        Reserved: DWORD,
+        lpClass: *const u16,
+        dwOptions: DWORD,
+        samDesired: DWORD,
+        lpSecurityAttributes: *const c_void,
+        phkResult: *mut HKEY,
+        lpdwDisposition: *mut DWORD,
+    ) -> LONG;
+    pub fn RegSetValueExW(
+        hKey: HKEY,
+        lpValueName: *const u16,
+        Reserved: DWORD,
+        dwType: DWORD,
+        lpData: *const u8,
+        cbData: DWORD,
+    ) -> LONG;
+    pub fn RegCloseKey(hKey: HKEY) -> LONG;
 }
 
 #[link(name = "shell32")]
@@ -539,6 +602,7 @@ unsafe extern "system" {
     pub fn DragQueryFileW(hDrop: HDROP, iFile: UINT, lpszFile: *mut u16, cch: UINT) -> UINT;
     pub fn DragQueryPoint(hDrop: HDROP, ppt: *mut POINT) -> BOOL;
     pub fn DragFinish(hDrop: HDROP);
+    pub fn Shell_NotifyIconW(dwMessage: DWORD, lpData: *const NOTIFYICONDATAW) -> BOOL;
 }
 
 #[link(name = "imm32")]

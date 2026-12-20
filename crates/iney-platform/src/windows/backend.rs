@@ -32,33 +32,34 @@ use crate::windows::sys::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, CREATESTRUCTW, CS_HREDRAW, CS_OWNDC,
     CS_VREDRAW, CW_USEDEFAULT, CloseHandle, CreateEventW, CreateWindowExW, DIB_RGB_COLORS, DWORD,
     DefWindowProcW, DestroyWindow, DispatchMessageW, DragAcceptFiles, DragFinish, DragQueryFileW,
-    DragQueryPoint, EndPaint, GWLP_USERDATA, GetClientRect, GetDC, GetKeyState, GetLastError,
-    GetModuleHandleW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HANDLE, HCURSOR, HDROP,
-    HINSTANCE, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP,
-    HTTOPLEFT, HTTOPRIGHT, HWND, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW,
-    IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDC_WAIT, INFINITE, InvalidateRect, IsZoomed, LPARAM,
-    LRESULT, LoadCursorW, MINMAXINFO, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx,
-    NCCALCSIZE_PARAMS, PAINTSTRUCT, PM_REMOVE, POINT, PeekMessageW, QS_ALLINPUT, RECT,
-    RegisterClassExW, ReleaseCapture, ReleaseDC, SC_SIZE, SIZE_MINIMIZED, SM_CXPADDEDBORDER,
-    SM_CXSIZEFRAME, SM_CYSIZEFRAME, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, ScreenToClient,
-    SendMessageW, SetCapture, SetCursor, SetDIBitsToDevice, SetEvent, SetWindowLongPtrW,
-    SetWindowPos, SetWindowTextW, ShowWindow, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-    TranslateMessage, UINT, UnregisterClassW, UpdateWindow, WAIT_OBJECT_0, WM_CHAR, WM_CLOSE,
-    WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_IME_COMPOSITION,
-    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSELEAVE,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST,
-    WM_NCLBUTTONDOWN, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS,
-    WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_THEMECHANGED,
-    WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WPARAM, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-    WS_EX_ACCEPTFILES, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW, XBUTTON1, adjust_window_rect_for_dpi,
-    enable_per_monitor_dpi_awareness, get_dpi_for_window, get_x_lparam, get_y_lparam, hiword,
-    loword,
+    DragQueryPoint, EnableWindow, EndPaint, GWLP_USERDATA, GetClientRect, GetDC, GetKeyState,
+    GetLastError, GetModuleHandleW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HANDLE,
+    HCURSOR, HDROP, HINSTANCE, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT,
+    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_NO,
+    IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDC_WAIT, INFINITE,
+    InvalidateRect, IsZoomed, LPARAM, LRESULT, LoadCursorW, MINMAXINFO, MSG, MWMO_INPUTAVAILABLE,
+    MsgWaitForMultipleObjectsEx, NCCALCSIZE_PARAMS, PAINTSTRUCT, PM_REMOVE, POINT, PeekMessageW,
+    QS_ALLINPUT, RECT, RegisterClassExW, ReleaseCapture, ReleaseDC, SC_SIZE, SIZE_MINIMIZED,
+    SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CYSIZEFRAME, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+    SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    ScreenToClient, SendMessageW, SetCapture, SetCursor, SetDIBitsToDevice, SetEvent,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TME_LEAVE,
+    TRACKMOUSEEVENT, TrackMouseEvent, TranslateMessage, UINT, UnregisterClassW, UpdateWindow,
+    WAIT_OBJECT_0, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION,
+    WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_MOUSEHWHEEL, WM_MOUSELEAVE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE,
+    WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WM_THEMECHANGED, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WPARAM,
+    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_ACCEPTFILES, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    WS_OVERLAPPEDWINDOW, XBUTTON1, adjust_window_rect_for_dpi, enable_per_monitor_dpi_awareness,
+    get_dpi_for_window, get_x_lparam, get_y_lparam, hiword, loword,
 };
 use crate::{
     ColorScheme, CursorShape, DecorationMode, ImeEvent, Key, Modifiers, MouseButton,
     PlatformBackend, PlatformEvent, RawSurfaceHandle, SystemPreferences, WindowConfig, WindowId,
+    WindowKind,
 };
 
 const WINDOW_CLASS_NAME: &str = "IneyWin32WindowClass";
@@ -101,6 +102,7 @@ impl Drop for WakeEvent {
 
 struct WindowEntry {
     hwnd: HWND,
+    modal_owner: Option<WindowId>,
     logical_size: Size,
     min_size: Option<Size>,
     scale_factor: f32,
@@ -367,16 +369,23 @@ impl Win32Platform {
 
     /// Destroys the native Win32 window and removes it from tracking.
     pub fn destroy_window(&mut self, window: WindowId) {
-        let hwnd = self
-            .shared
-            .borrow_mut()
-            .windows
-            .remove(&window)
-            .map_or(ptr::null_mut(), |w| w.hwnd);
-        if !hwnd.is_null() {
-            // SAFETY: `hwnd` belongs to this thread; `WM_NCDESTROY` cleans up `WindowUserData`.
-            unsafe {
-                let _ = DestroyWindow(hwnd);
+        let removed = self.shared.borrow_mut().windows.remove(&window);
+        if let Some(entry) = removed {
+            if let Some(owner_id) = entry.modal_owner {
+                let owner_hwnd = self.window_hwnd(owner_id);
+                if !owner_hwnd.is_null() {
+                    // SAFETY: re-enabling and focusing owner window when its modal dialog closes.
+                    unsafe {
+                        let _ = EnableWindow(owner_hwnd, 1);
+                        let _ = SetForegroundWindow(owner_hwnd);
+                    }
+                }
+            }
+            if !entry.hwnd.is_null() {
+                // SAFETY: `hwnd` belongs to this thread; `WM_NCDESTROY` cleans up `WindowUserData`.
+                unsafe {
+                    let _ = DestroyWindow(entry.hwnd);
+                }
             }
         }
     }
@@ -557,8 +566,19 @@ impl PlatformBackend for Win32Platform {
         let window_id = WindowId(NonZeroU32::new(raw_id).expect("non-zero window id"));
 
         let csd = config.prefer_client_decorations;
+        let owner_hwnd = config
+            .parent
+            .map_or(ptr::null_mut(), |p| self.window_hwnd(p));
+        let modal_owner = if config.kind == WindowKind::Modal && !owner_hwnd.is_null() {
+            config.parent
+        } else {
+            None
+        };
         let style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
-        let ex_style = WS_EX_APPWINDOW | WS_EX_ACCEPTFILES;
+        let ex_style = match config.kind {
+            WindowKind::Normal => WS_EX_APPWINDOW | WS_EX_ACCEPTFILES,
+            WindowKind::Utility | WindowKind::Modal => WS_EX_TOOLWINDOW | WS_EX_ACCEPTFILES,
+        };
         let title_w = to_wide_null(&config.title);
 
         let mut frame_rect = RECT {
@@ -589,6 +609,7 @@ impl PlatformBackend for Win32Platform {
                 window_id,
                 WindowEntry {
                     hwnd: ptr::null_mut(),
+                    modal_owner,
                     logical_size: config.size,
                     min_size: config.min_size,
                     scale_factor: 1.0,
@@ -622,7 +643,7 @@ impl PlatformBackend for Win32Platform {
                 CW_USEDEFAULT,
                 init_w,
                 init_h,
-                ptr::null_mut(),
+                owner_hwnd,
                 ptr::null_mut(),
                 self.hinstance,
                 user_data_ptr.cast::<c_void>(),
@@ -734,8 +755,11 @@ impl PlatformBackend for Win32Platform {
             });
         }
 
-        // SAFETY: Reveal the configured window cleanly.
+        // SAFETY: Reveal the configured window cleanly (and disable owner when modal).
         unsafe {
+            if modal_owner.is_some() && !owner_hwnd.is_null() {
+                let _ = EnableWindow(owner_hwnd, 0);
+            }
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = UpdateWindow(hwnd);
         }
