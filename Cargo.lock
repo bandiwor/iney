@@ -347,6 +347,7 @@ dependencies = [
  "iney-math",
  "iney-platform",
  "iney-reactive",
+ "iney-runtime",
  "iney-text",
  "iney-ui",
 ]
@@ -416,6 +417,9 @@ dependencies = [
 [[package]]
 name = "iney-reactive"
 version = "0.1.0"
+dependencies = [
+ "iney-runtime",
+]
 
 [[package]]
 name = "iney-render"
@@ -435,6 +439,7 @@ dependencies = [
  "iney-math",
  "iney-platform",
  "iney-reactive",
+ "iney-runtime",
  "iney-storage",
 ]
 
@@ -464,6 +469,7 @@ name = "iney-storage"
 version = "0.1.0"
 dependencies = [
  "iney-reactive",
+ "iney-runtime",
 ]
 
 [[package]]
@@ -485,6 +491,7 @@ dependencies = [
  "iney-math",
  "iney-platform",
  "iney-reactive",
+ "iney-runtime",
  "iney-text",
 ]
 

@@ -14,7 +14,9 @@ pub mod overlays;
 pub mod split;
 pub mod tree_view;
 
-pub use buttons::{ButtonSize, ButtonVariant, badge, button, icon_button};
+pub use buttons::{
+    ButtonSize, ButtonVariant, action_button, async_button, badge, button, icon_button,
+};
 pub use data_table::{ColumnSort, DataTableState, TableColumn, data_table};
 pub use dnd::file_drop_zone;
 pub use extras::{
@@ -32,6 +34,8 @@ pub use file_dialog::{
 pub use forms::{checkbox, field_input, radio_group, select, slider, switch, text_area};
 pub use markdown::{markdown_view, rich_palette, rich_text_view};
 pub use navigation::{accordion_item, adaptive_split, card, navigation_drawer, tabs};
-pub use overlays::{MenuEntry, anchored_popover, dialog, menu, with_hover_card, with_tooltip};
+pub use overlays::{
+    MenuEntry, anchored_popover, confirm_dialog_async, dialog, menu, with_hover_card, with_tooltip,
+};
 pub use split::{SplitConfig, SplitOrientation, resizable_split};
 pub use tree_view::{FlatTreeRow, TreeDropHandler, TreeNode, TreeViewState, tree_view};

@@ -23,8 +23,8 @@ pub mod view;
 
 pub use pattern::{QueryParams, RouteLocation, RouteParams, RoutePattern, normalize_path};
 pub use router::{
-    BeforeGuard, GuardDecision, NavDirection, NavOutcome, RouteDef, RouteMatch, Router,
-    RouterSnapshot, TypedRoute, TypedRouter,
+    AsyncBeforeGuard, BeforeGuard, GuardDecision, GuardFuture, NavDirection, NavOutcome, RouteDef,
+    RouteMatch, Router, RouterSnapshot, TypedRoute, TypedRouter,
 };
 #[cfg(feature = "ui")]
 pub use view::{

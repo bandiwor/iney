@@ -3,6 +3,7 @@
 //! Provides `Signal<T>`, `ReadSignal<T>`, `Memo<T>`, `Effect`, `ScopeId`, `batch`, `untrack`,
 //! and thread-safe `SignalSender<T>` wakeup channels for background workers.
 
+mod resource;
 mod sender;
 mod signal;
 mod store;
@@ -13,6 +14,10 @@ use std::marker::PhantomData;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
+pub use resource::{
+    ActionState, AsyncAction, Resource, ResourceState, create_async_action, create_resource,
+    create_resource_ok, spawn_local_scoped, spawn_scoped,
+};
 pub use sender::SignalSender;
 use store::ReactiveStore;
 
@@ -529,5 +534,81 @@ mod tests {
         assert!(!cleaned.get());
         dispose_scope(c_scope);
         assert!(cleaned.get());
+    }
+
+    #[test]
+    fn resource_tracks_dependencies_cancels_stale_requests_and_cleans_up_on_scope_dispose() {
+        use std::time::{Duration, Instant};
+        reset_runtime();
+        iney_runtime::reset_local_executor();
+
+        let query = create_signal(1_u32);
+        let (scope, res) = create_scope(|_| {
+            create_resource(move || {
+                let q = query.get();
+                async move {
+                    // Older query takes longer than newer query -> stale result MUST be ignored!
+                    let delay_ms = if q == 1 { 40 } else { 5 };
+                    iney_runtime::sleep(Duration::from_millis(delay_ms)).await;
+                    Ok::<u32, &'static str>(q * 10)
+                }
+            })
+        });
+
+        assert_eq!(res.get(), ResourceState::Loading);
+        iney_runtime::tick_local();
+
+        // Trigger query=2 while query=1 is still sleeping -> query=1 gets cancelled immediately!
+        query.set(2);
+        let deadline = Instant::now() + Duration::from_millis(200);
+        while res.is_loading() && Instant::now() < deadline {
+            iney_runtime::tick_local();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(res.get(), ResourceState::Ready(20));
+
+        // Wait past query=1's original 40ms deadline to prove stale result never overwrites 20!
+        std::thread::sleep(Duration::from_millis(45));
+        iney_runtime::tick_local();
+        assert_eq!(res.get(), ResourceState::Ready(20));
+
+        // Trigger a refetch and dispose scope before it resolves -> auto-cancelled cleanly!
+        res.refetch();
+        iney_runtime::tick_local();
+        assert!(res.is_loading());
+        dispose_scope(scope);
+        assert_eq!(iney_runtime::active_local_task_count(), 0);
+    }
+
+    #[test]
+    fn async_action_guards_double_submit_and_reports_pending_and_success() {
+        use std::time::{Duration, Instant};
+        reset_runtime();
+        iney_runtime::reset_local_executor();
+
+        let calls = Rc::new(Cell::new(0_u32));
+        let calls_ref = Rc::clone(&calls);
+        let action = create_async_action(move |msg: String| {
+            calls_ref.set(calls_ref.get() + 1);
+            async move {
+                iney_runtime::sleep(Duration::from_millis(8)).await;
+                Ok::<usize, String>(msg.len())
+            }
+        });
+
+        assert_eq!(action.get(), ActionState::Idle);
+        assert!(action.dispatch_if_idle(String::from("hello")));
+        assert!(action.is_pending());
+        // Double click while pending is ignored!
+        assert!(!action.dispatch_if_idle(String::from("duplicate")));
+        assert_eq!(calls.get(), 1);
+
+        let deadline = Instant::now() + Duration::from_millis(200);
+        while action.is_pending() && Instant::now() < deadline {
+            iney_runtime::tick_local();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(action.get(), ActionState::Success(5));
+        assert!(!action.is_pending());
     }
 }

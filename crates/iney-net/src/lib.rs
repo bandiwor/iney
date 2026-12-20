@@ -2,6 +2,7 @@
 //! `HTTP/3 QUIC` varints & framing, and RFC 6455 `WebSocket`) with streaming backpressure and
 //! cooperative cancellation tokens.
 
+pub mod async_net;
 pub mod h2;
 pub mod h3;
 pub mod http;
@@ -12,6 +13,7 @@ pub mod ws;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+pub use async_net::{get_async, send_async, send_streaming_async};
 pub use h2::{H2_CLIENT_PREFACE, H2Frame, H2FrameHeader, H2FrameType, hpack_encode_request};
 pub use h3::{H3FrameType, Http3Config, decode_quic_varint, encode_h3_frame, encode_quic_varint};
 pub use http::{HttpMethod, HttpRequest, HttpResponse, send, send_streaming};

@@ -658,6 +658,8 @@ pub enum NodePatch {
     RefreshVirtualVisible(NodeId),
     SetImage(NodeId, ImageFrame),
     SetInvalid(NodeId, bool),
+    SetDisabled(NodeId, bool),
+    SetCursor(NodeId, CursorShape),
 }
 
 impl std::fmt::Debug for NodePatch {
@@ -724,6 +726,10 @@ impl std::fmt::Debug for NodePatch {
                 .field("h", &frame.height)
                 .finish(),
             Self::SetInvalid(id, inv) => f.debug_tuple("SetInvalid").field(id).field(inv).finish(),
+            Self::SetDisabled(id, dis) => {
+                f.debug_tuple("SetDisabled").field(id).field(dis).finish()
+            }
+            Self::SetCursor(id, cur) => f.debug_tuple("SetCursor").field(id).field(cur).finish(),
         }
     }
 }
@@ -1526,6 +1532,20 @@ impl Scene {
                 NodePatch::SetInvalid(id, inv) => {
                     if let Some(n) = self.node_mut(id) {
                         n.semantics.set_invalid(inv);
+                    }
+                }
+                NodePatch::SetDisabled(id, disabled) => {
+                    if let Some(n) = self.node_mut(id) {
+                        n.semantics.set_disabled(disabled);
+                        n.dirty.insert(DirtyFlags::PAINT);
+                        if disabled && self.focused_node == Some(id) {
+                            self.focused_node = None;
+                        }
+                    }
+                }
+                NodePatch::SetCursor(id, cursor) => {
+                    if let Some(n) = self.node_mut(id) {
+                        n.cursor = cursor;
                     }
                 }
             }

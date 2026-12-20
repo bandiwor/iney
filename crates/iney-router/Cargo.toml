@@ -20,4 +20,5 @@ iney-math = { workspace = true, optional = true }
 
 [dev-dependencies]
 iney-platform.workspace = true
+iney-runtime.workspace = true
 iney-storage.workspace = true

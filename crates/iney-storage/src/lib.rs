@@ -13,6 +13,8 @@
 //! - **Reactive persistence** (`feature = "reactive"`, enabled by default): [`persisted_signal`]
 //!   keeps an `iney-reactive` `Signal<T>` synced with disk automatically.
 
+#[cfg(feature = "async")]
+pub mod async_io;
 pub mod atomic;
 pub mod cache;
 pub mod dirs;
@@ -23,6 +25,8 @@ pub mod reactive;
 mod tests;
 pub mod value;
 
+#[cfg(feature = "async")]
+pub use async_io::{read_opt_async, write_atomic_async};
 pub use atomic::{Durability, read_opt, write_atomic};
 pub use cache::{DiskCache, fnv1a_128_hex};
 pub use dirs::AppDirs;

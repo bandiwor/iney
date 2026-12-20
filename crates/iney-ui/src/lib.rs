@@ -14,13 +14,14 @@ pub use components::{
     FileDialogConfig, FileDialogResult, FileDialogState, FileEntry, FileFilter, FilePredicate,
     FileSelectionMode, FileSortKey, FlatTreeRow, MenuEntry, QuickPlace, SortOrder, SplitConfig,
     SplitOrientation, TableColumn, ToastItem, ToastTone, TreeDropHandler, TreeNode, TreeViewState,
-    accordion_item, adaptive_split, alert_banner, anchored_popover, avatar, badge, breadcrumb,
-    button, card, checkbox, chip, command_palette, data_table, dialog, divider, field_input,
-    file_dialog, file_drop_zone, glob_matches, icon_button, kbd, markdown_view, menu,
-    navigation_drawer, number_stepper, pagination, progress, progress_ring, radio_group, rating,
-    resizable_split, rich_palette, rich_text_view, scroll_area, search_input, segmented_control,
-    select, skeleton, skeleton_shimmer, slider, spinner, spinner_animated, stat_card, switch, tabs,
-    text_area, toast_banner, toast_layer, tree_view, with_hover_card, with_tooltip,
+    accordion_item, action_button, adaptive_split, alert_banner, anchored_popover, async_button,
+    avatar, badge, breadcrumb, button, card, checkbox, chip, command_palette, confirm_dialog_async,
+    data_table, dialog, divider, field_input, file_dialog, file_drop_zone, glob_matches,
+    icon_button, kbd, markdown_view, menu, navigation_drawer, number_stepper, pagination, progress,
+    progress_ring, radio_group, rating, resizable_split, rich_palette, rich_text_view, scroll_area,
+    search_input, segmented_control, select, skeleton, skeleton_shimmer, slider, spinner,
+    spinner_animated, stat_card, switch, tabs, text_area, toast_banner, toast_layer, tree_view,
+    with_hover_card, with_tooltip,
 };
 pub use theme::{Theme, ThemeMode, ThemeTokens};
 
@@ -844,5 +845,171 @@ mod tests {
             mounted_tree_last,
             "pressing End in tree_view must scroll node 199 into view"
         );
+    }
+
+    #[test]
+    fn async_button_action_button_and_confirm_dialog_async_loading_states() {
+        use iney_core::{HeadlessApp, Role, col};
+        use iney_math::Color;
+        use iney_reactive::{ActionState, create_async_action, create_signal, reset_runtime};
+        use iney_runtime::{reset_local_executor, sleep};
+        use std::time::Duration;
+
+        reset_runtime();
+        reset_local_executor();
+
+        let theme = Theme::new(ThemeTokens::dark(false));
+        let btn_runs = create_signal(0_u32);
+        let dialog_open = create_signal(true);
+        let attempt = create_signal(0_u32);
+
+        let save_action = create_async_action(move |()| async move {
+            sleep(Duration::from_millis(15)).await;
+            Ok::<_, String>(String::from("saved"))
+        });
+        let save_action_check = save_action.clone();
+
+        let mut app = HeadlessApp::new(720, 480, 1.0, Color::BLACK, move |_, _| {
+            col()
+                .w_full()
+                .h_full()
+                .p(16.0)
+                .gap(12.0)
+                .child(async_button(
+                    theme,
+                    "Load Data",
+                    Some(String::from("Loading…")),
+                    ButtonVariant::Primary,
+                    ButtonSize::Md,
+                    move || async move {
+                        btn_runs.update(|n| *n += 1);
+                        sleep(Duration::from_millis(20)).await;
+                    },
+                ))
+                .child(action_button(
+                    theme,
+                    "Save Action",
+                    Some(String::from("Saving…")),
+                    ButtonVariant::Secondary,
+                    ButtonSize::Md,
+                    save_action,
+                ))
+                .child(confirm_dialog_async(
+                    theme,
+                    dialog_open,
+                    "Delete Account",
+                    "This action cannot be undone.",
+                    "Delete",
+                    "Cancel",
+                    ButtonVariant::Danger,
+                    move || async move {
+                        let n = attempt.get_untracked() + 1;
+                        attempt.set(n);
+                        sleep(Duration::from_millis(12)).await;
+                        if n == 1 {
+                            Err(String::from("Network timeout, retry"))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                ))
+        });
+
+        app.render_frame().expect("frame 1");
+
+        // 1. Confirm dialog first attempt fails -> stays open and renders error!
+        let del_id = app
+            .scene()
+            .iter_nodes()
+            .find(|(_, n)| {
+                n.is_visible()
+                    && n.semantics.role == Role::Button
+                    && n.semantics.label() == Some("Delete")
+            })
+            .map(|(id, _)| id)
+            .expect("Delete confirm button");
+        let del_rect = app.scene().node_rect(del_id);
+        app.click(del_rect.center());
+        app.render_frame().expect("pending frame");
+        assert!(
+            app.scene().node(del_id).expect("del").semantics.disabled(),
+            "confirm button must be disabled while async handler runs"
+        );
+        // Second click during pending must be ignored.
+        app.click(del_rect.center());
+        app.wait_async(Duration::from_millis(200));
+        app.render_frame().expect("after first attempt failed");
+        assert!(
+            !app.scene().node(del_id).expect("del").semantics.disabled(),
+            "confirm button must re-enable after Err so user can retry"
+        );
+        assert!(dialog_open.get(), "dialog must stay open on Err");
+        assert_eq!(
+            attempt.get(),
+            1,
+            "double click during pending must be ignored"
+        );
+
+        // 2. Retry succeeds -> dialog closes automatically! (Re-fetch rect since error banner shifted footer down.)
+        let del_rect_retry = app.scene().node_rect(del_id);
+        app.click(del_rect_retry.center());
+        assert!(app.wait_until(Duration::from_millis(200), || !dialog_open.get()));
+        app.render_frame().expect("after dialog closed");
+
+        // 3. Click async_button twice quickly -> disabled while loading, only 1 run executes!
+        let load_id = app
+            .scene()
+            .iter_nodes()
+            .find(|(_, n)| {
+                n.is_visible()
+                    && n.semantics.role == Role::Button
+                    && n.semantics.label() == Some("Load Data")
+            })
+            .map(|(id, _)| id)
+            .expect("Load Data button");
+        let load_rect = app.scene().node_rect(load_id);
+        app.click(load_rect.center());
+        app.render_frame().expect("async_button loading frame");
+        assert!(
+            app.scene()
+                .node(load_id)
+                .expect("load")
+                .semantics
+                .disabled()
+        );
+        app.click(load_rect.center());
+        assert_eq!(
+            btn_runs.get(),
+            1,
+            "double-click while loading must be ignored"
+        );
+        app.wait_async(Duration::from_millis(200));
+        app.render_frame().expect("async_button settled");
+        assert!(
+            !app.scene()
+                .node(load_id)
+                .expect("load")
+                .semantics
+                .disabled()
+        );
+
+        // 4. action_button dispatches AsyncAction and settles to Success("saved").
+        let save_id = app
+            .scene()
+            .iter_nodes()
+            .find(|(_, n)| {
+                n.is_visible()
+                    && n.semantics.role == Role::Button
+                    && n.semantics.label() == Some("Save Action")
+            })
+            .map(|(id, _)| id)
+            .expect("Save Action button");
+        let save_rect = app.scene().node_rect(save_id);
+        app.click(save_rect.center());
+        app.render_frame().expect("action_button pending");
+        assert!(save_action_check.is_pending());
+        assert!(app.wait_until(Duration::from_millis(200), || {
+            matches!(save_action_check.get(), ActionState::Success(ref s) if s == "saved")
+        }));
     }
 }

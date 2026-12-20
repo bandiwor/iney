@@ -202,3 +202,103 @@ fn inline_ui_raw_string_and_token_modes_match_handwritten_rust_identically() {
     assert_eq!(stats_tok.instances, stats_man.instances);
     assert_eq!(stats_str.instances, stats_man.instances);
 }
+
+#[test]
+fn inline_ui_async_click_submit_async_button_and_action_button_work_end_to_end() {
+    use iney_platform::{Key, Modifiers};
+    use iney_reactive::{ActionState, create_async_action};
+    use iney_runtime::{reset_local_executor, sleep};
+    use std::time::Duration;
+
+    reset_runtime();
+    reset_local_executor();
+
+    let fetched = create_signal(String::new());
+    let submitted = create_signal(String::new());
+    let save_action = create_async_action(move |()| async move {
+        sleep(Duration::from_millis(8)).await;
+        Ok::<_, String>(42_u32)
+    });
+    let save_check = save_action.clone();
+
+    let mut app = HeadlessApp::new(640, 320, 1.0, ThemeTokens::dark(false).bg, move |_, _| {
+        let theme = Theme::new(ThemeTokens::dark(false));
+        ui! {
+            col(w = 100%, h = 100%, padding = 16px, gap = 12px)
+                row(gap = 8px)
+                    async_button(
+                        "Загрузить",
+                        loading_label = "Загрузка…",
+                        variant = primary,
+                        @click_async = {
+                            sleep(Duration::from_millis(10)).await;
+                            fetched.set(String::from("loaded"));
+                        }
+                    )
+                    action_button("Сохранить", action = save_action, variant = secondary)
+                text_input(
+                    "Сообщение",
+                    w = 260px,
+                    h = 36px,
+                    @submit_async(msg) = {
+                        sleep(Duration::from_millis(8)).await;
+                        submitted.set(format!("ok:{msg}"));
+                    }
+                )
+        }
+    });
+
+    app.render_frame().expect("frame 0");
+
+    // 1. Click async_button -> loads asynchronously and sets `fetched`.
+    let load_id = app
+        .scene()
+        .iter_nodes()
+        .find(|(_, n)| {
+            n.is_visible()
+                && n.semantics.role == Role::Button
+                && n.semantics.label() == Some("Загрузить")
+        })
+        .map(|(id, _)| id)
+        .expect("async_button");
+    app.click(app.scene().node_rect(load_id).center());
+    app.render_frame().expect("loading frame");
+    assert!(
+        app.scene()
+            .node(load_id)
+            .expect("load")
+            .semantics
+            .disabled()
+    );
+    assert!(app.wait_until(Duration::from_millis(200), || fetched.get() == "loaded"));
+
+    // 2. Click action_button -> dispatches AsyncAction -> Success(42).
+    let save_id = app
+        .scene()
+        .iter_nodes()
+        .find(|(_, n)| {
+            n.is_visible()
+                && n.semantics.role == Role::Button
+                && n.semantics.label() == Some("Сохранить")
+        })
+        .map(|(id, _)| id)
+        .expect("action_button");
+    app.click(app.scene().node_rect(save_id).center());
+    assert!(app.wait_until(Duration::from_millis(200), || {
+        matches!(save_check.get(), ActionState::Success(42))
+    }));
+
+    // 3. Submit text_input via `@submit_async(msg)` -> delivers owned String across await!
+    let inp_id = app
+        .scene()
+        .iter_nodes()
+        .find(|(_, n)| n.semantics.role == Role::TextInput)
+        .map(|(id, _)| id)
+        .expect("text_input");
+    app.click(app.scene().node_rect(inp_id).center());
+    app.type_text("привет");
+    app.press_key(Key::Enter, Modifiers::default(), None);
+    assert!(app.wait_until(Duration::from_millis(200), || {
+        submitted.get() == "ok:привет"
+    }));
+}

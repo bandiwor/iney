@@ -9,8 +9,10 @@ license.workspace = true
 workspace = true
 
 [features]
-default = ["reactive"]
+default = ["reactive", "async"]
 reactive = ["dep:iney-reactive"]
+async = ["dep:iney-runtime"]
 
 [dependencies]
 iney-reactive = { workspace = true, optional = true }
+iney-runtime = { workspace = true, optional = true }

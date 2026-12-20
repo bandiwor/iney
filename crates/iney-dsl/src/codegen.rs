@@ -155,6 +155,8 @@ fn emit_element(elem: &ElementNode) -> Result<String, DslError> {
         // ---- `iney-ui` themed components ----
         "card" => emit_card(elem),
         "button" => emit_button(elem),
+        "async_button" => emit_async_button(elem),
+        "action_button" => emit_action_button(elem),
         "icon_button" => emit_icon_button(elem),
         "badge" => emit_badge(elem),
         "checkbox" => emit_checkbox(elem),
@@ -324,15 +326,22 @@ fn emit_button(elem: &ElementNode) -> Result<String, DslError> {
         || find_prop(elem, "rounded").is_some()
         || find_prop(elem, "radius").is_some();
 
+    let async_click = extract_async_click_closure(elem)?;
     let click_closure = extract_click_closure(elem)?;
 
-    // Fast themed `iney_ui::button(...)` path when no custom style overrides or nested children exist.
+    // Fast themed `iney_ui::button(...)` / `iney_ui::async_button(...)` path when no custom style
+    // overrides or nested children exist.
     if !has_children && !has_custom_style {
         let label_expr = match elem.pos_args.first() {
             Some(ArgExpr::Static(v)) => emit_value_as_rust(v, elem.span)?,
             Some(ArgExpr::Reactive(_)) => {
                 // Fall through to custom button below so reactive labels work seamlessly too!
-                return emit_custom_button(elem, &theme_expr, &click_closure);
+                return emit_custom_button(
+                    elem,
+                    &theme_expr,
+                    &click_closure,
+                    async_click.as_deref(),
+                );
             }
             None => String::from("\"\""),
         };
@@ -344,6 +353,26 @@ fn emit_button(elem: &ElementNode) -> Result<String, DslError> {
             Some(p) => emit_button_size(p)?,
             None => String::from("::iney_ui::ButtonSize::Md"),
         };
+        if let Some(async_handler) = async_click {
+            let loading_label = extract_loading_label_opt(elem)?;
+            let base = format!(
+                "::iney_ui::async_button({theme_expr}, {label_expr}, {loading_label}, {variant_expr}, {size_expr}, {async_handler})"
+            );
+            return emit_props_only(
+                &base,
+                elem,
+                &[
+                    "theme",
+                    "variant",
+                    "size",
+                    "loading_label",
+                    "click",
+                    "on_click",
+                    "click_async",
+                    "on_click_async",
+                ],
+            );
+        }
         let base = format!(
             "::iney_ui::button({theme_expr}, {label_expr}, {variant_expr}, {size_expr}, {click_closure})"
         );
@@ -354,13 +383,86 @@ fn emit_button(elem: &ElementNode) -> Result<String, DslError> {
         );
     }
 
-    emit_custom_button(elem, &theme_expr, &click_closure)
+    emit_custom_button(elem, &theme_expr, &click_closure, async_click.as_deref())
+}
+
+fn emit_async_button(elem: &ElementNode) -> Result<String, DslError> {
+    let theme_expr = extract_theme_expr(elem)?;
+    let label_expr = match elem.pos_args.first() {
+        Some(arg) => emit_arg_static(arg, elem.span)?,
+        None => String::from("\"\""),
+    };
+    let loading_label = extract_loading_label_opt(elem)?;
+    let variant_expr = match find_prop(elem, "variant") {
+        Some(p) => emit_button_variant(p)?,
+        None => String::from("::iney_ui::ButtonVariant::Primary"),
+    };
+    let size_expr = match find_prop(elem, "size") {
+        Some(p) => emit_button_size(p)?,
+        None => String::from("::iney_ui::ButtonSize::Md"),
+    };
+    let handler = if let Some(h) = extract_async_click_closure(elem)? {
+        h
+    } else if let Some(p) = find_prop(elem, "click")
+        && let PropKind::EventShort { body, .. } = &p.kind
+    {
+        format!("move || async move {{ {body}; }}")
+    } else {
+        String::from("|| async {}")
+    };
+    let base = format!(
+        "::iney_ui::async_button({theme_expr}, {label_expr}, {loading_label}, {variant_expr}, {size_expr}, {handler})"
+    );
+    emit_props_only(
+        &base,
+        elem,
+        &[
+            "theme",
+            "variant",
+            "size",
+            "loading_label",
+            "click",
+            "click_async",
+            "on_click_async",
+        ],
+    )
+}
+
+fn emit_action_button(elem: &ElementNode) -> Result<String, DslError> {
+    let theme_expr = extract_theme_expr(elem)?;
+    let label_expr = match elem.pos_args.first() {
+        Some(arg) => emit_arg_static(arg, elem.span)?,
+        None => String::from("\"\""),
+    };
+    let loading_label = extract_loading_label_opt(elem)?;
+    let variant_expr = match find_prop(elem, "variant") {
+        Some(p) => emit_button_variant(p)?,
+        None => String::from("::iney_ui::ButtonVariant::Primary"),
+    };
+    let size_expr = match find_prop(elem, "size") {
+        Some(p) => emit_button_size(p)?,
+        None => String::from("::iney_ui::ButtonSize::Md"),
+    };
+    let action_expr = if let Some(p) = find_prop(elem, "action") {
+        emit_prop_static_expr(p)?
+    } else {
+        require_pos_arg(elem, 1, "AsyncAction handle")?
+    };
+    let base = format!(
+        "::iney_ui::action_button({theme_expr}, {label_expr}, {loading_label}, {variant_expr}, {size_expr}, {action_expr})"
+    );
+    emit_props_only(
+        &base,
+        elem,
+        &["theme", "variant", "size", "loading_label", "action"],
+    )
 }
 
 fn emit_custom_button(
     elem: &ElementNode,
     theme_expr: &str,
     click_closure: &str,
+    async_click: Option<&str>,
 ) -> Result<String, DslError> {
     let mut base = String::from(
         "::iney_core::row().gap(6.0_f32).align_center().justify_center().cursor(::iney_platform::CursorShape::Pointer).role(::iney_core::Role::Button).focusable(true)",
@@ -392,7 +494,11 @@ fn emit_custom_button(
             ".bind_focus_ring(move || ({theme_expr}).get().focus_ring)"
         );
     }
-    let _ = write!(base, ".on_click({click_closure})");
+    if let Some(async_handler) = async_click {
+        let _ = write!(base, ".on_click_async({async_handler})");
+    } else {
+        let _ = write!(base, ".on_click({click_closure})");
+    }
 
     // Apply user's container props (excluding `color`, `font_size`, `font_weight` which style the label!).
     let container_with_props = emit_props_only(
@@ -404,6 +510,9 @@ fn emit_custom_button(
             "size",
             "click",
             "on_click",
+            "click_async",
+            "on_click_async",
+            "loading_label",
             "color",
             "font_size",
             "font_weight",
@@ -728,6 +837,10 @@ fn apply_prop(out: &mut String, prop: &Prop) -> Result<(), DslError> {
                 let _ = write!(out, ".on_click(move || {{ {body}; }})");
                 Ok(())
             }
+            "click_async" => {
+                let _ = write!(out, ".on_click_async(move || async move {{ {body}; }})");
+                Ok(())
+            }
             "hover" => {
                 let p = params.first().map_or("_", String::as_str);
                 let _ = write!(out, ".on_hover(move |{p}| {{ {body}; }})");
@@ -741,6 +854,14 @@ fn apply_prop(out: &mut String, prop: &Prop) -> Result<(), DslError> {
             "submit" => {
                 let p = params.first().map_or("_", String::as_str);
                 let _ = write!(out, ".on_submit(move |{p}| {{ {body}; }})");
+                Ok(())
+            }
+            "submit_async" => {
+                let p = params.first().map_or("_", String::as_str);
+                let _ = write!(
+                    out,
+                    ".on_submit_async(move |{p}: String| async move {{ {body}; }})"
+                );
                 Ok(())
             }
             "blur" => {
@@ -761,7 +882,7 @@ fn apply_prop(out: &mut String, prop: &Prop) -> Result<(), DslError> {
                 prop.span.line,
                 prop.span.col,
                 format!(
-                    "unknown short event `@{other}` (supported: @click, @hover, @change, @submit, @blur, @dismiss, @key)"
+                    "unknown short event `@{other}` (supported: @click, @click_async, @hover, @change, @submit, @submit_async, @blur, @dismiss, @key)"
                 ),
             )),
         },
@@ -797,6 +918,14 @@ fn apply_prop(out: &mut String, prop: &Prop) -> Result<(), DslError> {
             }
             "visible" => {
                 let _ = write!(out, ".visible_when(move || {{ {expr} }})");
+                Ok(())
+            }
+            "disabled" => {
+                let _ = write!(out, ".bind_disabled(move || {{ {expr} }})");
+                Ok(())
+            }
+            "cursor" => {
+                let _ = write!(out, ".bind_cursor(move || {{ {expr} }})");
                 Ok(())
             }
             "w" | "width" => {
@@ -1203,6 +1332,10 @@ fn apply_static_prop(
             let expr = emit_value_as_rust(val, span)?;
             let _ = write!(out, ".on_click({expr})");
         }
+        "on_click_async" => {
+            let expr = emit_value_as_rust(val, span)?;
+            let _ = write!(out, ".on_click_async({expr})");
+        }
         "on_hover" => {
             let expr = emit_value_as_rust(val, span)?;
             let _ = write!(out, ".on_hover({expr})");
@@ -1214,6 +1347,10 @@ fn apply_static_prop(
         "on_submit" => {
             let expr = emit_value_as_rust(val, span)?;
             let _ = write!(out, ".on_submit({expr})");
+        }
+        "on_submit_async" => {
+            let expr = emit_value_as_rust(val, span)?;
+            let _ = write!(out, ".on_submit_async({expr})");
         }
         "on_blur" => {
             let expr = emit_value_as_rust(val, span)?;
@@ -1262,6 +1399,29 @@ fn extract_click_closure(elem: &ElementNode) -> Result<String, DslError> {
         return emit_prop_static_expr(p);
     }
     Ok(String::from("|| {}"))
+}
+
+fn extract_async_click_closure(elem: &ElementNode) -> Result<Option<String>, DslError> {
+    if let Some(p) = find_prop(elem, "click_async")
+        && let PropKind::EventShort { body, .. } = &p.kind
+    {
+        return Ok(Some(format!("move || async move {{ {body}; }}")));
+    }
+    if let Some(p) = find_prop(elem, "on_click_async") {
+        return Ok(Some(emit_prop_static_expr(p)?));
+    }
+    Ok(None)
+}
+
+fn extract_loading_label_opt(elem: &ElementNode) -> Result<String, DslError> {
+    if let Some(p) = find_prop(elem, "loading_label") {
+        let expr = emit_prop_static_expr(p)?;
+        Ok(format!(
+            "::std::option::Option::Some(::std::string::String::from({expr}))"
+        ))
+    } else {
+        Ok(String::from("::std::option::Option::None"))
+    }
 }
 
 fn require_pos_arg(elem: &ElementNode, idx: usize, desc: &str) -> Result<String, DslError> {

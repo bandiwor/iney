@@ -7,21 +7,27 @@
 //! - **Ecosystem interop:** zero dependency on `tokio`; any external async runtime (`tokio`,
 //!   `smol`, thread pools) can bridge into `iney` via `WakerHandle` + `CrossThreadBridge`.
 
-use std::cell::RefCell;
-use std::cmp::Reverse;
-use std::collections::{BinaryHeap, VecDeque};
-use std::future::Future;
+use std::collections::VecDeque;
 use std::io;
-use std::pin::Pin;
-use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::{Context, Poll, Wake, Waker};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+pub mod executor;
 #[cfg(target_os = "linux")]
 pub(crate) mod linux;
 pub mod stubs;
+pub mod timer;
+
+pub use executor::{
+    CancelHandle, CancelOnDrop, Executor, FnExecutor, LocalExecutor, LocalExecutorGuard,
+    TaskCancelled, TaskHandle, ThreadPoolExecutor, active_local_task_count,
+    attach_local_reactor_waker, background_executor, clear_background_executor,
+    has_ready_local_tasks, next_local_timeout, reset_local_executor, set_background_executor,
+    spawn, spawn_blocking, spawn_local, spawn_on, tick_local,
+};
+pub use timer::{
+    Elapsed, Sleep, Timeout, TimerId, YieldNow, sleep, sleep_until, timeout, yield_now,
+};
 
 /// Opaque user token identifying a registered I/O source in the reactor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -170,222 +176,6 @@ impl Reactor {
     }
 }
 
-/// Unique timer identifier inside `LocalExecutor`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct TimerId(u64);
-
-struct TimerEntry {
-    deadline: Instant,
-    id: TimerId,
-    waker: Waker,
-}
-
-impl PartialEq for TimerEntry {
-    fn eq(&self, other: &Self) -> bool {
-        self.deadline == other.deadline && self.id == other.id
-    }
-}
-impl Eq for TimerEntry {}
-
-impl PartialOrd for TimerEntry {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for TimerEntry {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.deadline
-            .cmp(&other.deadline)
-            .then_with(|| self.id.cmp(&other.id))
-    }
-}
-
-struct Task {
-    future: RefCell<Option<Pin<Box<dyn Future<Output = ()>>>>>,
-    queued: Arc<AtomicBool>,
-    id: usize,
-    generation: u64,
-}
-
-struct TaskWaker {
-    task_id: usize,
-    generation: u64,
-    queued: Arc<AtomicBool>,
-    ready_queue: Arc<std::sync::Mutex<VecDeque<(usize, u64)>>>,
-    reactor_waker: Option<WakerHandle>,
-}
-
-impl Wake for TaskWaker {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        // Coalesce duplicate wakes for the same task until it is polled again.
-        if !self.queued.swap(true, Ordering::AcqRel) {
-            if let Ok(mut q) = self.ready_queue.lock() {
-                q.push_back((self.task_id, self.generation));
-            }
-            if let Some(w) = &self.reactor_waker {
-                w.wake();
-            }
-        }
-    }
-}
-
-/// Single-threaded local async executor integrated directly with `Reactor`.
-pub struct LocalExecutor {
-    tasks: Vec<Option<Rc<Task>>>,
-    free_slots: Vec<usize>,
-    next_generation: u64,
-    ready: Arc<std::sync::Mutex<VecDeque<(usize, u64)>>>,
-    timers: RefCell<BinaryHeap<Reverse<TimerEntry>>>,
-    next_timer_id: RefCell<u64>,
-    reactor_waker: Option<WakerHandle>,
-}
-
-impl std::fmt::Debug for LocalExecutor {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LocalExecutor")
-            .field("active_tasks", &self.active_task_count())
-            .finish()
-    }
-}
-
-impl LocalExecutor {
-    pub fn new(reactor_waker: Option<WakerHandle>) -> Self {
-        Self {
-            tasks: Vec::new(),
-            free_slots: Vec::new(),
-            next_generation: 1,
-            ready: Arc::new(std::sync::Mutex::new(VecDeque::new())),
-            timers: RefCell::new(BinaryHeap::new()),
-            next_timer_id: RefCell::new(1),
-            reactor_waker,
-        }
-    }
-
-    pub fn active_task_count(&self) -> usize {
-        self.tasks.iter().filter(|t| t.is_some()).count()
-    }
-
-    /// Spawns a local `!Send` future onto the UI thread executor.
-    pub fn spawn(&mut self, fut: impl Future<Output = ()> + 'static) {
-        let id = if let Some(slot) = self.free_slots.pop() {
-            slot
-        } else {
-            let id = self.tasks.len();
-            self.tasks.push(None);
-            id
-        };
-        let generation = self.next_generation;
-        self.next_generation = self.next_generation.wrapping_add(1).max(1);
-        let task = Rc::new(Task {
-            future: RefCell::new(Some(Box::pin(fut))),
-            queued: Arc::new(AtomicBool::new(true)),
-            id,
-            generation,
-        });
-        self.tasks[id] = Some(task);
-        if let Ok(mut q) = self.ready.lock() {
-            q.push_back((id, generation));
-        }
-        if let Some(w) = &self.reactor_waker {
-            w.wake();
-        }
-    }
-
-    /// Schedules a timer waker to fire at `deadline`.
-    pub fn register_timer(&self, deadline: Instant, waker: Waker) -> TimerId {
-        let mut next = self.next_timer_id.borrow_mut();
-        let id = TimerId(*next);
-        *next += 1;
-        self.timers.borrow_mut().push(Reverse(TimerEntry {
-            deadline,
-            id,
-            waker,
-        }));
-        id
-    }
-
-    /// Returns the duration until the next timer fires, or `None` if no timers are pending.
-    pub fn next_timeout(&self) -> Option<Duration> {
-        let now = Instant::now();
-        let timers = self.timers.borrow();
-        let next = timers.peek()?.0.deadline;
-        Some(next.saturating_duration_since(now))
-    }
-
-    /// Fires all expired timers and polls all ready tasks until quiescent (bounded per tick).
-    /// Returns the number of tasks polled.
-    pub fn tick(&mut self) -> usize {
-        const MAX_POLLS_PER_TICK: usize = 4096;
-        self.fire_due_timers();
-        let mut polled = 0;
-
-        while polled < MAX_POLLS_PER_TICK {
-            let next_entry = self.ready.lock().ok().and_then(|mut q| q.pop_front());
-            let Some((task_id, generation)) = next_entry else {
-                break;
-            };
-            let Some(task) = self.tasks.get(task_id).and_then(Option::as_ref).cloned() else {
-                continue;
-            };
-            if task.generation != generation {
-                continue;
-            }
-            task.queued.store(false, Ordering::Release);
-
-            let Some(mut fut) = task.future.borrow_mut().take() else {
-                continue;
-            };
-
-            let waker = Waker::from(Arc::new(TaskWaker {
-                task_id: task.id,
-                generation: task.generation,
-                queued: Arc::clone(&task.queued),
-                ready_queue: Arc::clone(&self.ready),
-                reactor_waker: self.reactor_waker.clone(),
-            }));
-            let mut cx = Context::from_waker(&waker);
-            polled += 1;
-
-            match fut.as_mut().poll(&mut cx) {
-                Poll::Ready(()) => {
-                    self.tasks[task_id] = None;
-                    self.free_slots.push(task_id);
-                }
-                Poll::Pending => {
-                    *task.future.borrow_mut() = Some(fut);
-                }
-            }
-            self.fire_due_timers();
-        }
-        polled
-    }
-
-    fn fire_due_timers(&self) {
-        let now = Instant::now();
-        let mut due = Vec::new();
-        {
-            let mut heap = self.timers.borrow_mut();
-            while let Some(Reverse(top)) = heap.peek() {
-                if top.deadline <= now {
-                    if let Some(Reverse(entry)) = heap.pop() {
-                        due.push(entry.waker);
-                    }
-                } else {
-                    break;
-                }
-            }
-        }
-        for waker in due {
-            waker.wake();
-        }
-    }
-}
-
 /// Zero-dependency bridge enabling any external runtime (e.g. `tokio`, `smol`, worker threads)
 /// to push typed messages into `iney`'s UI thread and immediately wake the event loop.
 pub struct RuntimeBridge<T: Send + 'static> {
@@ -436,6 +226,9 @@ impl<T: Send + 'static> RuntimeBridge<T> {
 mod tests {
     use super::*;
     use std::cell::Cell;
+    use std::rc::Rc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
 
     #[test]
     fn reactor_cross_thread_wakeup_works() {
@@ -544,5 +337,109 @@ mod tests {
         let mut msgs = Vec::new();
         bridge.drain(&mut msgs);
         assert_eq!(msgs, vec!["hello-from-tokio-or-worker"]);
+    }
+
+    #[test]
+    fn spawn_local_cancellation_and_async_timers_work_without_idle_spin() {
+        struct DropFlag(Rc<Cell<bool>>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+
+        let mut reactor = Reactor::new().expect("reactor");
+        let mut exec = LocalExecutor::new(Some(reactor.waker()));
+        let _guard = exec.enter();
+
+        // 1. Cancelled task drops its future immediately and clears timers cleanly.
+        let dropped = Rc::new(Cell::new(false));
+        let d_clone = Rc::clone(&dropped);
+        let ran_after_sleep = Rc::new(Cell::new(false));
+        let r_clone = Rc::clone(&ran_after_sleep);
+        let handle = spawn_local(async move {
+            let _flag = DropFlag(d_clone);
+            sleep(Duration::from_secs(60)).await;
+            r_clone.set(true);
+        });
+        assert_eq!(exec.tick(), 1);
+        assert!(exec.next_timeout().is_some());
+        handle.cancel();
+        assert!(
+            dropped.get(),
+            "cancelled local task must drop future promptly"
+        );
+        assert!(!ran_after_sleep.get());
+        assert!(
+            exec.next_timeout().is_none(),
+            "cancelled timer must not schedule spurious reactor wakeups"
+        );
+
+        // 2. Real sleep wakes reactor on deadline with zero polling loop.
+        let woke_done = Rc::new(Cell::new(false));
+        let w_clone = Rc::clone(&woke_done);
+        let _h2 = spawn_local(async move {
+            sleep(Duration::from_millis(12)).await;
+            w_clone.set(true);
+        });
+        exec.tick();
+        assert!(!woke_done.get());
+        let mut events = Vec::new();
+        let wait = exec.next_timeout().expect("pending timer");
+        reactor
+            .poll(&mut events, Some(wait + Duration::from_millis(5)))
+            .expect("poll");
+        exec.tick();
+        assert!(woke_done.get());
+    }
+
+    #[test]
+    fn spawn_blocking_and_pluggable_executor_bridge_seamlessly_to_local_await() {
+        let mut reactor = Reactor::new().expect("reactor");
+        let mut exec = LocalExecutor::new(Some(reactor.waker()));
+        let _guard = exec.enter();
+
+        // 1. UI-thread task awaits `spawn_blocking` and `spawn` seamlessly via reactor waker!
+        let result = Rc::new(Cell::new(0_i32));
+        let r_out = Rc::clone(&result);
+        let _handle = spawn_local(async move {
+            let a = spawn_blocking(|| 20 + 1).await.expect("blocking ok");
+            let b = spawn(async move {
+                sleep(Duration::from_millis(5)).await;
+                21
+            })
+            .await
+            .expect("spawn ok");
+            r_out.set(a + b);
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut events = Vec::new();
+        while result.get() == 0 && Instant::now() < deadline {
+            exec.tick();
+            if result.get() != 0 {
+                break;
+            }
+            let _ = reactor.poll(&mut events, Some(Duration::from_millis(50)));
+        }
+        assert_eq!(result.get(), 42);
+
+        // 2. Custom `Executor` implementation (`FnExecutor`) intercepts `spawn_on`.
+        let spawned_hits = Arc::new(AtomicUsize::new(0));
+        let hits_cb = Arc::clone(&spawned_hits);
+        let custom = FnExecutor::new(move |fut| {
+            hits_cb.fetch_add(1, Ordering::SeqCst);
+            std::thread::spawn(move || {
+                let pool = ThreadPoolExecutor::new(1);
+                pool.spawn(fut);
+            });
+        });
+        let h = spawn_on(&custom, async { 7_u32 });
+        let deadline2 = Instant::now() + Duration::from_secs(2);
+        while !h.is_finished() && Instant::now() < deadline2 {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(spawned_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(h.try_take(), Some(Ok(7)));
     }
 }

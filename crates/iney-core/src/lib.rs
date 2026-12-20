@@ -12,7 +12,7 @@ use std::num::NonZeroU32;
 
 use iney_math::Size;
 
-pub use app::{HeadlessApp, PerfTelemetry, current_rss_mb};
+pub use app::{App, HeadlessApp, PerfTelemetry, current_rss_mb};
 pub use builder::{
     View, col, grid, image_canvas, modal_dialog, popover, rich_text, row, scroll_y, stack, text,
     text_input, text_reactive, virtual_list,
@@ -730,6 +730,124 @@ mod tests {
             bottom + vl.state.item_gap >= app6.scene().node_rect(root6).height(),
             "bottom={bottom}, mounted={}",
             vl.visible_slots.len()
+        );
+    }
+
+    #[test]
+    fn on_click_async_on_submit_async_and_unmount_cancellation() {
+        use iney_runtime::{reset_local_executor, sleep};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        struct DropCounter(Arc<AtomicUsize>);
+        impl Drop for DropCounter {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        reset_runtime();
+        reset_local_executor();
+
+        let click_result = create_signal(String::new());
+        let submit_result = create_signal(String::new());
+        let click_seq = Rc::new(Cell::new(0_u32));
+        let click_seq_cap = Rc::clone(&click_seq);
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let dropped_cap = Arc::clone(&dropped);
+
+        let btn_id = Rc::new(Cell::new(None));
+        let btn_cap = Rc::clone(&btn_id);
+        let inp_id = Rc::new(Cell::new(None));
+        let inp_cap = Rc::clone(&inp_id);
+        let unmount_btn_id = Rc::new(Cell::new(None));
+        let unmount_btn_cap = Rc::clone(&unmount_btn_id);
+
+        let mut app = HeadlessApp::new(500, 300, 1.0, Color::BLACK, move |_, _| {
+            col()
+                .w_full()
+                .h_full()
+                .p(16.0)
+                .gap(12.0)
+                .child(
+                    col()
+                        .capture_id(move |id| btn_cap.set(Some(id)))
+                        .w(160.0)
+                        .h(36.0)
+                        .bg(Color::WHITE)
+                        .on_click_async(move || {
+                            let id = click_seq_cap.get() + 1;
+                            click_seq_cap.set(id);
+                            async move {
+                                // First click sleeps longer so second click cancels it!
+                                let delay = if id == 1 { 40 } else { 5 };
+                                sleep(Duration::from_millis(delay)).await;
+                                click_result.set(format!("req-{id}"));
+                            }
+                        })
+                        .child(text("Load")),
+                )
+                .child(
+                    text_input("Message")
+                        .capture_id(move |id| inp_cap.set(Some(id)))
+                        .w(240.0)
+                        .h(36.0)
+                        .on_submit_async(move |val| async move {
+                            sleep(Duration::from_millis(5)).await;
+                            submit_result.set(format!("sent:{val}"));
+                        }),
+                )
+                .child(
+                    col()
+                        .capture_id(move |id| unmount_btn_cap.set(Some(id)))
+                        .w(160.0)
+                        .h(36.0)
+                        .bg(Color::WHITE)
+                        .on_click_async(move || {
+                            let guard = DropCounter(Arc::clone(&dropped_cap));
+                            async move {
+                                let _guard = guard;
+                                sleep(Duration::from_secs(60)).await;
+                            }
+                        })
+                        .child(text("Long Task")),
+                )
+        });
+        app.render_frame().expect("frame 1");
+
+        // Rapid double click: click #1 is cancelled by click #2; only req-2 commits.
+        let btn_rect = app.scene().node_rect(btn_id.get().expect("btn"));
+        app.click(btn_rect.center());
+        app.tick_async();
+        app.click(btn_rect.center());
+        assert!(app.wait_until(Duration::from_millis(200), || click_result.get() == "req-2"));
+        // Even after waiting past click #1's 40ms window, req-1 never overwrites req-2.
+        app.wait_async(Duration::from_millis(60));
+        assert_eq!(click_result.get(), "req-2");
+
+        // Async text_input submit delivers owned String across await.
+        let inp_rect = app.scene().node_rect(inp_id.get().expect("inp"));
+        app.click(inp_rect.center());
+        app.type_text("hello async");
+        app.press_key(Key::Enter, Modifiers::default(), None);
+        assert!(app.wait_until(Duration::from_millis(200), || {
+            submit_result.get() == "sent:hello async"
+        }));
+
+        // Unmounting a node cancels its in-flight 60s async task immediately and drops its state.
+        let unmount_id = unmount_btn_id.get().expect("unmount btn");
+        let unmount_rect = app.scene().node_rect(unmount_id);
+        app.click(unmount_rect.center());
+        app.tick_async();
+        assert_eq!(dropped.load(Ordering::SeqCst), 0);
+
+        app.scene_mut().remove_subtree(unmount_id);
+        app.tick_async();
+        assert_eq!(
+            dropped.load(Ordering::SeqCst),
+            1,
+            "unmounting node must immediately cancel and drop in-flight on_click_async task"
         );
     }
 }

@@ -3,6 +3,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use iney_math::{Color, Point, Size};
@@ -11,10 +12,137 @@ use iney_platform::{
 };
 use iney_reactive::{Signal, create_signal, drain_cross_thread_updates, set_wake_callback};
 use iney_render::{CpuRenderer, DisplayList, FrameStats, RenderBackend};
+use iney_runtime::{
+    Executor, active_local_task_count, has_ready_local_tasks, next_local_timeout,
+    set_background_executor, tick_local,
+};
 use iney_text::TextEngine;
 
 use crate::builder::View;
 use crate::scene::Scene;
+
+/// High-level desktop application builder supporting pluggable background async executors.
+///
+/// The UI-thread `LocalExecutor` always drives local UI tasks (`spawn_local`, `on_click_async`,
+/// `create_resource`), while an optional custom [`Executor`] (such as Tokio or Smol) can be
+/// installed via [`App::executor`] for background `Send` tasks (`iney_runtime::spawn`).
+pub struct App {
+    config: WindowConfig,
+    clear_color: Color,
+    executor: Option<Arc<dyn Executor>>,
+}
+
+impl std::fmt::Debug for App {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("App")
+            .field("config", &self.config)
+            .field("clear_color", &self.clear_color)
+            .field("has_custom_executor", &self.executor.is_some())
+            .finish()
+    }
+}
+
+impl Default for App {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl App {
+    pub fn new() -> Self {
+        Self {
+            config: WindowConfig::default(),
+            clear_color: Color::from_hex(0x000F_121A),
+            executor: None,
+        }
+    }
+
+    pub fn config(mut self, config: WindowConfig) -> Self {
+        self.config = config;
+        self
+    }
+
+    pub fn title(mut self, title: impl Into<String>) -> Self {
+        self.config.title = title.into();
+        self
+    }
+
+    pub fn app_id(mut self, app_id: impl Into<String>) -> Self {
+        self.config.app_id = app_id.into();
+        self
+    }
+
+    pub fn size(mut self, width: f32, height: f32) -> Self {
+        self.config.size = Size::new(width, height);
+        self
+    }
+
+    pub fn min_size(mut self, width: f32, height: f32) -> Self {
+        self.config.min_size = Some(Size::new(width, height));
+        self
+    }
+
+    pub fn clear_color(mut self, color: Color) -> Self {
+        self.clear_color = color;
+        self
+    }
+
+    pub fn max_fps(mut self, fps: Option<u32>) -> Self {
+        self.config.max_fps = fps;
+        self
+    }
+
+    pub fn transparent(mut self, transparent: bool) -> Self {
+        self.config.transparent = transparent;
+        self
+    }
+
+    pub fn prefer_client_decorations(mut self, prefer: bool) -> Self {
+        self.config.prefer_client_decorations = prefer;
+        self
+    }
+
+    /// Configures a custom background async executor (e.g. Tokio or Smol adapter) used by
+    /// `iney_runtime::spawn` and `iney_runtime::spawn_blocking`.
+    pub fn executor<E: Executor + 'static>(mut self, executor: E) -> Self {
+        self.executor = Some(Arc::new(executor));
+        self
+    }
+
+    /// Installs an already-`Arc`-wrapped background async executor.
+    pub fn executor_arc(mut self, executor: Arc<dyn Executor>) -> Self {
+        self.executor = Some(executor);
+        self
+    }
+
+    /// Launches the live desktop application window using a simple `FnOnce() -> View` UI builder.
+    pub fn run(self, build: impl FnOnce() -> View) -> io::Result<PerfTelemetry> {
+        self.run_with_telemetry(move |_, _| build())
+    }
+
+    /// Launches the live desktop application window with access to live [`PerfTelemetry`] and
+    /// the root [`Scene`].
+    pub fn run_with_telemetry(
+        self,
+        build: impl FnOnce(Signal<PerfTelemetry>, &Scene) -> View,
+    ) -> io::Result<PerfTelemetry> {
+        if let Some(exec) = self.executor {
+            set_background_executor(exec);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            desktop::run_window(self.config, self.clear_color, build)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = build;
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "live desktop runner is currently implemented for Linux Wayland",
+            ))
+        }
+    }
+}
 
 /// Live performance & memory metrics exposed to HUDs and benchmarks.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -120,9 +248,74 @@ impl HeadlessApp {
         crate::motion::tick_animations(dt_secs, self.scene.preferences().reduced_motion)
     }
 
+    /// Drains cross-thread signal updates and polls all ready local async tasks.
+    pub fn tick_async(&mut self) -> usize {
+        drain_cross_thread_updates();
+        let polled = tick_local();
+        drain_cross_thread_updates();
+        polled
+    }
+
+    /// Pumps local async tasks and cross-thread signal updates until all active local tasks
+    /// finish or `max_wait` elapses. Useful for deterministic headless async tests.
+    pub fn wait_async(&mut self, max_wait: Duration) -> usize {
+        let deadline = Instant::now() + max_wait;
+        let mut total = 0;
+        loop {
+            total += self.tick_async();
+            if active_local_task_count() == 0 && !has_ready_local_tasks() {
+                break;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            if has_ready_local_tasks() {
+                continue;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let step = next_local_timeout()
+                .map_or(Duration::from_millis(2), |t| {
+                    t.min(Duration::from_millis(5))
+                })
+                .min(remaining);
+            if !step.is_zero() {
+                std::thread::sleep(step);
+            }
+        }
+        total
+    }
+
+    /// Pumps local async tasks until `pred()` returns `true` or `max_wait` elapses.
+    pub fn wait_until(&mut self, max_wait: Duration, mut pred: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + max_wait;
+        loop {
+            let _ = self.tick_async();
+            if pred() {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            if has_ready_local_tasks() {
+                continue;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let step = next_local_timeout()
+                .map_or(Duration::from_millis(2), |t| {
+                    t.min(Duration::from_millis(5))
+                })
+                .min(remaining);
+            if !step.is_zero() {
+                std::thread::sleep(step);
+            }
+        }
+    }
+
     pub fn render_frame(&mut self) -> io::Result<FrameStats> {
         let start = Instant::now();
-        drain_cross_thread_updates();
+        let _ = self.tick_async();
         self.scene.layout(&mut self.text_engine);
         self.display_list.clear(self.clear_color);
         self.scene
@@ -233,7 +426,19 @@ pub mod desktop {
     use crate::scene::WindowCommand;
     use iney_platform::linux::{DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888, WaylandPlatform};
     use iney_render::VulkanRenderer;
-    use iney_runtime::{Interest, LocalExecutor, Reactor, Token};
+    use iney_runtime::{
+        Interest, Reactor, Token, attach_local_reactor_waker, has_ready_local_tasks,
+        next_local_timeout, tick_local,
+    };
+
+    struct LoopCleanupGuard;
+
+    impl Drop for LoopCleanupGuard {
+        fn drop(&mut self) {
+            attach_local_reactor_waker(None);
+            set_wake_callback(None);
+        }
+    }
 
     const WAYLAND_TOKEN: Token = Token(1);
 
@@ -321,8 +526,10 @@ pub mod desktop {
     ) -> io::Result<PerfTelemetry> {
         let mut platform = WaylandPlatform::connect()?;
         let mut reactor = Reactor::new()?;
-        let mut executor = LocalExecutor::new(Some(reactor.waker()));
-        set_wake_callback(Some(reactor.waker().into_callback()));
+        let waker = reactor.waker();
+        attach_local_reactor_waker(Some(waker.clone()));
+        set_wake_callback(Some(waker.into_callback()));
+        let _cleanup_guard = LoopCleanupGuard;
 
         reactor.register(platform.wayland_fd(), WAYLAND_TOKEN, Interest::READABLE)?;
 
@@ -403,7 +610,7 @@ pub mod desktop {
         while running {
             platform.dispatch_events(&mut platform_events)?;
             drain_cross_thread_updates();
-            let _ = executor.tick();
+            let _ = tick_local();
 
             for ev in platform_events.drain(..) {
                 match ev {
@@ -562,6 +769,12 @@ pub mod desktop {
             if !running {
                 break;
             }
+
+            // Poll any local async tasks spawned synchronously by pointer/keyboard/submit
+            // handlers so immediate loading states or cached values render in this same frame.
+            drain_cross_thread_updates();
+            let _ = tick_local();
+            drain_cross_thread_updates();
 
             if scene.take_needs_redraw() || max_frames.is_some() {
                 dirty = true;
@@ -799,7 +1012,11 @@ pub mod desktop {
             let repeat_wait = held_key
                 .as_ref()
                 .map(|h| h.next_repeat.saturating_duration_since(Instant::now()));
-            let base_wait = min_duration(executor.next_timeout(), repeat_wait);
+            let base_wait = if has_ready_local_tasks() {
+                Some(Duration::ZERO)
+            } else {
+                min_duration(next_local_timeout(), repeat_wait)
+            };
             let timeout = if max_frames.is_some() && configured && !waiting_for_buffer_release {
                 Some(Duration::ZERO)
             } else if dirty && configured && vsync_now && !waiting_for_buffer_release {
@@ -814,7 +1031,6 @@ pub mod desktop {
         }
 
         platform.destroy_window(window_id);
-        set_wake_callback(None);
         Ok(telemetry.get_untracked())
     }
 }

@@ -498,3 +498,155 @@ fn router_regressions_n5_n6_n7() {
         .count();
     assert!(visible_opaque <= 1);
 }
+
+#[test]
+fn router_async_guards_redirect_cancel_navigating_flag_and_stale_guard() {
+    use iney_runtime::{LocalExecutor, Reactor, sleep};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+
+    #[cfg(feature = "reactive")]
+    iney_reactive::reset_runtime();
+
+    let authed = Arc::new(AtomicBool::new(false));
+    let router = Router::new("/");
+    router
+        .route("home", "/")
+        .route("secret", "/secret")
+        .route("login", "/login")
+        .route("slow", "/slow")
+        .route("fast", "/fast");
+
+    {
+        let auth = Arc::clone(&authed);
+        router.before_each_async(move |_from, to| {
+            let auth = Arc::clone(&auth);
+            async move {
+                match to.path.as_str() {
+                    "/secret" => {
+                        sleep(Duration::from_millis(8)).await;
+                        if auth.load(Ordering::Acquire) {
+                            GuardDecision::Allow
+                        } else {
+                            GuardDecision::Redirect(
+                                RouteLocation::new("/login").with_query("next", "/secret"),
+                            )
+                        }
+                    }
+                    "/slow" => {
+                        sleep(Duration::from_millis(60)).await;
+                        GuardDecision::Allow
+                    }
+                    "/fast" => {
+                        sleep(Duration::from_millis(5)).await;
+                        GuardDecision::Allow
+                    }
+                    "/forbidden" => {
+                        sleep(Duration::from_millis(5)).await;
+                        GuardDecision::Cancel
+                    }
+                    _ => GuardDecision::Allow,
+                }
+            }
+        });
+    }
+
+    let mut reactor = Reactor::new().expect("reactor");
+    let mut exec = LocalExecutor::new(Some(reactor.waker()));
+    let mut events = Vec::new();
+
+    // 1. Async guard redirects `/secret` -> `/login?next=%2Fsecret` while reporting `navigating()`.
+    let out1 = Rc::new(RefCell::new(None::<NavOutcome>));
+    let out1_cap = Rc::clone(&out1);
+    let r1 = router.clone();
+    let _h1 = exec.spawn(async move {
+        let res = r1.push_async("/secret").await;
+        *out1_cap.borrow_mut() = Some(res);
+    });
+    let _ = exec.tick();
+    assert!(
+        router.navigating(),
+        "router must report navigating() while async guard awaits"
+    );
+
+    let start = Instant::now();
+    while out1.borrow().is_none() && start.elapsed() < Duration::from_secs(2) {
+        let _ = exec.tick();
+        if out1.borrow().is_some() {
+            break;
+        }
+        let _ = reactor.poll(
+            &mut events,
+            exec.next_timeout().or(Some(Duration::from_millis(5))),
+        );
+    }
+    assert!(!router.navigating());
+    assert_eq!(
+        out1.borrow().clone(),
+        Some(NavOutcome::Committed(
+            RouteLocation::new("/login").with_query("next", "/secret")
+        ))
+    );
+
+    // 2. Async cancel keeps current route unchanged.
+    let out2 = Rc::new(RefCell::new(None::<NavOutcome>));
+    let out2_cap = Rc::clone(&out2);
+    let r2 = router.clone();
+    let _h2 = exec.spawn(async move {
+        *out2_cap.borrow_mut() = Some(r2.push_async("/forbidden").await);
+    });
+    let start = Instant::now();
+    while out2.borrow().is_none() && start.elapsed() < Duration::from_secs(2) {
+        let _ = exec.tick();
+        if out2.borrow().is_some() {
+            break;
+        }
+        let _ = reactor.poll(
+            &mut events,
+            exec.next_timeout().or(Some(Duration::from_millis(5))),
+        );
+    }
+    assert_eq!(out2.borrow().clone(), Some(NavOutcome::Blocked));
+    assert_eq!(router.location().path, "/login");
+
+    // 3. Stale-navigation safety: `/slow` starts first (60ms), `/fast` starts second (5ms).
+    //    `/fast` commits and `/slow` is discarded as Blocked when it resolves!
+    let slow_out = Rc::new(RefCell::new(None::<NavOutcome>));
+    let fast_out = Rc::new(RefCell::new(None::<NavOutcome>));
+    let slow_cap = Rc::clone(&slow_out);
+    let fast_cap = Rc::clone(&fast_out);
+    let r_slow = router.clone();
+    let r_fast = router.clone();
+    let _hs = exec.spawn(async move {
+        *slow_cap.borrow_mut() = Some(r_slow.push_async("/slow").await);
+    });
+    let _ = exec.tick();
+    let _hf = exec.spawn(async move {
+        *fast_cap.borrow_mut() = Some(r_fast.push_async("/fast").await);
+    });
+    let start = Instant::now();
+    while (slow_out.borrow().is_none() || fast_out.borrow().is_none())
+        && start.elapsed() < Duration::from_secs(2)
+    {
+        let _ = exec.tick();
+        if slow_out.borrow().is_some() && fast_out.borrow().is_some() {
+            break;
+        }
+        let _ = reactor.poll(
+            &mut events,
+            exec.next_timeout().or(Some(Duration::from_millis(5))),
+        );
+    }
+    assert_eq!(
+        fast_out.borrow().clone(),
+        Some(NavOutcome::Committed(RouteLocation::new("/fast")))
+    );
+    assert_eq!(
+        slow_out.borrow().clone(),
+        Some(NavOutcome::Blocked),
+        "stale slower navigation must never overwrite newer navigation"
+    );
+    assert_eq!(router.location().path, "/fast");
+    assert!(!router.navigating());
+}

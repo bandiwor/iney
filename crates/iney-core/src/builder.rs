@@ -3,13 +3,16 @@
 //! `Signal<T>` reactive bindings and zero proc-macros.
 
 use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
+use std::future::Future;
 use std::path::PathBuf;
 use std::rc::Rc;
 
 use iney_math::{Color, Corners, Edges, Point, Rect, Size, Transform2D};
 use iney_platform::{CursorShape, Key, Modifiers};
-use iney_reactive::{ReadSignal, Signal, create_effect, create_scope};
+use iney_reactive::{ReadSignal, Signal, create_effect, create_scope, on_cleanup};
 use iney_render::Brush;
+use iney_runtime::{CancelHandle, spawn_local};
 use iney_text::{RichText, RichTextPalette, TextAlign, TextEditor, TextStyle, TextWrap};
 
 use crate::scene::{
@@ -516,6 +519,42 @@ impl View {
         self
     }
 
+    /// Asynchronous click handler executed on the UI-thread local executor (`spawn_local`).
+    ///
+    /// - Re-clicking while a prior task is still running cancels the earlier task before spawning
+    ///   the new one, preventing overlapping or stale results.
+    /// - Unmounting this node automatically cancels any in-flight task via its reactive scope.
+    pub fn on_click_async<F, Fut>(mut self, f: F) -> Self
+    where
+        F: Fn() -> Fut + 'static,
+        Fut: Future<Output = ()> + 'static,
+    {
+        self.semantics.set_focusable(true);
+        let in_flight: Rc<RefCell<Option<CancelHandle>>> = Rc::new(RefCell::new(None));
+        let alive = Rc::new(Cell::new(true));
+        let in_flight_click = Rc::clone(&in_flight);
+        let alive_click = Rc::clone(&alive);
+        self.rare_mut().on_click = Some(Rc::new(move || {
+            if !alive_click.get() {
+                return;
+            }
+            if let Some(prev) = in_flight_click.borrow_mut().take() {
+                prev.cancel();
+            }
+            let handle = spawn_local(f());
+            *in_flight_click.borrow_mut() = Some(handle.cancel_handle());
+        }));
+        self.post_mount.push(Box::new(move |_id, _patches| {
+            on_cleanup(move || {
+                alive.set(false);
+                if let Some(prev) = in_flight.borrow_mut().take() {
+                    prev.cancel();
+                }
+            });
+        }));
+        self
+    }
+
     pub fn on_double_click(mut self, f: impl Fn() + 'static) -> Self {
         self.rare_mut().on_double_click = Some(Rc::new(f));
         self
@@ -621,6 +660,42 @@ impl View {
 
     pub fn on_submit(mut self, f: impl Fn(&str) + 'static) -> Self {
         self.rare_mut().on_submit = Some(Rc::new(f));
+        self
+    }
+
+    /// Asynchronous submit handler (triggered on `Enter` in a `text_input`) executed on the
+    /// UI-thread local executor (`spawn_local`).
+    ///
+    /// The input text is cloned into an owned `String` so it can be held across `.await` points.
+    /// Re-submitting cancels any prior in-flight task, and unmounting cancels it automatically.
+    pub fn on_submit_async<F, Fut>(mut self, f: F) -> Self
+    where
+        F: Fn(String) -> Fut + 'static,
+        Fut: Future<Output = ()> + 'static,
+    {
+        let in_flight: Rc<RefCell<Option<CancelHandle>>> = Rc::new(RefCell::new(None));
+        let alive = Rc::new(Cell::new(true));
+        let in_flight_sub = Rc::clone(&in_flight);
+        let alive_sub = Rc::clone(&alive);
+        self.rare_mut().on_submit = Some(Rc::new(move |text: &str| {
+            if !alive_sub.get() {
+                return;
+            }
+            if let Some(prev) = in_flight_sub.borrow_mut().take() {
+                prev.cancel();
+            }
+            let owned = text.to_owned();
+            let handle = spawn_local(f(owned));
+            *in_flight_sub.borrow_mut() = Some(handle.cancel_handle());
+        }));
+        self.post_mount.push(Box::new(move |_id, _patches| {
+            on_cleanup(move || {
+                alive.set(false);
+                if let Some(prev) = in_flight.borrow_mut().take() {
+                    prev.cancel();
+                }
+            });
+        }));
         self
     }
 
@@ -874,12 +949,42 @@ impl View {
         self
     }
 
+    /// Registers a cleanup callback executed automatically when this node's subtree is unmounted.
+    pub fn on_unmount(mut self, f: impl FnOnce() + 'static) -> Self {
+        self.post_mount.push(Box::new(move |_id, _patches| {
+            on_cleanup(f);
+        }));
+        self
+    }
+
     /// Synchronizes programmatic `aria-invalid` state with visual validation (`:user-invalid`).
     pub fn bind_invalid(mut self, f: impl Fn() -> bool + 'static) -> Self {
         self.semantics.set_invalid(f());
         self.post_mount.push(Box::new(move |id, patches| {
             create_effect(move || {
                 patches.push(NodePatch::SetInvalid(id, f()));
+            });
+        }));
+        self
+    }
+
+    /// Reactively enables/disables interaction and focusability for this node.
+    pub fn bind_disabled(mut self, f: impl Fn() -> bool + 'static) -> Self {
+        self.semantics.set_disabled(f());
+        self.post_mount.push(Box::new(move |id, patches| {
+            create_effect(move || {
+                patches.push(NodePatch::SetDisabled(id, f()));
+            });
+        }));
+        self
+    }
+
+    /// Reactively updates the hover cursor shape for this node (e.g. `Pointer` vs `Wait`).
+    pub fn bind_cursor(mut self, f: impl Fn() -> CursorShape + 'static) -> Self {
+        self.cursor = f();
+        self.post_mount.push(Box::new(move |id, patches| {
+            create_effect(move || {
+                patches.push(NodePatch::SetCursor(id, f()));
             });
         }));
         self

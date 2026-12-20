@@ -13,4 +13,5 @@ iney-core.workspace = true
 iney-math.workspace = true
 iney-platform.workspace = true
 iney-reactive.workspace = true
+iney-runtime.workspace = true
 iney-text.workspace = true

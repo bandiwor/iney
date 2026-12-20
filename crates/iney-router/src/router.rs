@@ -1,6 +1,8 @@
 //! History stack, route table, navigation guards, redirects, persistence snapshots, and `TypedRouter`.
 
 use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 
 use crate::pattern::{RouteLocation, RouteParams, RoutePattern, normalize_path};
@@ -28,6 +30,12 @@ pub enum GuardDecision {
 
 /// Guard callback inspected before every navigation (`from`, `to`).
 pub type BeforeGuard = Arc<dyn Fn(&RouteLocation, &RouteLocation) -> GuardDecision + Send + Sync>;
+
+/// Boxed future returned by an asynchronous navigation guard.
+pub type GuardFuture = Pin<Box<dyn Future<Output = GuardDecision> + Send + 'static>>;
+
+/// Async navigation guard inspected before asynchronous transitions (`from`, `to`).
+pub type AsyncBeforeGuard = Arc<dyn Fn(RouteLocation, RouteLocation) -> GuardFuture + Send + Sync>;
 
 /// Outcome of calling `push` / `replace` / `back` / `forward`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,11 +73,14 @@ struct RouterCore {
     routes: Vec<RouteDef>,
     fallback_id: Option<String>,
     guards: Vec<BeforeGuard>,
+    async_guards: Vec<AsyncBeforeGuard>,
     history: Vec<RouteLocation>,
     index: usize,
     max_history: usize,
     last_direction: NavDirection,
     nav_seq: u64,
+    async_nav_seq: u64,
+    in_flight_async: usize,
 }
 
 impl fmt::Debug for RouterCore {
@@ -98,6 +109,8 @@ pub struct Router {
     can_back_sig: iney_reactive::Signal<bool>,
     #[cfg(feature = "reactive")]
     can_forward_sig: iney_reactive::Signal<bool>,
+    #[cfg(feature = "reactive")]
+    navigating_sig: iney_reactive::Signal<bool>,
 }
 
 impl fmt::Debug for Router {
@@ -119,11 +132,14 @@ impl Router {
             routes: Vec::new(),
             fallback_id: None,
             guards: Vec::new(),
+            async_guards: Vec::new(),
             history: vec![initial_loc.clone()],
             index: 0,
             max_history: 128,
             last_direction: NavDirection::Initial,
             nav_seq: 0,
+            async_nav_seq: 0,
+            in_flight_async: 0,
         };
         Self {
             core: Arc::new(RwLock::new(core)),
@@ -137,6 +153,8 @@ impl Router {
             can_back_sig: iney_reactive::create_signal(false),
             #[cfg(feature = "reactive")]
             can_forward_sig: iney_reactive::create_signal(false),
+            #[cfg(feature = "reactive")]
+            navigating_sig: iney_reactive::create_signal(false),
         }
     }
 
@@ -188,6 +206,41 @@ impl Router {
             .guards
             .push(Arc::new(guard_fn));
         self
+    }
+
+    /// Attaches an asynchronous navigation guard invoked by [`Self::push_async`],
+    /// [`Self::replace_async`], [`Self::go_async`], [`Self::back_async`], and [`Self::forward_async`].
+    ///
+    /// Useful for async auth checks, permission verification, or preloading route data before
+    /// committing a transition.
+    pub fn before_each_async<F, Fut>(&self, guard_fn: F) -> &Self
+    where
+        F: Fn(RouteLocation, RouteLocation) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = GuardDecision> + Send + 'static,
+    {
+        self.core
+            .write()
+            .expect("router lock poisoned")
+            .async_guards
+            .push(Arc::new(move |from, to| Box::pin(guard_fn(from, to))));
+        self
+    }
+
+    /// Returns `true` while an asynchronous navigation guard is currently pending
+    /// (reactively tracked when `feature = "reactive"` is enabled).
+    pub fn navigating(&self) -> bool {
+        #[cfg(feature = "reactive")]
+        {
+            self.navigating_sig.get()
+        }
+        #[cfg(not(feature = "reactive"))]
+        {
+            self.core
+                .read()
+                .expect("router lock poisoned")
+                .in_flight_async
+                > 0
+        }
     }
 
     /// Current active location (reactively tracked when `feature = "reactive"` is enabled).
@@ -326,6 +379,48 @@ impl Router {
 
         let (loc_out, dir, seq, can_b, can_f) = {
             let mut guard = self.core.write().expect("router lock poisoned");
+            guard.async_nav_seq = guard.async_nav_seq.wrapping_add(1);
+            if guard.history[guard.index] == resolved {
+                return NavOutcome::NoOp;
+            }
+            let next_len = guard.index + 1;
+            guard.history.truncate(next_len);
+            guard.history.push(resolved.clone());
+            if guard.history.len() > guard.max_history {
+                let overflow = guard.history.len() - guard.max_history;
+                guard.history.drain(0..overflow);
+            }
+            guard.index = guard.history.len() - 1;
+            guard.last_direction = NavDirection::Forward;
+            guard.nav_seq = guard.nav_seq.wrapping_add(1);
+            (
+                resolved,
+                guard.last_direction,
+                guard.nav_seq,
+                guard.index > 0,
+                false,
+            )
+        };
+        self.sync_signals(loc_out.clone(), dir, seq, can_b, can_f);
+        NavOutcome::Committed(loc_out)
+    }
+
+    /// Asynchronously pushes a new route after running both sync and async navigation guards.
+    ///
+    /// Stale-navigation safe: if another navigation starts before this one completes, this
+    /// transition aborts cleanly and returns [`NavOutcome::Blocked`].
+    pub async fn push_async(&self, target: impl Into<RouteLocation>) -> NavOutcome {
+        let target_loc = target.into();
+        let (my_seq, _guard) = self.begin_async_nav();
+        let Some(resolved) = self.evaluate_guards_async(&target_loc, my_seq).await else {
+            return NavOutcome::Blocked;
+        };
+
+        let (loc_out, dir, seq, can_b, can_f) = {
+            let mut guard = self.core.write().expect("router lock poisoned");
+            if guard.async_nav_seq != my_seq {
+                return NavOutcome::Blocked;
+            }
             if guard.history[guard.index] == resolved {
                 return NavOutcome::NoOp;
             }
@@ -360,6 +455,39 @@ impl Router {
 
         let (loc_out, dir, seq, can_b, can_f) = {
             let mut guard = self.core.write().expect("router lock poisoned");
+            guard.async_nav_seq = guard.async_nav_seq.wrapping_add(1);
+            let idx = guard.index;
+            if guard.history[idx] == resolved {
+                return NavOutcome::NoOp;
+            }
+            guard.history[idx] = resolved.clone();
+            guard.last_direction = NavDirection::Replace;
+            guard.nav_seq = guard.nav_seq.wrapping_add(1);
+            (
+                resolved,
+                guard.last_direction,
+                guard.nav_seq,
+                idx > 0,
+                idx + 1 < guard.history.len(),
+            )
+        };
+        self.sync_signals(loc_out.clone(), dir, seq, can_b, can_f);
+        NavOutcome::Committed(loc_out)
+    }
+
+    /// Asynchronously replaces the current history entry after running sync and async guards.
+    pub async fn replace_async(&self, target: impl Into<RouteLocation>) -> NavOutcome {
+        let target_loc = target.into();
+        let (my_seq, _guard) = self.begin_async_nav();
+        let Some(resolved) = self.evaluate_guards_async(&target_loc, my_seq).await else {
+            return NavOutcome::Blocked;
+        };
+
+        let (loc_out, dir, seq, can_b, can_f) = {
+            let mut guard = self.core.write().expect("router lock poisoned");
+            if guard.async_nav_seq != my_seq {
+                return NavOutcome::Blocked;
+            }
             let idx = guard.index;
             if guard.history[idx] == resolved {
                 return NavOutcome::NoOp;
@@ -387,6 +515,67 @@ impl Router {
     /// Navigates one step forward in history.
     pub fn forward(&self) -> NavOutcome {
         self.go(1)
+    }
+
+    /// Asynchronously navigates one step backward in history.
+    pub async fn back_async(&self) -> NavOutcome {
+        self.go_async(-1).await
+    }
+
+    /// Asynchronously navigates one step forward in history.
+    pub async fn forward_async(&self) -> NavOutcome {
+        self.go_async(1).await
+    }
+
+    /// Asynchronously moves `delta` steps in history after running sync and async guards.
+    pub async fn go_async(&self, delta: isize) -> NavOutcome {
+        if delta == 0 {
+            return NavOutcome::NoOp;
+        }
+        let target_opt = {
+            let guard = self.core.read().expect("router lock poisoned");
+            guard
+                .index
+                .checked_add_signed(delta)
+                .and_then(|idx| guard.history.get(idx).cloned().map(|loc| (idx, loc)))
+        };
+        let Some((target_idx, target_loc)) = target_opt else {
+            return NavOutcome::NoOp;
+        };
+
+        let (my_seq, _guard) = self.begin_async_nav();
+        let Some(resolved) = self.evaluate_guards_async(&target_loc, my_seq).await else {
+            return NavOutcome::Blocked;
+        };
+
+        let dir = if resolved != target_loc {
+            NavDirection::Replace
+        } else if delta < 0 {
+            NavDirection::Back
+        } else {
+            NavDirection::Forward
+        };
+        let (seq, can_b, can_f) = {
+            let mut guard = self.core.write().expect("router lock poisoned");
+            if guard.async_nav_seq != my_seq {
+                return NavOutcome::Blocked;
+            }
+            if resolved == target_loc {
+                guard.index = target_idx.min(guard.history.len().saturating_sub(1));
+            } else {
+                let idx = guard.index;
+                guard.history[idx] = resolved.clone();
+            }
+            guard.last_direction = dir;
+            guard.nav_seq = guard.nav_seq.wrapping_add(1);
+            (
+                guard.nav_seq,
+                guard.index > 0,
+                guard.index + 1 < guard.history.len(),
+            )
+        };
+        self.sync_signals(resolved.clone(), dir, seq, can_b, can_f);
+        NavOutcome::Committed(resolved)
     }
 
     /// Moves `delta` steps in history (negative = back, positive = forward).
@@ -421,6 +610,7 @@ impl Router {
         };
         let (seq, can_b, can_f) = {
             let mut guard = self.core.write().expect("router lock poisoned");
+            guard.async_nav_seq = guard.async_nav_seq.wrapping_add(1);
             guard.index = target_idx.min(guard.history.len().saturating_sub(1));
             guard.last_direction = dir;
             guard.nav_seq = guard.nav_seq.wrapping_add(1);
@@ -439,6 +629,7 @@ impl Router {
         let loc = loc.into();
         let seq = {
             let mut guard = self.core.write().expect("router lock poisoned");
+            guard.async_nav_seq = guard.async_nav_seq.wrapping_add(1);
             guard.history.clear();
             guard.history.push(loc.clone());
             guard.index = 0;
@@ -476,6 +667,7 @@ impl Router {
         let raw_idx = snap.index.min(parsed.len() - 1);
         let (active, can_b, can_f, seq) = {
             let mut guard = self.core.write().expect("router lock poisoned");
+            guard.async_nav_seq = guard.async_nav_seq.wrapping_add(1);
             let max_hist = guard.max_history.max(1);
             let (entries, idx) = if parsed.len() > max_hist {
                 let start = if raw_idx + 1 >= max_hist {
@@ -498,6 +690,104 @@ impl Router {
             (active, can_b, can_f, guard.nav_seq)
         };
         self.sync_signals(active, NavDirection::Initial, seq, can_b, can_f);
+    }
+
+    fn begin_async_nav(&self) -> (u64, NavigatingGuard<'_>) {
+        let my_seq = {
+            let mut guard = self.core.write().expect("router lock poisoned");
+            guard.async_nav_seq = guard.async_nav_seq.wrapping_add(1);
+            guard.in_flight_async = guard.in_flight_async.saturating_add(1);
+            guard.async_nav_seq
+        };
+        #[cfg(feature = "reactive")]
+        self.navigating_sig.set(true);
+        (my_seq, NavigatingGuard { router: self })
+    }
+
+    fn end_async_nav(&self) {
+        let still_navigating = {
+            let mut guard = self.core.write().expect("router lock poisoned");
+            guard.in_flight_async = guard.in_flight_async.saturating_sub(1);
+            guard.in_flight_async > 0
+        };
+        #[cfg(feature = "reactive")]
+        self.navigating_sig.set(still_navigating);
+        #[cfg(not(feature = "reactive"))]
+        let _ = still_navigating;
+    }
+
+    async fn evaluate_guards_async(
+        &self,
+        initial_target: &RouteLocation,
+        my_seq: u64,
+    ) -> Option<RouteLocation> {
+        const MAX_REDIRECTS: usize = 8;
+        let (from, sync_guards, async_guards) = {
+            let guard = self.core.read().expect("router lock poisoned");
+            (
+                guard.history[guard.index].clone(),
+                guard.guards.clone(),
+                guard.async_guards.clone(),
+            )
+        };
+
+        let mut target = initial_target.clone();
+        for _ in 0..MAX_REDIRECTS {
+            let mut redirected = false;
+            for g in &sync_guards {
+                match g(&from, &target) {
+                    GuardDecision::Allow => {}
+                    GuardDecision::Cancel => return None,
+                    GuardDecision::Redirect(next) => {
+                        if next == target {
+                            return Some(target);
+                        }
+                        target = next;
+                        redirected = true;
+                        break;
+                    }
+                }
+            }
+            if redirected {
+                continue;
+            }
+            for ag in &async_guards {
+                if self
+                    .core
+                    .read()
+                    .expect("router lock poisoned")
+                    .async_nav_seq
+                    != my_seq
+                {
+                    return None;
+                }
+                match ag(from.clone(), target.clone()).await {
+                    GuardDecision::Allow => {}
+                    GuardDecision::Cancel => return None,
+                    GuardDecision::Redirect(next) => {
+                        if next == target {
+                            return Some(target);
+                        }
+                        target = next;
+                        redirected = true;
+                        break;
+                    }
+                }
+            }
+            if self
+                .core
+                .read()
+                .expect("router lock poisoned")
+                .async_nav_seq
+                != my_seq
+            {
+                return None;
+            }
+            if !redirected {
+                return Some(target);
+            }
+        }
+        None
     }
 
     fn evaluate_guards(&self, initial_target: &RouteLocation) -> Option<RouteLocation> {
@@ -553,6 +843,16 @@ impl Router {
     }
 }
 
+struct NavigatingGuard<'a> {
+    router: &'a Router,
+}
+
+impl Drop for NavigatingGuard<'_> {
+    fn drop(&mut self) {
+        self.router.end_async_nav();
+    }
+}
+
 /// Trait implemented by user-defined enum routes for compile-time type-safe navigation + deep links.
 pub trait TypedRoute: Clone + PartialEq + Sized + 'static {
     /// Converts this typed route into a canonical [`RouteLocation`] URL.
@@ -595,8 +895,20 @@ impl<R: TypedRoute> TypedRouter<R> {
         self.inner.push(route.to_location())
     }
 
+    pub async fn push_async(&self, route: &R) -> NavOutcome {
+        self.inner.push_async(route.to_location()).await
+    }
+
     pub fn replace(&self, route: &R) -> NavOutcome {
         self.inner.replace(route.to_location())
+    }
+
+    pub async fn replace_async(&self, route: &R) -> NavOutcome {
+        self.inner.replace_async(route.to_location()).await
+    }
+
+    pub fn navigating(&self) -> bool {
+        self.inner.navigating()
     }
 
     /// Opens an external deep link string (e.g. `"iney://chat/42?tab=media"`).
@@ -613,8 +925,16 @@ impl<R: TypedRoute> TypedRouter<R> {
         self.inner.back()
     }
 
+    pub async fn back_async(&self) -> NavOutcome {
+        self.inner.back_async().await
+    }
+
     pub fn forward(&self) -> NavOutcome {
         self.inner.forward()
+    }
+
+    pub async fn forward_async(&self) -> NavOutcome {
+        self.inner.forward_async().await
     }
 
     pub fn can_back(&self) -> bool {
