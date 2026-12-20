@@ -271,3 +271,79 @@ fn router_outlet_animates_transitions_and_swaps_visible_views_in_headless_app() 
     assert!(is_visible_label(&app, "Home view"));
     assert!(!is_visible_label(&app, "Settings view"));
 }
+
+#[cfg(feature = "ui")]
+#[test]
+fn all_transition_presets_and_custom_spec_produce_valid_styles_and_key_roundtrips() {
+    use crate::{TransitionFrame, TransitionKind, TransitionSpec, TransitionStyle};
+    use iney_core::SpringConfig;
+    use iney_math::Transform2D;
+
+    for &kind in TransitionKind::ALL {
+        assert_eq!(TransitionKind::from_key(kind.as_key()), Some(kind));
+        assert_ne!(kind.label(), "");
+
+        for dir in [
+            NavDirection::Forward,
+            NavDirection::Back,
+            NavDirection::Replace,
+        ] {
+            // Mid-transition (p = 0.5) must stay finite and in valid opacity bounds.
+            let mid_in = kind.evaluate(TransitionFrame {
+                progress: 0.5,
+                entering: true,
+                direction: dir,
+            });
+            let mid_out = kind.evaluate(TransitionFrame {
+                progress: 0.5,
+                entering: false,
+                direction: dir,
+            });
+            assert!((0.0..=1.0).contains(&mid_in.opacity));
+            assert!((0.0..=1.0).contains(&mid_out.opacity));
+
+            // Settled entering screen (p = 1.0) MUST be exact opacity 1.0 & identity transform!
+            let settled = kind.evaluate(TransitionFrame {
+                progress: 1.0,
+                entering: true,
+                direction: dir,
+            });
+            assert!((settled.opacity - 1.0).abs() < 1e-4);
+            assert!(
+                (settled.transform.m[0] - 1.0).abs() < 1e-4
+                    && (settled.transform.m[3] - 1.0).abs() < 1e-4
+                    && settled.transform.m[4].abs() < 1e-3
+                    && settled.transform.m[5].abs() < 1e-3
+            );
+        }
+    }
+
+    // Verify DepthPush directional asymmetry (Forward slides from +X, Back emerges from -X + scale).
+    let depth_fwd_in = TransitionKind::DepthPush.evaluate(TransitionFrame {
+        progress: 0.0,
+        entering: true,
+        direction: NavDirection::Forward,
+    });
+    assert!(depth_fwd_in.transform.m[4] > 40.0);
+
+    let depth_back_in = TransitionKind::DepthPush.evaluate(TransitionFrame {
+        progress: 0.0,
+        entering: true,
+        direction: NavDirection::Back,
+    });
+    assert!(depth_back_in.transform.m[4] < -10.0);
+    assert!(depth_back_in.transform.m[0] < 0.99);
+
+    // Custom TransitionSpec.
+    let custom = TransitionSpec::custom(SpringConfig::SNAPPY, |f| TransitionStyle {
+        opacity: f.progress,
+        transform: Transform2D::rotate((1.0 - f.progress) * 0.05),
+    });
+    let st = custom.evaluate(TransitionFrame {
+        progress: 0.5,
+        entering: true,
+        direction: NavDirection::Forward,
+    });
+    assert!((st.opacity - 0.5).abs() < 1e-5);
+    assert!(st.transform.m[1].abs() > 0.01);
+}

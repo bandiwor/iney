@@ -1,6 +1,6 @@
 //! Scene painting into backend-agnostic `DisplayList` (SDF, shadows, blur, text, images, scrollbars).
 
-use iney_math::{Color, Corners, Edges, Point, Rect};
+use iney_math::{Color, Corners, Edges, Point, Rect, Transform2D};
 use iney_platform::ColorScheme;
 use iney_render::{
     BackdropBlur, BoxShadow, Brush, DisplayList, LinearGradient, Quad, TexturedQuad,
@@ -100,9 +100,23 @@ impl Scene {
                 return;
             }
 
-            let transform = style.transform();
-            let pushed_transform = !transform.is_identity();
+            let raw_transform = style.transform();
+            let pushed_transform = !raw_transform.is_identity();
             if pushed_transform {
+                // CSS-standard `transform-origin: center`: pure translations pass through untouched,
+                // while scales and rotations pivot cleanly around the node's layout center.
+                let is_pure_translation = (raw_transform.m[0] - 1.0).abs() < 1e-6
+                    && raw_transform.m[1].abs() < 1e-6
+                    && raw_transform.m[2].abs() < 1e-6
+                    && (raw_transform.m[3] - 1.0).abs() < 1e-6;
+                let transform = if is_pure_translation {
+                    raw_transform
+                } else {
+                    let c = rect.center();
+                    Transform2D::translate(c.x, c.y)
+                        .then(raw_transform)
+                        .then(Transform2D::translate(-c.x, -c.y))
+                };
                 list.push_transform(transform);
             }
             let pushed_opacity = style.opacity < 0.999;

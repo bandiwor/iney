@@ -27,4 +27,8 @@ pub use router::{
     RouterSnapshot, TypedRoute, TypedRouter,
 };
 #[cfg(feature = "ui")]
-pub use view::{RouteMatcher, TransitionKind, router_outlet, typed_router_outlet};
+pub use view::{
+    RouteMatcher, RoutePanel, TransitionFn, TransitionFrame, TransitionKind, TransitionSpec,
+    TransitionStyle, router_outlet, router_outlet_dynamic, typed_router_outlet,
+    typed_router_outlet_dynamic,
+};

@@ -17,7 +17,8 @@ use iney_math::{Color, Size};
 use iney_platform::WindowConfig;
 use iney_reactive::{Signal, create_effect, create_signal};
 use iney_router::{
-    RouteLocation, RoutePattern, Router, RouterSnapshot, TransitionKind, router_outlet,
+    RouteLocation, RoutePanel, RoutePattern, Router, RouterSnapshot, TransitionKind,
+    router_outlet_dynamic,
 };
 use iney_storage::{AppDirs, DiskCache, KvStore, persisted_signal};
 use iney_ui::{
@@ -140,10 +141,59 @@ fn stat_tile(
     include_ui!("ui/stat_tile.iney")
 }
 
+fn next_transition(cur: TransitionKind) -> TransitionKind {
+    let all = TransitionKind::ALL;
+    let idx = all.iter().position(|&k| k == cur).unwrap_or(0);
+    all[(idx + 1) % all.len()]
+}
+
+fn build_transition_picker(
+    theme: Theme,
+    transition_key: Signal<String>,
+    transition_sig: Signal<TransitionKind>,
+) -> View {
+    let mut pills = iney_core::row()
+        .w_full()
+        .gap(6.0)
+        .flex_wrap()
+        .align_center();
+    for &kind in TransitionKind::ALL {
+        let lbl = kind.label();
+        let key = kind.as_key();
+        let aria = format!("Transition {key}");
+        let pill = ui! {
+            row(
+                padding = (6px, 10px),
+                rounded = 8px,
+                align = center,
+                cursor = pointer,
+                role = button,
+                aria_label = aria,
+                bg = @if transition_sig.get() == kind { theme.get().accent } else { theme.get().surface },
+                hover_bg = @if transition_sig.get() == kind { theme.get().accent_hover } else { theme.get().surface_hover },
+                border = @(1px, if transition_sig.get() == kind { theme.get().accent } else { theme.get().border_subtle }),
+                @click = transition_key.set(key.to_owned())
+            )
+                text(
+                    lbl,
+                    font_size = 12px,
+                    font_weight = 600,
+                    text_wrap = nowrap,
+                    trim_text_box = true,
+                    color = @if transition_sig.get() == kind { theme.get().accent_fg } else { theme.get().text }
+                )
+        };
+        pills = pills.child(pill);
+    }
+    pills
+}
+
 fn build_nav_bar(
     theme: Theme,
     theme_dark: Signal<bool>,
     lang_tag: Signal<String>,
+    transition_key: Signal<String>,
+    transition_sig: Signal<TransitionKind>,
     router: &Router,
 ) -> View {
     let r_back = router.clone();
@@ -227,6 +277,19 @@ fn build_nav_bar(
                 @view tab_set
 
             row(gap = 6px, align = center)
+                row(
+                    padding = (6px, 10px),
+                    rounded = 8px,
+                    align = center,
+                    cursor = pointer,
+                    role = button,
+                    aria_label = "Cycle transition",
+                    bg = @theme.get().surface_elevated,
+                    hover_bg = @theme.get().surface_hover,
+                    border = @(1px, theme.get().border_subtle),
+                    @click = transition_key.set(next_transition(transition_sig.get_untracked()).as_key().to_owned())
+                )
+                    text(@format!("FX: {}", transition_sig.get().label()), font_size = 11.5px, font_weight = 650, text_wrap = nowrap, trim_text_box = true, color = @theme.get().accent)
                 button("RU", variant = secondary, size = sm, aria_label = "Lang RU", @click = lang_tag.set(String::from("ru-RU")))
                 button("EN", variant = secondary, size = sm, aria_label = "Lang EN", @click = lang_tag.set(String::from("en-US")))
                 button("Theme", variant = secondary, size = sm, aria_label = "Toggle Theme", @click = { theme_dark.update(|d| *d = !*d); })
@@ -282,6 +345,7 @@ fn build_app_with_storage(
     // Persisted reactive preferences (`iney-storage::persisted_signal`)!
     let theme_dark = persisted_signal(&store, "ui.dark", true);
     let lang_tag = persisted_signal(&store, "ui.locale", String::from("ru-RU"));
+    let transition_key = persisted_signal(&store, "ui.transition", String::from("slide_fade"));
     let tasks = persisted_signal(&store, "workspace.tasks", 2_i32);
     let autosave = persisted_signal(&store, "prefs.autosave", true);
     let vulkan_on = persisted_signal(&store, "prefs.vulkan", true);
@@ -306,6 +370,13 @@ fn build_app_with_storage(
     let lang = create_signal(LocaleId::from(lang_tag.get_untracked().as_str()));
     create_effect(move || {
         lang.set(LocaleId::from(lang_tag.get().as_str()));
+    });
+
+    let transition_sig = create_signal(
+        TransitionKind::from_key(&transition_key.get_untracked()).unwrap_or_default(),
+    );
+    create_effect(move || {
+        transition_sig.set(TransitionKind::from_key(&transition_key.get()).unwrap_or_default());
     });
 
     let target_ratio = create_signal((target_pct.get_untracked() / 100.0).clamp(0.0, 1.0));
@@ -416,10 +487,12 @@ fn build_app_with_storage(
         tasks.set(2);
         theme_dark.set(true);
         lang_tag.set(String::from("ru-RU"));
+        transition_key.set(String::from("slide_fade"));
         autosave.set(true);
         vulkan_on.set(true);
         target_pct.set(75.0);
     };
+    let transition_picker_view = build_transition_picker(theme, transition_key, transition_sig);
     let settings_view = include_ui!("ui/settings.iney");
 
     // ---- Shell Chrome & Animated Outlet ----
@@ -433,16 +506,23 @@ fn build_app_with_storage(
         scene.window_commands(),
     );
 
-    let nav_bar_view = build_nav_bar(theme, theme_dark, lang_tag, &router);
-
-    let outlet_view = router_outlet(
+    let nav_bar_view = build_nav_bar(
+        theme,
+        theme_dark,
+        lang_tag,
+        transition_key,
+        transition_sig,
         &router,
-        TransitionKind::SlideFade,
+    );
+
+    let outlet_view = router_outlet_dynamic(
+        &router,
+        move || transition_sig.get(),
         move || theme.get().reduced_motion,
         vec![
-            ("workspace", workspace_view),
-            ("task_detail", task_detail_view),
-            ("settings", settings_view),
+            RoutePanel::new("workspace", workspace_view),
+            RoutePanel::new("task_detail", task_detail_view),
+            RoutePanel::new("settings", settings_view),
         ],
     );
 
@@ -554,9 +634,10 @@ mod tests {
             app.save_png(std::env::temp_dir().join("iney-dsl-demo-task.png"))
                 .expect("save task screen");
 
-            // 3. Navigate to `/settings` (`Storage`), write a 4 KB DiskCache blob, switch EN + Light!
+            // 3. Navigate to `/settings` (`Storage`), write a 4 KB DiskCache blob, pick Depth transition, switch EN + Light!
             click_button(&mut app, "Jump to storage");
             click_button(&mut app, "Write cache blob");
+            click_button(&mut app, "Transition depth_push");
             click_button(&mut app, "Lang EN");
             click_button(&mut app, "Toggle Theme");
             app.save_png(std::env::temp_dir().join("iney-dsl-demo-storage-light.png"))
@@ -572,6 +653,10 @@ mod tests {
             assert_eq!(
                 reopened.get::<String>("ui.locale").as_deref(),
                 Some("en-US")
+            );
+            assert_eq!(
+                reopened.get::<String>("ui.transition").as_deref(),
+                Some("depth_push")
             );
             let nav_entries: Vec<String> = reopened.get("nav.entries").expect("nav entries");
             assert_eq!(nav_entries.last().map(String::as_str), Some("/settings"));
