@@ -1737,6 +1737,7 @@ impl RenderBackend for CpuRenderer {
             instances,
             cpu_time_us: start.elapsed().as_micros() as u64,
             gpu_time_us: 0,
+            fence_wait_us: 0,
         })
     }
 }

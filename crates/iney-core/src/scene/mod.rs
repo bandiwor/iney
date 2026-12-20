@@ -5,7 +5,7 @@ mod input;
 mod layout;
 mod paint;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use iney_math::{Color, Edges, Point, Rect, Size, Transform2D, Vec2};
 use iney_platform::{CursorShape, DecorationMode, Key, Modifiers, SystemPreferences};
-use iney_reactive::{ScopeId, dispose_scope};
+use iney_reactive::{ScopeId, Signal, create_signal, dispose_scope};
 use iney_render::{AtlasAlloc, Brush, TextureId};
 use iney_text::{RichText, RichTextPalette, ShapedText, TextEditor, TextStyle};
 
@@ -422,6 +422,23 @@ pub struct ImageNodeData {
     pub atlas_slot: Option<(TextureId, u64, AtlasAlloc)>,
 }
 
+impl ImageNodeData {
+    /// Returns `true` iff this image has non-zero dimensions and enough RGBA8 bytes to upload.
+    #[inline]
+    pub(crate) fn has_valid_pixels(&self) -> bool {
+        if self.width == 0 || self.height == 0 {
+            return false;
+        }
+        let Some(needed) = (self.width as usize)
+            .checked_mul(self.height as usize)
+            .and_then(|px| px.checked_mul(4))
+        else {
+            return false;
+        };
+        self.rgba.len() >= needed
+    }
+}
+
 impl std::fmt::Debug for ImageNodeData {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ImageNodeData")
@@ -443,6 +460,9 @@ pub enum NodeContent {
 }
 
 /// Shared immutable RGBA8 frame payload (`Send + Sync`) for reactive `image_canvas` / video nodes.
+///
+/// An empty frame (`width == 0`, `height == 0`, or insufficient `rgba` bytes for `width * height * 4`)
+/// clears any previously uploaded atlas pixels and renders nothing.
 #[derive(Debug, Clone)]
 pub struct ImageFrame {
     pub width: u32,
@@ -611,6 +631,12 @@ impl SceneNode {
     #[inline]
     pub fn has_click(&self) -> bool {
         self.rare.as_deref().is_some_and(|r| r.on_click.is_some())
+    }
+
+    /// Unified display check honored by layout, paint, modal trapping, hit-testing, and focus.
+    #[inline]
+    pub const fn is_displayed(&self) -> bool {
+        self.is_visible() && !matches!(self.style.display, crate::style::DisplayMode::None)
     }
 
     #[inline]
@@ -782,6 +808,15 @@ pub(super) struct ActiveUiDrag {
     pub hovered_target: Option<NodeId>,
 }
 
+/// Active primary touch contact tracked across `Started -> Moved -> Ended/Cancelled`.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ActiveTouch {
+    pub id: i32,
+    pub start_pos: Point,
+    pub last_pos: Point,
+    pub scrolling: bool,
+}
+
 /// Flat arena UI scene graph owning all nodes, parallel `SoA` rects, layout, input, focus, and paint.
 pub struct Scene {
     nodes: Vec<SceneNode>,
@@ -793,6 +828,7 @@ pub struct Scene {
     scale_factor: f32,
     safe_area: Edges,
     preferences: SystemPreferences,
+    preferences_sig: Cell<Option<Signal<SystemPreferences>>>,
     decoration_mode: DecorationMode,
     patches: PatchQueue,
     window_commands: WindowCommandQueue,
@@ -805,6 +841,7 @@ pub struct Scene {
     click_streak: u8,
     pending_ui_drag: Option<(NodeId, Point, DragPayload)>,
     pub(super) active_ui_drag: Option<ActiveUiDrag>,
+    active_touch: Option<ActiveTouch>,
     active_file_drag_target: Option<NodeId>,
     focused_node: Option<NodeId>,
     focus_return_stack: Vec<NodeId>,
@@ -839,6 +876,7 @@ impl Scene {
             scale_factor: scale_factor.max(0.5),
             safe_area: Edges::ZERO,
             preferences: SystemPreferences::default(),
+            preferences_sig: Cell::new(None),
             decoration_mode: DecorationMode::ClientSide,
             patches: PatchQueue::new(),
             window_commands: WindowCommandQueue::new(),
@@ -850,6 +888,7 @@ impl Scene {
             click_streak: 0,
             pending_ui_drag: None,
             active_ui_drag: None,
+            active_touch: None,
             active_file_drag_target: None,
             focused_node: None,
             focus_return_stack: Vec::new(),
@@ -910,9 +949,23 @@ impl Scene {
         self.preferences
     }
 
+    /// Lazily creates and returns a reactive `Signal<SystemPreferences>` synchronized with
+    /// [`Scene::set_preferences`] (0 reactive allocations if never queried).
+    pub fn preferences_signal(&self) -> Signal<SystemPreferences> {
+        if let Some(sig) = self.preferences_sig.get() {
+            return sig;
+        }
+        let sig = create_signal(self.preferences);
+        self.preferences_sig.set(Some(sig));
+        sig
+    }
+
     pub fn set_preferences(&mut self, prefs: SystemPreferences) {
         let scale_changed = (self.preferences.text_scale - prefs.text_scale).abs() > 1e-4;
         self.preferences = prefs;
+        if let Some(sig) = self.preferences_sig.get() {
+            sig.set(prefs);
+        }
         if scale_changed {
             for n in &mut self.nodes {
                 if !n.is_alive() {
@@ -1132,9 +1185,30 @@ impl Scene {
         self.needs_redraw = true;
     }
 
-    /// Recursively frees `id` and all its descendants back into the arena freelist,
-    /// disposing any reactive scopes owned by unmounted nodes so effects stop immediately.
+    /// Detaches `id` from its parent (or clears `root`), requests a redraw, and recursively frees
+    /// `id` and all its descendants back into the arena freelist, disposing owned reactive scopes.
     pub fn remove_subtree(&mut self, id: NodeId) {
+        let Some(parent) = self.node(id).map(|n| n.parent) else {
+            return;
+        };
+        if let Some(pid) = parent
+            && let Some(p) = self.node_mut(pid)
+        {
+            p.children.retain(|&c| c != id);
+            if let NodeContent::VirtualList(vl) = &mut p.content {
+                vl.visible_slots.retain(|_, &mut cid| cid != id);
+            }
+            p.dirty.insert(DirtyFlags::LAYOUT);
+            p.dirty.insert(DirtyFlags::PAINT);
+        }
+        if self.root == Some(id) {
+            self.root = None;
+        }
+        self.needs_redraw = true;
+        self.remove_subtree_detached(id);
+    }
+
+    fn remove_subtree_detached(&mut self, id: NodeId) {
         self.layout_dirty = true;
         let (children, virtual_slots, scope) = {
             let Some(n) = self.node_mut(id) else {
@@ -1186,10 +1260,10 @@ impl Scene {
             self.active_file_drag_target = None;
         }
         for c in children {
-            self.remove_subtree(c);
+            self.remove_subtree_detached(c);
         }
         for vc in virtual_slots {
-            self.remove_subtree(vc);
+            self.remove_subtree_detached(vc);
         }
         if let Some(sc) = scope {
             dispose_scope(sc);
@@ -1454,10 +1528,22 @@ impl Scene {
                     }
                 }
                 NodePatch::SetStyleFn(id, f) => {
-                    if let Some(n) = self.node_mut(id) {
+                    let (mutated, hidden_now) = if let Some(n) = self.node_mut(id) {
+                        let was_displayed = n.is_displayed();
                         f(&mut n.style);
                         n.dirty = DirtyFlags::ALL;
+                        (true, was_displayed && !n.is_displayed())
+                    } else {
+                        (false, false)
+                    };
+                    if mutated {
                         self.layout_dirty = true;
+                    }
+                    if hidden_now
+                        && let Some(fid) = self.focused_node
+                        && self.is_descendant_or_eq(fid, id)
+                    {
+                        self.set_focus(None, false);
                     }
                 }
                 NodePatch::SetAnchorPoint(id, pt) => {
@@ -1489,13 +1575,14 @@ impl Scene {
                         if !vl.state.reverse_anchor {
                             vl.state.anchor_index = 0;
                             vl.state.anchor_offset = 0.0;
+                            vl.state.pinned_to_bottom = false;
                         }
                         vl.visible_slots.drain().map(|(_, cid)| cid).collect()
                     } else {
                         Vec::new()
                     };
                     for cid in old_slots {
-                        self.remove_subtree(cid);
+                        self.remove_subtree_detached(cid);
                     }
                     if let Some(n) = self.node_mut(id) {
                         n.dirty = DirtyFlags::ALL;
@@ -1511,7 +1598,7 @@ impl Scene {
                         Vec::new()
                     };
                     for cid in old_slots {
-                        self.remove_subtree(cid);
+                        self.remove_subtree_detached(cid);
                     }
                     if let Some(n) = self.node_mut(id) {
                         n.dirty = DirtyFlags::ALL;
@@ -1525,7 +1612,12 @@ impl Scene {
                         img.width = frame.width;
                         img.height = frame.height;
                         img.rgba = frame.rgba;
-                        img.dirty = true;
+                        if img.has_valid_pixels() {
+                            img.dirty = true;
+                        } else {
+                            img.atlas_slot = None;
+                            img.dirty = false;
+                        }
                         n.dirty.insert(DirtyFlags::PAINT);
                     }
                 }
@@ -1535,12 +1627,15 @@ impl Scene {
                     }
                 }
                 NodePatch::SetDisabled(id, disabled) => {
-                    if let Some(n) = self.node_mut(id) {
+                    let clear_focus = if let Some(n) = self.node_mut(id) {
                         n.semantics.set_disabled(disabled);
                         n.dirty.insert(DirtyFlags::PAINT);
-                        if disabled && self.focused_node == Some(id) {
-                            self.focused_node = None;
-                        }
+                        disabled && self.focused_node == Some(id)
+                    } else {
+                        false
+                    };
+                    if clear_focus {
+                        self.set_focus(None, false);
                     }
                 }
                 NodePatch::SetCursor(id, cursor) => {

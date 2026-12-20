@@ -10,7 +10,10 @@ use std::rc::Rc;
 
 use iney_math::{Color, Corners, Edges, Point, Rect, Size, Transform2D};
 use iney_platform::{CursorShape, Key, Modifiers};
-use iney_reactive::{ReadSignal, Signal, create_effect, create_scope, on_cleanup};
+use iney_reactive::{
+    ReadSignal, ScopeId, Signal, create_effect, create_scope, on_cleanup, provide_context,
+    with_scope,
+};
 use iney_render::Brush;
 use iney_runtime::{CancelHandle, spawn_local};
 use iney_text::{RichText, RichTextPalette, TextAlign, TextEditor, TextStyle, TextWrap};
@@ -30,6 +33,45 @@ use crate::{LivePoliteness, NodeId, Role};
 type PostMountHook = Box<dyn FnOnce(NodeId, PatchQueue)>;
 type VisiblePredicate = Box<dyn Fn() -> bool>;
 
+/// Zero-cost static component protocol (monomorphized at compile time — no `Box<dyn Component>`,
+/// no Virtual DOM diffing).
+///
+/// Any struct implementing `Component` compiles directly into the flat `Scene` graph alongside
+/// built-in `View` builders and `.iney` / `ui!` DSL elements.
+pub trait Component: Sized {
+    fn render(self) -> View;
+}
+
+impl Component for View {
+    #[inline]
+    fn render(self) -> View {
+        self
+    }
+}
+
+/// Renders any [`Component`] into a [`View`] with zero dynamic dispatch.
+#[inline]
+pub fn render_component<C: Component>(component: C) -> View {
+    component.render()
+}
+
+/// Runs `build` inside a dedicated child reactive scope and attaches that scope to the returned
+/// [`View`] so unmounting the subtree automatically disposes all signals, effects, cleanups, and
+/// contexts created inside `build`.
+pub fn scoped_view(build: impl FnOnce(ScopeId) -> View) -> View {
+    let (scope, view) = create_scope(build);
+    view.with_owned_scope(scope)
+}
+
+/// Provides a typed context value `T` for the subtree built by `build`, shadowing any outer
+/// context of type `T` locally and dropping `value` automatically when the subtree unmounts.
+pub fn context_provider<T: 'static>(value: T, build: impl FnOnce() -> View) -> View {
+    scoped_view(move |_| {
+        provide_context(value);
+        build()
+    })
+}
+
 /// Declarative fluent UI element blueprint mounted into a `Scene`.
 pub struct View {
     style: Style,
@@ -41,6 +83,7 @@ pub struct View {
     visible_preds: Vec<VisiblePredicate>,
     children: Vec<Self>,
     post_mount: Vec<PostMountHook>,
+    owned_scope: Option<ScopeId>,
     id_out: Option<Box<dyn FnOnce(NodeId)>>,
 }
 
@@ -65,6 +108,7 @@ impl View {
             visible_preds: Vec::new(),
             children: Vec::new(),
             post_mount: Vec::new(),
+            owned_scope: None,
             id_out: None,
         }
     }
@@ -72,6 +116,19 @@ impl View {
     #[inline]
     fn rare_mut(&mut self) -> &mut NodeRare {
         self.rare.get_or_insert_with(Box::default)
+    }
+
+    /// Attaches an existing reactive [`ScopeId`] to this node's lifetime so unmounting the node
+    /// disposes the scope (and any nested scopes created inside it).
+    pub const fn with_owned_scope(mut self, scope: ScopeId) -> Self {
+        self.owned_scope = Some(scope);
+        self
+    }
+
+    /// Appends a static [`Component`] as a child of this view (zero dynamic dispatch).
+    pub fn component(mut self, comp: impl Component) -> Self {
+        self.children.push(comp.render());
+        self
     }
 
     /// Mounts this declarative tree into `scene`, registering all reactive signal effects.
@@ -107,19 +164,35 @@ impl View {
         if let Some(out) = self.id_out {
             out(id);
         }
-        for child in self.children {
-            let cid = child.mount(scene);
-            scene.add_child(id, cid);
-        }
-        if !self.post_mount.is_empty() {
-            let hooks = self.post_mount;
-            let (scope, ()) = create_scope(|_| {
+        let children = self.children;
+        let hooks = self.post_mount;
+        if let Some(scope) = self.owned_scope {
+            with_scope(scope, || {
+                for child in children {
+                    let cid = child.mount(scene);
+                    scene.add_child(id, cid);
+                }
                 for hook in hooks {
                     hook(id, patches.clone());
                 }
             });
             if let Some(n) = scene.node_mut(id) {
                 n.rare_mut().scope = Some(scope);
+            }
+        } else {
+            for child in children {
+                let cid = child.mount(scene);
+                scene.add_child(id, cid);
+            }
+            if !hooks.is_empty() {
+                let (scope, ()) = create_scope(|_| {
+                    for hook in hooks {
+                        hook(id, patches.clone());
+                    }
+                });
+                if let Some(n) = scene.node_mut(id) {
+                    n.rare_mut().scope = Some(scope);
+                }
             }
         }
         id
@@ -1121,6 +1194,10 @@ pub fn stack() -> View {
 
 pub fn scroll_y() -> View {
     col().overflow(Overflow::ScrollY)
+}
+
+pub fn scroll_x() -> View {
+    row().overflow(Overflow::ScrollX)
 }
 
 /// Live RGBA8 image / video canvas node rendered directly via `iney-render` with rounded corners.

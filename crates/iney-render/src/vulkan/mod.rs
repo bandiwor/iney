@@ -99,6 +99,15 @@ pub(super) struct GpuBuffer {
     coherent: bool,
 }
 
+pub(super) struct PendingAtlasUpload {
+    is_r8: bool,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    bytes: Vec<u8>,
+}
+
 /// Direct Vulkan 1.3+ GPU renderer supporting both zero-copy Wayland DMA-BUF presentation and
 /// offscreen GPU rendering/readback.
 pub struct VulkanRenderer {
@@ -114,6 +123,9 @@ pub struct VulkanRenderer {
     cmd_pool: VkCommandPool,
     cmd_buf: VkCommandBuffer,
     fence: VkFence,
+    timestamp_pool: Option<VkQueryPool>,
+    timestamp_period_ns: f64,
+    timestamp_valid_mask: u64,
 
     sampler: VkSampler,
     glyph_sampler: VkSampler,
@@ -151,6 +163,9 @@ pub struct VulkanRenderer {
     height: u32,
     scale_factor: f32,
     staged_instances: Vec<GpuInstance>,
+    pending_uploads: Vec<PendingAtlasUpload>,
+    #[cfg(test)]
+    fail_next_atlas_alloc: bool,
 }
 
 impl std::fmt::Debug for VulkanRenderer {
@@ -206,6 +221,8 @@ pub(super) type FnQueueProps =
     unsafe extern "C" fn(VkPhysicalDevice, *mut u32, *mut VkQueueFamilyProperties);
 pub(super) type FnMemProps =
     unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceMemoryProperties);
+pub(super) type FnPhysProps =
+    unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceProperties);
 pub(super) type FnEnumDevExt = unsafe extern "C" fn(
     VkPhysicalDevice,
     *const std::ffi::c_char,
@@ -692,6 +709,16 @@ impl VulkanRenderer {
         &self,
         record: impl FnOnce(&VkDeviceFns, VkCommandBuffer),
     ) -> io::Result<()> {
+        let _ = self.record_and_submit_timed(record)?;
+        Ok(())
+    }
+
+    /// Records `record` into the reusable command buffer, submits to the graphics queue,
+    /// waits for the fence, and returns `(submit_done_instant, fence_wait_us)`.
+    fn record_and_submit_timed(
+        &self,
+        record: impl FnOnce(&VkDeviceFns, VkCommandBuffer),
+    ) -> io::Result<(Instant, u64)> {
         // SAFETY: resetting reusable command buffer and fence.
         check("vkResetCommandBuffer", unsafe {
             (self.fns.reset_command_buffer)(self.cmd_buf, 0)
@@ -733,9 +760,41 @@ impl VulkanRenderer {
         check("vkQueueSubmit", unsafe {
             (self.fns.queue_submit)(self.queue, 1, &raw const submit, self.fence)
         })?;
+        let submit_done = Instant::now();
         check("vkWaitForFences", unsafe {
             (self.fns.wait_for_fences)(self.device, 1, &raw const self.fence, VK_TRUE, u64::MAX)
-        })
+        })?;
+        let fence_wait_us = submit_done.elapsed().as_micros() as u64;
+        Ok((submit_done, fence_wait_us))
+    }
+
+    fn read_gpu_timestamp_us(&self) -> u64 {
+        let Some(pool) = self.timestamp_pool else {
+            return 0;
+        };
+        let mut timestamps = [0_u64; 2];
+        // SAFETY: fence has already signaled; reading 2 64-bit timestamps from valid query pool.
+        let res = unsafe {
+            (self.fns.get_query_pool_results)(
+                self.device,
+                pool,
+                0,
+                2,
+                size_of::<[u64; 2]>(),
+                timestamps.as_mut_ptr().cast(),
+                size_of::<u64>() as VkDeviceSize,
+                VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT,
+            )
+        };
+        if res != VK_SUCCESS {
+            return 0;
+        }
+        let delta_ticks = timestamps[1].wrapping_sub(timestamps[0]) & self.timestamp_valid_mask;
+        if delta_ticks == 0 {
+            return 0;
+        }
+        let ns = (delta_ticks as f64) * self.timestamp_period_ns;
+        (ns / 1_000.0).ceil().max(1.0) as u64
     }
 }
 
@@ -752,9 +811,40 @@ impl RenderBackend for VulkanRenderer {
         format: PixelFormat,
         pixels: &[u8],
     ) -> TextureId {
+        let fallback = id.unwrap_or(if format == PixelFormat::R8 {
+            TextureId::R8_DEFAULT
+        } else {
+            TextureId::RGBA_DEFAULT
+        });
+        self.try_upload_texture(id, width, height, format, pixels)
+            .unwrap_or(fallback)
+    }
+
+    fn try_upload_texture(
+        &mut self,
+        id: Option<TextureId>,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        pixels: &[u8],
+    ) -> io::Result<TextureId> {
         let w = width.max(1);
         let h = height.max(1);
         let is_r8 = format == PixelFormat::R8;
+        let bpp: usize = if is_r8 { 1 } else { 4 };
+        let expected_bytes = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|px| px.checked_mul(bpp))
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "atlas dimensions overflow")
+            })?;
+        if pixels.len() < expected_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "atlas pixel buffer smaller than width * height * bpp",
+            ));
+        }
+
         let vk_fmt = if is_r8 {
             VK_FORMAT_R8_UNORM
         } else {
@@ -766,28 +856,32 @@ impl RenderBackend for VulkanRenderer {
             TextureId::RGBA_DEFAULT
         });
 
-        if (pixels.len() as u64) > self.staging_buf.size
-            && self.recreate_staging_buffer(pixels.len() as u64).is_err()
-        {
-            return tid;
-        }
-
-        // SAFETY: staging_buf is persistently mapped and large enough for `pixels`.
-        unsafe {
-            ptr::copy_nonoverlapping(pixels.as_ptr(), self.staging_buf.mapped, pixels.len());
-        }
-        let _ = self.flush_staging();
-
-        let cur = if is_r8 {
-            &self.r8_atlas_img
-        } else {
-            &self.rgba_atlas_img
+        let needs_resize = {
+            let cur = if is_r8 {
+                &self.r8_atlas_img
+            } else {
+                &self.rgba_atlas_img
+            };
+            cur.width != w || cur.height != h
         };
-        if cur.width != w || cur.height != h {
-            // SAFETY: waiting idle before recreating atlas texture.
-            unsafe { (self.fns.device_wait_idle)(self.device) };
-            destroy_gpu_image(self.device, &self.fns, cur);
-            if let Ok(new_img) = create_gpu_image(
+
+        // Ensure staging buffer is large enough before allocating or replacing the GPU image.
+        if (expected_bytes as u64) > self.staging_buf.size {
+            self.recreate_staging_buffer(expected_bytes as u64)?;
+        }
+
+        // Transactional atlas resize: create replacement image FIRST; only destroy the old image
+        // after the new allocation succeeds so failures never leave a dangling or double-freed handle.
+        if needs_resize {
+            #[cfg(test)]
+            if self.fail_next_atlas_alloc {
+                self.fail_next_atlas_alloc = false;
+                return Err(io::Error::new(
+                    io::ErrorKind::OutOfMemory,
+                    "injected Vulkan atlas allocation failure",
+                ));
+            }
+            let new_img = create_gpu_image(
                 self.device,
                 &self.fns,
                 &self.mem_props,
@@ -797,76 +891,38 @@ impl RenderBackend for VulkanRenderer {
                 VK_IMAGE_TILING_OPTIMAL,
                 VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                 false,
-            ) {
-                if is_r8 {
-                    self.r8_atlas_img = new_img;
-                } else {
-                    self.rgba_atlas_img = new_img;
-                }
-                self.update_descriptors();
+            )?;
+            // SAFETY: waiting device idle before destroying the old atlas image and updating descriptors.
+            if let Err(err) = check("vkDeviceWaitIdle", unsafe {
+                (self.fns.device_wait_idle)(self.device)
+            }) {
+                destroy_gpu_image(self.device, &self.fns, &new_img);
+                return Err(err);
             }
-        }
-
-        let (img, old_layout) = if is_r8 {
-            (self.r8_atlas_img.image, self.r8_atlas_img.layout)
-        } else {
-            (self.rgba_atlas_img.image, self.rgba_atlas_img.layout)
-        };
-
-        let _ = self.record_and_submit(|fns, cmd| {
-            cmd_transition(
-                fns,
-                cmd,
-                img,
-                old_layout,
-                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            );
-            let copy = VkBufferImageCopy {
-                buffer_offset: 0,
-                buffer_row_length: 0,
-                buffer_image_height: 0,
-                image_subresource: VkImageSubresourceLayers {
-                    aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
-                    mip_level: 0,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                },
-                image_offset: VkOffset3D::default(),
-                image_extent: VkExtent3D {
-                    width: w,
-                    height: h,
-                    depth: 1,
-                },
+            let old_img = if is_r8 {
+                std::mem::replace(&mut self.r8_atlas_img, new_img)
+            } else {
+                std::mem::replace(&mut self.rgba_atlas_img, new_img)
             };
-            // SAFETY: valid buffer-to-image upload.
-            unsafe {
-                (fns.cmd_copy_buffer_to_image)(
-                    cmd,
-                    self.staging_buf.buffer,
-                    img,
-                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                    1,
-                    &raw const copy,
-                );
-            }
-            cmd_transition(
-                fns,
-                cmd,
-                img,
-                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            );
-        });
-
-        if is_r8 {
-            self.r8_atlas_img.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        } else {
-            self.rgba_atlas_img.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            destroy_gpu_image(self.device, &self.fns, &old_img);
+            self.update_descriptors();
         }
-        tid
+
+        // Stage full atlas upload so it executes in the same single command-buffer submit as
+        // the upcoming frame render pass (avoiding separate per-atlas fence stalls).
+        self.pending_uploads.retain(|u| u.is_r8 != is_r8);
+        self.pending_uploads.push(PendingAtlasUpload {
+            is_r8,
+            x: 0,
+            y: 0,
+            width: w,
+            height: h,
+            bytes: pixels[..expected_bytes].to_vec(),
+        });
+        Ok(tid)
     }
 
-    fn upload_texture_subrect(
+    fn try_upload_texture_subrect(
         &mut self,
         id: TextureId,
         atlas_width: u32,
@@ -877,9 +933,9 @@ impl RenderBackend for VulkanRenderer {
         height: u32,
         format: PixelFormat,
         atlas_pixels: &[u8],
-    ) {
+    ) -> io::Result<()> {
         if width == 0 || height == 0 {
-            return;
+            return Ok(());
         }
         let is_r8 = format == PixelFormat::R8;
         let cur = if is_r8 {
@@ -892,95 +948,33 @@ impl RenderBackend for VulkanRenderer {
             || x.saturating_add(width) > atlas_width
             || y.saturating_add(height) > atlas_height
         {
-            let _ = self.upload_texture(Some(id), atlas_width, atlas_height, format, atlas_pixels);
-            return;
+            let _ =
+                self.try_upload_texture(Some(id), atlas_width, atlas_height, format, atlas_pixels)?;
+            return Ok(());
         }
 
         let bpp: usize = if is_r8 { 1 } else { 4 };
         let sub_row_bytes = (width as usize) * bpp;
         let sub_total = sub_row_bytes * (height as usize);
         let atlas_stride = (atlas_width as usize) * bpp;
-        if (sub_total as u64) > self.staging_buf.size
-            && self.recreate_staging_buffer(sub_total as u64).is_err()
-        {
-            return;
-        }
-
+        let mut packed = vec![0_u8; sub_total];
         for row in 0..(height as usize) {
             let src_off = ((y as usize) + row) * atlas_stride + (x as usize) * bpp;
             if src_off + sub_row_bytes <= atlas_pixels.len() {
-                // SAFETY: staging_buf is persistently mapped with size >= sub_total.
-                unsafe {
-                    ptr::copy_nonoverlapping(
-                        atlas_pixels.as_ptr().add(src_off),
-                        self.staging_buf.mapped.add(row * sub_row_bytes),
-                        sub_row_bytes,
-                    );
-                }
+                let dst_off = row * sub_row_bytes;
+                packed[dst_off..dst_off + sub_row_bytes]
+                    .copy_from_slice(&atlas_pixels[src_off..src_off + sub_row_bytes]);
             }
         }
-        let _ = self.flush_staging();
-
-        let (img, old_layout) = if is_r8 {
-            (self.r8_atlas_img.image, self.r8_atlas_img.layout)
-        } else {
-            (self.rgba_atlas_img.image, self.rgba_atlas_img.layout)
-        };
-
-        let _ = self.record_and_submit(|fns, cmd| {
-            cmd_transition(
-                fns,
-                cmd,
-                img,
-                old_layout,
-                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            );
-            let copy = VkBufferImageCopy {
-                buffer_offset: 0,
-                buffer_row_length: 0,
-                buffer_image_height: 0,
-                image_subresource: VkImageSubresourceLayers {
-                    aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
-                    mip_level: 0,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                },
-                image_offset: VkOffset3D {
-                    x: x as i32,
-                    y: y as i32,
-                    z: 0,
-                },
-                image_extent: VkExtent3D {
-                    width,
-                    height,
-                    depth: 1,
-                },
-            };
-            // SAFETY: valid sub-rectangle buffer-to-image upload.
-            unsafe {
-                (fns.cmd_copy_buffer_to_image)(
-                    cmd,
-                    self.staging_buf.buffer,
-                    img,
-                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                    1,
-                    &raw const copy,
-                );
-            }
-            cmd_transition(
-                fns,
-                cmd,
-                img,
-                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            );
+        self.pending_uploads.push(PendingAtlasUpload {
+            is_r8,
+            x,
+            y,
+            width,
+            height,
+            bytes: packed,
         });
-
-        if is_r8 {
-            self.r8_atlas_img.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        } else {
-            self.rgba_atlas_img.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        }
+        Ok(())
     }
 
     fn render(&mut self, list: &DisplayList) -> io::Result<FrameStats> {
@@ -1008,6 +1002,36 @@ impl RenderBackend for VulkanRenderer {
             }
         }
 
+        // Pack any pending atlas uploads into `staging_buf` once so atlas transfers and frame
+        // rendering execute inside a single `vkQueueSubmit` without extra fence stalls.
+        let mut staged_uploads: Vec<(bool, u64, u32, u32, u32, u32)> = Vec::new();
+        if !self.pending_uploads.is_empty() {
+            let mut total_bytes = 0_u64;
+            for u in &self.pending_uploads {
+                total_bytes = (total_bytes + 3) & !3;
+                staged_uploads.push((u.is_r8, total_bytes, u.x, u.y, u.width, u.height));
+                total_bytes += u.bytes.len() as u64;
+            }
+            if total_bytes > self.staging_buf.size {
+                self.recreate_staging_buffer(total_bytes)?;
+            }
+            for (u, &(_, offset, _, _, _, _)) in
+                self.pending_uploads.iter().zip(staged_uploads.iter())
+            {
+                if !u.bytes.is_empty() {
+                    // SAFETY: `staging_buf.mapped` is valid for at least `total_bytes`.
+                    unsafe {
+                        ptr::copy_nonoverlapping(
+                            u.bytes.as_ptr(),
+                            self.staging_buf.mapped.add(offset as usize),
+                            u.bytes.len(),
+                        );
+                    }
+                }
+            }
+            self.flush_staging()?;
+        }
+
         // Update blur descriptor to sample the active target image.
         self.update_descriptors();
 
@@ -1024,10 +1048,98 @@ impl RenderBackend for VulkanRenderer {
         let up_view = self.blur_pong.view;
         let blur_w = self.blur_ping.width;
         let blur_h = self.blur_ping.height;
+        let r8_img = self.r8_atlas_img.image;
+        let mut r8_layout = self.r8_atlas_img.layout;
+        let rgba_img = self.rgba_atlas_img.image;
+        let mut rgba_layout = self.rgba_atlas_img.layout;
+        let staging_buffer = self.staging_buf.buffer;
+        let ts_pool = self.timestamp_pool;
 
         let mut draw_calls = 0_u32;
 
-        self.record_and_submit(|fns, cmd| {
+        let (submit_done, fence_wait_us) = self.record_and_submit_timed(|fns, cmd| {
+            if let Some(pool) = ts_pool {
+                // SAFETY: resetting and writing start timestamp on valid query pool.
+                unsafe {
+                    (fns.cmd_reset_query_pool)(cmd, pool, 0, 2);
+                    (fns.cmd_write_timestamp)(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, pool, 0);
+                }
+            }
+
+            // Record batched atlas transfers before any fragment shader samples the atlases.
+            let mut touched_r8 = false;
+            let mut touched_rgba = false;
+            for &(is_r8, buf_offset, ux, uy, uw, uh) in &staged_uploads {
+                let (img, layout_ref, touched) = if is_r8 {
+                    (r8_img, &mut r8_layout, &mut touched_r8)
+                } else {
+                    (rgba_img, &mut rgba_layout, &mut touched_rgba)
+                };
+                if *layout_ref != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL {
+                    cmd_transition(
+                        fns,
+                        cmd,
+                        img,
+                        *layout_ref,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    );
+                    *layout_ref = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                }
+                let copy = VkBufferImageCopy {
+                    buffer_offset: buf_offset,
+                    buffer_row_length: 0,
+                    buffer_image_height: 0,
+                    image_subresource: VkImageSubresourceLayers {
+                        aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    },
+                    image_offset: VkOffset3D {
+                        x: ux as i32,
+                        y: uy as i32,
+                        z: 0,
+                    },
+                    image_extent: VkExtent3D {
+                        width: uw,
+                        height: uh,
+                        depth: 1,
+                    },
+                };
+                // SAFETY: valid batched buffer-to-image copy from `staging_buf`.
+                unsafe {
+                    (fns.cmd_copy_buffer_to_image)(
+                        cmd,
+                        staging_buffer,
+                        img,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        1,
+                        &raw const copy,
+                    );
+                }
+                *touched = true;
+            }
+            if touched_r8 {
+                cmd_transition(
+                    fns,
+                    cmd,
+                    r8_img,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                );
+                r8_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            }
+            if touched_rgba {
+                cmd_transition(
+                    fns,
+                    cmd,
+                    rgba_img,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                );
+                rgba_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            }
+
             let mut cur_layout = target_old_layout;
             let mut first_pass = true;
 
@@ -1200,15 +1312,29 @@ impl RenderBackend for VulkanRenderer {
 
             // Transition final frame to GENERAL so Wayland DMA-BUF compositor can scan it out directly.
             cmd_transition(fns, cmd, target_image, cur_layout, VK_IMAGE_LAYOUT_GENERAL);
+
+            if let Some(pool) = ts_pool {
+                // SAFETY: writing end timestamp on valid query pool.
+                unsafe {
+                    (fns.cmd_write_timestamp)(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, 1);
+                }
+            }
         })?;
 
+        self.r8_atlas_img.layout = r8_layout;
+        self.rgba_atlas_img.layout = rgba_layout;
+        self.pending_uploads.clear();
         self.targets[self.active_target].layout = VK_IMAGE_LAYOUT_GENERAL;
+
+        let cpu_time_us = submit_done.saturating_duration_since(start).as_micros() as u64;
+        let gpu_time_us = self.read_gpu_timestamp_us();
 
         Ok(FrameStats {
             draw_calls,
             instances: total_instances,
-            cpu_time_us: start.elapsed().as_micros() as u64,
-            gpu_time_us: 0,
+            cpu_time_us,
+            gpu_time_us,
+            fence_wait_us,
         })
     }
 }
@@ -1240,6 +1366,9 @@ impl Drop for VulkanRenderer {
             );
             (self.fns.destroy_sampler)(self.device, self.glyph_sampler, ptr::null());
             (self.fns.destroy_sampler)(self.device, self.sampler, ptr::null());
+            if let Some(pool) = self.timestamp_pool {
+                (self.fns.destroy_query_pool)(self.device, pool, ptr::null());
+            }
             (self.fns.destroy_fence)(self.device, self.fence, ptr::null());
             (self.fns.destroy_command_pool)(self.device, self.cmd_pool, ptr::null());
             (self.fns.destroy_device)(self.device, ptr::null());
@@ -1254,10 +1383,46 @@ mod tests {
     use crate::{BackdropBlur, BoxShadow, Brush, Quad};
     use iney_math::{Color, Corners, Point, Rect};
 
+    fn require_vulkan_in_ci() -> bool {
+        matches!(
+            std::env::var("INEY_REQUIRE_VULKAN").as_deref(),
+            Ok("1" | "true" | "TRUE" | "yes")
+        )
+    }
+
+    fn require_dmabuf_in_ci() -> bool {
+        matches!(
+            std::env::var("INEY_REQUIRE_DMABUF").as_deref(),
+            Ok("1" | "true" | "TRUE" | "yes")
+        )
+    }
+
+    fn init_vulkan_or_skip(
+        test_name: &str,
+        res: io::Result<VulkanRenderer>,
+    ) -> Option<VulkanRenderer> {
+        match res {
+            Ok(vk) => Some(vk),
+            Err(err) => {
+                assert!(
+                    !require_vulkan_in_ci(),
+                    "{test_name}: INEY_REQUIRE_VULKAN is set, but Vulkan initialization failed: {err}"
+                );
+                eprintln!(
+                    "[iney-render] SKIP {test_name} (no Vulkan GPU; set INEY_REQUIRE_VULKAN=1 to require): {err}"
+                );
+                None
+            }
+        }
+    }
+
     #[test]
     fn live_vulkan_1_3_gpu_renders_sdf_gradient_shadow_and_blur() {
-        let Ok(mut vk) = VulkanRenderer::new(160, 120, 1.0, false) else {
-            return; // skip cleanly on headless CI without GPU
+        let Some(mut vk) = init_vulkan_or_skip(
+            "live_vulkan_1_3_gpu_renders_sdf_gradient_shadow_and_blur",
+            VulkanRenderer::new(160, 120, 1.0, false),
+        ) else {
+            return;
         };
         let mut list = DisplayList::default();
         list.clear(Color::from_hex(0x0010_141E));
@@ -1308,10 +1473,20 @@ mod tests {
 
     #[test]
     fn live_vulkan_dmabuf_export_produces_valid_fd_and_stride() {
-        let Ok(mut vk) = VulkanRenderer::new(128, 128, 1.0, true) else {
+        let Some(mut vk) = init_vulkan_or_skip(
+            "live_vulkan_dmabuf_export_produces_valid_fd_and_stride",
+            VulkanRenderer::new(128, 128, 1.0, true),
+        ) else {
             return;
         };
         if !vk.supports_dmabuf_export() {
+            assert!(
+                !require_dmabuf_in_ci(),
+                "INEY_REQUIRE_DMABUF is set, but DMA-BUF export is unavailable on this GPU"
+            );
+            eprintln!(
+                "[iney-render] SKIP live_vulkan_dmabuf_export_produces_valid_fd_and_stride (DMA-BUF unavailable; set INEY_REQUIRE_DMABUF=1 to require)"
+            );
             return;
         }
         let info = vk.dmabuf_target(0).expect("exported dmabuf slot 0");
@@ -1328,7 +1503,10 @@ mod tests {
 
     #[test]
     fn live_vulkan_grows_ssbo_past_initial_8192_instances() {
-        let Ok(mut vk) = VulkanRenderer::new(420, 380, 1.0, false) else {
+        let Some(mut vk) = init_vulkan_or_skip(
+            "live_vulkan_grows_ssbo_past_initial_8192_instances",
+            VulkanRenderer::new(420, 380, 1.0, false),
+        ) else {
             return;
         };
         let mut list = DisplayList::default();
@@ -1351,7 +1529,10 @@ mod tests {
 
     #[test]
     fn live_vulkan_on_demand_grows_targets_ssbo_and_blur_lazily() {
-        let Ok(mut vk) = VulkanRenderer::new_for_window(160, 120, 1.0, true) else {
+        let Some(mut vk) = init_vulkan_or_skip(
+            "live_vulkan_on_demand_grows_targets_ssbo_and_blur_lazily",
+            VulkanRenderer::new_for_window(160, 120, 1.0, true),
+        ) else {
             return;
         };
         assert_eq!(vk.targets.len(), 1);
@@ -1400,5 +1581,109 @@ mod tests {
         assert_eq!((vk.blur_ping.width, vk.blur_ping.height), (80, 60));
         vk.render(&list).expect("render after resize");
         assert_eq!((vk.blur_ping.width, vk.blur_ping.height), (100, 70));
+    }
+
+    #[test]
+    fn live_vulkan_atlas_resize_failure_preserves_old_image_and_retries_cleanly() {
+        let Some(mut vk) = init_vulkan_or_skip(
+            "live_vulkan_atlas_resize_failure_preserves_old_image_and_retries_cleanly",
+            VulkanRenderer::new(128, 128, 1.0, false),
+        ) else {
+            return;
+        };
+
+        // 1. Upload initial 32x32 RGBA atlas.
+        let small = vec![0xFF_u8; 32 * 32 * 4];
+        let tid = vk
+            .try_upload_texture(None, 32, 32, PixelFormat::Rgba8, &small)
+            .expect("initial 32x32 atlas upload");
+        let old_handle = vk.rgba_atlas_img.image;
+        assert_eq!(
+            (vk.rgba_atlas_img.width, vk.rgba_atlas_img.height),
+            (32, 32)
+        );
+
+        // 2. Inject allocation failure when resizing to 64x64 -> must return Err and keep old handle intact.
+        let big = vec![0x80_u8; 64 * 64 * 4];
+        vk.fail_next_atlas_alloc = true;
+        let err = vk
+            .try_upload_texture(Some(tid), 64, 64, PixelFormat::Rgba8, &big)
+            .expect_err("injected resize failure must propagate");
+        assert_eq!(err.kind(), io::ErrorKind::OutOfMemory);
+        assert_eq!(vk.rgba_atlas_img.image, old_handle);
+        assert_eq!(
+            (vk.rgba_atlas_img.width, vk.rgba_atlas_img.height),
+            (32, 32)
+        );
+
+        // 3. Rendering with the preserved 32x32 atlas still works cleanly (no dangling handle).
+        let mut list = DisplayList::default();
+        list.clear(Color::BLACK);
+        vk.render(&list).expect("render after failed atlas resize");
+
+        // 4. Retry resize succeeds, replaces image cleanly, and Drop frees each handle once.
+        vk.try_upload_texture(Some(tid), 64, 64, PixelFormat::Rgba8, &big)
+            .expect("retry 64x64 atlas upload");
+        assert_eq!(
+            (vk.rgba_atlas_img.width, vk.rgba_atlas_img.height),
+            (64, 64)
+        );
+        vk.render(&list).expect("render after successful retry");
+    }
+
+    #[test]
+    fn live_vulkan_timestamps_and_batched_atlas_upload_in_single_submit() {
+        let Some(mut vk) = init_vulkan_or_skip(
+            "live_vulkan_timestamps_and_batched_atlas_upload_in_single_submit",
+            VulkanRenderer::new(128, 128, 1.0, false),
+        ) else {
+            return;
+        };
+
+        // Upload RGBA atlas (full + subrect update) -> staged into pending_uploads without extra submit!
+        let mut atlas = vec![0_u8; 32 * 32 * 4];
+        let tid = vk
+            .try_upload_texture(None, 32, 32, PixelFormat::Rgba8, &atlas)
+            .expect("stage full RGBA atlas");
+        // Paint solid bright green into subrect (0, 0, 16, 16).
+        for y in 0..16 {
+            for x in 0..16 {
+                let off = (y * 32 + x) * 4;
+                atlas[off..off + 4].copy_from_slice(&[0, 255, 0, 255]);
+            }
+        }
+        vk.try_upload_texture_subrect(tid, 32, 32, 0, 0, 16, 16, PixelFormat::Rgba8, &atlas)
+            .expect("stage RGBA subrect");
+        assert_eq!(vk.pending_uploads.len(), 2);
+
+        let mut list = DisplayList::default();
+        list.clear(Color::BLACK);
+        list.push_textured_quad(crate::TexturedQuad {
+            bounds: Rect::new(16.0, 16.0, 96.0, 96.0),
+            uv: Rect::new(0.0, 0.0, 0.5, 0.5),
+            tint: Color::WHITE,
+            texture: tid,
+            corners: Corners::ZERO,
+            is_alpha_mask: false,
+        });
+
+        let stats = vk.render(&list).expect("batched upload + render");
+        assert!(vk.pending_uploads.is_empty());
+        assert_eq!(stats.instances, 1);
+        if vk.timestamp_pool.is_some() {
+            assert!(
+                stats.gpu_time_us > 0,
+                "GPU timestamp query pool is active; expected real gpu_time_us > 0, got {stats:?}"
+            );
+        }
+
+        // Verify the green subrect actually reached the GPU texture and rendered into the center!
+        let rgba = vk.readback_rgba8().expect("readback");
+        let center = (64 * 128 + 64) * 4;
+        assert!(
+            rgba[center + 1] > 200 && rgba[center] < 30 && rgba[center + 2] < 30,
+            "expected batched green texture pixel at center, got {:?}",
+            &rgba[center..center + 4]
+        );
     }
 }

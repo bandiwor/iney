@@ -17,7 +17,7 @@ pub mod tree_view;
 pub use buttons::{
     ButtonSize, ButtonVariant, action_button, async_button, badge, button, icon_button,
 };
-pub use data_table::{ColumnSort, DataTableState, TableColumn, data_table};
+pub use data_table::{ColumnSort, DataTableState, TableColumn, data_table, data_table_async};
 pub use dnd::file_drop_zone;
 pub use extras::{
     AvatarStatus, CommandItem, alert_banner, avatar, breadcrumb, chip, command_palette, divider,
@@ -31,8 +31,10 @@ pub use file_dialog::{
     FileDialogConfig, FileDialogResult, FileDialogState, FileEntry, FileFilter, FilePredicate,
     FileSelectionMode, FileSortKey, QuickPlace, SortOrder, file_dialog, glob_matches,
 };
-pub use forms::{checkbox, field_input, radio_group, select, slider, switch, text_area};
-pub use markdown::{markdown_view, rich_palette, rich_text_view};
+pub use forms::{
+    checkbox, field_input, radio_group, select, slider, slider_with_format, switch, text_area,
+};
+pub use markdown::{markdown_view, markdown_view_with_limits, rich_palette, rich_text_view};
 pub use navigation::{accordion_item, adaptive_split, card, navigation_drawer, tabs};
 pub use overlays::{
     MenuEntry, anchored_popover, confirm_dialog_async, dialog, menu, with_hover_card, with_tooltip,

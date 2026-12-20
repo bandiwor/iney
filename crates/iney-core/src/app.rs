@@ -8,9 +8,13 @@ use std::time::{Duration, Instant};
 
 use iney_math::{Color, Point, Size};
 use iney_platform::{
-    Key, Modifiers, MouseButton, PlatformBackend, PlatformEvent, SystemPreferences, WindowConfig,
+    Key, Modifiers, MouseButton, PlatformBackend, PlatformEvent, SystemPreferences, TouchPhase,
+    WindowConfig,
 };
-use iney_reactive::{Signal, create_signal, drain_cross_thread_updates, set_wake_callback};
+use iney_reactive::{
+    ScopeId, Signal, create_scope, create_signal, dispose_scope, drain_cross_thread_updates,
+    set_wake_callback, with_scope,
+};
 use iney_render::{CpuRenderer, DisplayList, FrameStats, RenderBackend};
 use iney_runtime::{
     Executor, active_local_task_count, has_ready_local_tasks, next_local_timeout,
@@ -173,6 +177,31 @@ pub fn current_rss_mb() -> f32 {
     0.0
 }
 
+/// RAII guard disposing a dedicated per-app reactive [`ScopeId`] on drop (including early errors
+/// or panics during startup).
+struct AppScopeGuard(Option<ScopeId>);
+
+impl AppScopeGuard {
+    const fn new(scope: ScopeId) -> Self {
+        Self(Some(scope))
+    }
+
+    fn into_scope(mut self) -> ScopeId {
+        let Some(id) = self.0.take() else {
+            unreachable!()
+        };
+        id
+    }
+}
+
+impl Drop for AppScopeGuard {
+    fn drop(&mut self) {
+        if let Some(scope) = self.0.take() {
+            dispose_scope(scope);
+        }
+    }
+}
+
 /// Deterministic headless application host powered by `CpuRenderer` for fast automated testing
 /// and PNG visual-regression snapshots without needing a display server or GPU.
 pub struct HeadlessApp {
@@ -182,6 +211,7 @@ pub struct HeadlessApp {
     display_list: DisplayList,
     clear_color: Color,
     telemetry: Signal<PerfTelemetry>,
+    app_scope: ScopeId,
 }
 
 impl std::fmt::Debug for HeadlessApp {
@@ -189,6 +219,12 @@ impl std::fmt::Debug for HeadlessApp {
         f.debug_struct("HeadlessApp")
             .field("scene", &self.scene)
             .finish_non_exhaustive()
+    }
+}
+
+impl Drop for HeadlessApp {
+    fn drop(&mut self) {
+        dispose_scope(self.app_scope);
     }
 }
 
@@ -205,13 +241,18 @@ impl HeadlessApp {
             (height as f32) / scale_factor.max(0.5),
         );
         let mut scene = Scene::new(logical, scale_factor);
-        let telemetry = create_signal(PerfTelemetry {
-            backend: "CPU Headless",
-            ..PerfTelemetry::default()
+        let (app_scope, ()) = create_scope(|_| {});
+        let scope_guard = AppScopeGuard::new(app_scope);
+        let telemetry = with_scope(app_scope, || {
+            let telemetry = create_signal(PerfTelemetry {
+                backend: "CPU Headless",
+                ..PerfTelemetry::default()
+            });
+            let view = build(telemetry, &scene);
+            let root = view.mount(&mut scene);
+            scene.set_root(root);
+            telemetry
         });
-        let view = build(telemetry, &scene);
-        let root = view.mount(&mut scene);
-        scene.set_root(root);
 
         Self {
             scene,
@@ -220,6 +261,7 @@ impl HeadlessApp {
             display_list: DisplayList::default(),
             clear_color,
             telemetry,
+            app_scope: scope_guard.into_scope(),
         }
     }
 
@@ -320,7 +362,7 @@ impl HeadlessApp {
         self.display_list.clear(self.clear_color);
         self.scene
             .paint(&mut self.text_engine, &mut self.display_list);
-        self.text_engine.sync_atlases(&mut self.renderer);
+        self.text_engine.try_sync_atlases(&mut self.renderer)?;
         let stats = self.renderer.render(&self.display_list)?;
         let elapsed_ms = start.elapsed().as_secs_f32() * 1000.0;
         self.telemetry.set(PerfTelemetry {
@@ -389,6 +431,10 @@ impl HeadlessApp {
         self.scene.handle_scroll(0.0, delta_y);
     }
 
+    pub fn touch(&mut self, touch_id: i32, phase: TouchPhase, pos: Point) {
+        self.scene.handle_touch(touch_id, phase, pos);
+    }
+
     pub fn press_key(&mut self, key: Key, modifiers: Modifiers, text: Option<&str>) {
         self.scene.handle_key(key, true, modifiers, text, None);
     }
@@ -417,14 +463,19 @@ impl HeadlessApp {
 #[cfg(target_os = "linux")]
 pub mod desktop {
     use super::{
-        Color, CpuRenderer, DisplayList, Duration, Instant, Key, Modifiers, PerfTelemetry,
-        PlatformBackend, PlatformEvent, RenderBackend, Scene, Signal, Size, TextEngine, View,
-        WindowConfig, create_signal, current_rss_mb, drain_cross_thread_updates, set_wake_callback,
+        AppScopeGuard, Color, CpuRenderer, DisplayList, Duration, Instant, Key, Modifiers,
+        PerfTelemetry, PlatformBackend, PlatformEvent, RenderBackend, Scene, Signal, Size,
+        TextEngine, View, WindowConfig, create_scope, create_signal, current_rss_mb,
+        drain_cross_thread_updates, set_wake_callback, with_scope,
     };
     use std::io;
 
+    use crate::NodeId;
     use crate::scene::WindowCommand;
-    use iney_platform::linux::{DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888, WaylandPlatform};
+    use iney_platform::linux::{
+        ClipboardPoll, ClipboardRead, DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888, PendingClipboard,
+        WaylandPlatform,
+    };
     use iney_render::VulkanRenderer;
     use iney_runtime::{
         Interest, Reactor, Token, attach_local_reactor_waker, has_ready_local_tasks,
@@ -441,6 +492,12 @@ pub mod desktop {
     }
 
     const WAYLAND_TOKEN: Token = Token(1);
+    const CLIPBOARD_TOKEN: Token = Token(2);
+
+    struct ActiveClipboardPaste {
+        pending: PendingClipboard,
+        target_node: Option<NodeId>,
+    }
 
     struct HeldKey {
         key: Key,
@@ -546,13 +603,18 @@ pub mod desktop {
         let mut scene = Scene::new(initial_size, 1.0);
         scene.set_preferences(platform.preferences());
 
-        let telemetry = create_signal(PerfTelemetry {
-            backend: "Initializing",
-            ..PerfTelemetry::default()
+        let (app_scope, ()) = create_scope(|_| {});
+        let app_scope_guard = AppScopeGuard::new(app_scope);
+        let telemetry = with_scope(app_scope, || {
+            let telemetry = create_signal(PerfTelemetry {
+                backend: "Initializing",
+                ..PerfTelemetry::default()
+            });
+            let view = build(telemetry, &scene);
+            let root = view.mount(&mut scene);
+            scene.set_root(root);
+            telemetry
         });
-        let view = build(telemetry, &scene);
-        let root = view.mount(&mut scene);
-        scene.set_root(root);
 
         let mut text_engine = TextEngine::new();
         let mut display_list = DisplayList::default();
@@ -606,8 +668,27 @@ pub mod desktop {
         let mut is_maximized = false;
         let mut held_key: Option<HeldKey> = None;
         let mut last_anim_tick: Option<Instant> = None;
+        let mut pending_paste: Option<ActiveClipboardPaste> = None;
 
         while running {
+            // Advance any in-flight non-blocking Wayland clipboard read (zero UI-thread stalls).
+            if let Some(mut active) = pending_paste.take() {
+                match active.pending.poll_read() {
+                    ClipboardPoll::Ready(text) => {
+                        let _ = reactor.deregister(active.pending.raw_fd(), CLIPBOARD_TOKEN);
+                        if scene.handle_paste_text(active.target_node, &text) {
+                            dirty = true;
+                        }
+                    }
+                    ClipboardPoll::Aborted => {
+                        let _ = reactor.deregister(active.pending.raw_fd(), CLIPBOARD_TOKEN);
+                    }
+                    ClipboardPoll::Pending => {
+                        pending_paste = Some(active);
+                    }
+                }
+            }
+
             platform.dispatch_events(&mut platform_events)?;
             drain_cross_thread_updates();
             let _ = tick_local();
@@ -655,6 +736,14 @@ pub mod desktop {
                     } => {
                         scene.handle_scroll(delta_x, delta_y);
                     }
+                    PlatformEvent::Touch {
+                        id,
+                        phase,
+                        position,
+                        ..
+                    } => {
+                        scene.handle_touch(id, phase, position);
+                    }
                     PlatformEvent::KeyInput {
                         key,
                         pressed,
@@ -662,15 +751,44 @@ pub mod desktop {
                         text,
                         ..
                     } => {
-                        let clip = if pressed
+                        let mut clip_ready = None;
+                        if pressed
                             && modifiers.ctrl
                             && matches!(key, Key::Character('v' | 'V'))
+                            && scene.is_text_input_focused()
                         {
-                            platform.clipboard_text()
-                        } else {
-                            None
-                        };
-                        scene.handle_key(key, pressed, modifiers, text.as_deref(), clip);
+                            // Cancel any previous pending clipboard transfer before starting a new one.
+                            if let Some(old) = pending_paste.take() {
+                                let _ = reactor.deregister(old.pending.raw_fd(), CLIPBOARD_TOKEN);
+                            }
+                            match platform.begin_clipboard_read() {
+                                ClipboardRead::Ready(s) => clip_ready = Some(s),
+                                ClipboardRead::Pending(mut pending) => {
+                                    // Try an immediate non-blocking drain in case peer already wrote.
+                                    match pending.poll_read() {
+                                        ClipboardPoll::Ready(s) => clip_ready = Some(s),
+                                        ClipboardPoll::Aborted => {}
+                                        ClipboardPoll::Pending => {
+                                            if reactor
+                                                .register(
+                                                    pending.raw_fd(),
+                                                    CLIPBOARD_TOKEN,
+                                                    Interest::READABLE,
+                                                )
+                                                .is_ok()
+                                            {
+                                                pending_paste = Some(ActiveClipboardPaste {
+                                                    pending,
+                                                    target_node: scene.focused_node(),
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                                ClipboardRead::Empty => {}
+                            }
+                        }
+                        scene.handle_key(key, pressed, modifiers, text.as_deref(), clip_ready);
                         if let Some(copy_text) = scene.take_clipboard_write() {
                             platform.set_clipboard_text(copy_text);
                         }
@@ -890,7 +1008,7 @@ pub mod desktop {
                             vk.try_resize(Size::new(pw as f32, ph as f32), scale)?;
                             vk.prepare_target(cur_slot)?;
                             if display_list.has_textured_quads() {
-                                text_engine.sync_atlases(vk);
+                                text_engine.try_sync_atlases(vk)?;
                             }
                             let stats = vk.render(&display_list)?;
 
@@ -924,7 +1042,7 @@ pub mod desktop {
                         ActiveRenderer::VulkanShm { vk } => {
                             vk.try_resize(Size::new(pw as f32, ph as f32), scale)?;
                             if display_list.has_textured_quads() {
-                                text_engine.sync_atlases(vk);
+                                text_engine.try_sync_atlases(vk)?;
                             }
                             let stats = vk.render(&display_list)?;
                             platform.present_shm_with(window_id, pw, ph, |dst| {
@@ -935,7 +1053,7 @@ pub mod desktop {
                         ActiveRenderer::Cpu { cpu } => {
                             cpu.resize(Size::new(pw as f32, ph as f32), scale);
                             if display_list.has_textured_quads() {
-                                text_engine.sync_atlases(cpu);
+                                text_engine.try_sync_atlases(cpu)?;
                             }
                             let stats = cpu.render(&display_list)?;
                             platform.present_shm_rgba8(window_id, pw, ph, cpu.pixels_rgba8())?;
@@ -1012,10 +1130,13 @@ pub mod desktop {
             let repeat_wait = held_key
                 .as_ref()
                 .map(|h| h.next_repeat.saturating_duration_since(Instant::now()));
+            let paste_wait = pending_paste
+                .as_ref()
+                .map(|p| p.pending.remaining_timeout());
             let base_wait = if has_ready_local_tasks() {
                 Some(Duration::ZERO)
             } else {
-                min_duration(next_local_timeout(), repeat_wait)
+                min_duration(min_duration(next_local_timeout(), repeat_wait), paste_wait)
             };
             let timeout = if max_frames.is_some() && configured && !waiting_for_buffer_release {
                 Some(Duration::ZERO)
@@ -1030,7 +1151,10 @@ pub mod desktop {
             let _ = reactor.poll(&mut io_events, timeout)?;
         }
 
+        let final_telemetry = telemetry.get_untracked();
+        drop(scene);
+        drop(app_scope_guard);
         platform.destroy_window(window_id);
-        Ok(telemetry.get_untracked())
+        Ok(final_telemetry)
     }
 }

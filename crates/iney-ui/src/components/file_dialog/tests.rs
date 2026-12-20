@@ -484,3 +484,98 @@ fn file_dialog_ui_renders_and_handles_clicks_across_themes_modes_and_widths() {
         app.save_png(&narrow_png).expect("save narrow png");
     }
 }
+
+#[test]
+fn file_dialog_back_forward_clears_single_selection_checks_existence_and_scans_async() {
+    use iney_runtime::{reset_local_executor, tick_local};
+    use std::time::{Duration, Instant};
+
+    reset_runtime();
+    reset_local_executor();
+    let tree = TempTree::new("phase2-nav-async");
+
+    // 1. R1-9: SingleFile selection is cleared on go_back / go_forward just like navigate_to,
+    //    and confirming a file deleted externally returns None + error message.
+    let cfg = create_signal(
+        FileDialogConfig::new(FileSelectionMode::SingleFile)
+            .initial_dir(tree.path())
+            .filter(FileFilter::all()),
+    );
+    let state = FileDialogState::new(cfg);
+
+    let sub = tree.path().join("crates_src");
+    state.navigate_to(sub.clone());
+    let lib_entry = state
+        .filtered_entries
+        .get_untracked()
+        .into_iter()
+        .find(|e| e.name == "lib.rs")
+        .expect("lib.rs");
+    state.toggle_path_selection(&lib_entry);
+    assert_eq!(state.selected.get_untracked(), vec![sub.join("lib.rs")]);
+
+    // Going back in SingleFile mode must clear stale selection from previous directory.
+    state.go_back();
+    assert!(
+        state.selected.get_untracked().is_empty(),
+        "go_back must clear selection in SingleFile mode"
+    );
+
+    // Select Cargo.toml, then go forward -> selection must clear again.
+    let cargo_entry = state
+        .filtered_entries
+        .get_untracked()
+        .into_iter()
+        .find(|e| e.name == "Cargo.toml")
+        .expect("Cargo.toml");
+    state.toggle_path_selection(&cargo_entry);
+    assert_eq!(state.selected.get_untracked().len(), 1);
+    state.go_forward();
+    assert!(
+        state.selected.get_untracked().is_empty(),
+        "go_forward must clear selection in SingleFile mode"
+    );
+
+    // Select a file, delete it externally, then try_confirm -> must fail gracefully.
+    let mod_entry = state
+        .filtered_entries
+        .get_untracked()
+        .into_iter()
+        .find(|e| e.name == "mod.rs")
+        .expect("mod.rs");
+    state.toggle_path_selection(&mod_entry);
+    fs::remove_file(sub.join("mod.rs")).expect("remove mod.rs");
+    assert!(
+        state.try_confirm().is_none(),
+        "try_confirm must reject files deleted on disk"
+    );
+    assert!(
+        state.error_message.get_untracked().is_some(),
+        "try_confirm must report missing path error"
+    );
+
+    // 2. R1-Perf-1: rapid navigate_to_async calls cancel superseded scan and apply only latest dir.
+    let assets = tree.path().join("assets_dir");
+    state.navigate_to_async(tree.path().to_path_buf());
+    state.navigate_to_async(assets.clone());
+    assert!(state.is_loading.get_untracked());
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while state.is_loading.get_untracked() && Instant::now() < deadline {
+        let _ = tick_local();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(!state.is_loading.get_untracked(), "async scan must finish");
+    assert_eq!(state.current_dir.get_untracked(), assets);
+    let names: Vec<String> = state
+        .filtered_entries
+        .get_untracked()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(
+        names,
+        vec![String::from("banner.png")],
+        "latest async directory scan must win cleanly without stale overwrite"
+    );
+}

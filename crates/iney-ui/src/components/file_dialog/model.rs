@@ -608,7 +608,7 @@ pub fn scan_directory(dir: &Path) -> Result<Vec<FileEntry>, String> {
 
 /// Sorts entries keeping directories cleanly grouped ahead of files.
 pub fn sort_entries(entries: &mut [FileEntry], key: FileSortKey, order: SortOrder) {
-    entries.sort_by(|a, b| {
+    entries.sort_unstable_by(|a, b| {
         // Directories always appear first for predictable desktop file-manager scanning.
         let dir_ord = b.is_dir.cmp(&a.is_dir);
         if dir_ord != Ordering::Equal {

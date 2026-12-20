@@ -8,6 +8,8 @@
 mod clipboard;
 mod events;
 
+pub use clipboard::{ClipboardPoll, ClipboardRead, MAX_CLIPBOARD_BYTES, PendingClipboard};
+
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::num::NonZeroU32;

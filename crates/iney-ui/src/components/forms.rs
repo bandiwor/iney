@@ -55,6 +55,7 @@ pub fn field_input(
         .rounded(10.0)
         .font_size(14.0)
         .aria_label(label_str)
+        .bind_text(move || value.get())
         .bind_invalid(move || committed.get() && validator_invalid(&value.get()).is_some())
         .bind_bg(move || theme.get().surface_elevated)
         .bind_text_color(move || theme.get().text)
@@ -140,6 +141,7 @@ pub fn text_area(
             .rounded(10.0)
             .font_size(14.0)
             .aria_label(label_str)
+            .bind_text(move || value.get())
             .bind_bg(move || theme.get().surface_elevated)
             .bind_text_color(move || theme.get().text)
             .bind_border(1.0, move || theme.get().border_subtle)
@@ -337,9 +339,22 @@ pub fn radio_group(theme: Theme, options: &[&str], selected: Signal<usize>) -> V
     group
 }
 
+fn decimal_places_for_step(step: f32) -> usize {
+    if !step.is_finite() || step <= 0.0 {
+        return 2;
+    }
+    if (step - step.round()).abs() < 1e-6 {
+        return 0;
+    }
+    let formatted = format!("{step:.4}");
+    formatted
+        .split_once('.')
+        .map_or(0, |(_, frac)| frac.trim_end_matches('0').len())
+}
+
 /// Interactive range slider supporting click, continuous hold-and-drag scrubbing (even when the
-/// pointer drifts off-track), visible high-contrast thumb, and full keyboard navigation
-/// (`Arrow*`, `PageUp`/`PageDown`, `Home`/`End`).
+/// pointer drifts off-track), visible high-contrast thumb, step-aware value formatting, and full
+/// keyboard navigation (`Arrow*`, `PageUp`/`PageDown`, `Home`/`End`).
 pub fn slider(
     theme: Theme,
     label: impl Into<String>,
@@ -347,6 +362,26 @@ pub fn slider(
     max: f32,
     step: f32,
     value: Signal<f32>,
+) -> View {
+    let decimals = decimal_places_for_step(step);
+    slider_with_format(theme, label, min, max, step, value, move |v| {
+        if decimals == 0 {
+            format!("{v:.0}")
+        } else {
+            format!("{v:.decimals$}")
+        }
+    })
+}
+
+/// Like [`slider`], with a custom reactive value formatter (e.g. `|v| format!("{v:.0}%")`).
+pub fn slider_with_format(
+    theme: Theme,
+    label: impl Into<String>,
+    min: f32,
+    max: f32,
+    step: f32,
+    value: Signal<f32>,
+    format_value: impl Fn(f32) -> String + 'static,
 ) -> View {
     let span = (max - min).max(f32::EPSILON);
     let step_val = if step > 0.0 { step } else { span * 0.01 };
@@ -382,7 +417,7 @@ pub fn slider(
                         .bind_text_color(move || theme.get().text),
                 )
                 .child(
-                    text_reactive(move || format!("{:.0}", value.get()))
+                    text_reactive(move || format_value(value.get()))
                         .font_size(12.0)
                         .font_family("monospace")
                         .bind_text_color(move || theme.get().text_muted),

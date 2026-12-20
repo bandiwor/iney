@@ -4,12 +4,12 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use iney_math::Point;
-use iney_platform::{CursorShape, ImeEvent, Key, Modifiers, MouseButton};
+use iney_platform::{CursorShape, ImeEvent, Key, Modifiers, MouseButton, TouchPhase};
 use iney_text::word_bounds_at;
 
 use super::paint::effective_node_transform;
-use super::{ActiveUiDrag, DirtyFlags, NodeContent, Scene};
-use crate::style::{DisplayMode, Overflow, OverlayKind, ScrollDirection};
+use super::{ActiveTouch, ActiveUiDrag, DirtyFlags, NodeContent, Scene};
+use crate::style::{Overflow, OverlayKind, ScrollDirection};
 use crate::{NodeId, Role};
 
 impl Scene {
@@ -37,7 +37,7 @@ impl Scene {
 
     fn find_overlays(&self, id: NodeId, cb: &mut impl FnMut(NodeId, OverlayKind)) {
         let Some(n) = self.node(id) else { return };
-        if !n.is_visible() {
+        if !n.is_displayed() {
             return;
         }
         let ov = n.style.overlay();
@@ -93,11 +93,7 @@ impl Scene {
             let Some(n) = self.node(cid) else {
                 return false;
             };
-            if !n.is_visible()
-                || n.semantics.inert()
-                || n.style.display == DisplayMode::None
-                || n.style.opacity <= 0.005
-            {
+            if !n.is_displayed() || n.semantics.inert() || n.style.opacity <= 0.005 {
                 return false;
             }
             cur = n.parent;
@@ -124,11 +120,7 @@ impl Scene {
 
     fn hit_test_subtree(&self, id: NodeId, point: Point) -> Option<NodeId> {
         let n = self.node(id)?;
-        if !n.is_visible()
-            || n.semantics.inert()
-            || n.style.display == DisplayMode::None
-            || n.style.opacity <= 0.005
-        {
+        if !n.is_displayed() || n.semantics.inert() || n.style.opacity <= 0.005 {
             return None;
         }
         let rect = self.rect_unchecked(id);
@@ -194,9 +186,10 @@ impl Scene {
                 NodeContent::RichText(data) => {
                     if let Some(shaped) = data.cached.as_ref() {
                         let rect = self.rect_unchecked(id);
+                        let local_pt = self.world_to_local(id, self.pointer_pos);
                         let local = Point::new(
-                            self.pointer_pos.x - (rect.left() + n.style.padding.left),
-                            self.pointer_pos.y - (rect.top() + n.style.padding.top),
+                            local_pt.x - (rect.left() + n.style.padding.left),
+                            local_pt.y - (rect.top() + n.style.padding.top),
                         );
                         let idx = shaped.hit_byte_index(
                             &data.rich.text,
@@ -480,8 +473,8 @@ impl Scene {
                             && let Some(shaped) = data.cached.as_ref()
                         {
                             let local = Point::new(
-                                pos.x - (cap_rect.left() + n.style.padding.left),
-                                pos.y - (cap_rect.top() + n.style.padding.top),
+                                local_cap_pos.x - (cap_rect.left() + n.style.padding.left),
+                                local_cap_pos.y - (cap_rect.top() + n.style.padding.top),
                             );
                             let idx = shaped.hit_byte_index(
                                 &data.text,
@@ -498,8 +491,8 @@ impl Scene {
                             && let Some(shaped) = data.cached.as_ref()
                         {
                             let local = Point::new(
-                                pos.x - (cap_rect.left() + n.style.padding.left),
-                                pos.y - (cap_rect.top() + n.style.padding.top),
+                                local_cap_pos.x - (cap_rect.left() + n.style.padding.left),
+                                local_cap_pos.y - (cap_rect.top() + n.style.padding.top),
                             );
                             let idx = shaped.hit_byte_index(
                                 &data.rich.text,
@@ -573,13 +566,14 @@ impl Scene {
         // Update hovered link & cursor dynamically while moving within a RichText paragraph.
         if let Some(hit_id) = next {
             let rect = self.rect_unchecked(hit_id);
+            let local_hit_pos = self.world_to_local(hit_id, pos);
             let link_changed = if let Some(n) = self.node_mut(hit_id)
                 && let NodeContent::RichText(data) = &mut n.content
             {
                 let next_link = data.cached.as_ref().and_then(|shaped| {
                     let local = Point::new(
-                        pos.x - (rect.left() + n.style.padding.left),
-                        pos.y - (rect.top() + n.style.padding.top),
+                        local_hit_pos.x - (rect.left() + n.style.padding.left),
+                        local_hit_pos.y - (rect.top() + n.style.padding.top),
                     );
                     let idx = shaped.hit_byte_index(
                         &data.rich.text,
@@ -761,6 +755,7 @@ impl Scene {
                             .is_some_and(|n| matches!(n.content, NodeContent::TextInput(_)))
                     {
                         let frect = self.rect_unchecked(fid);
+                        let local_fpos = self.world_to_local(fid, pos);
                         if streak >= 2 {
                             if let Some(n) = self.node_mut(fid)
                                 && let NodeContent::TextInput(data) = &mut n.content
@@ -778,8 +773,8 @@ impl Scene {
                                     && let Some(shaped) = data.cached.as_ref()
                                 {
                                     let local = Point::new(
-                                        pos.x - (frect.left() + n.style.padding.left),
-                                        pos.y - (frect.top() + n.style.padding.top),
+                                        local_fpos.x - (frect.left() + n.style.padding.left),
+                                        local_fpos.y - (frect.top() + n.style.padding.top),
                                     );
                                     shaped.hit_byte_index(
                                         data.editor.text(),
@@ -797,6 +792,7 @@ impl Scene {
                         }
                     } else if is_selectable_text {
                         let trect = self.rect_unchecked(tid);
+                        let local_tpos = self.world_to_local(tid, pos);
                         let mut capture = false;
                         let mut reset_streak = false;
                         let mut text_cursor = false;
@@ -805,8 +801,8 @@ impl Scene {
                                 NodeContent::Text(data) if data.selectable => {
                                     let idx = data.cached.as_ref().map_or(0, |shaped| {
                                         let local = Point::new(
-                                            pos.x - (trect.left() + n.style.padding.left),
-                                            pos.y - (trect.top() + n.style.padding.top),
+                                            local_tpos.x - (trect.left() + n.style.padding.left),
+                                            local_tpos.y - (trect.top() + n.style.padding.top),
                                         );
                                         shaped.hit_byte_index(
                                             &data.text,
@@ -837,8 +833,8 @@ impl Scene {
                                 NodeContent::RichText(data) => {
                                     let idx = data.cached.as_ref().map_or(0, |shaped| {
                                         let local = Point::new(
-                                            pos.x - (trect.left() + n.style.padding.left),
-                                            pos.y - (trect.top() + n.style.padding.top),
+                                            local_tpos.x - (trect.left() + n.style.padding.left),
+                                            local_tpos.y - (trect.top() + n.style.padding.top),
                                         );
                                         shaped.hit_byte_index(
                                             &data.rich.text,
@@ -1011,14 +1007,15 @@ impl Scene {
             // Click-without-drag inside RichText toggles spoilers or activates links!
             if let Some(cap_id) = captured {
                 let cap_rect = self.rect_unchecked(cap_id);
+                let local_cap_pos = self.world_to_local(cap_id, pos);
                 let rich_click = if let Some(n) = self.node_mut(cap_id)
                     && let NodeContent::RichText(data) = &mut n.content
                     && data.selection_range().is_none()
                     && let Some(shaped) = data.cached.as_ref()
                 {
                     let local = Point::new(
-                        pos.x - (cap_rect.left() + n.style.padding.left),
-                        pos.y - (cap_rect.top() + n.style.padding.top),
+                        local_cap_pos.x - (cap_rect.left() + n.style.padding.left),
+                        local_cap_pos.y - (cap_rect.top() + n.style.padding.top),
                     );
                     let idx = shaped.hit_byte_index(
                         &data.rich.text,
@@ -1096,7 +1093,7 @@ impl Scene {
                 if let NodeContent::VirtualList(vl) = &mut n.content {
                     vl.state.scroll_by(delta_y * 3.0, vh);
                     dist_val = vl.state.distance_from_bottom(vh);
-                    scroll_y_val = (vl.state.anchor_index as f32) * 74.0 + vl.state.anchor_offset;
+                    scroll_y_val = vl.state.estimated_scroll_y();
                     dist_cb.clone_from(&vl.on_scroll_bottom_distance);
                     scroll_cb = n.rare.as_deref().and_then(|r| r.on_scroll_state.clone());
                     n.scroll_mut().last_dir = dir;
@@ -1199,12 +1196,35 @@ impl Scene {
             return;
         }
 
-        if let Some(on_key) = self
+        let is_text_input = self
             .node(fid)
-            .and_then(|n| n.rare.as_deref().and_then(|r| r.on_key.clone()))
-            && on_key(key, modifiers)
-        {
-            return;
+            .is_some_and(|n| matches!(n.content, NodeContent::TextInput(_)));
+
+        // Dispatch `on_key` to focused node first; for non-TextInput nodes, bubble unhandled
+        // keys up ancestors (stopping at any active modal dialog boundary) so focused rows inside
+        // tables/trees/menus naturally forward navigation keys to their container.
+        if is_text_input {
+            if let Some(on_key) = self
+                .node(fid)
+                .and_then(|n| n.rare.as_deref().and_then(|r| r.on_key.clone()))
+                && on_key(key, modifiers)
+            {
+                return;
+            }
+        } else {
+            let modal_root = self.active_modal();
+            for cid in self.ancestor_chain(Some(fid)) {
+                if let Some(on_key) = self
+                    .node(cid)
+                    .and_then(|n| n.rare.as_deref().and_then(|r| r.on_key.clone()))
+                    && on_key(key, modifiers)
+                {
+                    return;
+                }
+                if modal_root == Some(cid) {
+                    break;
+                }
+            }
         }
 
         // Handle Ctrl+C / Ctrl+A on focused selectable read-only Text or RichText nodes.
@@ -1260,9 +1280,6 @@ impl Scene {
         }
 
         // Handle TextInput editing shortcuts + text insertion.
-        let is_text_input = self
-            .node(fid)
-            .is_some_and(|n| matches!(n.content, NodeContent::TextInput(_)));
         if is_text_input {
             let mut changed_text: Option<String> = None;
             let mut submitted_text: Option<String> = None;
@@ -1287,12 +1304,14 @@ impl Scene {
                         }
                     }
                     Key::Backspace => {
+                        let before_len = data.editor.text().len();
                         data.editor.backspace(modifiers.ctrl);
-                        mutated = true;
+                        mutated = data.editor.text().len() != before_len;
                     }
                     Key::Delete => {
+                        let before_len = data.editor.text().len();
                         data.editor.delete_forward(modifiers.ctrl);
-                        mutated = true;
+                        mutated = data.editor.text().len() != before_len;
                     }
                     Key::ArrowLeft => data.editor.move_left(modifiers.shift, modifiers.ctrl),
                     Key::ArrowRight => data.editor.move_right(modifiers.shift, modifiers.ctrl),
@@ -1311,7 +1330,9 @@ impl Scene {
                         }
                     }
                     Key::Character('v' | 'V') if modifiers.ctrl => {
-                        if let Some(clip) = clipboard_in {
+                        if let Some(clip) = clipboard_in
+                            && !clip.is_empty()
+                        {
                             data.editor.insert_text(&clip);
                             mutated = true;
                         }
@@ -1334,6 +1355,7 @@ impl Scene {
                         if !modifiers.ctrl
                             && !modifiers.alt
                             && let Some(t) = text
+                            && !t.is_empty()
                         {
                             data.editor.insert_text(t);
                             mutated = true;
@@ -1438,6 +1460,138 @@ impl Scene {
         }
     }
 
+    /// Pastes `text` asynchronously into the currently focused `TextInput` iff focus still
+    /// matches `expected_target` (prevents late async clipboard arrivals from pasting into the
+    /// wrong field after focus moved).
+    pub fn handle_paste_text(&mut self, expected_target: Option<NodeId>, text: &str) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        let Some(fid) = self.focused_node else {
+            return false;
+        };
+        if let Some(expected) = expected_target
+            && fid != expected
+        {
+            return false;
+        }
+        if !self.is_node_interactive_in_tree(fid) {
+            self.set_focus(None, false);
+            return false;
+        }
+        let mut changed_text = None;
+        if let Some(n) = self.node_mut(fid)
+            && let NodeContent::TextInput(data) = &mut n.content
+        {
+            data.editor.insert_text(text);
+            data.cached = None;
+            data.cached_width = -1.0;
+            n.dirty = DirtyFlags::ALL;
+            changed_text = Some(data.editor.text().to_owned());
+        }
+        let Some(updated) = changed_text else {
+            return false;
+        };
+        self.layout_dirty = true;
+        self.needs_redraw = true;
+        if let Some(cb) = self
+            .node(fid)
+            .and_then(|n| n.rare.as_deref().and_then(|r| r.on_text_change.clone()))
+        {
+            cb(&updated);
+        }
+        true
+    }
+
+    /// Routes touch contact gestures (`Started`, `Moved`, `Ended`, `Cancelled`) tracked by
+    /// `touch_id`: short taps activate controls, drags scroll scrollable containers, and
+    /// `Cancelled` aborts the active gesture without firing clicks.
+    pub fn handle_touch(&mut self, touch_id: i32, phase: TouchPhase, pos: Point) {
+        const SCROLL_SLOP_PX: f32 = 8.0;
+
+        match phase {
+            TouchPhase::Started => {
+                if self.active_touch.is_some() {
+                    return;
+                }
+                self.active_touch = Some(ActiveTouch {
+                    id: touch_id,
+                    start_pos: pos,
+                    last_pos: pos,
+                    scrolling: false,
+                });
+                self.handle_pointer_move(pos);
+                self.handle_pointer_button(MouseButton::Left, true, pos);
+            }
+            TouchPhase::Moved => {
+                let Some(mut active) = self.active_touch else {
+                    return;
+                };
+                if active.id != touch_id {
+                    return;
+                }
+                let prev = active.last_pos;
+                active.last_pos = pos;
+                let dist = ((pos.x - active.start_pos.x).powi(2)
+                    + (pos.y - active.start_pos.y).powi(2))
+                .sqrt();
+                let dragging_capture = self.drag_capture_node.is_some();
+                if !dragging_capture && (active.scrolling || dist > SCROLL_SLOP_PX) {
+                    if !active.scrolling {
+                        active.scrolling = true;
+                        self.cancel_active_press();
+                    }
+                    self.active_touch = Some(active);
+                    self.pointer_pos = pos;
+                    let dx = (prev.x - pos.x) / 3.0;
+                    let dy = (prev.y - pos.y) / 3.0;
+                    if dx.abs() > 0.01 || dy.abs() > 0.01 {
+                        self.handle_scroll(dx, dy);
+                    }
+                } else {
+                    self.active_touch = Some(active);
+                    self.handle_pointer_move(pos);
+                }
+            }
+            TouchPhase::Ended => {
+                let Some(active) = self.active_touch else {
+                    return;
+                };
+                if active.id != touch_id {
+                    return;
+                }
+                self.active_touch = None;
+                if active.scrolling {
+                    self.cancel_active_press();
+                } else {
+                    self.handle_pointer_move(pos);
+                    self.handle_pointer_button(MouseButton::Left, false, pos);
+                }
+            }
+            TouchPhase::Cancelled => {
+                if self.active_touch.is_some_and(|t| t.id == touch_id) {
+                    self.active_touch = None;
+                }
+                self.cancel_active_press();
+            }
+        }
+    }
+
+    fn cancel_active_press(&mut self) {
+        self.pressed_node = None;
+        self.drag_capture_node = None;
+        self.pending_ui_drag = None;
+        self.cancel_ui_drag();
+        let pressed = std::mem::take(&mut self.pressed_chain);
+        for id in pressed {
+            if let Some(n) = self.node_mut(id) {
+                n.interaction.set_pressed(false);
+                n.dirty.insert(DirtyFlags::PAINT);
+            }
+        }
+        self.needs_redraw = true;
+    }
+
     pub fn set_focus(&mut self, target: Option<NodeId>, focus_visible: bool) {
         if self.focused_node == target {
             if let Some(fid) = target
@@ -1447,12 +1601,20 @@ impl Scene {
             }
             return;
         }
+        let mut ime_layout_dirty = false;
         let blur_cb = if let Some(prev) = self.focused_node
             && let Some(n) = self.node_mut(prev)
         {
             n.interaction.set_focused(false);
             n.interaction.set_focus_visible(false);
             match &mut n.content {
+                NodeContent::TextInput(data) if data.editor.is_composing() => {
+                    data.editor.set_preedit(None);
+                    data.cached = None;
+                    data.cached_width = -1.0;
+                    n.dirty = DirtyFlags::ALL;
+                    ime_layout_dirty = true;
+                }
                 NodeContent::Text(data) if data.selection_range().is_some() => {
                     data.clear_selection();
                     n.dirty.insert(DirtyFlags::PAINT);
@@ -1467,6 +1629,9 @@ impl Scene {
         } else {
             None
         };
+        if ime_layout_dirty {
+            self.layout_dirty = true;
+        }
         self.focused_node = target;
         if let Some(next) = target
             && let Some(n) = self.node_mut(next)
@@ -1525,11 +1690,7 @@ impl Scene {
 
     fn collect_focusables(&self, id: NodeId, out: &mut Vec<NodeId>, allow_root_overlay: bool) {
         let Some(n) = self.node(id) else { return };
-        if !n.is_visible()
-            || n.semantics.inert()
-            || n.style.display == DisplayMode::None
-            || n.style.opacity <= 0.005
-        {
+        if !n.is_displayed() || n.semantics.inert() || n.style.opacity <= 0.005 {
             return;
         }
         if !allow_root_overlay && !matches!(n.style.overlay(), OverlayKind::None) {
@@ -1538,8 +1699,16 @@ impl Scene {
         if n.semantics.focusable() && !n.semantics.disabled() {
             out.push(id);
         }
-        for &cid in &n.children {
-            self.collect_focusables(cid, out, false);
+        if let NodeContent::VirtualList(vl) = &n.content {
+            for &(idx, _) in &vl.last_positions {
+                if let Some(&cid) = vl.visible_slots.get(&idx) {
+                    self.collect_focusables(cid, out, false);
+                }
+            }
+        } else {
+            for &cid in &n.children {
+                self.collect_focusables(cid, out, false);
+            }
         }
     }
 }

@@ -8,6 +8,6 @@ pub mod wire;
 pub mod xkb;
 
 pub use wayland::{
-    DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888, WL_SHM_FORMAT_ARGB8888, WL_SHM_FORMAT_XRGB8888,
-    WaylandPlatform,
+    ClipboardPoll, ClipboardRead, DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888, MAX_CLIPBOARD_BYTES,
+    PendingClipboard, WL_SHM_FORMAT_ARGB8888, WL_SHM_FORMAT_XRGB8888, WaylandPlatform,
 };

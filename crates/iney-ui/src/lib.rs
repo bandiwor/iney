@@ -16,12 +16,13 @@ pub use components::{
     SplitOrientation, TableColumn, ToastItem, ToastTone, TreeDropHandler, TreeNode, TreeViewState,
     accordion_item, action_button, adaptive_split, alert_banner, anchored_popover, async_button,
     avatar, badge, breadcrumb, button, card, checkbox, chip, command_palette, confirm_dialog_async,
-    data_table, dialog, divider, field_input, file_dialog, file_drop_zone, glob_matches,
-    icon_button, kbd, markdown_view, menu, navigation_drawer, number_stepper, pagination, progress,
-    progress_ring, radio_group, rating, resizable_split, rich_palette, rich_text_view, scroll_area,
-    search_input, segmented_control, select, skeleton, skeleton_shimmer, slider, spinner,
-    spinner_animated, stat_card, switch, tabs, text_area, toast_banner, toast_layer, tree_view,
-    with_hover_card, with_tooltip,
+    data_table, data_table_async, dialog, divider, field_input, file_dialog, file_drop_zone,
+    glob_matches, icon_button, kbd, markdown_view, markdown_view_with_limits, menu,
+    navigation_drawer, number_stepper, pagination, progress, progress_ring, radio_group, rating,
+    resizable_split, rich_palette, rich_text_view, scroll_area, search_input, segmented_control,
+    select, skeleton, skeleton_shimmer, slider, slider_with_format, spinner, spinner_animated,
+    stat_card, switch, tabs, text_area, toast_banner, toast_layer, tree_view, with_hover_card,
+    with_tooltip,
 };
 pub use theme::{Theme, ThemeMode, ThemeTokens};
 
@@ -1073,5 +1074,226 @@ mod tests {
             1,
             "unmounting pending confirm_dialog_async must cancel task without RefCell panic"
         );
+    }
+
+    #[test]
+    fn phase2_ui_bound_forms_decimal_slider_table_tree_keyboard_and_async_sort() {
+        use iney_core::scene::NodeContent;
+        use iney_core::{HeadlessApp, Role, col};
+        use iney_math::Color;
+        use iney_platform::{Key, Modifiers};
+        use iney_reactive::{create_signal, reset_runtime};
+        use iney_runtime::reset_local_executor;
+        use std::time::Duration;
+
+        reset_runtime();
+        reset_local_executor();
+        let theme = Theme::new(ThemeTokens::dark(false));
+
+        // 1. R2-1: field_input & text_area display initial signal values, reflect external updates,
+        //    and preserve cursor + undo stack while typing.
+        let name = create_signal(String::from("Alice"));
+        let bio = create_signal(String::from("Hello\nWorld"));
+        let frac = create_signal(0.25_f32);
+        let pct = create_signal(0.5_f32);
+
+        let mut app = HeadlessApp::new(720, 560, 1.0, Color::BLACK, move |_, _| {
+            col()
+                .w_full()
+                .h_full()
+                .p(16.0)
+                .gap(12.0)
+                .child(field_input(theme, "Name", None, "name", name, |_| None))
+                .child(text_area(theme, "Bio", None, "bio", bio))
+                .child(slider(theme, "Gain", 0.0, 1.0, 0.01, frac))
+                .child(slider_with_format(
+                    theme,
+                    "Percent",
+                    0.0,
+                    1.0,
+                    0.05,
+                    pct,
+                    |v| format!("{:.1}%", v * 100.0),
+                ))
+        });
+        app.render_frame().expect("forms initial frame");
+
+        let inputs: Vec<_> = app
+            .scene()
+            .iter_nodes()
+            .filter_map(|(id, n)| match &n.content {
+                NodeContent::TextInput(d) => Some((id, d.editor.text().to_owned())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(inputs.len(), 2);
+        assert_eq!(inputs[0].1, "Alice");
+        assert_eq!(inputs[1].1, "Hello\nWorld");
+
+        // External signal updates must push into the TextInput editors.
+        name.set(String::from("Bob"));
+        bio.set(String::from("Updated bio"));
+        app.render_frame().expect("after external signal set");
+        let name_id = inputs[0].0;
+        let bio_id = inputs[1].0;
+        let current_text = |app: &HeadlessApp, id| match &app.scene().node(id).expect("n").content {
+            NodeContent::TextInput(d) => d.editor.text().to_owned(),
+            _ => panic!("not TextInput"),
+        };
+        assert_eq!(current_text(&app, name_id), "Bob");
+        assert_eq!(current_text(&app, bio_id), "Updated bio");
+
+        // Typing into field_input preserves cursor (appends cleanly) and undo stack.
+        let name_rect = app.scene().node_rect(name_id);
+        app.click(name_rect.center());
+        app.press_key(Key::End, Modifiers::default(), None);
+        app.type_text("!");
+        app.render_frame().expect("after typing");
+        assert_eq!(name.get(), "Bob!");
+        assert_eq!(current_text(&app, name_id), "Bob!");
+        app.press_key(
+            Key::Character('z'),
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+            None,
+        );
+        app.render_frame().expect("after undo");
+        assert_eq!(current_text(&app, name_id), "Bob");
+
+        // 2. R2-12: fractional slider displays "0.25" (not "0") and custom formatter displays "50.0%".
+        let texts: Vec<String> = app
+            .scene()
+            .iter_nodes()
+            .filter_map(|(_, n)| match &n.content {
+                NodeContent::Text(t) => Some(t.text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts.iter().any(|t| t == "0.25"),
+            "decimal slider must display 0.25, texts={texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "50.0%"),
+            "slider_with_format must display 50.0%, texts={texts:?}"
+        );
+
+        // 3. R2-8: clicking a row in data_table or tree_view allows immediate ArrowDown/End/ArrowUp!
+        let rows: Vec<usize> = (0..5_000_usize).rev().collect();
+        let cols = vec![
+            TableColumn::new("id", "ID", 100.0, |v: &usize| v.to_string()).sort_by_key(|v| *v),
+        ];
+        let table_state = DataTableState::new(rows, &cols);
+        let table_state_check = table_state.clone();
+        let cols_check = cols.clone();
+        let selected_row = create_signal(usize::MAX);
+
+        let tree_roots = create_signal(vec![TreeNode::branch(
+            "root",
+            "Root",
+            vec![
+                TreeNode::leaf("child-a", "Child A"),
+                TreeNode::leaf("child-b", "Child B"),
+            ],
+        )]);
+        let tree_state = TreeViewState::with_expanded(["root"]);
+        let selected_tree = create_signal(String::new());
+
+        let mut app2 = HeadlessApp::new(900, 520, 1.0, Color::BLACK, move |_, _| {
+            col()
+                .w_full()
+                .h_full()
+                .p(12.0)
+                .gap(12.0)
+                .child(col().w_full().h(200.0).child(data_table_async(
+                    theme,
+                    table_state,
+                    cols,
+                    30.0,
+                    move |raw| selected_row.set(raw),
+                )))
+                .child(col().w_full().h(200.0).child(tree_view(
+                    theme,
+                    tree_roots,
+                    tree_state,
+                    move |id| selected_tree.set(id.to_owned()),
+                    None,
+                )))
+        });
+        app2.render_frame().expect("table+tree frame");
+
+        // Click the first visible data_table row (Role::ListItem) -> then press ArrowDown & End & ArrowUp!
+        let first_row_id = app2
+            .scene()
+            .iter_nodes()
+            .find(|(_, n)| n.is_visible() && n.semantics.role == Role::ListItem)
+            .map(|(id, _)| id)
+            .expect("visible table row");
+        let first_row_rect = app2.scene().node_rect(first_row_id);
+        app2.click(first_row_rect.center());
+        app2.render_frame().expect("after table row click");
+        assert_eq!(table_state_check.selected_visual_row.get(), Some(0));
+
+        app2.press_key(Key::ArrowDown, Modifiers::default(), None);
+        app2.render_frame().expect("after ArrowDown");
+        assert_eq!(
+            table_state_check.selected_visual_row.get(),
+            Some(1),
+            "ArrowDown immediately after clicking a table row must advance selection"
+        );
+        app2.press_key(Key::End, Modifiers::default(), None);
+        app2.render_frame().expect("after End");
+        assert_eq!(table_state_check.selected_visual_row.get(), Some(4_999));
+        app2.press_key(Key::ArrowUp, Modifiers::default(), None);
+        app2.render_frame().expect("after ArrowUp from End");
+        assert_eq!(table_state_check.selected_visual_row.get(), Some(4_998));
+
+        // Click the first visible tree_view row (Role::TreeItem) -> then press ArrowDown!
+        let first_tree_row = app2
+            .scene()
+            .iter_nodes()
+            .find(|(_, n)| n.is_visible() && n.semantics.role == Role::TreeItem)
+            .map(|(id, _)| id)
+            .expect("visible tree row");
+        let tree_row_rect = app2.scene().node_rect(first_tree_row);
+        app2.click(tree_row_rect.center());
+        app2.render_frame().expect("after tree row click");
+        assert_eq!(selected_tree.get(), "root");
+        app2.press_key(Key::ArrowDown, Modifiers::default(), None);
+        app2.render_frame().expect("after tree ArrowDown");
+        assert_eq!(
+            selected_tree.get(),
+            "child-a",
+            "ArrowDown immediately after clicking a tree row must advance selection"
+        );
+
+        // 4. R1-Perf-2: async sort on 5,000 rows offloads to worker thread and rejects stale sorts.
+        table_state_check.toggle_sort_async(0, &cols_check); // Asc (superseded immediately)
+        table_state_check.toggle_sort_async(0, &cols_check); // Desc (final expected!)
+        assert!(
+            table_state_check.is_sorting.get(),
+            "async sort of >= 4,096 rows must enter is_sorting state"
+        );
+        assert!(
+            app2.wait_until(Duration::from_secs(2), || !table_state_check
+                .is_sorting
+                .get()),
+            "async sort must complete cleanly"
+        );
+        assert_eq!(table_state_check.sort.get(), Some((0, ColumnSort::Desc)));
+        // Largest value (4999, which sits at raw index 0 in the reversed input) must be first in Desc.
+        assert_eq!(table_state_check.raw_index_at(0), Some(0));
+        assert_eq!(table_state_check.raw_index_at(4_999), Some(4_999));
+
+        // Now sort Asc and confirm raw index 4999 (value 0) becomes visual row 0.
+        table_state_check.toggle_sort_async(0, &cols_check); // None
+        assert!(!table_state_check.is_sorting.get());
+        table_state_check.toggle_sort_async(0, &cols_check); // Asc
+        assert!(app2.wait_until(Duration::from_secs(2), || {
+            !table_state_check.is_sorting.get()
+        }));
+        assert_eq!(table_state_check.raw_index_at(0), Some(4_999));
     }
 }

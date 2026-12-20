@@ -319,13 +319,15 @@ pub fn parse_uri_list(raw: &str) -> Vec<PathBuf> {
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let path_part = if let Some(rest) = trimmed.strip_prefix("file://localhost") {
-            rest
-        } else if let Some(rest) = trimmed.strip_prefix("file://") {
+        let path_part = if let Some(rest) = trimmed.strip_prefix("file://") {
             if rest.starts_with('/') {
                 rest
-            } else if let Some(slash) = rest.find('/') {
-                &rest[slash..]
+            } else if let Some((authority, _)) = rest.split_once('/') {
+                if authority.eq_ignore_ascii_case("localhost") {
+                    &rest[authority.len()..]
+                } else {
+                    continue;
+                }
             } else {
                 continue;
             }
@@ -335,7 +337,7 @@ pub fn parse_uri_list(raw: &str) -> Vec<PathBuf> {
             continue;
         };
         let decoded = percent_decode_utf8(path_part);
-        if !decoded.is_empty() {
+        if decoded.starts_with('/') && !decoded.contains('\0') {
             paths.push(PathBuf::from(decoded));
         }
     }
@@ -377,7 +379,7 @@ mod tests {
 
     #[test]
     fn parse_uri_list_decodes_spaces_cyrillic_and_ignores_comments() {
-        let raw = "# dragged from Dolphin\r\nfile:///home/user/My%20Docs/%D0%BF%D1%80%D0%B8%D0%B2%D0%B5%D1%82.txt\r\nfile://localhost/tmp/a%2Bb.rs\n\nhttps://ignored.example/x\n";
+        let raw = "# dragged from Dolphin\r\nfile:///home/user/My%20Docs/%D0%BF%D1%80%D0%B8%D0%B2%D0%B5%D1%82.txt\r\nfile://localhost/tmp/a%2Bb.rs\r\nfile://evil-host/etc/passwd\r\nfile://localhost.evil/etc/shadow\r\nfile:///tmp/bad%00name\n\nhttps://ignored.example/x\n";
         let paths = parse_uri_list(raw);
         assert_eq!(
             paths,

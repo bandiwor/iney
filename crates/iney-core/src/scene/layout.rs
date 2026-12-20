@@ -285,8 +285,13 @@ impl Scene {
             .and_then(|r| r.on_layout_size.clone());
         if let Some(n) = self.node_mut(id) {
             if is_scrollable {
-                n.scroll_mut().content_size =
+                let sc = n.scroll_mut();
+                sc.content_size =
                     Size::new(content_size.width + pad_x, content_size.height + pad_y);
+                let max_x = (sc.content_size.width - final_size.width).max(0.0);
+                let max_y = (sc.content_size.height - final_size.height).max(0.0);
+                sc.offset.x = sc.offset.x.clamp(0.0, max_x);
+                sc.offset.y = sc.offset.y.clamp(0.0, max_y);
             }
             n.dirty = DirtyFlags::NONE;
         }
@@ -456,8 +461,7 @@ impl Scene {
         let mut total_grow = 0.0_f32;
         for &cid in children {
             if let Some(c) = self.node(cid)
-                && c.is_visible()
-                && c.style.display != DisplayMode::None
+                && c.is_displayed()
             {
                 if !matches!(c.style.overlay(), OverlayKind::None) {
                     overlays.push(cid);
@@ -941,6 +945,20 @@ impl Scene {
 
     fn position_node(&mut self, id: NodeId, origin: Point, size: Size) {
         self.set_node_rect(id, Rect::from_origin_size(origin, size));
+        // Clamp scroll offsets against final positioned viewport size on both axes BEFORE
+        // computing `content_origin` so shrinking content or resizing never leaves a blank view.
+        if let Some(n) = self.node_mut(id)
+            && matches!(
+                n.style.overflow,
+                Overflow::ScrollY | Overflow::ScrollX | Overflow::ScrollBoth
+            )
+        {
+            let sc = n.scroll_mut();
+            let max_x = (sc.content_size.width - size.width).max(0.0);
+            let max_y = (sc.content_size.height - size.height).max(0.0);
+            sc.offset.x = sc.offset.x.clamp(0.0, max_x);
+            sc.offset.y = sc.offset.y.clamp(0.0, max_y);
+        }
         let Some((style, children, scroll_offset, is_virtual)) = self.node(id).map(|n| {
             (
                 n.style.clone(),
@@ -985,9 +1003,7 @@ impl Scene {
             .into_iter()
             .filter(|&cid| {
                 self.node(cid).is_some_and(|c| {
-                    c.is_visible()
-                        && c.style.display != DisplayMode::None
-                        && matches!(c.style.overlay(), OverlayKind::None)
+                    c.is_displayed() && matches!(c.style.overlay(), OverlayKind::None)
                 })
             })
             .collect();

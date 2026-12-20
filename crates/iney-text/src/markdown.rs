@@ -3,6 +3,94 @@
 
 use crate::rich::{RichSpan, RichText};
 
+/// Default allowlist of URL schemes permitted in clickable Markdown links.
+pub const DEFAULT_ALLOWED_URL_SCHEMES: &[&str] = &["https", "http", "mailto"];
+
+/// Defensive resource and URL-scheme policy for [`parse_markdown_with_limits`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkdownLimits {
+    /// Maximum source length in bytes parsed before safely truncating at a UTF-8 boundary.
+    pub max_input_bytes: usize,
+    /// Maximum nested blockquote recursion depth before degrading inner quotes to plain text.
+    pub max_nesting_depth: usize,
+    /// Maximum total [`MdBlock`] nodes emitted across the entire document.
+    pub max_blocks: usize,
+    /// Maximum inline spans emitted per block before degrading remaining text to plain text.
+    pub max_spans_per_block: usize,
+    /// Allowlisted URL schemes for Markdown `[label](url)` links (case-insensitive).
+    pub allowed_url_schemes: Vec<String>,
+}
+
+impl Default for MarkdownLimits {
+    fn default() -> Self {
+        Self {
+            max_input_bytes: 512 * 1024,
+            max_nesting_depth: 16,
+            max_blocks: 4_096,
+            max_spans_per_block: 2_048,
+            allowed_url_schemes: DEFAULT_ALLOWED_URL_SCHEMES
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+        }
+    }
+}
+
+impl MarkdownLimits {
+    /// Replaces the allowed URL scheme allowlist (case-insensitive, e.g. `["https", "iney"]`).
+    pub fn with_allowed_schemes<I, S>(mut self, schemes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.allowed_url_schemes = schemes.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Returns `true` when `url` is safe to activate under this policy's scheme allowlist.
+    pub fn is_url_allowed(&self, url: &str) -> bool {
+        let trimmed = url.trim();
+        if trimmed.is_empty()
+            || trimmed
+                .bytes()
+                .any(|b| b <= 0x1F || b == 0x7F || b == b' ' || b == b'\t')
+        {
+            return false;
+        }
+        let Some((scheme, _)) = split_url_scheme(trimmed) else {
+            // Allow fragment-only anchors (`#section`) and same-app relative paths (`/docs`),
+            // while rejecting scheme-relative URLs (`//evil.example`) or ambiguous colons.
+            return trimmed.starts_with('#')
+                || (trimmed.starts_with('/') && !trimmed.starts_with("//"));
+        };
+        self.allowed_url_schemes
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(scheme))
+    }
+}
+
+/// Checks whether a Markdown link URL is permitted under [`DEFAULT_ALLOWED_URL_SCHEMES`]
+/// (`https`, `http`, `mailto`, fragment `#...`, or single-slash relative path `/...`).
+pub fn is_safe_markdown_url(url: &str) -> bool {
+    MarkdownLimits::default().is_url_allowed(url)
+}
+
+fn split_url_scheme(url: &str) -> Option<(&str, &str)> {
+    let colon = url.find(':')?;
+    let scheme = &url[..colon];
+    let first = scheme.as_bytes().first()?;
+    if !first.is_ascii_alphabetic() {
+        return None;
+    }
+    if !scheme
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return None;
+    }
+    Some((scheme, &url[colon + 1..]))
+}
+
 /// Block-level Markdown AST element.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MdBlock {
@@ -23,7 +111,8 @@ pub enum MdBlock {
     HorizontalRule,
 }
 
-/// Parses Markdown source into a sequence of structured [`MdBlock`] nodes.
+/// Parses Markdown source into a sequence of structured [`MdBlock`] nodes using default safety
+/// budgets ([`MarkdownLimits::default`]).
 ///
 /// Supports:
 /// - Headings (`#`, `##`, `###`)
@@ -33,13 +122,41 @@ pub enum MdBlock {
 /// - Unordered (`- `, `* `) and ordered (`1. `) lists
 /// - Horizontal rules (`---`, `***`)
 /// - Inline `**bold**`, `*italic*`, `~~strike~~`, `` `code` ``, `||spoiler||`,
-///   `[links](url)`, and bare `https://...` URLs.
+///   `[links](url)` (filtered by allowed URL schemes), and bare `https://...` URLs.
 pub fn parse_markdown(input: &str) -> Vec<MdBlock> {
+    parse_markdown_with_limits(input, &MarkdownLimits::default())
+}
+
+/// Parses Markdown source into structured [`MdBlock`] nodes while enforcing caller-supplied
+/// size, nesting-depth, block-count, and URL-scheme budgets.
+pub fn parse_markdown_with_limits(input: &str, limits: &MarkdownLimits) -> Vec<MdBlock> {
+    let bounded = truncate_utf8_boundary(input, limits.max_input_bytes);
+    let mut emitted_blocks = 0_usize;
+    parse_markdown_inner(bounded, limits, 0, &mut emitted_blocks)
+}
+
+fn truncate_utf8_boundary(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn parse_markdown_inner(
+    input: &str,
+    limits: &MarkdownLimits,
+    depth: usize,
+    emitted_blocks: &mut usize,
+) -> Vec<MdBlock> {
     let lines: Vec<&str> = input.lines().collect();
     let mut blocks = Vec::new();
     let mut i = 0_usize;
 
-    while i < lines.len() {
+    while i < lines.len() && *emitted_blocks < limits.max_blocks {
         let line = lines[i];
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -73,12 +190,14 @@ pub fn parse_markdown(input: &str) -> Vec<MdBlock> {
                 i += 1;
             }
             blocks.push(MdBlock::CodeBlock { language, code });
+            *emitted_blocks += 1;
             continue;
         }
 
         // Horizontal rule
         if is_hr(trimmed) {
             blocks.push(MdBlock::HorizontalRule);
+            *emitted_blocks += 1;
             i += 1;
             continue;
         }
@@ -87,8 +206,9 @@ pub fn parse_markdown(input: &str) -> Vec<MdBlock> {
         if let Some((level, rest)) = parse_heading(trimmed) {
             blocks.push(MdBlock::Heading {
                 level,
-                content: parse_inline_markdown(rest),
+                content: parse_inline_markdown_with_limits(rest, limits),
             });
+            *emitted_blocks += 1;
             i += 1;
             continue;
         }
@@ -105,8 +225,18 @@ pub fn parse_markdown(input: &str) -> Vec<MdBlock> {
                     break;
                 }
             }
-            let inner = parse_markdown(&quote_lines.join("\n"));
-            blocks.push(MdBlock::Blockquote(inner));
+            let joined = quote_lines.join("\n");
+            if depth >= limits.max_nesting_depth {
+                // Degrade excessively deep blockquotes safely to plain paragraph text (no recursion!).
+                if !joined.trim().is_empty() {
+                    blocks.push(MdBlock::Paragraph(RichText::plain(joined)));
+                    *emitted_blocks += 1;
+                }
+            } else {
+                *emitted_blocks += 1;
+                let inner = parse_markdown_inner(&joined, limits, depth + 1, emitted_blocks);
+                blocks.push(MdBlock::Blockquote(inner));
+            }
             continue;
         }
 
@@ -118,8 +248,9 @@ pub fn parse_markdown(input: &str) -> Vec<MdBlock> {
         {
             blocks.push(MdBlock::ListItem {
                 ordered: None,
-                content: parse_inline_markdown(rest),
+                content: parse_inline_markdown_with_limits(rest, limits),
             });
+            *emitted_blocks += 1;
             i += 1;
             continue;
         }
@@ -128,8 +259,9 @@ pub fn parse_markdown(input: &str) -> Vec<MdBlock> {
         if let Some((num, rest)) = parse_ordered_item(trimmed) {
             blocks.push(MdBlock::ListItem {
                 ordered: Some(num),
-                content: parse_inline_markdown(rest),
+                content: parse_inline_markdown_with_limits(rest, limits),
             });
+            *emitted_blocks += 1;
             i += 1;
             continue;
         }
@@ -157,7 +289,10 @@ pub fn parse_markdown(input: &str) -> Vec<MdBlock> {
             i += 1;
         }
         if !para.is_empty() {
-            blocks.push(MdBlock::Paragraph(parse_inline_markdown(&para)));
+            blocks.push(MdBlock::Paragraph(parse_inline_markdown_with_limits(
+                &para, limits,
+            )));
+            *emitted_blocks += 1;
         }
     }
 
@@ -165,14 +300,26 @@ pub fn parse_markdown(input: &str) -> Vec<MdBlock> {
 }
 
 /// Parses inline Markdown into a [`RichText`] with bold, italic, strikethrough, inline code,
-/// `[links](url)`, bare URLs, and Telegram-style `||spoilers||`.
+/// `[links](url)` (scheme-validated), bare URLs, and Telegram-style `||spoilers||`.
 pub fn parse_inline_markdown(src: &str) -> RichText {
+    parse_inline_markdown_with_limits(src, &MarkdownLimits::default())
+}
+
+/// Parses inline Markdown while enforcing [`MarkdownLimits`].
+pub fn parse_inline_markdown_with_limits(src: &str, limits: &MarkdownLimits) -> RichText {
+    let src = truncate_utf8_boundary(src, limits.max_input_bytes);
     let mut out = RichText::new();
     let bytes = src.as_bytes();
     let len = bytes.len();
     let mut i = 0_usize;
 
     while i < len {
+        // Once the inline span budget is exhausted, degrade remaining text to plain text.
+        if out.spans.len() >= limits.max_spans_per_block {
+            out.text.push_str(&src[i..]);
+            break;
+        }
+
         // Escape sequences (\*, \`, \|, \[, \\)
         if bytes[i] == b'\\'
             && i + 1 < len
@@ -258,7 +405,12 @@ pub fn parse_inline_markdown(src: &str) -> RichText {
             if let Some(close_paren) = src[url_start..].find(')') {
                 let url = src[url_start..url_start + close_paren].trim();
                 if !label.is_empty() && !url.is_empty() {
-                    out.push_link(label, url);
+                    if limits.is_url_allowed(url) {
+                        out.push_link(label, url);
+                    } else {
+                        // Disallowed URL scheme (e.g. `javascript:`, `file:`): render label as safe plain text.
+                        out.text.push_str(label);
+                    }
                     i = url_start + close_paren + 1;
                     continue;
                 }
@@ -283,7 +435,7 @@ pub fn parse_inline_markdown(src: &str) -> RichText {
                     break;
                 }
             }
-            if url.len() > "http://a".len() {
+            if url.len() > "http://a".len() && limits.is_url_allowed(url) {
                 let mut span = RichSpan::new(0..0);
                 span.link = Some(url.to_owned());
                 span.weight = Some(500);

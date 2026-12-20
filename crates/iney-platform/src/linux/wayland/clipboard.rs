@@ -1,7 +1,7 @@
 //! Wayland clipboard & OS drag-and-drop (`wl_data_device` / `wl_data_source` / `wl_data_offer`) helpers.
 
 use std::io::Read;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::time::{Duration, Instant};
 
 use iney_math::Point;
@@ -9,6 +9,88 @@ use iney_math::Point;
 use super::super::wire::MsgBuilder;
 use super::{DndOfferState, ObjectKind, WaylandPlatform};
 use crate::{PlatformEvent, parse_uri_list};
+
+/// Hard cap for a single Wayland clipboard transfer (`1 MiB`). Transfers exceeding this limit fail
+/// cleanly instead of silently delivering truncated UTF-8 text.
+pub const MAX_CLIPBOARD_BYTES: usize = 1_048_576;
+
+/// Result of initiating a non-blocking Wayland clipboard read via [`WaylandPlatform::begin_clipboard_read`].
+#[derive(Debug)]
+pub enum ClipboardRead {
+    /// Clipboard text owned by this process is immediately available with zero IPC wait.
+    Ready(String),
+    /// An external compositor data offer transfer is in progress; monitor its `raw_fd()` in the
+    /// event loop reactor and call [`PendingClipboard::poll_read`].
+    Pending(PendingClipboard),
+    /// No clipboard selection is currently available.
+    Empty,
+}
+
+/// Outcome of one non-blocking read step on [`PendingClipboard`].
+#[derive(Debug)]
+pub enum ClipboardPoll {
+    /// Transfer still waiting for more bytes from the peer application.
+    Pending,
+    /// Full transfer completed with valid UTF-8 text (EOF reached within size & time limits).
+    Ready(String),
+    /// Transfer exceeded `MAX_CLIPBOARD_BYTES`, timed out, errored, or contained invalid UTF-8.
+    Aborted,
+}
+
+/// Non-blocking Wayland clipboard transfer state driven by the `iney-runtime` reactor.
+#[derive(Debug)]
+pub struct PendingClipboard {
+    file: std::fs::File,
+    buf: Vec<u8>,
+    deadline: Instant,
+    max_bytes: usize,
+}
+
+impl PendingClipboard {
+    #[inline]
+    pub fn raw_fd(&self) -> RawFd {
+        self.file.as_raw_fd()
+    }
+
+    #[inline]
+    pub fn remaining_timeout(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+
+    /// Drains all currently readable bytes without blocking.
+    pub fn poll_read(&mut self) -> ClipboardPoll {
+        let mut chunk = [0_u8; 4096];
+        loop {
+            match self.file.read(&mut chunk) {
+                Ok(0) => {
+                    let bytes = std::mem::take(&mut self.buf);
+                    return match String::from_utf8(bytes) {
+                        Ok(s) => ClipboardPoll::Ready(s),
+                        Err(_) => ClipboardPoll::Aborted,
+                    };
+                }
+                Ok(n) => {
+                    if self.buf.len().saturating_add(n) > self.max_bytes {
+                        self.buf.clear();
+                        return ClipboardPoll::Aborted;
+                    }
+                    self.buf.extend_from_slice(&chunk[..n]);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= self.deadline {
+                        self.buf.clear();
+                        return ClipboardPoll::Aborted;
+                    }
+                    return ClipboardPoll::Pending;
+                }
+                Err(_) => {
+                    self.buf.clear();
+                    return ClipboardPoll::Aborted;
+                }
+            }
+        }
+    }
+}
 
 impl WaylandPlatform {
     pub(super) fn set_clipboard_text_impl(&mut self, text: String) {
@@ -45,6 +127,66 @@ impl WaylandPlatform {
         self.clipboard_owned_text = Some(text);
     }
 
+    /// Starts a non-blocking clipboard read so the UI event loop never stalls waiting on external
+    /// Wayland apps. Returns [`ClipboardRead::Pending`] whose fd can be registered in `Reactor`.
+    pub fn begin_clipboard_read(&mut self) -> ClipboardRead {
+        if let Some(owned) = &self.clipboard_owned_text
+            && self.clipboard_source_id.is_some()
+        {
+            return ClipboardRead::Ready(owned.clone());
+        }
+        let Some(offer_id) = self.active_selection_offer else {
+            return ClipboardRead::Empty;
+        };
+        let mime = self
+            .offer_mimes
+            .get(&offer_id)
+            .and_then(|mimes| {
+                ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"]
+                    .into_iter()
+                    .find(|m| mimes.iter().any(|candidate| candidate == m))
+            })
+            .unwrap_or("text/plain;charset=utf-8")
+            .to_owned();
+        match self.start_offer_pipe(offer_id, &mime, Duration::from_millis(500)) {
+            Some(pending) => ClipboardRead::Pending(pending),
+            None => ClipboardRead::Empty,
+        }
+    }
+
+    fn start_offer_pipe(
+        &mut self,
+        offer_id: u32,
+        mime: &str,
+        timeout: Duration,
+    ) -> Option<PendingClipboard> {
+        let mut fds = [0_i32; 2];
+        // SAFETY: creating a non-blocking pipe pair for Wayland data offer transfer.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } < 0 {
+            return None;
+        }
+        // SAFETY: fds[0] and fds[1] are newly created owned pipe fds.
+        let (read_fd, write_fd) = unsafe {
+            (
+                <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fds[0]),
+                <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fds[1]),
+            )
+        };
+
+        let mut req = MsgBuilder::new(offer_id, 1); // wl_data_offer::receive
+        req.string(mime).fd(write_fd.as_raw_fd()).finish();
+        self.conn.send_msg(&req);
+        let _ = self.conn.flush();
+        drop(write_fd);
+
+        Some(PendingClipboard {
+            file: std::fs::File::from(read_fd),
+            buf: Vec::new(),
+            deadline: Instant::now() + timeout,
+            max_bytes: MAX_CLIPBOARD_BYTES,
+        })
+    }
+
     pub(super) fn clipboard_text_impl(&mut self) -> Option<String> {
         if let Some(owned) = &self.clipboard_owned_text
             && self.clipboard_source_id.is_some()
@@ -66,36 +208,19 @@ impl WaylandPlatform {
     }
 
     pub(super) fn receive_offer_string(&mut self, offer_id: u32, mime: &str) -> Option<String> {
-        let mut fds = [0_i32; 2];
-        // SAFETY: creating a non-blocking pipe pair for Wayland data offer transfer.
-        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } < 0 {
-            return None;
-        }
-        // SAFETY: fds[0] and fds[1] are newly created owned pipe fds.
-        let (read_fd, write_fd) = unsafe {
-            (
-                <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fds[0]),
-                <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fds[1]),
-            )
-        };
-
-        let mut req = MsgBuilder::new(offer_id, 1); // wl_data_offer::receive
-        req.string(mime).fd(write_fd.as_raw_fd()).finish();
-        self.conn.send_msg(&req);
-        let _ = self.conn.flush();
-        drop(write_fd);
-
-        let raw_read = read_fd.as_raw_fd();
-        let mut file = std::fs::File::from(read_fd);
-        let mut out = Vec::new();
-        let mut chunk = [0_u8; 4096];
-        let deadline = Instant::now() + Duration::from_millis(300);
+        let mut pending = self.start_offer_pipe(offer_id, mime, Duration::from_millis(300))?;
+        let raw_read = pending.raw_fd();
 
         loop {
-            let rem_ms = deadline
-                .saturating_duration_since(Instant::now())
-                .as_millis()
-                .min(300) as i32;
+            match pending.poll_read() {
+                ClipboardPoll::Ready(s) => return Some(s),
+                ClipboardPoll::Aborted => return None,
+                ClipboardPoll::Pending => {}
+            }
+            let rem_ms = pending.remaining_timeout().as_millis().min(300) as i32;
+            if rem_ms <= 0 {
+                return None;
+            }
             let mut pfd = libc::pollfd {
                 fd: raw_read,
                 events: libc::POLLIN,
@@ -104,26 +229,9 @@ impl WaylandPlatform {
             // SAFETY: polling owned transfer read fd with bounded timeout.
             let rc = unsafe { libc::poll(&raw mut pfd, 1, rem_ms) };
             if rc <= 0 {
-                break;
-            }
-            match file.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => {
-                    out.extend_from_slice(&chunk[..n]);
-                    if out.len() >= 1_048_576 {
-                        break; // cap at 1 MiB safety limit
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    if Instant::now() >= deadline {
-                        break;
-                    }
-                }
-                Err(_) => break,
+                return None; // Distinguish timeout/error from complete EOF; never return truncated text.
             }
         }
-
-        String::from_utf8(out).ok()
     }
 
     pub(super) fn handle_dnd_enter(

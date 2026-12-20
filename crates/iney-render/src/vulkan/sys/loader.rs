@@ -268,6 +268,25 @@ pub struct VkDeviceFns {
         u32,
         *const VkBufferImageCopy,
     ),
+    pub create_query_pool: unsafe extern "C" fn(
+        VkDevice,
+        *const VkQueryPoolCreateInfo,
+        *const c_void,
+        *mut VkQueryPool,
+    ) -> VkResult,
+    pub destroy_query_pool: unsafe extern "C" fn(VkDevice, VkQueryPool, *const c_void),
+    pub cmd_reset_query_pool: unsafe extern "C" fn(VkCommandBuffer, VkQueryPool, u32, u32),
+    pub cmd_write_timestamp: unsafe extern "C" fn(VkCommandBuffer, VkFlags, VkQueryPool, u32),
+    pub get_query_pool_results: unsafe extern "C" fn(
+        VkDevice,
+        VkQueryPool,
+        u32,
+        u32,
+        usize,
+        *mut c_void,
+        VkDeviceSize,
+        VkFlags,
+    ) -> VkResult,
     pub get_memory_fd_khr:
         Option<unsafe extern "C" fn(VkDevice, *const VkMemoryGetFdInfoKHR, *mut i32) -> VkResult>,
 }
@@ -348,6 +367,11 @@ impl VkDeviceFns {
             cmd_pipeline_barrier: sym!(c"vkCmdPipelineBarrier"),
             cmd_copy_buffer_to_image: sym!(c"vkCmdCopyBufferToImage"),
             cmd_copy_image_to_buffer: sym!(c"vkCmdCopyImageToBuffer"),
+            create_query_pool: sym!(c"vkCreateQueryPool"),
+            destroy_query_pool: sym!(c"vkDestroyQueryPool"),
+            cmd_reset_query_pool: sym!(c"vkCmdResetQueryPool"),
+            cmd_write_timestamp: sym!(c"vkCmdWriteTimestamp"),
+            get_query_pool_results: sym!(c"vkGetQueryPoolResults"),
             get_memory_fd_khr,
         })
     }

@@ -428,8 +428,12 @@ impl DisplayList {
 pub struct FrameStats {
     pub draw_calls: u32,
     pub instances: u32,
+    /// CPU time spent encoding commands, staging uploads, and submitting to the queue (excludes fence wait).
     pub cpu_time_us: u64,
+    /// GPU execution duration measured via hardware timestamp queries (`0` when unsupported / CPU backend).
     pub gpu_time_us: u64,
+    /// Wall-clock CPU time spent waiting on GPU fence completion (`0` on CPU backend).
+    pub fence_wait_us: u64,
 }
 
 /// Render backend abstraction (Vulkan 1.3+, CPU Headless, and future Metal / DX12).
@@ -443,6 +447,20 @@ pub trait RenderBackend {
         format: PixelFormat,
         pixels: &[u8],
     ) -> TextureId;
+
+    /// Fallible texture upload propagating GPU allocation or submission failures to the caller
+    /// while leaving any previously uploaded texture valid.
+    fn try_upload_texture(
+        &mut self,
+        id: Option<TextureId>,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        pixels: &[u8],
+    ) -> std::io::Result<TextureId> {
+        Ok(self.upload_texture(id, width, height, format, pixels))
+    }
+
     /// Uploads only the modified sub-rectangle `(x, y, width, height)` from a full-atlas buffer
     /// `(atlas_width, atlas_height)`. Defaults to a full upload if the backend doesn't specialize it.
     #[allow(clippy::too_many_arguments)]
@@ -458,8 +476,36 @@ pub trait RenderBackend {
         format: PixelFormat,
         atlas_pixels: &[u8],
     ) {
+        let _ = self.try_upload_texture_subrect(
+            id,
+            atlas_width,
+            atlas_height,
+            x,
+            y,
+            width,
+            height,
+            format,
+            atlas_pixels,
+        );
+    }
+
+    /// Fallible sub-rectangle texture upload propagating GPU allocation or submission failures.
+    #[allow(clippy::too_many_arguments)]
+    fn try_upload_texture_subrect(
+        &mut self,
+        id: TextureId,
+        atlas_width: u32,
+        atlas_height: u32,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        atlas_pixels: &[u8],
+    ) -> std::io::Result<()> {
         let _ = (x, y, width, height);
-        let _ = self.upload_texture(Some(id), atlas_width, atlas_height, format, atlas_pixels);
+        self.try_upload_texture(Some(id), atlas_width, atlas_height, format, atlas_pixels)?;
+        Ok(())
     }
     fn render(&mut self, list: &DisplayList) -> std::io::Result<FrameStats>;
 }

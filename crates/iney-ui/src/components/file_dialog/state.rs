@@ -1,12 +1,13 @@
 //! Reactive state controller for [`super::file_dialog`]: navigation history, filtering,
 //! single/multi selection (files, folders, mixed, save), sorting, search, and folder creation.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use iney_reactive::{Signal, batch, create_signal};
+use iney_reactive::{Signal, batch, create_signal, on_cleanup};
+use iney_runtime::{CancelHandle, spawn_blocking, spawn_local};
 
 use super::model::{
     FileDialogConfig, FileDialogResult, FileEntry, FileFilter, FileSelectionMode, FileSortKey,
@@ -38,10 +39,13 @@ pub struct FileDialogState {
     pub quick_places: Signal<Vec<QuickPlace>>,
     pub history_back_len: Signal<usize>,
     pub history_fwd_len: Signal<usize>,
+    pub is_loading: Signal<bool>,
 
     history_back: Rc<RefCell<Vec<PathBuf>>>,
     history_fwd: Rc<RefCell<Vec<PathBuf>>>,
     last_click: Rc<RefCell<Option<(PathBuf, Instant)>>>,
+    scan_gen: Rc<Cell<u64>>,
+    active_scan: Rc<RefCell<Option<CancelHandle>>>,
 }
 
 impl std::fmt::Debug for FileDialogState {
@@ -72,6 +76,16 @@ impl FileDialogState {
             .initial_filter_index
             .min(filters.len().saturating_sub(1));
 
+        let active_scan: Rc<RefCell<Option<CancelHandle>>> = Rc::new(RefCell::new(None));
+        {
+            let cancel_ref = Rc::clone(&active_scan);
+            on_cleanup(move || {
+                if let Some(prev) = cancel_ref.borrow_mut().take() {
+                    prev.cancel();
+                }
+            });
+        }
+
         Self {
             config: config_sig,
             current_dir: create_signal(initial_dir),
@@ -93,9 +107,12 @@ impl FileDialogState {
             quick_places: create_signal(places),
             history_back_len: create_signal(0_usize),
             history_fwd_len: create_signal(0_usize),
+            is_loading: create_signal(false),
             history_back: Rc::new(RefCell::new(Vec::new())),
             history_fwd: Rc::new(RefCell::new(Vec::new())),
             last_click: Rc::new(RefCell::new(None)),
+            scan_gen: Rc::new(Cell::new(0)),
+            active_scan,
         }
     }
 
@@ -141,8 +158,9 @@ impl FileDialogState {
         filters.into_iter().nth(idx).unwrap_or_else(FileFilter::all)
     }
 
-    /// Scans `current_dir` from disk and applies active filters, search query, and sorting.
+    /// Scans `current_dir` synchronously from disk and applies active filters, search query, and sorting.
     pub fn reload_current_dir(&self) {
+        self.cancel_pending_scan();
         let dir = self.current_dir.get_untracked();
         match scan_directory(&dir) {
             Ok(entries) => {
@@ -156,6 +174,49 @@ impl FileDialogState {
                 self.recompute_filtered();
             }
         }
+        self.is_loading.set(false);
+    }
+
+    /// Scans `current_dir` asynchronously on the background blocking pool without stalling the UI
+    /// thread. Rapid navigations automatically cancel superseded scans and reject stale results.
+    pub fn reload_current_dir_async(&self) {
+        let gen_id = self.cancel_pending_scan();
+        let dir = self.current_dir.get_untracked();
+        self.is_loading.set(true);
+
+        let st = self.clone();
+        let expected_dir = dir.clone();
+        let handle = spawn_local(async move {
+            let result = spawn_blocking(move || scan_directory(&dir)).await;
+            if st.scan_gen.get() != gen_id || st.current_dir.get_untracked() != expected_dir {
+                return;
+            }
+            let _ = st.active_scan.borrow_mut().take();
+            match result {
+                Ok(Ok(entries)) => {
+                    st.error_message.set(None);
+                    st.raw_entries.set(entries);
+                    st.recompute_filtered();
+                }
+                Ok(Err(err)) => {
+                    st.error_message.set(Some(err));
+                    st.raw_entries.set(Vec::new());
+                    st.recompute_filtered();
+                }
+                Err(_) => {}
+            }
+            st.is_loading.set(false);
+        });
+        *self.active_scan.borrow_mut() = Some(handle.cancel_handle());
+    }
+
+    fn cancel_pending_scan(&self) -> u64 {
+        if let Some(prev) = self.active_scan.borrow_mut().take() {
+            prev.cancel();
+        }
+        let next = self.scan_gen.get().wrapping_add(1);
+        self.scan_gen.set(next);
+        next
     }
 
     /// Re-filters and re-sorts already-scanned entries in memory without hitting the filesystem.
@@ -212,8 +273,29 @@ impl FileDialogState {
         });
     }
 
-    /// Navigates into `target_dir`, recording back history and clearing forward history.
-    pub fn navigate_to(&self, target_dir: PathBuf) {
+    fn enter_directory(&self, target_dir: PathBuf, async_scan: bool) {
+        *self.last_click.borrow_mut() = None;
+
+        // In single-selection modes, clear selection when changing directories via direct nav,
+        // Back, or Forward; in multi-selection modes, preserve selections across folders.
+        let mode = self.config.get_untracked().mode;
+        batch(|| {
+            if !mode.allows_multiple() {
+                self.selected.set(Vec::new());
+            }
+            self.error_message.set(None);
+            self.search_query.set(String::new());
+            self.new_folder_open.set(false);
+            self.current_dir.set(target_dir);
+        });
+        if async_scan {
+            self.reload_current_dir_async();
+        } else {
+            self.reload_current_dir();
+        }
+    }
+
+    fn navigate_to_inner(&self, target_dir: PathBuf, async_scan: bool) {
         if !target_dir.is_dir() {
             self.error_message
                 .set(Some(format!("Not a folder: {}", target_dir.display())));
@@ -221,7 +303,11 @@ impl FileDialogState {
         }
         let prev = self.current_dir.get_untracked();
         if prev == target_dir {
-            self.reload_current_dir();
+            if async_scan {
+                self.reload_current_dir_async();
+            } else {
+                self.reload_current_dir();
+            }
             return;
         }
         {
@@ -233,20 +319,17 @@ impl FileDialogState {
             self.history_fwd.borrow_mut().clear();
             self.history_fwd_len.set(0);
         }
-        *self.last_click.borrow_mut() = None;
+        self.enter_directory(target_dir, async_scan);
+    }
 
-        // In single-selection modes, clear selection when moving to another directory;
-        // in multi-selection modes, preserve selections so users can pick across folders!
-        let mode = self.config.get_untracked().mode;
-        batch(|| {
-            if !mode.allows_multiple() {
-                self.selected.set(Vec::new());
-            }
-            self.search_query.set(String::new());
-            self.new_folder_open.set(false);
-            self.current_dir.set(target_dir);
-        });
-        self.reload_current_dir();
+    /// Navigates into `target_dir` synchronously, recording back history and clearing forward history.
+    pub fn navigate_to(&self, target_dir: PathBuf) {
+        self.navigate_to_inner(target_dir, false);
+    }
+
+    /// Navigates into `target_dir` using non-blocking background directory scanning.
+    pub fn navigate_to_async(&self, target_dir: PathBuf) {
+        self.navigate_to_inner(target_dir, true);
     }
 
     pub fn go_up(&self) {
@@ -258,28 +341,63 @@ impl FileDialogState {
         }
     }
 
-    pub fn go_back(&self) {
+    pub fn go_up_async(&self) {
+        let cur = self.current_dir.get_untracked();
+        if let Some(parent) = cur.parent()
+            && parent != cur
+        {
+            self.navigate_to_async(parent.to_path_buf());
+        }
+    }
+
+    fn go_back_inner(&self, async_scan: bool) {
         let next = self.history_back.borrow_mut().pop();
         if let Some(dir) = next {
+            if !dir.is_dir() {
+                self.history_back_len.set(self.history_back.borrow().len());
+                self.error_message
+                    .set(Some(format!("Folder no longer exists: {}", dir.display())));
+                return;
+            }
             let cur = self.current_dir.get_untracked();
             self.history_fwd.borrow_mut().push(cur);
             self.history_back_len.set(self.history_back.borrow().len());
             self.history_fwd_len.set(self.history_fwd.borrow().len());
-            self.current_dir.set(dir);
-            self.reload_current_dir();
+            self.enter_directory(dir, async_scan);
         }
     }
 
-    pub fn go_forward(&self) {
+    pub fn go_back(&self) {
+        self.go_back_inner(false);
+    }
+
+    pub fn go_back_async(&self) {
+        self.go_back_inner(true);
+    }
+
+    fn go_forward_inner(&self, async_scan: bool) {
         let next = self.history_fwd.borrow_mut().pop();
         if let Some(dir) = next {
+            if !dir.is_dir() {
+                self.history_fwd_len.set(self.history_fwd.borrow().len());
+                self.error_message
+                    .set(Some(format!("Folder no longer exists: {}", dir.display())));
+                return;
+            }
             let cur = self.current_dir.get_untracked();
             self.history_back.borrow_mut().push(cur);
             self.history_back_len.set(self.history_back.borrow().len());
             self.history_fwd_len.set(self.history_fwd.borrow().len());
-            self.current_dir.set(dir);
-            self.reload_current_dir();
+            self.enter_directory(dir, async_scan);
         }
+    }
+
+    pub fn go_forward(&self) {
+        self.go_forward_inner(false);
+    }
+
+    pub fn go_forward_async(&self) {
+        self.go_forward_inner(true);
     }
 
     pub fn set_sort(&self, key: FileSortKey) {
@@ -346,6 +464,15 @@ impl FileDialogState {
     /// - Double-click on a selectable file in single-file mode returns `Some(result)` to confirm immediately.
     /// - Single-click selects/toggles selectable items, or opens folders when in file-only modes.
     pub fn handle_row_click(&self, index: usize) -> Option<FileDialogResult> {
+        self.handle_row_click_inner(index, false)
+    }
+
+    /// Async-scanning variant of [`Self::handle_row_click`] used by interactive UI rows.
+    pub fn handle_row_click_async(&self, index: usize) -> Option<FileDialogResult> {
+        self.handle_row_click_inner(index, true)
+    }
+
+    fn handle_row_click_inner(&self, index: usize, async_scan: bool) -> Option<FileDialogResult> {
         let entry = self
             .filtered_entries
             .with_untracked(|v| v.get(index).cloned())?;
@@ -365,7 +492,7 @@ impl FileDialogState {
         if is_double {
             *self.last_click.borrow_mut() = None;
             if entry.is_dir {
-                self.navigate_to(entry.path);
+                self.navigate_to_inner(entry.path, async_scan);
                 return None;
             }
             if mode == FileSelectionMode::SingleFile {
@@ -380,7 +507,7 @@ impl FileDialogState {
 
         if entry.is_dir && !mode.allows_folders() {
             // In file-only modes, single-clicking a folder navigates smoothly without friction.
-            self.navigate_to(entry.path);
+            self.navigate_to_inner(entry.path, async_scan);
             return None;
         }
 
@@ -493,15 +620,56 @@ impl FileDialogState {
                     .into_iter()
                     .find(|p| p.is_dir())
                     .unwrap_or_else(|| self.current_dir.get_untracked());
+                if !picked.is_dir() {
+                    self.error_message.set(Some(format!(
+                        "Folder is no longer accessible: {}",
+                        picked.display()
+                    )));
+                    return None;
+                }
                 Some(FileDialogResult::Selected(vec![picked]))
             }
-            _ => {
+            FileSelectionMode::SingleFile | FileSelectionMode::MultipleFiles => {
                 let sel = self.selected.get_untracked();
                 if sel.is_empty() {
-                    None
-                } else {
-                    Some(FileDialogResult::Selected(sel))
+                    return None;
                 }
+                if let Some(missing) = sel.iter().find(|p| !p.is_file()) {
+                    self.error_message.set(Some(format!(
+                        "Selected file is no longer accessible: {}",
+                        missing.display()
+                    )));
+                    return None;
+                }
+                Some(FileDialogResult::Selected(sel))
+            }
+            FileSelectionMode::MultipleFolders => {
+                let sel = self.selected.get_untracked();
+                if sel.is_empty() {
+                    return None;
+                }
+                if let Some(missing) = sel.iter().find(|p| !p.is_dir()) {
+                    self.error_message.set(Some(format!(
+                        "Selected folder is no longer accessible: {}",
+                        missing.display()
+                    )));
+                    return None;
+                }
+                Some(FileDialogResult::Selected(sel))
+            }
+            FileSelectionMode::FilesAndFolders => {
+                let sel = self.selected.get_untracked();
+                if sel.is_empty() {
+                    return None;
+                }
+                if let Some(missing) = sel.iter().find(|p| !p.exists()) {
+                    self.error_message.set(Some(format!(
+                        "Selected path is no longer accessible: {}",
+                        missing.display()
+                    )));
+                    return None;
+                }
+                Some(FileDialogResult::Selected(sel))
             }
         }
     }

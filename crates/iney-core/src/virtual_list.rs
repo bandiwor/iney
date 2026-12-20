@@ -54,6 +54,25 @@ impl VirtualListState {
         self.item_height(index) + self.item_gap
     }
 
+    /// Returns the estimated scroll offset in pixels from the top of the list.
+    ///
+    /// Accounts for all recorded measured item heights before `anchor_index` plus `item_gap`,
+    /// falling back to `estimated_height + item_gap` for unmeasured items. For uniform-height
+    /// lists this matches `anchor_index * (item_height + item_gap) + anchor_offset` exactly.
+    pub fn estimated_scroll_y(&self) -> f32 {
+        if self.anchor_index == 0 {
+            return self.anchor_offset.max(0.0);
+        }
+        let default_stride = self.estimated_height + self.item_gap;
+        let mut total = (self.anchor_index as f32) * default_stride + self.anchor_offset;
+        for (&idx, &measured_h) in &self.measured_heights {
+            if idx < self.anchor_index {
+                total += measured_h - self.estimated_height;
+            }
+        }
+        total.max(0.0)
+    }
+
     /// Updates total item count while keeping reverse-anchored chats smoothly pinned to bottom.
     pub fn set_item_count(&mut self, new_count: usize, viewport_height: f32) {
         self.item_count = new_count;

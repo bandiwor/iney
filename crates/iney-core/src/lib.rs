@@ -3,6 +3,7 @@
 
 pub mod app;
 pub mod builder;
+pub mod headless;
 pub mod motion;
 pub mod scene;
 pub mod style;
@@ -14,8 +15,13 @@ use iney_math::Size;
 
 pub use app::{App, HeadlessApp, PerfTelemetry, current_rss_mb};
 pub use builder::{
-    View, col, grid, image_canvas, modal_dialog, popover, rich_text, row, scroll_y, stack, text,
-    text_input, text_reactive, virtual_list,
+    Component, View, col, context_provider, grid, image_canvas, modal_dialog, popover,
+    render_component, rich_text, row, scoped_view, scroll_x, scroll_y, stack, text, text_input,
+    text_reactive, virtual_list,
+};
+pub use headless::{
+    Disclosure, FieldValidation, NavOrientation, RovingAction, RovingNav, SelectionKind,
+    SelectionState,
 };
 pub use motion::{
     ReducedMotionBehavior, SpringConfig, SpringValue, has_active_animations, reset_animations,
@@ -848,6 +854,421 @@ mod tests {
             dropped.load(Ordering::SeqCst),
             1,
             "unmounting node must immediately cancel and drop in-flight on_click_async task"
+        );
+    }
+
+    #[test]
+    fn empty_image_frame_clears_atlas_slot_and_stale_pixels() {
+        reset_runtime();
+        let black = ImageFrame {
+            width: 4,
+            height: 4,
+            rgba: [0_u8, 0, 0, 255].repeat(16).into(),
+        };
+        let source = create_signal(black.clone());
+        let mut app = HeadlessApp::new(40, 40, 1.0, Color::WHITE, move |_, _| {
+            image_canvas(black).w_full().h_full().bind_image(source)
+        });
+        let center_px = |a: &HeadlessApp| -> [u8; 4] {
+            let px = a.renderer().pixels_rgba8();
+            let idx = (20 * 40 + 20) * 4;
+            [px[idx], px[idx + 1], px[idx + 2], px[idx + 3]]
+        };
+
+        app.render_frame().expect("frame with black image");
+        assert_eq!(center_px(&app), [0, 0, 0, 255]);
+
+        // Transitioning to a 0x0 empty frame must clear the atlas slot and expose white background.
+        source.set(ImageFrame {
+            width: 0,
+            height: 0,
+            rgba: Vec::new().into(),
+        });
+        app.render_frame().expect("frame after clearing image");
+        assert_eq!(center_px(&app), [255, 255, 255, 255]);
+
+        // Subsequent non-empty frame uploads cleanly into a fresh slot.
+        source.set(ImageFrame {
+            width: 4,
+            height: 4,
+            rgba: [0_u8, 0, 0, 255].repeat(16).into(),
+        });
+        app.render_frame().expect("frame after restoring image");
+        assert_eq!(center_px(&app), [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn headless_app_drop_disposes_app_scope_effects_animations_and_tasks() {
+        use iney_reactive::{create_effect, spawn_local_scoped};
+        use iney_runtime::{active_local_task_count, reset_local_executor};
+
+        reset_runtime();
+        reset_animations();
+        reset_local_executor();
+
+        // External signal created outside the app must stay alive and usable after app closes.
+        let external = create_signal(0_i32);
+        let observed = Rc::new(Cell::new(0_i32));
+        let obs_clone = Rc::clone(&observed);
+
+        let app = HeadlessApp::new(90, 60, 1.0, Color::WHITE, move |_, _| {
+            create_effect(move || {
+                obs_clone.set(external.get());
+            });
+            let _anim = use_animation_loop(1.0, || true, || false);
+            let _task = spawn_local_scoped(std::future::pending::<()>());
+            text("hi")
+        });
+
+        assert!(has_active_animations());
+        assert_eq!(active_local_task_count(), 1);
+        assert_eq!(observed.get(), 0);
+
+        drop(app);
+        external.set(42);
+
+        assert!(!has_active_animations());
+        assert_eq!(active_local_task_count(), 0);
+        assert_eq!(
+            observed.get(),
+            0,
+            "disposed app effect must not fire after app drop"
+        );
+        assert_eq!(external.get(), 42);
+    }
+
+    #[test]
+    fn phase2_core_visibility_scroll_focus_ime_virtual_transform_and_touch_regressions() {
+        use iney_math::Transform2D;
+        use iney_platform::{ImeEvent, TouchPhase};
+
+        let center_px = |a: &HeadlessApp, w: usize, h: usize| -> [u8; 4] {
+            let px = a.renderer().pixels_rgba8();
+            let idx = ((h / 2) * w + (w / 2)) * 4;
+            [px[idx], px[idx + 1], px[idx + 2], px[idx + 3]]
+        };
+
+        // R2-4: DisplayMode::None hides painted block AND deactivates modal input blocking.
+        reset_runtime();
+        let hidden = create_signal(false);
+        let bg_clicks = create_signal(0_u32);
+        let mut a = HeadlessApp::new(100, 100, 1.0, Color::WHITE, move |_, _| {
+            col()
+                .w_full()
+                .h_full()
+                .child(
+                    col()
+                        .w_full()
+                        .h_full()
+                        .bg(Color::WHITE)
+                        .on_click(move || bg_clicks.update(|c| *c += 1)),
+                )
+                .child(
+                    modal_dialog(true, Color::BLACK)
+                        .w(80.0)
+                        .h(80.0)
+                        .bg(Color::BLACK)
+                        .bind_style_from(
+                            move || hidden.get(),
+                            |is_hidden, s| {
+                                s.display = if is_hidden {
+                                    DisplayMode::None
+                                } else {
+                                    DisplayMode::FlexColumn
+                                };
+                            },
+                        ),
+                )
+        });
+        a.render_frame().expect("modal visible");
+        assert_eq!(center_px(&a, 100, 100), [0, 0, 0, 255]);
+        assert!(a.scene().active_modal().is_some());
+        hidden.set(true);
+        a.render_frame().expect("modal display none");
+        assert_eq!(center_px(&a, 100, 100), [255, 255, 255, 255]);
+        assert!(a.scene().active_modal().is_none());
+        a.click(Point::new(50.0, 50.0));
+        assert_eq!(bg_clicks.get(), 1);
+
+        // R2-5: Shrinking scrollable content clamps scroll_offset on both axes so view isn't blank.
+        reset_runtime();
+        let content_h = create_signal(400.0_f32);
+        let mut a_scroll = HeadlessApp::new(100, 100, 1.0, Color::WHITE, move |_, _| {
+            scroll_y().w_full().h_full().child(
+                col()
+                    .w_full()
+                    .bind_height(move || Length::Px(content_h.get()))
+                    .bg(Color::BLACK),
+            )
+        });
+        a_scroll.render_frame().expect("s0");
+        a_scroll.scroll(Point::new(40.0, 40.0), 120.0);
+        a_scroll.render_frame().expect("s1");
+        let root_s = a_scroll.scene().root().expect("root");
+        assert!(a_scroll.scene().node(root_s).expect("n").scroll_offset().y > 0.0);
+        content_h.set(60.0);
+        a_scroll.render_frame().expect("s2");
+        assert_eq!(
+            a_scroll.scene().node(root_s).expect("n").scroll_offset().y,
+            0.0
+        );
+        assert_eq!(center_px(&a_scroll, 100, 100), [0, 0, 0, 255]);
+
+        // R1-10 + R1-11: SetDisabled clears focus & fires on_blur once; remove_subtree detaches parent + redraws.
+        reset_runtime();
+        let mut s = Scene::new(Size::new(200.0, 80.0), 1.0);
+        let blurs = create_signal(0_u32);
+        let r = col().mount(&mut s);
+        s.set_root(r);
+        let inp = text_input("enter")
+            .on_blur(move || blurs.update(|c| *c += 1))
+            .mount(&mut s);
+        s.add_child(r, inp);
+        s.set_focus(Some(inp), true);
+        s.patches().push(NodePatch::SetDisabled(inp, true));
+        s.apply_patches();
+        assert_eq!(s.focused_node(), None);
+        assert!(!s.node(inp).expect("inp").interaction.focused());
+        assert_eq!(blurs.get(), 1);
+        s.take_needs_redraw();
+        s.remove_subtree(inp);
+        assert_eq!(s.node(r).expect("parent").children.len(), 0);
+        assert!(s.take_needs_redraw());
+        s.remove_subtree(r);
+        assert_eq!(s.root(), None);
+
+        // R1-13 + R1-14 + R2-9: VirtualList rebuild resets pin, accurate scroll offset, Tab visits visible slots.
+        reset_runtime();
+        let reported_y = create_signal(-1.0_f32);
+        let mut a_vl = HeadlessApp::new(200, 100, 1.0, Color::WHITE, move |_, _| {
+            virtual_list(100, 24.0, false, |i| {
+                text(format!("item {i}")).h(24.0).on_click(|| {})
+            })
+            .w_full()
+            .h_full()
+            .on_scroll_state(move |_, y| reported_y.set(y))
+        });
+        a_vl.render_frame().expect("vl0");
+        a_vl.press_key(Key::Tab, Modifiers::default(), None);
+        assert!(
+            a_vl.scene().focused_node().is_some(),
+            "Tab must focus virtual list items"
+        );
+        a_vl.scroll(Point::new(50.0, 50.0), 10.0);
+        a_vl.render_frame().expect("vl1");
+        let vl_root = a_vl.scene().root().expect("vl root");
+        if let scene::NodeContent::VirtualList(v) = &a_vl.scene().node(vl_root).expect("vl").content
+        {
+            assert_eq!(v.state.anchor_index, 1);
+            assert!((reported_y.get() - (v.state.item_height(0) + v.state.item_gap)).abs() < 0.01);
+        }
+        a_vl.scene()
+            .patches()
+            .push(NodePatch::ScrollVirtualToBottom(vl_root));
+        a_vl.render_frame().expect("vl bottom");
+        a_vl.scene()
+            .patches()
+            .push(NodePatch::RebuildVirtualVisible(vl_root));
+        a_vl.render_frame().expect("vl rebuild");
+        if let scene::NodeContent::VirtualList(v) = &a_vl.scene().node(vl_root).expect("vl").content
+        {
+            assert_eq!(v.state.anchor_index, 0);
+            assert!(!v.state.pinned_to_bottom);
+        }
+
+        // R2-6: Translated text selection matches untranslated selection.
+        let select_at = |dx: f32| -> Option<String> {
+            reset_runtime();
+            let mut app = HeadlessApp::new(200, 80, 1.0, Color::WHITE, move |_, _| {
+                col().w_full().h_full().child(
+                    text("abcdefghijkl")
+                        .w(120.0)
+                        .h(30.0)
+                        .font_size(14.0)
+                        .selectable()
+                        .transform(Transform2D::translate(dx, 0.0)),
+                )
+            });
+            app.render_frame().expect("sel");
+            app.drag(Point::new(dx + 1.0, 10.0), Point::new(dx + 33.0, 10.0));
+            app.press_key(
+                Key::Character('c'),
+                Modifiers {
+                    ctrl: true,
+                    ..Modifiers::default()
+                },
+                None,
+            );
+            app.take_clipboard_write()
+        };
+        let baseline = select_at(0.0);
+        assert!(baseline.is_some());
+        assert_eq!(select_at(50.0), baseline);
+
+        // R2-7 + R2-11 + R1-Risk-2: IME cleared on blur, no-op Backspace/Delete silent, paste focus guard.
+        reset_runtime();
+        let submitted = create_signal(false);
+        let changes = create_signal(0_u32);
+        let mut a_ime = HeadlessApp::new(200, 100, 1.0, Color::WHITE, move |_, _| {
+            col()
+                .w_full()
+                .h_full()
+                .child(
+                    text_input("a")
+                        .h(40.0)
+                        .on_text_change(move |_| changes.update(|c| *c += 1))
+                        .on_submit(move |_| submitted.set(true)),
+                )
+                .child(text_input("b").h(40.0))
+        });
+        a_ime.render_frame().expect("ime0");
+        a_ime.press_key(Key::Tab, Modifiers::default(), None);
+        let first = a_ime.scene().focused_node().expect("first");
+        a_ime.press_key(Key::Backspace, Modifiers::default(), None);
+        a_ime.press_key(Key::Delete, Modifiers::default(), None);
+        assert_eq!(
+            changes.get(),
+            0,
+            "empty Backspace/Delete must not fire on_text_change"
+        );
+        a_ime.scene_mut().handle_ime(ImeEvent::Preedit {
+            text: String::from("あ"),
+            cursor: None,
+        });
+        a_ime.press_key(Key::Tab, Modifiers::default(), None);
+        let second = a_ime.scene().focused_node().expect("second");
+        assert_ne!(second, first);
+        // Late async clipboard paste targeted at `first` must be ignored now that `second` has focus.
+        assert!(!a_ime.scene_mut().handle_paste_text(Some(first), "late"));
+        assert!(a_ime.scene_mut().handle_paste_text(Some(second), "ok"));
+        a_ime.press_key(Key::Tab, Modifiers::default(), None);
+        assert_eq!(a_ime.scene().focused_node(), Some(first));
+        a_ime.press_key(Key::Enter, Modifiers::default(), None);
+        assert!(
+            submitted.get(),
+            "IME preedit must be cleared on blur so Enter submits"
+        );
+
+        // R2-8: Unhandled keys on focused child bubble to ancestor container `on_key`.
+        reset_runtime();
+        let arrows = create_signal(0_u32);
+        let mut a_key = HeadlessApp::new(160, 80, 1.0, Color::WHITE, move |_, _| {
+            col()
+                .w_full()
+                .h_full()
+                .on_key(move |k, _| {
+                    if k == Key::ArrowDown {
+                        arrows.update(|c| *c += 1);
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .child(col().w_full().h(32.0).focusable(true).on_click(|| {}))
+        });
+        a_key.render_frame().expect("key0");
+        a_key.click(Point::new(20.0, 16.0));
+        a_key.press_key(Key::ArrowDown, Modifiers::default(), None);
+        assert_eq!(arrows.get(), 1);
+
+        // R1-Risk-5: Touch tap activates button, touch drag scrolls container, cancel aborts tap.
+        reset_runtime();
+        let taps = create_signal(0_u32);
+        let mut a_touch = HeadlessApp::new(120, 120, 1.0, Color::WHITE, move |_, _| {
+            scroll_y().w_full().h_full().child(
+                col()
+                    .w_full()
+                    .h(300.0)
+                    .on_click(move || taps.update(|c| *c += 1)),
+            )
+        });
+        a_touch.render_frame().expect("t0");
+        a_touch.touch(1, TouchPhase::Started, Point::new(40.0, 40.0));
+        a_touch.touch(1, TouchPhase::Ended, Point::new(40.0, 40.0));
+        assert_eq!(taps.get(), 1);
+        a_touch.touch(2, TouchPhase::Started, Point::new(40.0, 80.0));
+        a_touch.touch(2, TouchPhase::Moved, Point::new(40.0, 40.0));
+        a_touch.touch(2, TouchPhase::Ended, Point::new(40.0, 40.0));
+        assert_eq!(taps.get(), 1, "touch scroll must not trigger tap click");
+        let troot = a_touch.scene().root().expect("troot");
+        assert!(a_touch.scene().node(troot).expect("tn").scroll_offset().y > 0.0);
+        a_touch.touch(3, TouchPhase::Started, Point::new(40.0, 40.0));
+        a_touch.touch(3, TouchPhase::Cancelled, Point::new(40.0, 40.0));
+        assert_eq!(taps.get(), 1, "cancelled touch must not fire click");
+    }
+
+    #[test]
+    fn component_protocol_and_scoped_context_provider_dispose_cleanly() {
+        use iney_reactive::{provide_context, reset_runtime, use_context};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Clone)]
+        struct BrandColor(Color, Arc<AtomicUsize>);
+        impl Drop for BrandColor {
+            fn drop(&mut self) {
+                self.1.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        struct BrandCard {
+            title: String,
+        }
+        impl Component for BrandCard {
+            fn render(self) -> View {
+                let brand = use_context::<BrandColor>();
+                col().w(100.0).h(40.0).bg(brand.0).child(text(self.title))
+            }
+        }
+
+        reset_runtime();
+        let outer_drops = Arc::new(AtomicUsize::new(0));
+        let inner_drops = Arc::new(AtomicUsize::new(0));
+        let outer_flag = Arc::clone(&outer_drops);
+        let inner_flag = Arc::clone(&inner_drops);
+
+        let red = Color::from_hex(0x00FF_0000);
+        let blue = Color::from_hex(0x0000_00FF);
+
+        let mut app = HeadlessApp::new(240, 120, 1.0, Color::BLACK, move |_, _| {
+            provide_context(BrandColor(red, Arc::clone(&outer_flag)));
+            col()
+                .w_full()
+                .h_full()
+                .component(BrandCard {
+                    title: String::from("Outer"),
+                })
+                .child(context_provider(
+                    BrandColor(blue, Arc::clone(&inner_flag)),
+                    || {
+                        render_component(BrandCard {
+                            title: String::from("Inner"),
+                        })
+                    },
+                ))
+        });
+        app.render_frame().expect("frame 0");
+
+        let root = app.scene().root().expect("root");
+        let children = app.scene().node(root).expect("root").children.clone();
+        assert_eq!(children.len(), 2);
+        // Outer card saw red, inner context_provider card saw blue!
+        assert_eq!(
+            app.scene().node(children[0]).expect("outer").style.bg_color,
+            red
+        );
+        assert_eq!(
+            app.scene().node(children[1]).expect("inner").style.bg_color,
+            blue
+        );
+
+        // Removing the inner subtree automatically disposes its context scope and drops BrandColor!
+        let before = inner_drops.load(Ordering::SeqCst);
+        app.scene_mut().remove_subtree(children[1]);
+        assert_eq!(
+            inner_drops.load(Ordering::SeqCst),
+            before + 1,
+            "removing context_provider subtree must dispose owned context scope"
         );
     }
 }

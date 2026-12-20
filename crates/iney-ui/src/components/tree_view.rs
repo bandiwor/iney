@@ -272,6 +272,7 @@ pub fn tree_view(
                 st_click.selected.set(Some(row_id_click.clone()));
                 sel_cb(&row_id_click);
             })
+            .focusable(false)
             .child(chevron);
 
         if let Some(icon) = entry.icon {

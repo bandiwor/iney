@@ -245,21 +245,20 @@ fn build_nav_bar(theme: Theme, state: &FileDialogState) -> View {
                 .flex_wrap()
                 .align_center()
                 .child(
-                    icon_button(theme, "←", "Back folder", move || st_back.go_back()).bind_opacity(
-                        move || {
-                            if back_len.get() == 0 { 0.42 } else { 1.0 }
-                        },
-                    ),
+                    icon_button(theme, "←", "Back folder", move || st_back.go_back_async())
+                        .bind_opacity(move || if back_len.get() == 0 { 0.42 } else { 1.0 }),
                 )
                 .child(
-                    icon_button(theme, "→", "Forward folder", move || st_fwd.go_forward())
-                        .bind_opacity(move || if fwd_len.get() == 0 { 0.42 } else { 1.0 }),
+                    icon_button(theme, "→", "Forward folder", move || {
+                        st_fwd.go_forward_async();
+                    })
+                    .bind_opacity(move || if fwd_len.get() == 0 { 0.42 } else { 1.0 }),
                 )
                 .child(icon_button(theme, "↑", "Parent folder", move || {
-                    st_up.go_up();
+                    st_up.go_up_async();
                 }))
                 .child(icon_button(theme, "↻", "Refresh folder", move || {
-                    st_ref.reload_current_dir();
+                    st_ref.reload_current_dir_async();
                 }))
                 .child(
                     row()
@@ -369,7 +368,7 @@ fn build_breadcrumb_bar(theme: Theme, state: &FileDialogState) -> View {
                     .on_click(move || {
                         let segs = st_click.breadcrumb_segments();
                         if let Some((_, path)) = segs.get(slot) {
-                            st_click.navigate_to(path.clone());
+                            st_click.navigate_to_async(path.clone());
                         }
                     })
                     .child(
@@ -567,7 +566,7 @@ fn build_places_sidebar(theme: Theme, state: &FileDialogState) -> View {
                 .bind_focus_ring(move || theme.get().focus_ring)
                 .on_click(move || {
                     if let Some(place) = places_sig.get_untracked().get(slot) {
-                        st_click.navigate_to(place.path.clone());
+                        st_click.navigate_to_async(place.path.clone());
                     }
                 })
                 .child(
@@ -624,6 +623,7 @@ fn build_file_list_pane(
     .bind_virtual_count(count_sig.read_only())
     .bind_virtual_rebuild(rev_sig);
 
+    let loading_sig = state.is_loading;
     let empty_state = row()
         .w_full()
         .flex_grow(1.0)
@@ -631,9 +631,15 @@ fn build_file_list_pane(
         .justify_center()
         .visible_when(move || count_sig.get() == 0)
         .child(
-            text("No matching items in this folder")
-                .font_size(13.0)
-                .bind_text_color(move || theme.get().text_muted),
+            text_reactive(move || {
+                if loading_sig.get() {
+                    String::from("Loading folder…")
+                } else {
+                    String::from("No matching items in this folder")
+                }
+            })
+            .font_size(13.0)
+            .bind_text_color(move || theme.get().text_muted),
         );
 
     col()
@@ -823,13 +829,13 @@ fn build_entry_row(
         })
         .bind_focus_ring(move || theme.get().focus_ring)
         .on_click(move || {
-            if let Some(res) = st_click.handle_row_click(index) {
+            if let Some(res) = st_click.handle_row_click_async(index) {
                 cb_click(res);
             }
         })
         .on_key(move |key, _| match key {
             Key::Backspace => {
-                st_key.go_up();
+                st_key.go_up_async();
                 true
             }
             Key::Space => {
@@ -847,7 +853,7 @@ fn build_entry_row(
                     .with_untracked(|v| v.get(index).cloned())
                 {
                     if ent.is_dir {
-                        st_key.navigate_to(ent.path);
+                        st_key.navigate_to_async(ent.path);
                     } else {
                         st_key.toggle_path_selection(&ent);
                         if let Some(res) = st_key.try_confirm() {
@@ -962,7 +968,7 @@ fn build_entry_row(
                 .bind_hover_bg(move || theme.get().surface_hover)
                 .bind_active_bg(move || theme.get().surface_active)
                 .bind_border(1.0, move || theme.get().border_subtle)
-                .on_click(move || st_open.navigate_to(path_open.clone()))
+                .on_click(move || st_open.navigate_to_async(path_open.clone()))
                 .child(
                     text("Open ▸")
                         .font_size(11.0)

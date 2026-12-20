@@ -9,8 +9,8 @@ use super::resources::{create_gpu_image, create_host_buffer, create_render_targe
 use super::sys::*;
 use super::{
     BLUR_FRAG_SPV, BLUR_VERT_SPV, BlurPushConstants, FnCreateDevice, FnDestroyInstance,
-    FnEnumDevExt, FnEnumPhys, FnMemProps, FnQueueProps, GpuInstance, INITIAL_INSTANCES,
-    SDF_FRAG_SPV, SDF_VERT_SPV, SdfPushConstants, VulkanRenderer, check,
+    FnEnumDevExt, FnEnumPhys, FnMemProps, FnPhysProps, FnQueueProps, GpuInstance,
+    INITIAL_INSTANCES, SDF_FRAG_SPV, SDF_VERT_SPV, SdfPushConstants, VulkanRenderer, check,
 };
 
 impl VulkanRenderer {
@@ -92,6 +92,7 @@ impl VulkanRenderer {
             enum_phys,
             queue_props,
             mem_props_fn,
+            phys_props_fn,
             enum_dev_ext,
             create_device,
             get_dev_proc,
@@ -109,6 +110,8 @@ impl VulkanRenderer {
                     .ok_or_else(|| {
                         io::Error::other("missing vkGetPhysicalDeviceMemoryProperties")
                     })?,
+                lib.inst_sym::<FnPhysProps>(instance, c"vkGetPhysicalDeviceProperties")
+                    .ok_or_else(|| io::Error::other("missing vkGetPhysicalDeviceProperties"))?,
                 lib.inst_sym::<FnEnumDevExt>(instance, c"vkEnumerateDeviceExtensionProperties")
                     .ok_or_else(|| {
                         io::Error::other("missing vkEnumerateDeviceExtensionProperties")
@@ -142,6 +145,7 @@ impl VulkanRenderer {
 
         let mut chosen_phys = None;
         let mut graphics_family = 0_u32;
+        let mut timestamp_valid_bits = 0_u32;
         for &phys in &phys_devs {
             let mut qcount = 0_u32;
             // SAFETY: querying queue family count.
@@ -149,13 +153,14 @@ impl VulkanRenderer {
             let mut qprops = vec![VkQueueFamilyProperties::default(); qcount as usize];
             // SAFETY: populating queue family properties.
             unsafe { queue_props(phys, &raw mut qcount, qprops.as_mut_ptr()) };
-            if let Some((idx, _)) = qprops
+            if let Some((idx, q)) = qprops
                 .iter()
                 .enumerate()
                 .find(|(_, q)| (q.queue_flags & VK_QUEUE_GRAPHICS_BIT) != 0)
             {
                 chosen_phys = Some(phys);
                 graphics_family = idx as u32;
+                timestamp_valid_bits = q.timestamp_valid_bits;
                 break;
             }
         }
@@ -171,6 +176,18 @@ impl VulkanRenderer {
         let mut mem_props = VkPhysicalDeviceMemoryProperties::default();
         // SAFETY: querying memory properties of chosen physical device.
         unsafe { mem_props_fn(phys, &raw mut mem_props) };
+
+        let mut phys_props = VkPhysicalDeviceProperties::default();
+        // SAFETY: querying limits (including `timestamp_period`) of chosen physical device.
+        unsafe { phys_props_fn(phys, &raw mut phys_props) };
+        let timestamp_period_ns = f64::from(phys_props.limits.timestamp_period);
+        let timestamp_valid_mask = if timestamp_valid_bits == 0 {
+            0
+        } else if timestamp_valid_bits >= 64 {
+            u64::MAX
+        } else {
+            (1_u64 << timestamp_valid_bits) - 1
+        };
 
         // Check DMA-BUF export extension support.
         let mut ext_count = 0_u32;
@@ -277,6 +294,29 @@ impl VulkanRenderer {
         check("vkCreateFence", unsafe {
             (fns.create_fence)(device, &raw const fence_ci, ptr::null(), &raw mut fence)
         })?;
+
+        // Hardware GPU timestamp query pool (2 queries: frame start & frame end).
+        let timestamp_pool = if timestamp_valid_mask != 0
+            && timestamp_period_ns > 0.0
+            && timestamp_period_ns.is_finite()
+        {
+            let qp_ci = VkQueryPoolCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+                p_next: ptr::null(),
+                flags: 0,
+                query_type: VK_QUERY_TYPE_TIMESTAMP,
+                query_count: 2,
+                pipeline_statistics: 0,
+            };
+            let mut pool = 0;
+            // SAFETY: creating 2-slot timestamp query pool on valid device.
+            let res = unsafe {
+                (fns.create_query_pool)(device, &raw const qp_ci, ptr::null(), &raw mut pool)
+            };
+            (res == VK_SUCCESS).then_some(pool)
+        } else {
+            None
+        };
 
         // Shared linear sampler.
         let sampler_ci = VkSamplerCreateInfo {
@@ -564,6 +604,9 @@ impl VulkanRenderer {
             cmd_pool,
             cmd_buf,
             fence,
+            timestamp_pool,
+            timestamp_period_ns,
+            timestamp_valid_mask,
             sampler,
             glyph_sampler,
             sdf_set_layout,
@@ -590,6 +633,9 @@ impl VulkanRenderer {
             height: h,
             scale_factor: scale_factor.max(0.5),
             staged_instances: Vec::with_capacity(if on_demand { 64 } else { 512 }),
+            pending_uploads: Vec::new(),
+            #[cfg(test)]
+            fail_next_atlas_alloc: false,
         };
 
         renderer.transition_initial_textures()?;

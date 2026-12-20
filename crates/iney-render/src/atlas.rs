@@ -82,6 +82,18 @@ impl ShelfAtlas {
         was_dirty
     }
 
+    /// Peeks the bounding dirty rectangle `(x, y, width, height)` without clearing dirty state.
+    pub fn dirty_rect(&self) -> Option<(u32, u32, u32, u32)> {
+        if !self.dirty {
+            return None;
+        }
+        if self.full_dirty {
+            Some((0, 0, self.width, self.height))
+        } else {
+            self.dirty_rect
+        }
+    }
+
     /// Returns the bounding dirty rectangle `(x, y, width, height)` modified since the last upload,
     /// or `None` if the atlas is clean. Clears dirty tracking.
     pub fn take_dirty_rect(&mut self) -> Option<(u32, u32, u32, u32)> {

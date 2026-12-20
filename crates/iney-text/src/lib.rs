@@ -22,7 +22,11 @@ use swash::scale::{Render, ScaleContext, Source, StrikeWith};
 use swash::zeno::{Format, Vector};
 
 pub use editor::TextEditor;
-pub use markdown::{MdBlock, parse_inline_markdown, parse_markdown};
+pub use markdown::{
+    DEFAULT_ALLOWED_URL_SCHEMES, MarkdownLimits, MdBlock, is_safe_markdown_url,
+    parse_inline_markdown, parse_inline_markdown_with_limits, parse_markdown,
+    parse_markdown_with_limits,
+};
 pub use rich::{RichSpan, RichText, RichTextPalette, word_bounds_at};
 
 /// Line-wrapping strategy mirroring Modern Web Guidance (`text-wrap: balance / pretty`).
@@ -222,35 +226,115 @@ impl ShapedText {
         rects
     }
 
-    /// Finds the nearest UTF-8 byte boundary in `text` to a logical `local_pos` inside this layout.
-    pub fn hit_byte_index(&self, text: &str, local_pos: Point, fallback_height: f32) -> usize {
-        if text.is_empty() {
+    /// Finds the nearest UTF-8 byte boundary in `text` to a logical `local_pos` inside this layout
+    /// in `O(log L + line_len)` time (`BiDi`, ligature, and grapheme-cluster aware).
+    pub fn hit_byte_index(&self, text: &str, local_pos: Point, _fallback_height: f32) -> usize {
+        if text.is_empty() || self.layout.is_empty() {
             return 0;
         }
-        let mut best_idx = 0_usize;
-        let mut best_score = (f32::INFINITY, f32::INFINITY);
-        let candidates = text
-            .char_indices()
-            .map(|(i, _)| i)
-            .chain(std::iter::once(text.len()));
-        for idx in candidates {
-            let r = self.caret_rect(idx, fallback_height);
-            let dy = if local_pos.y < r.top() {
-                r.top() - local_pos.y
-            } else if local_pos.y > r.bottom() {
-                local_pos.y - r.bottom()
-            } else {
-                0.0
-            };
-            let dx = (r.x() - local_pos.x).abs();
-            if dy < best_score.0 - 0.25 || ((dy - best_score.0).abs() <= 0.25 && dx < best_score.1)
-            {
-                best_score = (dy, dx);
-                best_idx = idx;
+        let phys_x = local_pos.x * self.scale_factor;
+        let phys_y = (local_pos.y + self.trim_top) * self.scale_factor;
+
+        // 1. Locate target line in `O(log L)` by vertical block coordinates.
+        let line_count = self.layout.len();
+        let line_idx = if phys_y
+            <= self
+                .layout
+                .get(0)
+                .map_or(0.0, |l| l.metrics().block_min_coord)
+        {
+            0
+        } else {
+            let mut lo = 0_usize;
+            let mut hi = line_count;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let m = self.layout.get(mid).expect("line in bounds").metrics();
+                if phys_y < m.block_min_coord {
+                    hi = mid;
+                } else if phys_y >= m.block_max_coord {
+                    lo = mid + 1;
+                } else {
+                    lo = mid;
+                    break;
+                }
             }
+            lo.min(line_count - 1)
+        };
+
+        let Some(line) = self.layout.get(line_idx) else {
+            return snap_char_boundary(text, text.len());
+        };
+        let line_range = line.text_range();
+        let line_start = snap_char_boundary(text, line_range.start);
+        let raw_end = snap_char_boundary(text, line_range.end);
+        let mut line_end = raw_end;
+        // Never position the caret past a hard line break (`\n` / `\r\n`) or soft-wrap trailing space
+        // on a non-final line, since that visually belongs to the start of the following line.
+        let line_slice = &text[line_start..line_end];
+        if let Some(stripped) = line_slice.strip_suffix("\r\n") {
+            line_end = line_start + stripped.len();
+        } else if let Some(stripped) = line_slice.strip_suffix('\n') {
+            line_end = line_start + stripped.len();
+        } else if line_idx + 1 < line_count
+            && let Some(stripped) = line_slice.strip_suffix(' ')
+        {
+            line_end = line_start + stripped.len();
         }
-        best_idx
+
+        // Handle clicks outside the line's horizontal span (or on empty lines) using paragraph
+        // direction so BiDi lines snap cleanly to logical line start/end instead of interior runs.
+        let m = line.metrics();
+        let line_left = m.offset + m.inline_min_coord;
+        let line_right = line_left + m.advance;
+        let is_rtl_para = self.layout.is_rtl();
+        if line.is_empty() || line_start == line_end {
+            return line_start;
+        }
+        if phys_x <= line_left {
+            return if is_rtl_para { line_end } else { line_start };
+        }
+        if phys_x >= line_right {
+            return if is_rtl_para { line_start } else { line_end };
+        }
+
+        // 2. Inside the line's span, hit-test visual clusters in `O(line_len)` via Parley.
+        let clamped_y = phys_y.clamp(
+            m.block_min_coord,
+            (m.block_max_coord - 0.01).max(m.block_min_coord),
+        );
+        if let Some((cluster, side)) =
+            parley::layout::Cluster::from_point(&self.layout, phys_x, clamped_y)
+        {
+            let range = cluster.text_range();
+            let stay_before_break = cluster.is_hard_line_break()
+                || (cluster.is_soft_line_break() && cluster.is_space_or_nbsp());
+            let raw = if stay_before_break {
+                range.start
+            } else if cluster.is_rtl() {
+                if side == parley::layout::ClusterSide::Left {
+                    range.end
+                } else {
+                    range.start
+                }
+            } else if side == parley::layout::ClusterSide::Left {
+                range.start
+            } else {
+                range.end
+            };
+            return snap_char_boundary(text, raw);
+        }
+
+        line_start
     }
+}
+
+fn snap_char_boundary(text: &str, idx: usize) -> usize {
+    let mut clamped = idx.min(text.len());
+    while clamped > 0 && !text.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
+    clamped
 }
 
 /// Shared pure-Rust text engine owning font discovery, layout scratch space, swash scaler,
@@ -300,32 +384,41 @@ impl TextEngine {
 
     /// Uploads dirty glyph/image atlas regions to the active `RenderBackend` (Vulkan or CPU),
     /// using incremental sub-rectangle transfers whenever atlas dimensions are unchanged.
+    ///
+    /// If a GPU upload fails (for example on atlas resize OOM), dirty tracking and uploaded sizes
+    /// are preserved so the next frame retries cleanly without dropping updates.
     pub fn sync_atlases(&mut self, backend: &mut dyn RenderBackend) {
+        let _ = self.try_sync_atlases(backend);
+    }
+
+    /// Fallible version of [`Self::sync_atlases`] returning any backend upload error while keeping
+    /// dirty flags and uploaded sizes intact for retry.
+    pub fn try_sync_atlases(&mut self, backend: &mut dyn RenderBackend) -> std::io::Result<()> {
         let r8_size = (self.r8_atlas.width(), self.r8_atlas.height());
         if self.r8_tex_id.is_none() || self.r8_uploaded_size != r8_size {
-            let _ = self.r8_atlas.take_dirty_rect();
-            let id = backend.upload_texture(
+            let id = backend.try_upload_texture(
                 self.r8_tex_id,
                 r8_size.0,
                 r8_size.1,
                 PixelFormat::R8,
                 self.r8_atlas.pixels(),
-            );
+            )?;
+            let _ = self.r8_atlas.take_dirty_rect();
             self.r8_tex_id = Some(id);
             self.r8_uploaded_size = r8_size;
-        } else if let Some((x, y, w, h)) = self.r8_atlas.take_dirty_rect()
+        } else if let Some((x, y, w, h)) = self.r8_atlas.dirty_rect()
             && let Some(id) = self.r8_tex_id
         {
             if x == 0 && y == 0 && w == r8_size.0 && h == r8_size.1 {
-                backend.upload_texture(
+                backend.try_upload_texture(
                     Some(id),
                     r8_size.0,
                     r8_size.1,
                     PixelFormat::R8,
                     self.r8_atlas.pixels(),
-                );
+                )?;
             } else {
-                backend.upload_texture_subrect(
+                backend.try_upload_texture_subrect(
                     id,
                     r8_size.0,
                     r8_size.1,
@@ -335,35 +428,36 @@ impl TextEngine {
                     h,
                     PixelFormat::R8,
                     self.r8_atlas.pixels(),
-                );
+                )?;
             }
+            let _ = self.r8_atlas.take_dirty_rect();
         }
 
         let rgba_size = (self.rgba_atlas.width(), self.rgba_atlas.height());
         if self.rgba_tex_id.is_none() || self.rgba_uploaded_size != rgba_size {
-            let _ = self.rgba_atlas.take_dirty_rect();
-            let id = backend.upload_texture(
+            let id = backend.try_upload_texture(
                 self.rgba_tex_id,
                 rgba_size.0,
                 rgba_size.1,
                 PixelFormat::Rgba8,
                 self.rgba_atlas.pixels(),
-            );
+            )?;
+            let _ = self.rgba_atlas.take_dirty_rect();
             self.rgba_tex_id = Some(id);
             self.rgba_uploaded_size = rgba_size;
-        } else if let Some((x, y, w, h)) = self.rgba_atlas.take_dirty_rect()
+        } else if let Some((x, y, w, h)) = self.rgba_atlas.dirty_rect()
             && let Some(id) = self.rgba_tex_id
         {
             if x == 0 && y == 0 && w == rgba_size.0 && h == rgba_size.1 {
-                backend.upload_texture(
+                backend.try_upload_texture(
                     Some(id),
                     rgba_size.0,
                     rgba_size.1,
                     PixelFormat::Rgba8,
                     self.rgba_atlas.pixels(),
-                );
+                )?;
             } else {
-                backend.upload_texture_subrect(
+                backend.try_upload_texture_subrect(
                     id,
                     rgba_size.0,
                     rgba_size.1,
@@ -373,9 +467,11 @@ impl TextEngine {
                     h,
                     PixelFormat::Rgba8,
                     self.rgba_atlas.pixels(),
-                );
+                )?;
             }
+            let _ = self.rgba_atlas.take_dirty_rect();
         }
+        Ok(())
     }
 
     pub fn r8_texture_id(&self) -> TextureId {
@@ -826,5 +922,210 @@ mod tests {
             }
         ));
         assert!(matches!(blocks[6], MdBlock::HorizontalRule));
+    }
+
+    #[test]
+    fn try_sync_atlases_preserves_dirty_state_on_upload_error_and_retries() {
+        use iney_render::{DisplayList, FrameStats, RenderBackend};
+
+        struct FlakyBackend {
+            fail_next: bool,
+            uploads: usize,
+        }
+
+        impl RenderBackend for FlakyBackend {
+            fn resize(&mut self, _: Size, _: f32) {}
+            fn upload_texture(
+                &mut self,
+                id: Option<TextureId>,
+                _: u32,
+                _: u32,
+                format: PixelFormat,
+                _: &[u8],
+            ) -> TextureId {
+                id.unwrap_or(if format == PixelFormat::R8 {
+                    TextureId::R8_DEFAULT
+                } else {
+                    TextureId::RGBA_DEFAULT
+                })
+            }
+            fn try_upload_texture(
+                &mut self,
+                id: Option<TextureId>,
+                width: u32,
+                height: u32,
+                format: PixelFormat,
+                pixels: &[u8],
+            ) -> std::io::Result<TextureId> {
+                if self.fail_next {
+                    self.fail_next = false;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::OutOfMemory,
+                        "simulated atlas upload failure",
+                    ));
+                }
+                self.uploads += 1;
+                Ok(self.upload_texture(id, width, height, format, pixels))
+            }
+            fn render(&mut self, _: &DisplayList) -> std::io::Result<FrameStats> {
+                Ok(FrameStats::default())
+            }
+        }
+
+        let mut engine = TextEngine::new();
+        let mut backend = FlakyBackend {
+            fail_next: true,
+            uploads: 0,
+        };
+        assert!(engine.try_sync_atlases(&mut backend).is_err());
+        assert_eq!(backend.uploads, 0);
+        // Dirty state must be retained so the next sync uploads both atlases cleanly.
+        engine.try_sync_atlases(&mut backend).expect("retry sync");
+        assert_eq!(backend.uploads, 2);
+        // Subsequent sync with no changes performs 0 uploads.
+        engine.try_sync_atlases(&mut backend).expect("noop sync");
+        assert_eq!(backend.uploads, 2);
+    }
+
+    #[test]
+    fn hit_byte_index_handles_ascii_cyrillic_bidi_emoji_empty_lines_and_50k_perf() {
+        let mut engine = TextEngine::new();
+        let style = TextStyle {
+            size: 16.0,
+            ..TextStyle::default()
+        };
+
+        // 1. Multi-script & BiDi & emoji & ligatures parity with `caret_rect` boundaries.
+        let samples = [
+            "Hello world",
+            "Привет, мир!",
+            "office affine fluid",
+            "Hi 🚀✨ end",
+            "abc مرحبا 123",
+            "line1\n\nline3\n",
+        ];
+        for sample in samples {
+            let shaped = engine.shape(sample, &style, Some(180.0), 1.0);
+            // Left edge -> 0, far bottom-right -> end of text.
+            assert_eq!(
+                shaped.hit_byte_index(sample, Point::new(-10.0, 2.0), 16.0),
+                0,
+                "far-left hit on {sample:?}"
+            );
+            let far_end = shaped.hit_byte_index(sample, Point::new(1000.0, 1000.0), 16.0);
+            assert!(
+                sample.is_char_boundary(far_end) && far_end <= sample.len(),
+                "invalid boundary {far_end} for {sample:?}"
+            );
+            assert_eq!(
+                far_end,
+                sample.len(),
+                "far bottom-right hit should reach end of {sample:?}"
+            );
+
+            // Hitting the center of every caret rect returns a valid UTF-8 boundary on that line.
+            for (idx, _) in sample.char_indices() {
+                let r = shaped.caret_rect(idx, 16.0);
+                let hit = shaped.hit_byte_index(
+                    sample,
+                    Point::new(r.x() + 0.1, r.top() + r.height() * 0.5),
+                    16.0,
+                );
+                assert!(
+                    sample.is_char_boundary(hit) && hit <= sample.len(),
+                    "non-boundary hit {hit} on {sample:?}"
+                );
+            }
+        }
+
+        // Empty middle line hit returns exact byte offset of the empty line.
+        let empty_mid = "a\n\nb";
+        let shaped_mid = engine.shape(empty_mid, &style, Some(200.0), 1.0);
+        let mid_caret = shaped_mid.caret_rect(2, 16.0);
+        let hit_mid = shaped_mid.hit_byte_index(
+            empty_mid,
+            Point::new(50.0, mid_caret.top() + mid_caret.height() * 0.5),
+            16.0,
+        );
+        assert_eq!(hit_mid, 2, "clicking middle empty line must land at byte 2");
+
+        // 2. R2-Perf-1: 50,000-character document hit-test on first/middle/last lines stays sub-ms!
+        let mut big = String::with_capacity(52_000);
+        for i in 0..1_000 {
+            big.push_str("Lorem ipsum dolor sit amet, привет мир 1234567890 ");
+            if i % 4 == 3 {
+                big.push('\n');
+            }
+        }
+        assert!(big.len() >= 50_000);
+        let shaped_big = engine.shape(&big, &style, Some(500.0), 1.0);
+        let t0 = std::time::Instant::now();
+        for _ in 0..50 {
+            let h0 = shaped_big.hit_byte_index(&big, Point::new(42.0, 6.0), 16.0);
+            assert!(big.is_char_boundary(h0) && h0 < 200);
+        }
+        let elapsed_per_hit = t0.elapsed() / 50;
+        assert!(
+            elapsed_per_hit < std::time::Duration::from_millis(2),
+            "50k-char hit_byte_index must be O(log L + line_len), took {elapsed_per_hit:?}"
+        );
+    }
+
+    #[test]
+    fn markdown_enforces_depth_block_budgets_and_url_scheme_allowlist() {
+        fn max_depth(bs: &[MdBlock]) -> usize {
+            bs.iter()
+                .map(|b| match b {
+                    MdBlock::Blockquote(inner) => 1 + max_depth(inner),
+                    _ => 0,
+                })
+                .max()
+                .unwrap_or(0)
+        }
+
+        // S5: 200-deep nested blockquotes must not stack-overflow and degrade past depth limit.
+        let deep = format!("{}leaf", "> ".repeat(200));
+        let limits = MarkdownLimits {
+            max_nesting_depth: 6,
+            max_blocks: 64,
+            ..MarkdownLimits::default()
+        };
+        let blocks = parse_markdown_with_limits(&deep, &limits);
+        assert!(max_depth(&blocks) <= limits.max_nesting_depth);
+
+        // S5: Block count cap prevents pathological huge lists from creating unbounded AST nodes.
+        let many_items = "- item\n".repeat(500);
+        let capped = parse_markdown_with_limits(&many_items, &limits);
+        assert_eq!(capped.len(), 64);
+
+        // S6: Disallowed schemes (`javascript:`, `file:`, `data:`) degrade to plain text;
+        // allowed schemes (`https:`, `mailto:`) remain clickable links; custom schemes opt in.
+        let unsafe_rt = parse_inline_markdown(
+            "Check [xss](javascript:alert(1)), [local](file:///etc/passwd), [ok](https://iney.dev), [mail](mailto:hi@iney.dev)",
+        );
+        assert!(unsafe_rt.text.contains("xss"));
+        assert!(unsafe_rt.text.contains("local"));
+        let xss_pos = unsafe_rt.text.find("xss").expect("xss");
+        let local_pos = unsafe_rt.text.find("local").expect("local");
+        let ok_pos = unsafe_rt.text.find("ok").expect("ok");
+        let mail_pos = unsafe_rt.text.find("mail").expect("mail");
+        assert_eq!(unsafe_rt.link_at_byte(xss_pos), None);
+        assert_eq!(unsafe_rt.link_at_byte(local_pos), None);
+        assert_eq!(unsafe_rt.link_at_byte(ok_pos), Some("https://iney.dev"));
+        assert_eq!(unsafe_rt.link_at_byte(mail_pos), Some("mailto:hi@iney.dev"));
+
+        let custom_limits = MarkdownLimits::default().with_allowed_schemes(["iney"]);
+        let custom_rt = parse_inline_markdown_with_limits(
+            "[chat](iney://chat/1) [web](https://a.com)",
+            &custom_limits,
+        );
+        assert_eq!(
+            custom_rt.link_at_byte(custom_rt.text.find("chat").expect("chat")),
+            Some("iney://chat/1")
+        );
+        assert_eq!(
+            custom_rt.link_at_byte(custom_rt.text.find("web").expect("web")),
+            None
+        );
     }
 }

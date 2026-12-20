@@ -6,7 +6,10 @@ use std::rc::Rc;
 use iney_core::{View, col, rich_text, row, text};
 use iney_math::{Color, Edges};
 use iney_platform::ColorScheme;
-use iney_text::{MdBlock, RichText, RichTextPalette, TextWrap, parse_markdown};
+use iney_text::{
+    MarkdownLimits, MdBlock, RichText, RichTextPalette, TextWrap, parse_markdown,
+    parse_markdown_with_limits,
+};
 
 use crate::theme::{Theme, ThemeTokens};
 
@@ -57,6 +60,18 @@ pub fn rich_text_view(theme: Theme, rich: RichText, on_link: impl Fn(&str) + 'st
 /// with mouse text selection and `Ctrl+C` copy on every block.
 pub fn markdown_view(theme: Theme, source: &str, on_link: impl Fn(&str) + 'static) -> View {
     let blocks = parse_markdown(source);
+    let link_cb: Rc<dyn Fn(&str)> = Rc::new(on_link);
+    render_blocks(theme, blocks, &link_cb)
+}
+
+/// Renders Markdown source with explicit resource budgets and allowed link URL schemes.
+pub fn markdown_view_with_limits(
+    theme: Theme,
+    source: &str,
+    limits: &MarkdownLimits,
+    on_link: impl Fn(&str) + 'static,
+) -> View {
+    let blocks = parse_markdown_with_limits(source, limits);
     let link_cb: Rc<dyn Fn(&str)> = Rc::new(on_link);
     render_blocks(theme, blocks, &link_cb)
 }

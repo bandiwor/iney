@@ -46,13 +46,15 @@ impl Scene {
                 let Some(n) = self.node_mut(id) else {
                     continue;
                 };
-                if !n.is_visible() {
+                if !n.is_displayed() {
                     continue;
                 }
                 let NodeContent::Image(img) = &mut n.content else {
                     continue;
                 };
-                if img.width == 0 || img.height == 0 {
+                if !img.has_valid_pixels() {
+                    img.atlas_slot = None;
+                    img.dirty = false;
                     continue;
                 }
                 let stale = img
@@ -154,6 +156,12 @@ impl Scene {
         text_engine: &mut TextEngine,
         list: &mut DisplayList,
     ) {
+        if !self
+            .node(overlay_id)
+            .is_some_and(super::SceneNode::is_displayed)
+        {
+            return;
+        }
         if let Some(OverlayKind::ModalDialog { scrim, .. }) =
             self.node(overlay_id).map(|n| n.style.overlay())
             && scrim.a > 0.001
@@ -175,11 +183,12 @@ impl Scene {
         list: &mut DisplayList,
         overlays: &mut Vec<NodeId>,
     ) {
-        let Some((visible, overlay)) = self.node(id).map(|n| (n.is_visible(), n.style.overlay()))
+        let Some((displayed, overlay)) =
+            self.node(id).map(|n| (n.is_displayed(), n.style.overlay()))
         else {
             return;
         };
-        if !visible {
+        if !displayed {
             return;
         }
         if !matches!(overlay, OverlayKind::None) {
@@ -475,21 +484,26 @@ impl Scene {
                         .collect(),
                 ),
                 NodeContent::Image(img) => {
-                    if (img.dirty || img.atlas_slot.is_none()) && img.width > 0 && img.height > 0 {
-                        let prev = img.atlas_slot.map(|(_, g, a)| (g, a));
-                        img.atlas_slot =
-                            text_engine.upsert_rgba_image(prev, img.width, img.height, &img.rgba);
+                    if img.has_valid_pixels() {
+                        if img.dirty || img.atlas_slot.is_none() {
+                            let prev = img.atlas_slot.map(|(_, g, a)| (g, a));
+                            img.atlas_slot = text_engine
+                                .upsert_rgba_image(prev, img.width, img.height, &img.rgba);
+                            img.dirty = false;
+                        }
+                        if let Some((tex_id, _, alloc)) = img.atlas_slot {
+                            list.push_textured_quad(TexturedQuad {
+                                bounds: rect,
+                                uv: alloc.uv,
+                                texture: tex_id,
+                                tint: Color::WHITE,
+                                corners,
+                                is_alpha_mask: false,
+                            });
+                        }
+                    } else {
+                        img.atlas_slot = None;
                         img.dirty = false;
-                    }
-                    if let Some((tex_id, _, alloc)) = img.atlas_slot {
-                        list.push_textured_quad(TexturedQuad {
-                            bounds: rect,
-                            uv: alloc.uv,
-                            texture: tex_id,
-                            tint: Color::WHITE,
-                            corners,
-                            is_alpha_mask: false,
-                        });
                     }
                     None
                 }
