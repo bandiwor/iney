@@ -165,7 +165,8 @@ impl<T: 'static, E: 'static> Resource<T, E> {
 
     /// Cancels the currently active request (if any) and clears `loading`.
     pub fn cancel(&self) {
-        if let Some(prev) = self.active_cancel.borrow_mut().take() {
+        let prev = self.active_cancel.borrow_mut().take();
+        if let Some(prev) = prev {
             prev.cancel();
         }
         self.loading.set(false);
@@ -198,7 +199,8 @@ where
         let cancel_clean = Rc::clone(&active_cancel);
         on_cleanup(move || {
             disposed_clean.set(true);
-            if let Some(prev) = cancel_clean.borrow_mut().take() {
+            let prev = cancel_clean.borrow_mut().take();
+            if let Some(prev) = prev {
                 prev.cancel();
             }
         });
@@ -214,7 +216,8 @@ where
         let fut = fetcher();
 
         // Cancel any previous in-flight request and bump request sequence for stale protection.
-        if let Some(prev) = cancel_eff.borrow_mut().take() {
+        let prev = cancel_eff.borrow_mut().take();
+        if let Some(prev) = prev {
             prev.cancel();
         }
         let req_id = req_eff.get().wrapping_add(1);
@@ -375,7 +378,8 @@ impl<I: 'static, T: 'static, E: 'static> AsyncAction<I, T, E> {
 
     /// Cancels any active invocation and resets `pending` to `false`.
     pub fn cancel(&self) {
-        if let Some(prev) = self.active_cancel.borrow_mut().take() {
+        let prev = self.active_cancel.borrow_mut().take();
+        if let Some(prev) = prev {
             prev.cancel();
         }
         self.pending.set(false);
@@ -412,7 +416,8 @@ where
         let cancel_clean = Rc::clone(&active_cancel);
         on_cleanup(move || {
             disp_clean.set(true);
-            if let Some(prev) = cancel_clean.borrow_mut().take() {
+            let prev = cancel_clean.borrow_mut().take();
+            if let Some(prev) = prev {
                 prev.cancel();
             }
         });
@@ -427,7 +432,8 @@ where
         if disp_run.get() {
             return;
         }
-        if let Some(prev) = cancel_run.borrow_mut().take() {
+        let prev = cancel_run.borrow_mut().take();
+        if let Some(prev) = prev {
             prev.cancel();
         }
         let req_id = req_run.get().wrapping_add(1);

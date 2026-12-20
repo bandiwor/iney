@@ -853,7 +853,16 @@ mod tests {
         use iney_math::Color;
         use iney_reactive::{ActionState, create_async_action, create_signal, reset_runtime};
         use iney_runtime::{reset_local_executor, sleep};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::time::Duration;
+
+        struct DialogDropFlag(Arc<AtomicUsize>);
+        impl Drop for DialogDropFlag {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
 
         reset_runtime();
         reset_local_executor();
@@ -1011,5 +1020,58 @@ mod tests {
         assert!(app.wait_until(Duration::from_millis(200), || {
             matches!(save_action_check.get(), ActionState::Success(ref s) if s == "saved")
         }));
+
+        // 5. Unmounting an in-flight `confirm_dialog_async` mid-load must cancel cleanly without RefCell panic!
+        let dlg_dropped = Arc::new(AtomicUsize::new(0));
+        let dlg_dropped_cap = Arc::clone(&dlg_dropped);
+        let dlg_open2 = create_signal(true);
+        let mut app2 = HeadlessApp::new(640, 360, 1.0, Color::BLACK, move |_, _| {
+            col().w_full().h_full().child(confirm_dialog_async(
+                theme,
+                dlg_open2,
+                "Long Op",
+                "Working...",
+                "Confirm",
+                "Cancel",
+                ButtonVariant::Danger,
+                move || {
+                    let guard = DialogDropFlag(Arc::clone(&dlg_dropped_cap));
+                    async move {
+                        let _guard = guard;
+                        sleep(Duration::from_secs(60)).await;
+                        Ok(())
+                    }
+                },
+            ))
+        });
+        app2.render_frame().expect("dlg2 frame");
+        let confirm_id = app2
+            .scene()
+            .iter_nodes()
+            .find(|(_, n)| {
+                n.is_visible()
+                    && n.semantics.role == Role::Button
+                    && n.semantics.label() == Some("Confirm")
+            })
+            .map(|(id, _)| id)
+            .expect("Confirm button");
+        app2.click(app2.scene().node_rect(confirm_id).center());
+        app2.render_frame().expect("dlg2 pending");
+        assert!(
+            app2.scene()
+                .node(confirm_id)
+                .expect("confirm")
+                .semantics
+                .disabled()
+        );
+        let root2 = app2.scene().root().expect("root2");
+        let dlg_node = app2.scene().node(root2).expect("r2").children[0];
+        app2.scene_mut().remove_subtree(dlg_node);
+        app2.tick_async();
+        assert_eq!(
+            dlg_dropped.load(Ordering::SeqCst),
+            1,
+            "unmounting pending confirm_dialog_async must cancel task without RefCell panic"
+        );
     }
 }

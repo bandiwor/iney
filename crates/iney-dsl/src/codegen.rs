@@ -78,7 +78,12 @@ fn emit_when(cond: &str, children: &[Stmt], span: SpanInfo) -> Result<String, Ds
             "`when` block must contain at least one indented child",
         ));
     }
-    if children.len() == 1 && matches!(children[0], Stmt::Element(_) | Stmt::ViewExpr { .. }) {
+    if children.len() == 1
+        && matches!(
+            children[0],
+            Stmt::Element(_) | Stmt::ViewExpr { .. } | Stmt::When { .. }
+        )
+    {
         let inner = emit_root_stmt(&children[0])?;
         return Ok(format!("({inner}).visible_when(move || ({cond}))"));
     }
@@ -317,41 +322,39 @@ fn emit_card(elem: &ElementNode) -> Result<String, DslError> {
 fn emit_button(elem: &ElementNode) -> Result<String, DslError> {
     let theme_expr = extract_theme_expr(elem)?;
     let has_children = !elem.children.is_empty();
-    let has_custom_style = find_prop(elem, "color").is_some()
+    let has_reactive_label = matches!(elem.pos_args.first(), Some(ArgExpr::Reactive(_)));
+    let needs_custom_button = has_children
+        || has_reactive_label
+        || find_prop(elem, "color").is_some()
+        || find_prop(elem, "font_size").is_some()
+        || find_prop(elem, "font_weight").is_some()
+        || find_prop(elem, "font_family").is_some()
         || find_prop(elem, "bg").is_some()
-        || find_prop(elem, "padding").is_some()
-        || find_prop(elem, "p").is_some()
-        || find_prop(elem, "px").is_some()
-        || find_prop(elem, "py").is_some()
-        || find_prop(elem, "rounded").is_some()
-        || find_prop(elem, "radius").is_some();
+        || find_prop(elem, "hover_bg").is_some()
+        || find_prop(elem, "active_bg").is_some()
+        || find_prop(elem, "border").is_some();
 
+    let variant_expr = match find_prop(elem, "variant") {
+        Some(p) => emit_button_variant(p)?,
+        None => String::from("::iney_ui::ButtonVariant::Primary"),
+    };
+    let size_expr = match find_prop(elem, "size") {
+        Some(p) => emit_button_size(p)?,
+        None => String::from("::iney_ui::ButtonSize::Md"),
+    };
     let async_click = extract_async_click_closure(elem)?;
     let click_closure = extract_click_closure(elem)?;
 
-    // Fast themed `iney_ui::button(...)` / `iney_ui::async_button(...)` path when no custom style
-    // overrides or nested children exist.
-    if !has_children && !has_custom_style {
+    // Fast themed `iney_ui::button(...)` / `iney_ui::async_button(...)` path whenever no
+    // child-label styling, surface-binding override, reactive label, or nested children exist.
+    // Properties like `rounded`, `padding`, `p`, `px`, `py`, `w`, `h`, `aria_label`, `visible`,
+    // `disabled`, `opacity` chain directly on the returned `View` while preserving `variant`,
+    // `size`, hover/active states, border, and default accessible name!
+    if !needs_custom_button {
         let label_expr = match elem.pos_args.first() {
             Some(ArgExpr::Static(v)) => emit_value_as_rust(v, elem.span)?,
-            Some(ArgExpr::Reactive(_)) => {
-                // Fall through to custom button below so reactive labels work seamlessly too!
-                return emit_custom_button(
-                    elem,
-                    &theme_expr,
-                    &click_closure,
-                    async_click.as_deref(),
-                );
-            }
+            Some(ArgExpr::Reactive(_)) => unreachable!("checked above"),
             None => String::from("\"\""),
-        };
-        let variant_expr = match find_prop(elem, "variant") {
-            Some(p) => emit_button_variant(p)?,
-            None => String::from("::iney_ui::ButtonVariant::Primary"),
-        };
-        let size_expr = match find_prop(elem, "size") {
-            Some(p) => emit_button_size(p)?,
-            None => String::from("::iney_ui::ButtonSize::Md"),
         };
         if let Some(async_handler) = async_click {
             let loading_label = extract_loading_label_opt(elem)?;
@@ -383,7 +386,14 @@ fn emit_button(elem: &ElementNode) -> Result<String, DslError> {
         );
     }
 
-    emit_custom_button(elem, &theme_expr, &click_closure, async_click.as_deref())
+    emit_custom_button(
+        elem,
+        &theme_expr,
+        &variant_expr,
+        &size_expr,
+        &click_closure,
+        async_click.as_deref(),
+    )
 }
 
 fn emit_async_button(elem: &ElementNode) -> Result<String, DslError> {
@@ -461,6 +471,8 @@ fn emit_action_button(elem: &ElementNode) -> Result<String, DslError> {
 fn emit_custom_button(
     elem: &ElementNode,
     theme_expr: &str,
+    variant_expr: &str,
+    size_expr: &str,
     click_closure: &str,
     async_click: Option<&str>,
 ) -> Result<String, DslError> {
@@ -468,24 +480,40 @@ fn emit_custom_button(
         "::iney_core::row().gap(6.0_f32).align_center().justify_center().cursor(::iney_platform::CursorShape::Pointer).role(::iney_core::Role::Button).focusable(true)",
     );
 
-    // Apply sensible themed defaults ONLY for properties the user did not explicitly override!
-    if find_prop(elem, "padding").is_none()
-        && find_prop(elem, "p").is_none()
-        && find_prop(elem, "px").is_none()
-        && find_prop(elem, "py").is_none()
-    {
-        base.push_str(".px(14.0_f32).py(8.0_f32)");
+    // Preserve exact `iney_ui::button` metrics, variant colors, border, and accessible name
+    // for every property not explicitly overridden by the caller!
+    let has_all_pad = find_prop(elem, "padding").is_some() || find_prop(elem, "p").is_some();
+    if !has_all_pad && find_prop(elem, "px").is_none() {
+        base.push_str(".px(__btn_px)");
+    }
+    if !has_all_pad && find_prop(elem, "py").is_none() {
+        base.push_str(".py(__btn_py)");
     }
     if find_prop(elem, "rounded").is_none() && find_prop(elem, "radius").is_none() {
-        base.push_str(".rounded(8.0_f32)");
+        let _ = write!(base, ".rounded(({theme_expr}).get_untracked().radius_md)");
     }
     if find_prop(elem, "bg").is_none() {
-        let _ = write!(base, ".bind_bg(move || ({theme_expr}).get().accent)");
+        let _ = write!(
+            base,
+            ".bind_bg(move || __btn_variant.bg(&({theme_expr}).get()))"
+        );
     }
     if find_prop(elem, "hover_bg").is_none() && find_prop(elem, "bg").is_none() {
         let _ = write!(
             base,
-            ".bind_hover_bg(move || ({theme_expr}).get().accent_hover)"
+            ".bind_hover_bg(move || __btn_variant.hover_bg(&({theme_expr}).get()))"
+        );
+    }
+    if find_prop(elem, "active_bg").is_none() && find_prop(elem, "bg").is_none() {
+        let _ = write!(
+            base,
+            ".bind_active_bg(move || __btn_variant.active_bg(&({theme_expr}).get()))"
+        );
+    }
+    if find_prop(elem, "border").is_none() {
+        let _ = write!(
+            base,
+            ".bind_style_from(move || __btn_variant.border(&({theme_expr}).get()), |(w, c), s| {{ s.border_width = w; s.border_color = c; }})"
         );
     }
     if find_prop(elem, "focus_ring").is_none() {
@@ -494,6 +522,15 @@ fn emit_custom_button(
             ".bind_focus_ring(move || ({theme_expr}).get().focus_ring)"
         );
     }
+
+    let static_label_expr = match elem.pos_args.first() {
+        Some(ArgExpr::Static(val)) => Some(emit_value_as_rust(val, elem.span)?),
+        _ => None,
+    };
+    if static_label_expr.is_some() && find_prop(elem, "aria_label").is_none() {
+        base.push_str(".aria_label(__btn_label.clone())");
+    }
+
     if let Some(async_handler) = async_click {
         let _ = write!(base, ".on_click_async({async_handler})");
     } else {
@@ -520,14 +557,23 @@ fn emit_custom_button(
         ],
     )?;
 
-    // Build optional label child with explicit `color` / `font_size` / `font_weight`.
-    let mut out = format!("{{ let mut __v = {container_with_props}; ");
+    let mut out = format!(
+        "{{ let __btn_variant: ::iney_ui::ButtonVariant = {variant_expr}; \
+           let (__btn_px, __btn_py, __btn_font_sz) = ({size_expr}).metrics(); \
+           let _ = (__btn_variant, __btn_px, __btn_py, __btn_font_sz); "
+    );
+    if let Some(expr) = &static_label_expr {
+        let _ = write!(
+            out,
+            "let __btn_label = ::std::string::String::from({expr}); "
+        );
+    }
+    let _ = write!(out, "let mut __v = {container_with_props}; ");
+
+    // Build optional label child with explicit `color` / `font_size` / `font_weight` or variant/size defaults.
     if let Some(arg) = elem.pos_args.first() {
         let mut lbl = match arg {
-            ArgExpr::Static(val) => {
-                let expr = emit_value_as_rust(val, elem.span)?;
-                format!("::iney_core::text({expr})")
-            }
+            ArgExpr::Static(_) => String::from("::iney_core::text(__btn_label)"),
             ArgExpr::Reactive(expr) => {
                 format!("::iney_core::text_reactive(move || {{ {expr} }})")
             }
@@ -537,7 +583,7 @@ fn emit_custom_button(
             let f = emit_prop_f32(fs)?;
             let _ = write!(lbl, ".font_size({f})");
         } else {
-            lbl.push_str(".font_size(13.0_f32)");
+            lbl.push_str(".font_size(__btn_font_sz)");
         }
         if let Some(fw) = find_prop(elem, "font_weight") {
             let w = emit_prop_u16(fw)?;
@@ -569,7 +615,7 @@ fn emit_custom_button(
         } else {
             let _ = write!(
                 lbl,
-                ".bind_text_color(move || ({theme_expr}).get().accent_fg)"
+                ".bind_text_color(move || __btn_variant.text_color(&({theme_expr}).get()))"
             );
         }
         let _ = write!(out, "__v = __v.child({lbl}); ");
@@ -1216,6 +1262,10 @@ fn apply_static_prop(
             let f = emit_f32(val, span)?;
             let _ = write!(out, ".opacity({f})");
         }
+        "visible" => {
+            let expr = emit_value_as_rust(val, span)?;
+            let _ = write!(out, ".visible({expr})");
+        }
         "cursor" => {
             let c = match val {
                 Value::Ident(s) => match s.as_str() {
@@ -1224,8 +1274,13 @@ fn apply_static_prop(
                     "text" => "::iney_platform::CursorShape::Text",
                     "grab" => "::iney_platform::CursorShape::Grab",
                     "grabbing" => "::iney_platform::CursorShape::Grabbing",
+                    "ew_resize" => "::iney_platform::CursorShape::EwResize",
+                    "ns_resize" => "::iney_platform::CursorShape::NsResize",
+                    "nwse_resize" => "::iney_platform::CursorShape::NwseResize",
+                    "nesw_resize" => "::iney_platform::CursorShape::NeswResize",
+                    "move" => "::iney_platform::CursorShape::Move",
                     "not_allowed" => "::iney_platform::CursorShape::NotAllowed",
-                    "crosshair" => "::iney_platform::CursorShape::Crosshair",
+                    "wait" => "::iney_platform::CursorShape::Wait",
                     _ => {
                         return Err(DslError::new(
                             span.line,

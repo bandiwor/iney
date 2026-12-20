@@ -11,7 +11,7 @@ use iney_reactive::{AsyncAction, Signal, create_signal};
 use iney_runtime::{CancelHandle, spawn_local};
 use iney_text::TextWrap;
 
-use crate::theme::Theme;
+use crate::theme::{Theme, ThemeTokens};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ButtonVariant {
@@ -22,12 +22,88 @@ pub enum ButtonVariant {
     Danger,
 }
 
+impl ButtonVariant {
+    #[inline]
+    pub const fn bg(self, t: &ThemeTokens) -> Color {
+        match self {
+            Self::Primary => t.accent,
+            Self::Secondary => t.surface_elevated,
+            Self::Ghost => Color::TRANSPARENT,
+            Self::Danger => t.danger,
+        }
+    }
+
+    #[inline]
+    pub fn hover_bg(self, t: &ThemeTokens) -> Color {
+        match self {
+            Self::Primary => t.accent_hover,
+            Self::Secondary | Self::Ghost => t.surface_hover,
+            Self::Danger => {
+                let target = if t.scheme == ColorScheme::Light {
+                    Color::BLACK
+                } else {
+                    Color::WHITE
+                };
+                t.danger.mix_oklab(target, 0.12)
+            }
+        }
+    }
+
+    #[inline]
+    pub fn active_bg(self, t: &ThemeTokens) -> Color {
+        match self {
+            Self::Primary => t.accent.mix_oklab(Color::BLACK, 0.16),
+            Self::Secondary | Self::Ghost => t.surface_active,
+            Self::Danger => t.danger.mix_oklab(Color::BLACK, 0.22),
+        }
+    }
+
+    #[inline]
+    pub const fn text_color(self, t: &ThemeTokens) -> Color {
+        match self {
+            Self::Primary => t.accent_fg,
+            Self::Secondary | Self::Ghost => t.text,
+            Self::Danger => t.danger_fg,
+        }
+    }
+
+    #[inline]
+    pub fn border(self, t: &ThemeTokens) -> (f32, Color) {
+        match self {
+            Self::Secondary => (t.border_width(), t.border),
+            _ if t.high_contrast => (1.5, t.border),
+            _ => (0.0, Color::TRANSPARENT),
+        }
+    }
+
+    #[inline]
+    pub const fn indicator_color(self, t: &ThemeTokens) -> Color {
+        match self {
+            Self::Primary => t.accent_fg,
+            Self::Secondary | Self::Ghost => t.accent,
+            Self::Danger => t.danger_fg,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ButtonSize {
     Sm,
     #[default]
     Md,
     Lg,
+}
+
+impl ButtonSize {
+    /// Returns `(px, py, font_size)` metrics for this button size.
+    #[inline]
+    pub const fn metrics(self) -> (f32, f32, f32) {
+        match self {
+            Self::Sm => (10.0, 6.0, 12.0),
+            Self::Md => (14.0, 8.0, 13.0),
+            Self::Lg => (18.0, 11.0, 14.0),
+        }
+    }
 }
 
 /// Accessible push button with distinct hover/active/focus-visible states and WCAG AA colors.
@@ -38,11 +114,7 @@ pub fn button(
     size: ButtonSize,
     on_click: impl Fn() + 'static,
 ) -> View {
-    let (px, py, font_sz) = match size {
-        ButtonSize::Sm => (10.0, 6.0, 12.0),
-        ButtonSize::Md => (14.0, 8.0, 13.0),
-        ButtonSize::Lg => (18.0, 11.0, 14.0),
-    };
+    let (px, py, font_sz) = size.metrics();
     let label_str = label.into();
     let radius = theme.get_untracked().radius_md;
 
@@ -54,47 +126,11 @@ pub fn button(
         .justify_center()
         .role(Role::Button)
         .aria_label(label_str.clone())
-        .bind_hover_bg(move || {
-            let t = theme.get();
-            match variant {
-                ButtonVariant::Primary => t.accent_hover,
-                ButtonVariant::Secondary | ButtonVariant::Ghost => t.surface_hover,
-                ButtonVariant::Danger => {
-                    let target = if t.scheme == ColorScheme::Light {
-                        Color::BLACK
-                    } else {
-                        Color::WHITE
-                    };
-                    t.danger.mix_oklab(target, 0.12)
-                }
-            }
-        })
-        .bind_active_bg(move || {
-            let t = theme.get();
-            match variant {
-                ButtonVariant::Primary => t.accent.mix_oklab(Color::BLACK, 0.16),
-                ButtonVariant::Secondary | ButtonVariant::Ghost => t.surface_active,
-                ButtonVariant::Danger => t.danger.mix_oklab(Color::BLACK, 0.22),
-            }
-        })
-        .bind_bg(move || {
-            let t = theme.get();
-            match variant {
-                ButtonVariant::Primary => t.accent,
-                ButtonVariant::Secondary => t.surface_elevated,
-                ButtonVariant::Ghost => Color::TRANSPARENT,
-                ButtonVariant::Danger => t.danger,
-            }
-        })
+        .bind_hover_bg(move || variant.hover_bg(&theme.get()))
+        .bind_active_bg(move || variant.active_bg(&theme.get()))
+        .bind_bg(move || variant.bg(&theme.get()))
         .bind_style_from(
-            move || {
-                let t = theme.get();
-                match variant {
-                    ButtonVariant::Secondary => (t.border_width(), t.border),
-                    _ if t.high_contrast => (1.5, t.border),
-                    _ => (0.0, Color::TRANSPARENT),
-                }
-            },
+            move || variant.border(&theme.get()),
             |(w, c), s| {
                 s.border_width = w;
                 s.border_color = c;
@@ -107,14 +143,7 @@ pub fn button(
                 .font_size(font_sz)
                 .font_weight(600)
                 .text_wrap(TextWrap::NoWrap)
-                .bind_text_color(move || {
-                    let t = theme.get();
-                    match variant {
-                        ButtonVariant::Primary => t.accent_fg,
-                        ButtonVariant::Secondary | ButtonVariant::Ghost => t.text,
-                        ButtonVariant::Danger => t.danger_fg,
-                    }
-                }),
+                .bind_text_color(move || variant.text_color(&theme.get())),
         )
 }
 
@@ -127,11 +156,7 @@ pub(crate) fn build_loading_button(
     is_loading: Rc<dyn Fn() -> bool>,
     on_click: impl Fn() + 'static,
 ) -> View {
-    let (px, py, font_sz) = match size {
-        ButtonSize::Sm => (10.0, 6.0, 12.0),
-        ButtonSize::Md => (14.0, 8.0, 13.0),
-        ButtonSize::Lg => (18.0, 11.0, 14.0),
-    };
+    let (px, py, font_sz) = size.metrics();
     let radius = theme.get_untracked().radius_md;
     let is_loading_dis = Rc::clone(&is_loading);
     let is_loading_cur = Rc::clone(&is_loading);
@@ -157,47 +182,11 @@ pub(crate) fn build_loading_button(
             }
         })
         .bind_opacity(move || if is_loading_op() { 0.76 } else { 1.0 })
-        .bind_hover_bg(move || {
-            let t = theme.get();
-            match variant {
-                ButtonVariant::Primary => t.accent_hover,
-                ButtonVariant::Secondary | ButtonVariant::Ghost => t.surface_hover,
-                ButtonVariant::Danger => {
-                    let target = if t.scheme == ColorScheme::Light {
-                        Color::BLACK
-                    } else {
-                        Color::WHITE
-                    };
-                    t.danger.mix_oklab(target, 0.12)
-                }
-            }
-        })
-        .bind_active_bg(move || {
-            let t = theme.get();
-            match variant {
-                ButtonVariant::Primary => t.accent.mix_oklab(Color::BLACK, 0.16),
-                ButtonVariant::Secondary | ButtonVariant::Ghost => t.surface_active,
-                ButtonVariant::Danger => t.danger.mix_oklab(Color::BLACK, 0.22),
-            }
-        })
-        .bind_bg(move || {
-            let t = theme.get();
-            match variant {
-                ButtonVariant::Primary => t.accent,
-                ButtonVariant::Secondary => t.surface_elevated,
-                ButtonVariant::Ghost => Color::TRANSPARENT,
-                ButtonVariant::Danger => t.danger,
-            }
-        })
+        .bind_hover_bg(move || variant.hover_bg(&theme.get()))
+        .bind_active_bg(move || variant.active_bg(&theme.get()))
+        .bind_bg(move || variant.bg(&theme.get()))
         .bind_style_from(
-            move || {
-                let t = theme.get();
-                match variant {
-                    ButtonVariant::Secondary => (t.border_width(), t.border),
-                    _ if t.high_contrast => (1.5, t.border),
-                    _ => (0.0, Color::TRANSPARENT),
-                }
-            },
+            move || variant.border(&theme.get()),
             |(w, c), s| {
                 s.border_width = w;
                 s.border_color = c;
@@ -211,14 +200,7 @@ pub(crate) fn build_loading_button(
                 .h(6.0)
                 .rounded(3.0)
                 .visible_when(move || is_loading_dot())
-                .bind_bg(move || {
-                    let t = theme.get();
-                    match variant {
-                        ButtonVariant::Primary => t.accent_fg,
-                        ButtonVariant::Secondary | ButtonVariant::Ghost => t.accent,
-                        ButtonVariant::Danger => t.danger_fg,
-                    }
-                }),
+                .bind_bg(move || variant.indicator_color(&theme.get())),
         )
         .child(
             text_reactive(move || {
@@ -231,14 +213,7 @@ pub(crate) fn build_loading_button(
             .font_size(font_sz)
             .font_weight(600)
             .text_wrap(TextWrap::NoWrap)
-            .bind_text_color(move || {
-                let t = theme.get();
-                match variant {
-                    ButtonVariant::Primary => t.accent_fg,
-                    ButtonVariant::Secondary | ButtonVariant::Ghost => t.text,
-                    ButtonVariant::Danger => t.danger_fg,
-                }
-            }),
+            .bind_text_color(move || variant.text_color(&theme.get())),
         )
 }
 
@@ -264,7 +239,9 @@ where
 
     impl Drop for ResetGuard {
         fn drop(&mut self) {
-            self.in_flight.borrow_mut().take();
+            if let Ok(mut slot) = self.in_flight.try_borrow_mut() {
+                slot.take();
+            }
             if self.alive.get() {
                 self.loading.set(false);
             }
@@ -307,7 +284,8 @@ where
     )
     .on_unmount(move || {
         alive.set(false);
-        if let Some(prev) = in_flight.borrow_mut().take() {
+        let prev = in_flight.borrow_mut().take();
+        if let Some(prev) = prev {
             prev.cancel();
         }
     })

@@ -347,6 +347,7 @@ dependencies = [
  "iney-math",
  "iney-platform",
  "iney-reactive",
+ "iney-render",
  "iney-runtime",
  "iney-text",
  "iney-ui",

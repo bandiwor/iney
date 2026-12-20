@@ -302,3 +302,198 @@ fn inline_ui_async_click_submit_async_button_and_action_button_work_end_to_end()
         submitted.get() == "ok:привет"
     }));
 }
+
+#[test]
+fn dsl_regressions_when_child_visible_button_variant_parity_and_async_button_unmount() {
+    use iney_core::scene::NodeContent;
+    use iney_math::Point;
+    use iney_render::Brush;
+    use iney_runtime::{reset_local_executor, sleep};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    struct DropCounter(Arc<AtomicUsize>);
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    reset_runtime();
+    reset_local_executor();
+
+    let outer = create_signal(false);
+    let inner = create_signal(false);
+    let secret_clicks = create_signal(0_u32);
+    let static_hidden_clicks = create_signal(0_u32);
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let dropped_cap = Arc::clone(&dropped);
+
+    let tokens = ThemeTokens::dark(false);
+    let mut app = HeadlessApp::new(720, 420, 1.0, tokens.bg, move |_, _| {
+        let theme = Theme::new(tokens);
+        let drop_arc = Arc::clone(&dropped_cap);
+
+        let upload_handler = move || {
+            let guard = DropCounter(Arc::clone(&drop_arc));
+            async move {
+                let _guard = guard;
+                sleep(Duration::from_secs(60)).await;
+            }
+        };
+
+        ui! {
+            col(w = 100%, h = 100%, padding = 16px, gap = 10px)
+                // Regression 1: `when` + child `visible = @...` must compose with logical AND!
+                when outer.get()
+                    button(
+                        "Secret Action",
+                        variant = primary,
+                        visible = @inner.get(),
+                        @click = secret_clicks.update(|c| *c += 1)
+                    )
+                // Also verify `when` + static `visible = false` stays hidden even when `outer == true`.
+                when outer.get()
+                    button(
+                        "Always Hidden",
+                        visible = false,
+                        @click = static_hidden_clicks.update(|c| *c += 1)
+                    )
+                // Regression 2: adding `rounded` or label styling to `danger`/`lg` button preserves color, size & aria_label!
+                row(gap = 10px)
+                    button("Delete", variant = danger, size = lg)
+                    button("Delete", variant = danger, size = lg, rounded = 14px)
+                    button("Delete", variant = danger, size = lg, rounded = 14px, font_weight = 700)
+                // Regression 3: unmounting `async_button` while loading must not panic in RefCell!
+                async_button(
+                    "Upload",
+                    loading_label = "Uploading…",
+                    variant = danger,
+                    size = lg,
+                    rounded = 12px,
+                    on_click_async = upload_handler
+                )
+        }
+    });
+
+    app.render_frame().expect("frame 0");
+
+    // Locate all nodes by structure/label.
+    let root = app.scene().root().expect("root");
+    let root_children = app.scene().node(root).expect("root node").children.clone();
+    let secret_id = root_children[0];
+    let always_hidden_id = root_children[1];
+    let btn_row = root_children[2];
+    let btn_row_children = app.scene().node(btn_row).expect("btn row").children.clone();
+    let ref_id = btn_row_children[0];
+    let rounded_id = btn_row_children[1];
+    let custom_id = btn_row_children[2];
+    let upload_id = root_children[3];
+
+    // ---- Verify Regression 1 (`when` + child `visible`) ----
+    assert!(!app.scene().node(secret_id).expect("secret").is_visible());
+    // Flip inner=true while outer=false: child MUST remain invisible and receive ZERO clicks!
+    inner.set(true);
+    app.render_frame().expect("inner true while outer false");
+    assert!(
+        !app.scene().node(secret_id).expect("secret").is_visible(),
+        "child visible=@inner must not unhide when enclosing `when` is false"
+    );
+    app.click(Point::new(40.0, 28.0));
+    assert_eq!(
+        secret_clicks.get(),
+        0,
+        "hidden `when` child must not receive clicks"
+    );
+
+    // Flip outer=true while inner=true: now it becomes visible and clickable!
+    outer.set(true);
+    app.render_frame().expect("both true");
+    assert!(app.scene().node(secret_id).expect("secret").is_visible());
+    assert!(
+        !app.scene()
+            .node(always_hidden_id)
+            .expect("static hidden")
+            .is_visible(),
+        "static `visible = false` child must remain hidden even when `when` is true"
+    );
+    let secret_rect = app.scene().node_rect(secret_id);
+    app.click(secret_rect.center());
+    assert_eq!(secret_clicks.get(), 1);
+
+    // Flip outer=false again while inner=true -> hides again cleanly.
+    outer.set(false);
+    app.render_frame().expect("outer false again");
+    assert!(!app.scene().node(secret_id).expect("secret").is_visible());
+
+    // ---- Verify Regression 2 (button danger/lg + rounded/font_weight parity) ----
+    let ref_node = app.scene().node(ref_id).expect("ref btn");
+    let rnd_node = app.scene().node(rounded_id).expect("rounded btn");
+    let cst_node = app.scene().node(custom_id).expect("custom btn");
+
+    assert_eq!(ref_node.semantics.label(), Some("Delete"));
+    assert_eq!(
+        rnd_node.semantics.label(),
+        Some("Delete"),
+        "adding `rounded` must preserve accessible name"
+    );
+    assert_eq!(
+        cst_node.semantics.label(),
+        Some("Delete"),
+        "custom-styled DSL button must preserve accessible name"
+    );
+
+    for (name, node) in [
+        ("ref", ref_node),
+        ("rounded", rnd_node),
+        ("custom", cst_node),
+    ] {
+        assert_eq!(
+            node.style.background(),
+            Some(Brush::Solid(tokens.danger)),
+            "{name} danger button must keep `tokens.danger` background"
+        );
+        assert_eq!(node.style.padding.left, 18.0, "{name} lg px");
+        assert_eq!(node.style.padding.top, 11.0, "{name} lg py");
+        let label_child = app.scene().node(node.children[0]).expect("label child");
+        match &label_child.content {
+            NodeContent::Text(t) => {
+                assert_eq!(t.style.size, 14.0, "{name} lg font_size");
+                assert_eq!(t.style.color, tokens.danger_fg, "{name} danger text color");
+            }
+            other => panic!("expected Text child for {name}, got {other:?}"),
+        }
+    }
+    assert_eq!(rnd_node.style.corners.top_left, 14.0);
+    assert_eq!(cst_node.style.corners.top_left, 14.0);
+
+    let ref_rect = app.scene().node_rect(ref_id);
+    let rnd_rect = app.scene().node_rect(rounded_id);
+    let cst_rect = app.scene().node_rect(custom_id);
+    assert!((ref_rect.width() - rnd_rect.width()).abs() < 0.5);
+    assert!((ref_rect.height() - rnd_rect.height()).abs() < 0.5);
+    assert!((ref_rect.height() - cst_rect.height()).abs() < 0.5);
+
+    // ---- Verify Regression 3 (unmount `async_button` mid-load -> no RefCell panic & cancels task!) ----
+    let upload_rect = app.scene().node_rect(upload_id);
+    app.click(upload_rect.center());
+    app.render_frame().expect("upload loading frame");
+    assert!(
+        app.scene()
+            .node(upload_id)
+            .expect("upload")
+            .semantics
+            .disabled()
+    );
+    assert_eq!(dropped.load(Ordering::SeqCst), 0);
+
+    // Removing the loading `async_button` from the scene must NOT panic in `ResetGuard::drop`
+    // and must immediately drop/cancel the in-flight future!
+    app.scene_mut().remove_subtree(upload_id);
+    app.tick_async();
+    assert_eq!(
+        dropped.load(Ordering::SeqCst),
+        1,
+        "unmounting loading async_button must cancel task without RefCell panic"
+    );
+}

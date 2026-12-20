@@ -94,7 +94,9 @@ where
 
     impl Drop for PendingReset {
         fn drop(&mut self) {
-            self.in_flight.borrow_mut().take();
+            if let Ok(mut slot) = self.in_flight.try_borrow_mut() {
+                slot.take();
+            }
             if self.alive.get() {
                 self.pending.set(false);
             }
@@ -195,7 +197,8 @@ where
         })
         .on_unmount(move || {
             alive.set(false);
-            if let Some(prev) = in_flight.borrow_mut().take() {
+            let prev = in_flight.borrow_mut().take();
+            if let Some(prev) = prev {
                 prev.cancel();
             }
         })

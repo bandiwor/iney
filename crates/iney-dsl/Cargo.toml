@@ -19,6 +19,7 @@ iney-i18n.workspace = true
 iney-math.workspace = true
 iney-platform.workspace = true
 iney-reactive.workspace = true
+iney-render.workspace = true
 iney-runtime.workspace = true
 iney-text.workspace = true
 iney-ui.workspace = true

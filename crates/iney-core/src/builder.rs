@@ -28,6 +28,7 @@ use crate::virtual_list::VirtualListState;
 use crate::{LivePoliteness, NodeId, Role};
 
 type PostMountHook = Box<dyn FnOnce(NodeId, PatchQueue)>;
+type VisiblePredicate = Box<dyn Fn() -> bool>;
 
 /// Declarative fluent UI element blueprint mounted into a `Scene`.
 pub struct View {
@@ -37,6 +38,7 @@ pub struct View {
     rare: Option<Box<NodeRare>>,
     cursor: CursorShape,
     visible: bool,
+    visible_preds: Vec<VisiblePredicate>,
     children: Vec<Self>,
     post_mount: Vec<PostMountHook>,
     id_out: Option<Box<dyn FnOnce(NodeId)>>,
@@ -60,6 +62,7 @@ impl View {
             rare: None,
             cursor: CursorShape::Default,
             visible: true,
+            visible_preds: Vec::new(),
             children: Vec::new(),
             post_mount: Vec::new(),
             id_out: None,
@@ -72,11 +75,31 @@ impl View {
     }
 
     /// Mounts this declarative tree into `scene`, registering all reactive signal effects.
-    pub fn mount(self, scene: &mut Scene) -> NodeId {
+    pub fn mount(mut self, scene: &mut Scene) -> NodeId {
         let patches = scene.patches();
+        let mut initial_visible = self.visible;
+        if initial_visible && !self.visible_preds.is_empty() {
+            for pred in &self.visible_preds {
+                if !pred() {
+                    initial_visible = false;
+                }
+            }
+            let preds = self.visible_preds;
+            self.post_mount.push(Box::new(move |id, patches| {
+                create_effect(move || {
+                    let mut vis = true;
+                    for pred in &preds {
+                        if !pred() {
+                            vis = false;
+                        }
+                    }
+                    patches.push(NodePatch::SetVisible(id, vis));
+                });
+            }));
+        }
         let id = scene.alloc_node(self.style, self.content);
         if let Some(n) = scene.node_mut(id) {
-            n.set_visible(self.visible);
+            n.set_visible(initial_visible);
             n.semantics = self.semantics;
             n.rare = self.rare;
             n.cursor = self.cursor;
@@ -538,7 +561,8 @@ impl View {
             if !alive_click.get() {
                 return;
             }
-            if let Some(prev) = in_flight_click.borrow_mut().take() {
+            let prev = in_flight_click.borrow_mut().take();
+            if let Some(prev) = prev {
                 prev.cancel();
             }
             let handle = spawn_local(f());
@@ -547,7 +571,8 @@ impl View {
         self.post_mount.push(Box::new(move |_id, _patches| {
             on_cleanup(move || {
                 alive.set(false);
-                if let Some(prev) = in_flight.borrow_mut().take() {
+                let prev = in_flight.borrow_mut().take();
+                if let Some(prev) = prev {
                     prev.cancel();
                 }
             });
@@ -681,7 +706,8 @@ impl View {
             if !alive_sub.get() {
                 return;
             }
-            if let Some(prev) = in_flight_sub.borrow_mut().take() {
+            let prev = in_flight_sub.borrow_mut().take();
+            if let Some(prev) = prev {
                 prev.cancel();
             }
             let owned = text.to_owned();
@@ -691,7 +717,8 @@ impl View {
         self.post_mount.push(Box::new(move |_id, _patches| {
             on_cleanup(move || {
                 alive.set(false);
-                if let Some(prev) = in_flight.borrow_mut().take() {
+                let prev = in_flight.borrow_mut().take();
+                if let Some(prev) = prev {
                     prev.cancel();
                 }
             });
@@ -717,13 +744,21 @@ impl View {
 
     // ---- Fine-Grained Reactive Bindings ----
 
+    /// Statically sets whether this node is visible. When `false`, even subsequent
+    /// [`Self::visible_when`] conditions keep this node hidden.
+    pub fn visible(mut self, yes: bool) -> Self {
+        self.visible = yes;
+        self
+    }
+
+    /// Reactively controls visibility of this node.
+    ///
+    /// Calling `visible_when` multiple times on the same `View` (for example, wrapping a child
+    /// that already has `visible = @...` inside a DSL `when` block) composes all predicates with
+    /// logical AND in a single reactive effect so an inner signal update can never unhide a node
+    /// whose outer condition is `false`.
     pub fn visible_when(mut self, cond: impl Fn() -> bool + 'static) -> Self {
-        self.visible = cond();
-        self.post_mount.push(Box::new(move |id, patches| {
-            create_effect(move || {
-                patches.push(NodePatch::SetVisible(id, cond()));
-            });
-        }));
+        self.visible_preds.push(Box::new(cond));
         self
     }
 
