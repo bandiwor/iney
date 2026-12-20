@@ -92,7 +92,22 @@ impl std::fmt::Debug for WakerHandle {
     }
 }
 
+struct CallbackWaker(Arc<dyn Fn() + Send + Sync>);
+
+impl WakeBackend for CallbackWaker {
+    fn wake(&self) {
+        (self.0)();
+    }
+}
+
 impl WakerHandle {
+    /// Creates a [`WakerHandle`] backed by an arbitrary thread-safe callback (e.g. Win32 `SetEvent`).
+    pub fn from_callback(cb: Arc<dyn Fn() + Send + Sync>) -> Self {
+        Self {
+            inner: Arc::new(CallbackWaker(cb)),
+        }
+    }
+
     /// Signals the reactor to wake up immediately. Lock-free and safe from any thread.
     pub fn wake(&self) {
         self.inner.wake();

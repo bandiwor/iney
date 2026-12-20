@@ -1,6 +1,7 @@
 //! Vulkan buffer/image allocation, DMA-BUF export, dynamic rendering pass & layout barriers.
 
 use std::io;
+#[cfg(target_os = "linux")]
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::ptr;
 
@@ -93,7 +94,7 @@ pub(super) fn cmd_transition(
             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
             VK_ACCESS_SHADER_READ_BIT,
         ),
-        VK_IMAGE_LAYOUT_GENERAL => (
+        VK_IMAGE_LAYOUT_GENERAL | VK_IMAGE_LAYOUT_PRESENT_SRC_KHR => (
             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
             VK_ACCESS_MEMORY_READ_BIT,
         ),
@@ -114,7 +115,7 @@ pub(super) fn cmd_transition(
             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
             VK_ACCESS_SHADER_READ_BIT,
         ),
-        VK_IMAGE_LAYOUT_GENERAL => (
+        VK_IMAGE_LAYOUT_GENERAL | VK_IMAGE_LAYOUT_PRESENT_SRC_KHR => (
             VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
             VK_ACCESS_MEMORY_READ_BIT,
         ),
@@ -401,6 +402,7 @@ pub(super) fn create_gpu_image(
         (fns.create_image_view)(device, &raw const view_ci, ptr::null(), &raw mut view)
     })?;
 
+    #[cfg(target_os = "linux")]
     let (stride, offset, dmabuf_fd) = if export_dmabuf {
         let sub = VkImageSubresource {
             aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
@@ -437,6 +439,11 @@ pub(super) fn create_gpu_image(
     } else {
         (width * 4, 0, None)
     };
+    #[cfg(not(target_os = "linux"))]
+    let (stride, offset) = {
+        let _ = export_dmabuf;
+        (width * 4, 0)
+    };
 
     Ok(GpuImage {
         image,
@@ -448,6 +455,7 @@ pub(super) fn create_gpu_image(
         layout: VK_IMAGE_LAYOUT_UNDEFINED,
         stride,
         offset,
+        #[cfg(target_os = "linux")]
         dmabuf_fd,
     })
 }

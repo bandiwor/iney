@@ -4,7 +4,7 @@ pub mod atlas;
 pub mod cpu;
 pub mod stubs;
 pub mod vector;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod vulkan;
 
 use std::num::NonZeroU32;
@@ -15,7 +15,9 @@ pub use atlas::{AtlasAlloc, ShelfAtlas};
 pub use cpu::CpuRenderer;
 pub use vector::{PathCmd, VectorPath};
 #[cfg(target_os = "linux")]
-pub use vulkan::{ExportedDmabuf, VulkanRenderer};
+pub use vulkan::ExportedDmabuf;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub use vulkan::VulkanRenderer;
 
 /// Non-zero identifier for a texture or glyph atlas page (`Option<TextureId>` is 4 bytes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

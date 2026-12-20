@@ -1,9 +1,18 @@
-//! Dynamic `dlopen("libvulkan.so.1")` instance and device function-table loader.
+//! Dynamic Vulkan loader (`dlopen("libvulkan.so.1")` on Linux, `LoadLibraryA("vulkan-1.dll")`
+//! on Windows) plus instance and device function-table dispatch.
 
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
 
 use super::types::*;
+
+#[cfg(target_os = "windows")]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn LoadLibraryA(lp_lib_file_name: *const c_char) -> *mut c_void;
+    fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *const c_void;
+    fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
+}
 
 pub type PfnGetInstanceProcAddr =
     unsafe extern "C" fn(instance: VkInstance, name: *const c_char) -> *const c_void;
@@ -23,23 +32,47 @@ pub struct VkLib {
 
 impl VkLib {
     pub fn load() -> Option<Self> {
-        // SAFETY: loading standard Linux Vulkan loader library.
-        let lib = unsafe {
-            libc::dlopen(
-                c"libvulkan.so.1".as_ptr(),
-                libc::RTLD_NOW | libc::RTLD_LOCAL,
-            )
+        #[cfg(target_os = "linux")]
+        let (lib, gipa_ptr) = {
+            // SAFETY: loading standard Linux Vulkan loader library.
+            let lib = unsafe {
+                libc::dlopen(
+                    c"libvulkan.so.1".as_ptr(),
+                    libc::RTLD_NOW | libc::RTLD_LOCAL,
+                )
+            };
+            if lib.is_null() {
+                return None;
+            }
+            // SAFETY: resolving standard vkGetInstanceProcAddr bootstrap symbol.
+            let gipa = unsafe { libc::dlsym(lib, c"vkGetInstanceProcAddr".as_ptr()) };
+            if gipa.is_null() {
+                // SAFETY: freeing dlopen handle on missing symbol.
+                unsafe { libc::dlclose(lib) };
+                return None;
+            }
+            (lib, gipa.cast_const())
         };
-        if lib.is_null() {
-            return None;
-        }
-        // SAFETY: resolving standard vkGetInstanceProcAddr bootstrap symbol.
-        let gipa_ptr = unsafe { libc::dlsym(lib, c"vkGetInstanceProcAddr".as_ptr()) };
-        if gipa_ptr.is_null() {
-            // SAFETY: freeing dlopen handle on missing symbol.
-            unsafe { libc::dlclose(lib) };
-            return None;
-        }
+
+        #[cfg(target_os = "windows")]
+        let (lib, gipa_ptr) = {
+            // SAFETY: loading standard Windows Vulkan ICD loader DLL.
+            let lib = unsafe { LoadLibraryA(c"vulkan-1.dll".as_ptr()) };
+            if lib.is_null() {
+                return None;
+            }
+            // SAFETY: resolving standard vkGetInstanceProcAddr bootstrap symbol.
+            let gipa = unsafe { GetProcAddress(lib, c"vkGetInstanceProcAddr".as_ptr()) };
+            if gipa.is_null() {
+                // SAFETY: freeing HMODULE handle on missing symbol.
+                unsafe {
+                    let _ = FreeLibrary(lib);
+                }
+                return None;
+            }
+            (lib, gipa)
+        };
+
         // SAFETY: matching signature of vkGetInstanceProcAddr.
         let get_instance_proc_addr: PfnGetInstanceProcAddr =
             unsafe { std::mem::transmute_copy(&gipa_ptr) };
@@ -48,8 +81,7 @@ impl VkLib {
         let create_ptr =
             unsafe { get_instance_proc_addr(ptr::null_mut(), c"vkCreateInstance".as_ptr()) };
         if create_ptr.is_null() {
-            // SAFETY: freeing dlopen handle on missing symbol.
-            unsafe { libc::dlclose(lib) };
+            Self::close_lib(lib);
             return None;
         }
         // SAFETY: matching signature of vkCreateInstance.
@@ -60,6 +92,22 @@ impl VkLib {
             get_instance_proc_addr,
             create_instance,
         })
+    }
+
+    fn close_lib(lib: *mut c_void) {
+        if lib.is_null() {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        // SAFETY: closing uniquely owned dlopen handle.
+        unsafe {
+            libc::dlclose(lib);
+        }
+        #[cfg(target_os = "windows")]
+        // SAFETY: freeing uniquely owned HMODULE handle.
+        unsafe {
+            let _ = FreeLibrary(lib);
+        }
     }
 
     pub unsafe fn inst_sym<T: Copy>(&self, inst: VkInstance, name: &CStr) -> Option<T> {
@@ -75,10 +123,7 @@ impl VkLib {
 
 impl Drop for VkLib {
     fn drop(&mut self) {
-        if !self.lib.is_null() {
-            // SAFETY: closing uniquely owned dlopen handle after Vulkan instance/device teardown.
-            unsafe { libc::dlclose(self.lib) };
-        }
+        Self::close_lib(self.lib);
     }
 }
 
@@ -287,8 +332,47 @@ pub struct VkDeviceFns {
         VkDeviceSize,
         VkFlags,
     ) -> VkResult,
+    pub create_semaphore: unsafe extern "C" fn(
+        VkDevice,
+        *const VkSemaphoreCreateInfo,
+        *const c_void,
+        *mut VkSemaphore,
+    ) -> VkResult,
+    pub destroy_semaphore: unsafe extern "C" fn(VkDevice, VkSemaphore, *const c_void),
+    pub cmd_copy_image:
+        unsafe extern "C" fn(VkCommandBuffer, VkImage, u32, VkImage, u32, u32, *const VkImageCopy),
+    #[cfg(target_os = "linux")]
     pub get_memory_fd_khr:
         Option<unsafe extern "C" fn(VkDevice, *const VkMemoryGetFdInfoKHR, *mut i32) -> VkResult>,
+    #[cfg(target_os = "windows")]
+    pub create_swapchain_khr: Option<
+        unsafe extern "C" fn(
+            VkDevice,
+            *const VkSwapchainCreateInfoKHR,
+            *const c_void,
+            *mut VkSwapchainKHR,
+        ) -> VkResult,
+    >,
+    #[cfg(target_os = "windows")]
+    pub destroy_swapchain_khr:
+        Option<unsafe extern "C" fn(VkDevice, VkSwapchainKHR, *const c_void)>,
+    #[cfg(target_os = "windows")]
+    pub get_swapchain_images_khr:
+        Option<unsafe extern "C" fn(VkDevice, VkSwapchainKHR, *mut u32, *mut VkImage) -> VkResult>,
+    #[cfg(target_os = "windows")]
+    pub acquire_next_image_khr: Option<
+        unsafe extern "C" fn(
+            VkDevice,
+            VkSwapchainKHR,
+            u64,
+            VkSemaphore,
+            VkFence,
+            *mut u32,
+        ) -> VkResult,
+    >,
+    #[cfg(target_os = "windows")]
+    pub queue_present_khr:
+        Option<unsafe extern "C" fn(VkQueue, *const VkPresentInfoKHR) -> VkResult>,
 }
 
 impl VkDeviceFns {
@@ -302,12 +386,28 @@ impl VkDeviceFns {
                 unsafe { std::mem::transmute_copy(&p) }
             }};
         }
-        let fd_ptr = unsafe { get_dev(device, c"vkGetMemoryFdKHR".as_ptr()) };
-        let get_memory_fd_khr = if fd_ptr.is_null() {
-            None
-        } else {
-            Some(unsafe { std::mem::transmute_copy(&fd_ptr) })
-        };
+        macro_rules! opt_sym {
+            ($name:literal) => {{
+                let p = unsafe { get_dev(device, $name.as_ptr()) };
+                if p.is_null() {
+                    None
+                } else {
+                    Some(unsafe { std::mem::transmute_copy(&p) })
+                }
+            }};
+        }
+        #[cfg(target_os = "linux")]
+        let get_memory_fd_khr = opt_sym!(c"vkGetMemoryFdKHR");
+        #[cfg(target_os = "windows")]
+        let create_swapchain_khr = opt_sym!(c"vkCreateSwapchainKHR");
+        #[cfg(target_os = "windows")]
+        let destroy_swapchain_khr = opt_sym!(c"vkDestroySwapchainKHR");
+        #[cfg(target_os = "windows")]
+        let get_swapchain_images_khr = opt_sym!(c"vkGetSwapchainImagesKHR");
+        #[cfg(target_os = "windows")]
+        let acquire_next_image_khr = opt_sym!(c"vkAcquireNextImageKHR");
+        #[cfg(target_os = "windows")]
+        let queue_present_khr = opt_sym!(c"vkQueuePresentKHR");
 
         Some(Self {
             destroy_device: sym!(c"vkDestroyDevice"),
@@ -372,7 +472,21 @@ impl VkDeviceFns {
             cmd_reset_query_pool: sym!(c"vkCmdResetQueryPool"),
             cmd_write_timestamp: sym!(c"vkCmdWriteTimestamp"),
             get_query_pool_results: sym!(c"vkGetQueryPoolResults"),
+            create_semaphore: sym!(c"vkCreateSemaphore"),
+            destroy_semaphore: sym!(c"vkDestroySemaphore"),
+            cmd_copy_image: sym!(c"vkCmdCopyImage"),
+            #[cfg(target_os = "linux")]
             get_memory_fd_khr,
+            #[cfg(target_os = "windows")]
+            create_swapchain_khr,
+            #[cfg(target_os = "windows")]
+            destroy_swapchain_khr,
+            #[cfg(target_os = "windows")]
+            get_swapchain_images_khr,
+            #[cfg(target_os = "windows")]
+            acquire_next_image_khr,
+            #[cfg(target_os = "windows")]
+            queue_present_khr,
         })
     }
 }

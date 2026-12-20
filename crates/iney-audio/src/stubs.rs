@@ -1,5 +1,5 @@
 //! Deterministic headless/null audio backend plus cross-platform backend contracts
-//! (WASAPI on Windows, `CoreAudio` on macOS, `AAudio` on Android).
+//! (`CoreAudio` on macOS, `AAudio` on Android).
 
 use std::io;
 use std::sync::Arc;
@@ -52,27 +52,6 @@ impl AudioBackend for NullAudioBackend {
         self.started_at.map_or(0, |t| {
             t.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
         })
-    }
-}
-
-/// Windows WASAPI low-latency shared/exclusive backend contract.
-#[derive(Debug, Default)]
-pub struct WasapiBackend;
-
-impl AudioBackend for WasapiBackend {
-    fn open_stream(&mut self, _direction: StreamDirection, _spec: AudioSpec) -> io::Result<()> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "WASAPI audio backend is only available on Windows",
-        ))
-    }
-
-    fn write_interleaved_f32(&mut self, _samples: &[f32]) -> usize {
-        0
-    }
-
-    fn playback_clock_ns(&self) -> u64 {
-        0
     }
 }
 

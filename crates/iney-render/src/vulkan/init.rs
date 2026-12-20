@@ -1,12 +1,14 @@
 //! Vulkan 1.3+ instance, physical/logical device, descriptor, sampler, and pipeline initialization.
 
-use std::ffi::CStr;
+use std::ffi::{CStr, c_char};
 use std::io;
 use std::ptr;
 
 use super::pipeline::create_graphics_pipeline;
 use super::resources::{create_gpu_image, create_host_buffer, create_render_target};
 use super::sys::*;
+#[cfg(target_os = "windows")]
+use super::win32_swapchain::Win32SurfaceFns;
 use super::{
     BLUR_FRAG_SPV, BLUR_VERT_SPV, BlurPushConstants, FnCreateDevice, FnDestroyInstance,
     FnEnumDevExt, FnEnumPhys, FnMemProps, FnPhysProps, FnQueueProps, GpuInstance,
@@ -28,6 +30,7 @@ impl VulkanRenderer {
             scale_factor,
             export_dmabuf,
             false,
+            false,
         )
     }
 
@@ -46,6 +49,25 @@ impl VulkanRenderer {
             scale_factor,
             export_dmabuf,
             true,
+            false,
+        )
+    }
+
+    /// Creates a low-VRAM Windows Vulkan host with `VK_KHR_surface` + `VK_KHR_win32_surface` +
+    /// `VK_KHR_swapchain` enabled so one or more Win32 windows can present directly on GPU.
+    #[cfg(target_os = "windows")]
+    pub fn new_for_win32_window(
+        physical_width: u32,
+        physical_height: u32,
+        scale_factor: f32,
+    ) -> io::Result<Self> {
+        Self::init(
+            physical_width,
+            physical_height,
+            scale_factor,
+            false,
+            true,
+            true,
         )
     }
 
@@ -55,9 +77,17 @@ impl VulkanRenderer {
         scale_factor: f32,
         export_dmabuf: bool,
         on_demand: bool,
+        enable_win32_surface: bool,
     ) -> io::Result<Self> {
         let lib = VkLib::load().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, "libvulkan.so.1 not available")
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                if cfg!(target_os = "windows") {
+                    "vulkan-1.dll not available"
+                } else {
+                    "libvulkan.so.1 not available"
+                },
+            )
         })?;
 
         let app_info = VkApplicationInfo {
@@ -69,6 +99,11 @@ impl VulkanRenderer {
             engine_version: 1,
             api_version: VK_API_VERSION_1_3,
         };
+        let mut inst_exts: Vec<*const c_char> = Vec::new();
+        if enable_win32_surface {
+            inst_exts.push(c"VK_KHR_surface".as_ptr());
+            inst_exts.push(c"VK_KHR_win32_surface".as_ptr());
+        }
         let inst_ci = VkInstanceCreateInfo {
             s_type: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
             p_next: ptr::null(),
@@ -76,8 +111,12 @@ impl VulkanRenderer {
             p_application_info: &raw const app_info,
             enabled_layer_count: 0,
             pp_enabled_layer_names: ptr::null(),
-            enabled_extension_count: 0,
-            pp_enabled_extension_names: ptr::null(),
+            enabled_extension_count: inst_exts.len() as u32,
+            pp_enabled_extension_names: if inst_exts.is_empty() {
+                ptr::null()
+            } else {
+                inst_exts.as_ptr()
+            },
         };
 
         let mut instance: VkInstance = ptr::null_mut();
@@ -204,13 +243,21 @@ impl VulkanRenderer {
                 name == target
             })
         };
+        #[cfg(target_os = "linux")]
         let dmabuf_export_supported =
             has_ext(c"VK_KHR_external_memory_fd") && has_ext(c"VK_EXT_external_memory_dma_buf");
+        #[cfg(not(target_os = "linux"))]
+        let dmabuf_export_supported = false;
 
-        let mut enabled_exts: Vec<*const std::ffi::c_char> = Vec::new();
+        let swapchain_supported = enable_win32_surface && has_ext(c"VK_KHR_swapchain");
+
+        let mut enabled_exts: Vec<*const c_char> = Vec::new();
         if dmabuf_export_supported {
             enabled_exts.push(c"VK_KHR_external_memory_fd".as_ptr());
             enabled_exts.push(c"VK_EXT_external_memory_dma_buf".as_ptr());
+        }
+        if swapchain_supported {
+            enabled_exts.push(c"VK_KHR_swapchain".as_ptr());
         }
 
         let priority = 1.0_f32;
@@ -436,7 +483,7 @@ impl VulkanRenderer {
             )
         })?;
 
-        let target_format = if export_dmabuf && dmabuf_export_supported {
+        let target_format = if (export_dmabuf && dmabuf_export_supported) || swapchain_supported {
             VK_FORMAT_B8G8R8A8_SRGB
         } else {
             VK_FORMAT_R8G8B8A8_SRGB
@@ -592,10 +639,22 @@ impl VulkanRenderer {
             false,
         )?;
 
+        #[cfg(target_os = "windows")]
+        let win32_surface_fns = if swapchain_supported {
+            // SAFETY: `instance` was created with `VK_KHR_surface` + `VK_KHR_win32_surface`.
+            unsafe { Win32SurfaceFns::load(&lib, instance) }
+        } else {
+            None
+        };
+
         let mut renderer = Self {
             _lib: lib,
             instance,
             destroy_instance,
+            #[cfg(target_os = "windows")]
+            phys_device: phys,
+            #[cfg(target_os = "windows")]
+            graphics_family,
             device,
             fns,
             queue,
@@ -624,6 +683,12 @@ impl VulkanRenderer {
             r8_atlas_img,
             rgba_atlas_img,
             targets,
+            active_window_key: 0,
+            extra_window_targets: std::collections::HashMap::new(),
+            #[cfg(target_os = "windows")]
+            win32_surface_fns,
+            #[cfg(target_os = "windows")]
+            win32_swapchains: std::collections::HashMap::new(),
             on_demand,
             active_target: 0,
             export_dmabuf: use_dmabuf,

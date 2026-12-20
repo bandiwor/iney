@@ -9,8 +9,12 @@ mod init;
 mod pipeline;
 mod resources;
 pub(crate) mod sys;
+#[cfg(target_os = "windows")]
+mod win32_swapchain;
 
+use std::collections::HashMap;
 use std::io;
+#[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::ptr;
 use std::time::Instant;
@@ -68,6 +72,7 @@ const _: () = {
 };
 
 /// Descriptor for a zero-copy Vulkan DMA-BUF render target exported to Wayland.
+#[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy)]
 pub struct ExportedDmabuf {
     pub fd: RawFd,
@@ -86,9 +91,21 @@ pub(super) struct GpuImage {
     height: u32,
     format: u32,
     layout: u32,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     stride: u32,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     offset: u32,
+    #[cfg(target_os = "linux")]
     dmabuf_fd: Option<OwnedFd>,
+}
+
+/// Cached per-window render target ring so multiple windows share ONE `VkDevice` + glyph/image
+/// atlases without reallocating render targets when switching between differently sized windows.
+struct SavedWindowTargets {
+    targets: Vec<GpuImage>,
+    width: u32,
+    height: u32,
+    active_target: usize,
 }
 
 pub(super) struct GpuBuffer {
@@ -114,6 +131,10 @@ pub struct VulkanRenderer {
     _lib: VkLib,
     instance: VkInstance,
     destroy_instance: unsafe extern "C" fn(VkInstance, *const std::ffi::c_void),
+    #[cfg(target_os = "windows")]
+    phys_device: VkPhysicalDevice,
+    #[cfg(target_os = "windows")]
+    graphics_family: u32,
     device: VkDevice,
     fns: VkDeviceFns,
     queue: VkQueue,
@@ -148,9 +169,15 @@ pub struct VulkanRenderer {
     r8_atlas_img: GpuImage,
     rgba_atlas_img: GpuImage,
 
-    // Up to 3 swapchain render targets (allocated eagerly for `new`, or on-demand 1->3 for
-    // `new_for_window` when the compositor still holds existing DMA-BUF buffers).
+    // Up to 3 swapchain render targets for the active window (allocated eagerly for `new`,
+    // or on-demand 1->3 for `new_for_window`), plus per-window cached rings for multi-window apps.
     targets: Vec<GpuImage>,
+    active_window_key: u32,
+    extra_window_targets: HashMap<u32, SavedWindowTargets>,
+    #[cfg(target_os = "windows")]
+    win32_surface_fns: Option<win32_swapchain::Win32SurfaceFns>,
+    #[cfg(target_os = "windows")]
+    win32_swapchains: HashMap<u32, win32_swapchain::Win32Swapchain>,
     on_demand: bool,
     active_target: usize,
     export_dmabuf: bool,
@@ -243,6 +270,7 @@ impl VulkanRenderer {
     }
 
     /// Returns the exported DMA-BUF descriptor of swapchain `slot`, if allocated.
+    #[cfg(target_os = "linux")]
     pub fn dmabuf_target(&self, slot: usize) -> Option<ExportedDmabuf> {
         let img = self.targets.get(slot)?;
         let fd = img.dmabuf_fd.as_ref()?.as_raw_fd();
@@ -254,6 +282,103 @@ impl VulkanRenderer {
             offset: img.offset,
             modifier: 0, // DRM_FORMAT_MOD_LINEAR
         })
+    }
+
+    /// Binds `window_key`'s render-target ring as active (swapping in O(1) without reallocating
+    /// targets for other open windows) and ensures its dimensions match `(physical_width, physical_height)`.
+    pub fn select_window_surface(
+        &mut self,
+        window_key: u32,
+        physical_width: u32,
+        physical_height: u32,
+        scale_factor: f32,
+    ) -> io::Result<()> {
+        let w = physical_width.max(1);
+        let h = physical_height.max(1);
+        if self.active_window_key != window_key {
+            let target_format = self.targets[0].format;
+            if let Some(saved) = self.extra_window_targets.remove(&window_key) {
+                let prev = SavedWindowTargets {
+                    targets: std::mem::replace(&mut self.targets, saved.targets),
+                    width: self.width,
+                    height: self.height,
+                    active_target: self.active_target,
+                };
+                self.extra_window_targets
+                    .insert(self.active_window_key, prev);
+                self.active_window_key = window_key;
+                self.width = saved.width;
+                self.height = saved.height;
+                self.active_target = saved.active_target;
+                self.update_descriptors();
+            } else {
+                let count = if self.on_demand { 1 } else { 3 };
+                let mut next = Vec::with_capacity(3);
+                for _ in 0..count {
+                    match create_render_target(
+                        self.device,
+                        &self.fns,
+                        &self.mem_props,
+                        w,
+                        h,
+                        target_format,
+                        self.export_dmabuf,
+                    ) {
+                        Ok(img) => next.push(img),
+                        Err(err) => {
+                            for img in &next {
+                                destroy_gpu_image(self.device, &self.fns, img);
+                            }
+                            return Err(err);
+                        }
+                    }
+                }
+                let prev = SavedWindowTargets {
+                    targets: std::mem::replace(&mut self.targets, next),
+                    width: self.width,
+                    height: self.height,
+                    active_target: self.active_target,
+                };
+                self.extra_window_targets
+                    .insert(self.active_window_key, prev);
+                self.active_window_key = window_key;
+                self.width = w;
+                self.height = h;
+                self.active_target = 0;
+                self.update_descriptors();
+            }
+        }
+        self.try_resize(Size::new(w as f32, h as f32), scale_factor)
+    }
+
+    /// Destroys cached render targets owned by `window_key` when a secondary window closes.
+    pub fn release_window_surface(&mut self, window_key: u32) {
+        #[cfg(target_os = "windows")]
+        self.detach_win32_surface(window_key);
+
+        if window_key == self.active_window_key {
+            if let Some((&other_key, _)) = self.extra_window_targets.iter().next()
+                && let Some(saved) = self.extra_window_targets.remove(&other_key)
+            {
+                // SAFETY: wait idle before destroying retired window targets.
+                let _ = unsafe { (self.fns.device_wait_idle)(self.device) };
+                let old_targets = std::mem::replace(&mut self.targets, saved.targets);
+                for img in &old_targets {
+                    destroy_gpu_image(self.device, &self.fns, img);
+                }
+                self.active_window_key = other_key;
+                self.width = saved.width;
+                self.height = saved.height;
+                self.active_target = saved.active_target;
+                self.update_descriptors();
+            }
+        } else if let Some(saved) = self.extra_window_targets.remove(&window_key) {
+            // SAFETY: wait idle before destroying closed window's cached targets.
+            let _ = unsafe { (self.fns.device_wait_idle)(self.device) };
+            for img in &saved.targets {
+                destroy_gpu_image(self.device, &self.fns, img);
+            }
+        }
     }
 
     /// Selects an already-allocated swapchain slot. For [`Self::new_for_window`], call
@@ -1344,6 +1469,13 @@ impl Drop for VulkanRenderer {
         // SAFETY: waiting device idle and tearing down all owned Vulkan handles in reverse order.
         unsafe {
             let _ = (self.fns.device_wait_idle)(self.device);
+            #[cfg(target_os = "windows")]
+            self.destroy_all_win32_surfaces();
+            for (_, saved) in self.extra_window_targets.drain() {
+                for t in &saved.targets {
+                    destroy_gpu_image(self.device, &self.fns, t);
+                }
+            }
             for t in &self.targets {
                 destroy_gpu_image(self.device, &self.fns, t);
             }
@@ -1390,6 +1522,7 @@ mod tests {
         )
     }
 
+    #[cfg(target_os = "linux")]
     fn require_dmabuf_in_ci() -> bool {
         matches!(
             std::env::var("INEY_REQUIRE_DMABUF").as_deref(),
@@ -1471,6 +1604,7 @@ mod tests {
         assert_eq!(center[3], 255);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn live_vulkan_dmabuf_export_produces_valid_fd_and_stride() {
         let Some(mut vk) = init_vulkan_or_skip(
@@ -1537,6 +1671,7 @@ mod tests {
         };
         assert_eq!(vk.targets.len(), 1);
         assert_eq!((vk.blur_ping.width, vk.blur_ping.height), (1, 1));
+        #[cfg(target_os = "linux")]
         if vk.supports_dmabuf_export() {
             assert!(vk.dmabuf_target(0).is_some());
             assert!(vk.dmabuf_target(1).is_none());
@@ -1546,6 +1681,7 @@ mod tests {
         vk.prepare_target(1).expect("prepare slot 1");
         vk.prepare_target(2).expect("prepare slot 2");
         assert_eq!(vk.targets.len(), 3);
+        #[cfg(target_os = "linux")]
         if vk.supports_dmabuf_export() {
             assert!(vk.dmabuf_target(2).is_some());
         }
@@ -1685,5 +1821,79 @@ mod tests {
             "expected batched green texture pixel at center, got {:?}",
             &rgba[center..center + 4]
         );
+    }
+
+    #[test]
+    fn live_vulkan_shared_device_multi_window_targets_switch_without_realloc() {
+        let Some(mut vk) = init_vulkan_or_skip(
+            "live_vulkan_shared_device_multi_window_targets_switch_without_realloc",
+            VulkanRenderer::new(160, 120, 1.0, false),
+        ) else {
+            return;
+        };
+
+        // Upload a shared RGBA texture on the single VkDevice / atlas.
+        let green = [0_u8, 255, 0, 255].repeat(16 * 16);
+        let tex = vk
+            .try_upload_texture(None, 16, 16, PixelFormat::Rgba8, &green)
+            .expect("upload shared atlas texture");
+
+        // Window 1 (160x120): clear red + shared green quad.
+        vk.select_window_surface(1, 160, 120, 1.0)
+            .expect("select window 1");
+        let mut list1 = DisplayList::default();
+        list1.clear(Color::from_srgb(0.9, 0.1, 0.1, 1.0));
+        list1.push_textured_quad(crate::TexturedQuad {
+            bounds: Rect::new(40.0, 20.0, 80.0, 80.0),
+            uv: Rect::new(0.0, 0.0, 1.0, 1.0),
+            tint: Color::WHITE,
+            texture: tex,
+            corners: Corners::ZERO,
+            is_alpha_mask: false,
+        });
+        vk.render(&list1).expect("render window 1");
+        let win1_handle = vk.targets[0].image;
+
+        // Window 2 (96x64): clear blue + same shared texture handle without re-uploading!
+        vk.select_window_surface(2, 96, 64, 1.0)
+            .expect("select window 2");
+        let mut list2 = DisplayList::default();
+        list2.clear(Color::from_srgb(0.1, 0.1, 0.9, 1.0));
+        list2.push_textured_quad(crate::TexturedQuad {
+            bounds: Rect::new(24.0, 16.0, 48.0, 32.0),
+            uv: Rect::new(0.0, 0.0, 1.0, 1.0),
+            tint: Color::WHITE,
+            texture: tex,
+            corners: Corners::ZERO,
+            is_alpha_mask: false,
+        });
+        vk.render(&list2).expect("render window 2");
+        let win2_rgba = vk.readback_rgba8().expect("readback window 2");
+        let bg2 = &win2_rgba[0..4];
+        let center2 = &win2_rgba[(32 * 96 + 48) * 4..(32 * 96 + 48) * 4 + 4];
+        assert!(
+            bg2[2] > 180 && bg2[0] < 60,
+            "expected blue bg in win2, got {bg2:?}"
+        );
+        assert!(
+            center2[1] > 200 && center2[2] < 40,
+            "expected shared green texture in win2, got {center2:?}"
+        );
+
+        // Switch back to Window 1 -> must reuse its exact VkImage without reallocation!
+        vk.select_window_surface(1, 160, 120, 1.0)
+            .expect("switch back to window 1");
+        assert_eq!(vk.targets[0].image, win1_handle);
+        let win1_rgba = vk.readback_rgba8().expect("readback window 1");
+        let bg1 = &win1_rgba[0..4];
+        assert!(
+            bg1[0] > 180 && bg1[2] < 60,
+            "expected red bg in win1, got {bg1:?}"
+        );
+
+        // Release closed Window 2 cleanly while Window 1 keeps rendering.
+        vk.release_window_surface(2);
+        vk.render(&list1)
+            .expect("render window 1 after closing win2");
     }
 }

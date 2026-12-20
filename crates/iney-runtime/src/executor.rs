@@ -654,6 +654,7 @@ impl Drop for LocalExecutorGuard {
 }
 
 thread_local! {
+    #[allow(clippy::missing_const_for_thread_local)]
     static CURRENT_LOCAL: RefCell<Option<Rc<LocalExecutorInner>>> = const { RefCell::new(None) };
 }
 

@@ -29,10 +29,15 @@ pub type VkPipelineLayout = u64;
 pub type VkPipeline = u64;
 pub type VkPipelineCache = u64;
 pub type VkQueryPool = u64;
+pub type VkSemaphore = u64;
+pub type VkSurfaceKHR = u64;
+pub type VkSwapchainKHR = u64;
 
 pub const VK_TRUE: VkBool32 = 1;
 pub const VK_FALSE: VkBool32 = 0;
 pub const VK_SUCCESS: VkResult = 0;
+pub const VK_SUBOPTIMAL_KHR: VkResult = 1_000_001_003;
+pub const VK_ERROR_OUT_OF_DATE_KHR: VkResult = -1_000_001_004;
 pub const VK_API_VERSION_1_3: u32 = (1 << 22) | (3 << 12);
 pub const VK_QUEUE_FAMILY_IGNORED: u32 = !0_u32;
 pub const VK_WHOLE_SIZE: VkDeviceSize = !0_u64;
@@ -46,6 +51,7 @@ pub const VK_STRUCTURE_TYPE_SUBMIT_INFO: u32 = 4;
 pub const VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO: u32 = 5;
 pub const VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE: u32 = 6;
 pub const VK_STRUCTURE_TYPE_FENCE_CREATE_INFO: u32 = 8;
+pub const VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO: u32 = 9;
 pub const VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO: u32 = 11;
 pub const VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO: u32 = 12;
 pub const VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO: u32 = 14;
@@ -78,12 +84,23 @@ pub const VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO: u32 = 1_000_072_0
 pub const VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO: u32 = 1_000_072_002;
 pub const VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR: u32 = 1_000_074_002;
 pub const VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO: u32 = 1_000_127_000;
+pub const VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR: u32 = 1_000_001_000;
+pub const VK_STRUCTURE_TYPE_PRESENT_INFO_KHR: u32 = 1_000_001_001;
+pub const VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR: u32 = 1_000_009_000;
 
 // Formats
 pub const VK_FORMAT_R8_UNORM: u32 = 9;
 pub const VK_FORMAT_R8G8B8A8_UNORM: u32 = 37;
 pub const VK_FORMAT_R8G8B8A8_SRGB: u32 = 43;
+pub const VK_FORMAT_B8G8R8A8_UNORM: u32 = 44;
 pub const VK_FORMAT_B8G8R8A8_SRGB: u32 = 50;
+
+pub const VK_COLOR_SPACE_SRGB_NONLINEAR_KHR: u32 = 0;
+pub const VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR: VkFlags = 1 << 0;
+pub const VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR: VkFlags = 1 << 0;
+pub const VK_PRESENT_MODE_IMMEDIATE_KHR: u32 = 0;
+pub const VK_PRESENT_MODE_MAILBOX_KHR: u32 = 1;
+pub const VK_PRESENT_MODE_FIFO_KHR: u32 = 2;
 
 // Queue / memory / usage / stage / access flags
 pub const VK_QUEUE_GRAPHICS_BIT: VkFlags = 1 << 0;
@@ -115,6 +132,7 @@ pub const VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL: u32 = 2;
 pub const VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL: u32 = 5;
 pub const VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL: u32 = 6;
 pub const VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL: u32 = 7;
+pub const VK_IMAGE_LAYOUT_PRESENT_SRC_KHR: u32 = 1_000_001_002;
 
 pub const VK_IMAGE_ASPECT_COLOR_BIT: VkFlags = 1 << 0;
 
@@ -1083,3 +1101,101 @@ pub struct VkBufferImageCopy {
     pub image_offset: VkOffset3D,
     pub image_extent: VkExtent3D,
 }
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct VkImageCopy {
+    pub src_subresource: VkImageSubresourceLayers,
+    pub src_offset: VkOffset3D,
+    pub dst_subresource: VkImageSubresourceLayers,
+    pub dst_offset: VkOffset3D,
+    pub extent: VkExtent3D,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkSemaphoreCreateInfo {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub flags: VkFlags,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkWin32SurfaceCreateInfoKHR {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub flags: VkFlags,
+    pub hinstance: isize,
+    pub hwnd: isize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct VkSurfaceCapabilitiesKHR {
+    pub min_image_count: u32,
+    pub max_image_count: u32,
+    pub current_extent: VkExtent2D,
+    pub min_image_extent: VkExtent2D,
+    pub max_image_extent: VkExtent2D,
+    pub max_image_array_layers: u32,
+    pub supported_transforms: VkFlags,
+    pub current_transform: VkFlags,
+    pub supported_composite_alpha: VkFlags,
+    pub supported_usage_flags: VkFlags,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct VkSurfaceFormatKHR {
+    pub format: u32,
+    pub color_space: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkSwapchainCreateInfoKHR {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub flags: VkFlags,
+    pub surface: VkSurfaceKHR,
+    pub min_image_count: u32,
+    pub image_format: u32,
+    pub image_color_space: u32,
+    pub image_extent: VkExtent2D,
+    pub image_array_layers: u32,
+    pub image_usage: VkFlags,
+    pub image_sharing_mode: u32,
+    pub queue_family_index_count: u32,
+    pub p_queue_family_indices: *const u32,
+    pub pre_transform: VkFlags,
+    pub composite_alpha: VkFlags,
+    pub present_mode: u32,
+    pub clipped: VkBool32,
+    pub old_swapchain: VkSwapchainKHR,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkPresentInfoKHR {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub wait_semaphore_count: u32,
+    pub p_wait_semaphores: *const VkSemaphore,
+    pub swapchain_count: u32,
+    pub p_swapchains: *const VkSwapchainKHR,
+    pub p_image_indices: *const u32,
+    pub p_results: *mut VkResult,
+}
+
+const _: () = {
+    assert!(size_of::<VkSurfaceCapabilitiesKHR>() == 52);
+    assert!(size_of::<VkSurfaceFormatKHR>() == 8);
+    assert!(size_of::<VkImageCopy>() == 68);
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert!(size_of::<VkWin32SurfaceCreateInfoKHR>() == 40);
+        assert!(size_of::<VkSwapchainCreateInfoKHR>() == 104);
+        assert!(size_of::<VkPresentInfoKHR>() == 64);
+    }
+};
