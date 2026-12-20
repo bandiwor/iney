@@ -247,6 +247,24 @@ fn parse_block(
             continue;
         }
 
+        if let Some(rest) = text.strip_prefix("slot ") {
+            let name = rest.trim();
+            if !is_valid_ident(name) {
+                return Err(DslError::new(
+                    span.line,
+                    span.col,
+                    format!("invalid slot name `{name}` (expected identifier, e.g. `slot header`)"),
+                ));
+            }
+            let children = parse_optional_children(lines, cursor, expected_indent)?;
+            stmts.push(Stmt::Slot {
+                name: name.to_owned(),
+                children,
+                span,
+            });
+            continue;
+        }
+
         if let Some(expr) = text.strip_prefix("@view ") {
             stmts.push(Stmt::ViewExpr {
                 code: expr.trim().to_owned(),
@@ -513,8 +531,17 @@ pub fn parse_value(raw: &str, span: SpanInfo) -> Result<Value, DslError> {
         return Ok(Value::Percent(n));
     }
 
-    // Plain numeric literal (`12`, `0.85`).
-    if let Ok(n) = s.parse::<f64>() {
+    // Plain integer literal (`12`, `-4`, `10_000`) — kept unsuffixed for Rust type inference.
+    let no_underscores = s.replace('_', "");
+    if !no_underscores.is_empty()
+        && !no_underscores.contains('.')
+        && let Ok(i) = no_underscores.parse::<i64>()
+    {
+        return Ok(Value::Int(i));
+    }
+
+    // Plain float literal (`0.85`, `12.5`).
+    if let Ok(n) = no_underscores.parse::<f64>() {
         return Ok(Value::Number(n));
     }
 
@@ -527,7 +554,7 @@ pub fn parse_value(raw: &str, span: SpanInfo) -> Result<Value, DslError> {
     Ok(Value::RustExpr(s.to_owned()))
 }
 
-fn is_valid_ident(s: &str) -> bool {
+pub(crate) fn is_valid_ident(s: &str) -> bool {
     let mut chars = s.chars();
     let Some(first) = chars.next() else {
         return false;
@@ -556,7 +583,7 @@ fn is_single_string_literal(s: &str) -> bool {
     true
 }
 
-fn is_single_balanced_group(s: &str, open: u8, close: u8) -> bool {
+pub(crate) fn is_single_balanced_group(s: &str, open: u8, close: u8) -> bool {
     let bytes = s.as_bytes();
     let mut depth = 0_i32;
     let mut in_str = false;
@@ -622,7 +649,7 @@ fn unescape_string(inner: &str, span: SpanInfo) -> Result<String, DslError> {
 }
 
 /// Splits `s` on `delim` only at nesting depth 0 (outside `()`, `[]`, `{}`, `"..."`).
-fn split_top_level(s: &str, delim: char) -> Vec<&str> {
+pub(crate) fn split_top_level(s: &str, delim: char) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut depth = 0_i32;
     let mut in_str = false;
@@ -659,7 +686,7 @@ fn split_top_level(s: &str, delim: char) -> Vec<&str> {
 }
 
 /// Finds a top-level `=` assignment operator (ignoring `==`, `!=`, `<=`, `>=`, `=>`, and `=` inside `{...}`/`(...)`).
-fn find_top_level_assign(s: &str) -> Option<usize> {
+pub(crate) fn find_top_level_assign(s: &str) -> Option<usize> {
     let bytes = s.as_bytes();
     let mut depth = 0_i32;
     let mut in_str = false;

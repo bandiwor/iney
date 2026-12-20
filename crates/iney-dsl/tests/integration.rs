@@ -7,7 +7,7 @@ use iney_dsl::include_ui;
 use iney_i18n::{Catalog, I18n};
 use iney_math::Color;
 use iney_platform::CursorShape;
-use iney_reactive::{create_signal, reset_runtime};
+use iney_reactive::{create_signal, provide_context, reset_runtime};
 use iney_ui::{Theme, ThemeTokens};
 
 fn custom_pill(label: &str, bg: Color) -> View {
@@ -48,6 +48,7 @@ fn include_ui_renders_full_sass_screen_handles_events_and_reactive_updates() {
 
     let mut app = HeadlessApp::new(760, 440, 1.0, ThemeTokens::dark(false).bg, move |_, _| {
         let theme = Theme::new(ThemeTokens::dark_with_hue(255.0, false));
+        provide_context(theme);
         let icon_frame = sample_icon_frame();
         let tags = ["Rust", "Zero-Cost", "Sass DSL"];
         let show_footer_note = true;

@@ -1,45 +1,138 @@
-//! `iney-dsl` — zero-dependency, compile-time Sass-style indentation UI DSL for `iney`.
+//! `iney-dsl` — zero-dependency, compile-time Sass-style indentation UI DSL, static component
+//! macro, and compile-time locale validator for `iney`.
 //!
-//! Provides two macros backed by the same zero-cost compiler:
+//! Provides four compile-time macros backed by zero external dependencies:
 //! - [`ui!`]: write Sass-style indented screens directly inline in `.rs` files (no quotes, no `{}`)
 //! - [`include_ui!`]: compile external `.iney` screen files with automatic Cargo change tracking
+//! - [`component`]: generate zero-cost, monomorphized `Component` builders with named props & slots
+//! - [`include_locales!`]: parse, validate, and embed JSON/KV locale catalogs at compile time
 //!
-//! Both compile directly into static `iney-core` / `iney-ui` builder calls at build time:
-//! **0 runtime parser, 0 extra allocations, 0 ns overhead vs hand-written Rust**.
-//!
-//! # Syntax Highlights
-//! - Indentation hierarchy (Sass/Pug style)
-//! - Pixel & percent units: `5px`, `12.5px`, `5.px`, `100%`, `padding = (8px, 16px)`
-//! - Compile-time linear `const Color` literals: `#fff`, `#1e293b`, `"#2563eb"`, `transparent`, `oklch(...)`
-//! - Explicit static (`=`) vs reactive (`= @expr`) bindings so static props never allocate closures
-//! - Short auto-wrapped events (`@click = count.set(0)`, `@hover(h) = hovered.set(h)`) and direct handlers (`on_click = save`)
-//! - Control flow (`when cond`, `if / else`, `for item in list`) and arbitrary custom Rust components
+//! All compile directly into static `iney-core` / `iney-ui` builder calls at build time:
+//! **0 runtime DSL parser, 0 extra allocations, 0 ns overhead vs hand-written Rust**.
 
 mod ast;
 mod codegen;
 mod color;
+mod component;
+mod locales;
 mod parser;
 mod tokens;
 
 use std::path::PathBuf;
 
-use proc_macro::{Group, Span, TokenStream, TokenTree};
+use proc_macro::{Delimiter, Group, Span, TokenStream, TokenTree};
 
-/// Compiles inline Sass-style indented UI directly inside a `.rs` file into a zero-cost `iney_core::View`.
+use crate::codegen::CratePaths;
+
+const ROOT_SENTINEL: &str = "__INEY_ROOT_SENTINEL__";
+
+/// Compiles inline Sass-style indented UI directly inside a `.rs` file into a zero-cost `View`.
 ///
-/// Reconstructs exact line/column indentation from Rust `Span` coordinates (Rust 1.88+), or accepts
-/// a single raw string literal `ui!(r#" ... "#)` as a fallback for `macro_rules!` contexts.
-///
-/// ```ignore
-/// let view = iney_dsl::ui! {
-///     card(title = "Profile", gap = 12px)
-///         button("Some text", bg = "#2563eb", color = #fff, padding = 5px, @click = count.update(|c| *c += 1))
-///             image(icon, size = 16px)
-///         button("Btn2", variant = secondary, on_click = reset)
-/// };
-/// ```
+/// Reconstructs exact line/column indentation from Rust `Span` coordinates, or accepts a single
+/// raw string literal `ui!(r#" ... "#)` as a fallback for `macro_rules!` contexts.
 #[proc_macro]
 pub fn ui(input: TokenStream) -> TokenStream {
+    expand_ui_impl(input, &CratePaths::direct(), None)
+}
+
+/// Facade entrypoint used by `iney::ui!` so user crates depending only on `iney` never need
+/// direct dependencies on internal `iney-*` sub-crates.
+#[doc(hidden)]
+#[proc_macro]
+pub fn __ui_with_root(input: TokenStream) -> TokenStream {
+    let (root_tokens, rest) = match split_root_prefix(input, "__ui_with_root!") {
+        Ok(pair) => pair,
+        Err((span, msg)) => return compile_err_at(span, &msg),
+    };
+    expand_ui_impl(
+        rest,
+        &CratePaths::with_root(ROOT_SENTINEL),
+        Some(&root_tokens),
+    )
+}
+
+/// Compiles a Sass-style `.iney` file at compile time into a zero-cost `View`.
+///
+/// Paths are resolved relative to the calling `.rs` file first, then relative to `CARGO_MANIFEST_DIR`.
+/// Edits to the `.iney` file automatically trigger Cargo recompilation via `include_bytes!`.
+#[proc_macro]
+pub fn include_ui(input: TokenStream) -> TokenStream {
+    expand_include_ui_impl(input, &CratePaths::direct(), None)
+}
+
+/// Facade entrypoint used by `iney::include_ui!`.
+#[doc(hidden)]
+#[proc_macro]
+pub fn __include_ui_with_root(input: TokenStream) -> TokenStream {
+    let (root_tokens, rest) = match split_root_prefix(input, "__include_ui_with_root!") {
+        Ok(pair) => pair,
+        Err((span, msg)) => return compile_err_at(span, &msg),
+    };
+    expand_include_ui_impl(
+        rest,
+        &CratePaths::with_root(ROOT_SENTINEL),
+        Some(&root_tokens),
+    )
+}
+
+/// Parses, validates, and embeds a directory of JSON / KV translation bundles into an
+/// `iney_i18n::Catalog` at compile time.
+///
+/// Supports optional configuration:
+/// - `include_locales!("locales/")`
+/// - `include_locales!("locales/", default = "en-US")`
+/// - `include_locales!("locales/", default = "en-US", strict = false)`
+///
+/// At `cargo check` time, validates JSON/KV syntax, ICU message syntax & security budgets,
+/// cross-locale placeholder consistency, and (when `strict = true`, the default) key completeness
+/// against the default locale. All discovered files are tracked via `include_str!`.
+#[proc_macro]
+pub fn include_locales(input: TokenStream) -> TokenStream {
+    expand_include_locales_impl(input, &CratePaths::direct(), None)
+}
+
+/// Facade entrypoint used by `iney::include_locales!`.
+#[doc(hidden)]
+#[proc_macro]
+pub fn __include_locales_with_root(input: TokenStream) -> TokenStream {
+    let (root_tokens, rest) = match split_root_prefix(input, "__include_locales_with_root!") {
+        Ok(pair) => pair,
+        Err((span, msg)) => return compile_err_at(span, &msg),
+    };
+    expand_include_locales_impl(
+        rest,
+        &CratePaths::with_root(ROOT_SENTINEL),
+        Some(&root_tokens),
+    )
+}
+
+/// Generates a zero-cost static `Component` builder for a `fn(...) -> View`.
+///
+/// The original function stays callable from Rust with positional arguments, while a companion
+/// `<Name>::builder()` + `impl Component for <Name>Builder` lets the component be used with named
+/// props, `#[prop(default)]`, `#[prop(into)]`, named `slot <name>` blocks, and `children: Vec<View>`
+/// both in Rust and inside `ui!` / `.iney` screens with zero dynamic dispatch.
+#[proc_macro_attribute]
+pub fn component(attr: TokenStream, item: TokenStream) -> TokenStream {
+    component::expand_component(attr, item, "::iney_core")
+}
+
+/// Facade attribute re-exported by `iney` as `#[iney::component]`.
+#[doc(hidden)]
+#[proc_macro_attribute]
+pub fn __component_iney(attr: TokenStream, item: TokenStream) -> TokenStream {
+    component::expand_component(attr, item, "::iney::__private::core")
+}
+
+// =========================================================================
+// Shared macro expansion helpers
+// =========================================================================
+
+fn expand_ui_impl(
+    input: TokenStream,
+    paths: &CratePaths,
+    root_tokens: Option<&TokenStream>,
+) -> TokenStream {
     let raw_tokens: Vec<TokenTree> = input.into_iter().collect();
     if raw_tokens.is_empty() {
         return compile_err_at(
@@ -48,12 +141,14 @@ pub fn ui(input: TokenStream) -> TokenStream {
         );
     }
 
+    let user_span = raw_tokens[0].span();
+
     // Optional raw-string mode: `ui!(r#" ... "#)`
     if raw_tokens.len() == 1
-        && let TokenTree::Literal(lit) = &raw_tokens[0]
+        && let Some(TokenTree::Literal(lit)) = unwrap_invisible(&raw_tokens[0])
         && let Ok(src) = decode_string_literal(&lit.to_string())
     {
-        return compile_dsl_source(&src, None, lit.span(), None);
+        return compile_dsl_source(&src, None, lit.span(), None, paths, root_tokens);
     }
 
     let reconstructed = tokens::reconstruct_from_tokens(raw_tokens.into_iter().collect());
@@ -69,7 +164,7 @@ pub fn ui(input: TokenStream) -> TokenStream {
         }
     };
 
-    let rust_code = match codegen::generate_file(&ast, None) {
+    let rust_code = match codegen::generate_file(&ast, None, paths) {
         Ok(code) => code,
         Err(e) => {
             let err_span = reconstructed.span_for_dsl_line(e.span.line);
@@ -81,38 +176,25 @@ pub fn ui(input: TokenStream) -> TokenStream {
         }
     };
 
-    match rust_code.parse::<TokenStream>() {
-        Ok(ts) => ts,
-        Err(e) => compile_err_at(
-            Span::call_site(),
-            &format!(
-                "ui!: internal codegen produced invalid Rust tokens: {e}\n--- generated ---\n{rust_code}"
-            ),
-        ),
-    }
+    finalize_generated_tokens(&rust_code, user_span, "ui!", root_tokens)
 }
 
-/// Compiles a Sass-style `.iney` file at compile time into a zero-cost `iney_core::View`.
-///
-/// Paths are resolved relative to the calling `.rs` file first, then relative to `CARGO_MANIFEST_DIR`.
-/// Edits to the `.iney` file automatically trigger Cargo recompilation via `include_bytes!`.
-///
-/// ```ignore
-/// let view = iney_dsl::include_ui!("screens/profile.iney");
-/// ```
-#[proc_macro]
-pub fn include_ui(input: TokenStream) -> TokenStream {
-    let rel_path = match extract_single_string_literal(input) {
-        Ok(p) => p,
-        Err(msg) => return compile_err_at(Span::call_site(), &msg),
+fn expand_include_ui_impl(
+    input: TokenStream,
+    paths: &CratePaths,
+    root_tokens: Option<&TokenStream>,
+) -> TokenStream {
+    let (rel_path, lit_span) = match extract_single_string_literal(input, "include_ui!") {
+        Ok(pair) => pair,
+        Err((span, msg)) => return compile_err_at(span, &msg),
     };
 
-    let resolved = resolve_dsl_path(&rel_path);
+    let resolved = resolve_dsl_path(&rel_path, lit_span, false);
     let source = match std::fs::read_to_string(&resolved) {
         Ok(s) => s,
         Err(e) => {
             return compile_err_at(
-                Span::call_site(),
+                lit_span,
                 &format!(
                     "include_ui!: failed to read `{}` (resolved `{}`): {e}",
                     rel_path,
@@ -126,9 +208,35 @@ pub fn include_ui(input: TokenStream) -> TokenStream {
     compile_dsl_source(
         &source,
         Some(&abs_display),
-        Span::call_site(),
+        lit_span,
         Some(&abs_display),
+        paths,
+        root_tokens,
     )
+}
+
+fn expand_include_locales_impl(
+    input: TokenStream,
+    paths: &CratePaths,
+    root_tokens: Option<&TokenStream>,
+) -> TokenStream {
+    let args = match parse_include_locales_args(input) {
+        Ok(parsed) => parsed,
+        Err((span, msg)) => return compile_err_at(span, &msg),
+    };
+
+    let resolved = resolve_dsl_path(&args.rel_dir, args.lit_span, true);
+    let rust_code = match locales::compile_locales_dir(
+        &resolved,
+        args.default_locale.as_deref(),
+        args.strict,
+        &paths.i18n,
+    ) {
+        Ok(code) => code,
+        Err(msg) => return compile_err_at(args.lit_span, &msg),
+    };
+
+    finalize_generated_tokens(&rust_code, args.lit_span, "include_locales!", root_tokens)
 }
 
 fn compile_dsl_source(
@@ -136,20 +244,37 @@ fn compile_dsl_source(
     track_abs_path: Option<&str>,
     err_span: Span,
     label: Option<&str>,
+    paths: &CratePaths,
+    root_tokens: Option<&TokenStream>,
 ) -> TokenStream {
     let prefix = label.unwrap_or("ui!");
     let ast = match parser::parse_dsl(source) {
         Ok(f) => f,
         Err(e) => return compile_err_at(err_span, &format!("{prefix}:{e}")),
     };
-    let rust_code = match codegen::generate_file(&ast, track_abs_path) {
+    let rust_code = match codegen::generate_file(&ast, track_abs_path, paths) {
         Ok(code) => code,
         Err(e) => return compile_err_at(err_span, &format!("{prefix}:{e}")),
     };
+    finalize_generated_tokens(&rust_code, err_span, prefix, root_tokens)
+}
+
+fn finalize_generated_tokens(
+    rust_code: &str,
+    user_span: Span,
+    prefix: &str,
+    root_tokens: Option<&TokenStream>,
+) -> TokenStream {
     match rust_code.parse::<TokenStream>() {
-        Ok(ts) => ts,
+        Ok(ts) => {
+            if let Some(root) = root_tokens {
+                rewrite_tokens_with_root(ts, user_span, root)
+            } else {
+                ts
+            }
+        }
         Err(e) => compile_err_at(
-            err_span,
+            user_span,
             &format!(
                 "{prefix}: internal codegen produced invalid Rust tokens: {e}\n--- generated ---\n{rust_code}"
             ),
@@ -157,18 +282,78 @@ fn compile_dsl_source(
     }
 }
 
-fn resolve_dsl_path(rel: &str) -> PathBuf {
+fn split_root_prefix(
+    input: TokenStream,
+    macro_name: &str,
+) -> Result<(TokenStream, TokenStream), (Span, String)> {
+    let mut iter = input.into_iter();
+    let Some(first) = iter.next() else {
+        return Err((
+            Span::call_site(),
+            format!("{macro_name}: expected leading `($root)` crate path group"),
+        ));
+    };
+    let TokenTree::Group(group) = first else {
+        return Err((
+            first.span(),
+            format!("{macro_name}: expected parenthesized root path `($root)`"),
+        ));
+    };
+    if group.delimiter() != Delimiter::Parenthesis {
+        return Err((
+            group.span(),
+            format!("{macro_name}: expected parenthesized root path `($root)`"),
+        ));
+    }
+    Ok((group.stream(), iter.collect()))
+}
+
+/// Replaces every [`ROOT_SENTINEL`] identifier with `root_tokens` (preserving `$crate` hygiene)
+/// and stamps `user_span` onto every other generated token so caller locals resolve cleanly.
+fn rewrite_tokens_with_root(
+    stream: TokenStream,
+    user_span: Span,
+    root_tokens: &TokenStream,
+) -> TokenStream {
+    let mut out = Vec::new();
+    for mut tt in stream {
+        match &mut tt {
+            TokenTree::Ident(id) if id.to_string() == ROOT_SENTINEL => {
+                out.extend(root_tokens.clone());
+            }
+            TokenTree::Group(g) => {
+                let mut rebuilt = Group::new(
+                    g.delimiter(),
+                    rewrite_tokens_with_root(g.stream(), user_span, root_tokens),
+                );
+                rebuilt.set_span(user_span);
+                out.push(TokenTree::Group(rebuilt));
+            }
+            _ => {
+                tt.set_span(user_span);
+                out.push(tt);
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
+fn resolve_dsl_path(rel: &str, path_span: Span, expect_dir: bool) -> PathBuf {
     let rel_path = PathBuf::from(rel);
     if rel_path.is_absolute() {
         return rel_path;
     }
 
-    // 1. Prefer relative to the calling `.rs` file (e.g. `include_ui!("home.iney")`).
-    if let Some(caller_file) = Span::call_site().local_file()
+    let matches_kind = |p: &PathBuf| if expect_dir { p.is_dir() } else { p.is_file() };
+
+    // 1. Prefer relative to the user's literal token file (works through `iney::include_ui!` wrappers!).
+    if let Some(caller_file) = path_span
+        .local_file()
+        .or_else(|| Span::call_site().local_file())
         && let Some(parent) = caller_file.parent()
     {
         let candidate = parent.join(&rel_path);
-        if candidate.is_file() {
+        if matches_kind(&candidate) {
             return candidate.canonicalize().unwrap_or(candidate);
         }
     }
@@ -182,20 +367,180 @@ fn resolve_dsl_path(rel: &str) -> PathBuf {
     rel_path
 }
 
-fn extract_single_string_literal(input: TokenStream) -> Result<String, String> {
+fn unwrap_invisible(tt: &TokenTree) -> Option<TokenTree> {
+    let mut cur = tt.clone();
+    loop {
+        match cur {
+            TokenTree::Group(g) if g.delimiter() == Delimiter::None => {
+                let mut inner = g.stream().into_iter();
+                let first = inner.next()?;
+                if inner.next().is_some() {
+                    return None;
+                }
+                cur = first;
+            }
+            other => return Some(other),
+        }
+    }
+}
+
+fn extract_single_string_literal(
+    input: TokenStream,
+    macro_name: &str,
+) -> Result<(String, Span), (Span, String)> {
     let tokens: Vec<TokenTree> = input.into_iter().collect();
     if tokens.len() != 1 {
-        return Err(String::from(
-            "include_ui! expects a single file path string literal, e.g. include_ui!(\"screens/home.iney\")",
+        let span = tokens.first().map_or_else(Span::call_site, TokenTree::span);
+        return Err((
+            span,
+            format!(
+                "{macro_name} expects a single file path string literal, e.g. {macro_name}(\"screens/home.iney\")"
+            ),
         ));
     }
-    let TokenTree::Literal(lit) = &tokens[0] else {
-        return Err(String::from(
-            "include_ui! expects a string literal path, e.g. include_ui!(\"screens/home.iney\")",
+    let Some(TokenTree::Literal(lit)) = unwrap_invisible(&tokens[0]) else {
+        return Err((
+            tokens[0].span(),
+            format!(
+                "{macro_name} expects a string literal path, e.g. {macro_name}(\"screens/home.iney\")"
+            ),
         ));
     };
     decode_string_literal(&lit.to_string())
-        .map_err(|raw| format!("include_ui! expects a string literal path, found `{raw}`"))
+        .map(|s| (s, lit.span()))
+        .map_err(|raw| {
+            (
+                lit.span(),
+                format!("{macro_name} expects a string literal path, found `{raw}`"),
+            )
+        })
+}
+
+struct LocalesMacroArgs {
+    rel_dir: String,
+    lit_span: Span,
+    default_locale: Option<String>,
+    strict: bool,
+}
+
+fn parse_include_locales_args(input: TokenStream) -> Result<LocalesMacroArgs, (Span, String)> {
+    let tokens: Vec<TokenTree> = input.into_iter().collect();
+    if tokens.is_empty() {
+        return Err((
+            Span::call_site(),
+            String::from(
+                "include_locales! expects a directory path string literal, e.g. include_locales!(\"locales/\")",
+            ),
+        ));
+    }
+
+    let Some(TokenTree::Literal(dir_lit)) = unwrap_invisible(&tokens[0]) else {
+        return Err((
+            tokens[0].span(),
+            String::from("include_locales! first argument must be a directory path string literal"),
+        ));
+    };
+    let dir_str = decode_string_literal(&dir_lit.to_string()).map_err(|raw| {
+        (
+            dir_lit.span(),
+            format!("include_locales! first argument must be a string literal, found `{raw}`"),
+        )
+    })?;
+
+    let mut default_locale: Option<String> = None;
+    let mut strict = true;
+    let mut i = 1_usize;
+
+    while i < tokens.len() {
+        // Expect separating `,`
+        if !matches!(&tokens[i], TokenTree::Punct(p) if p.as_char() == ',') {
+            return Err((
+                tokens[i].span(),
+                String::from("include_locales!: expected `,` before option"),
+            ));
+        }
+        i += 1;
+        if i >= tokens.len() {
+            break; // trailing comma
+        }
+        let TokenTree::Ident(key) = &tokens[i] else {
+            return Err((
+                tokens[i].span(),
+                String::from("include_locales!: expected option name (`default` or `strict`)"),
+            ));
+        };
+        let key_name = key.to_string();
+        let key_span = key.span();
+        i += 1;
+        if !matches!(tokens.get(i), Some(TokenTree::Punct(p)) if p.as_char() == '=') {
+            return Err((
+                key_span,
+                format!("include_locales!: expected `=` after `{key_name}`"),
+            ));
+        }
+        i += 1;
+        let Some(val_tok) = tokens.get(i) else {
+            return Err((
+                key_span,
+                format!("include_locales!: expected value after `{key_name} =`"),
+            ));
+        };
+        match key_name.as_str() {
+            "default" => {
+                let TokenTree::Literal(lit) = val_tok else {
+                    return Err((
+                        val_tok.span(),
+                        String::from(
+                            "include_locales!: `default` expects a locale string literal, e.g. `default = \"en-US\"`",
+                        ),
+                    ));
+                };
+                let loc = decode_string_literal(&lit.to_string()).map_err(|raw| {
+                    (
+                        lit.span(),
+                        format!("include_locales!: invalid `default` literal `{raw}`"),
+                    )
+                })?;
+                default_locale = Some(loc);
+            }
+            "strict" => {
+                let TokenTree::Ident(b) = val_tok else {
+                    return Err((
+                        val_tok.span(),
+                        String::from("include_locales!: `strict` expects `true` or `false`"),
+                    ));
+                };
+                match b.to_string().as_str() {
+                    "true" => strict = true,
+                    "false" => strict = false,
+                    other => {
+                        return Err((
+                            b.span(),
+                            format!(
+                                "include_locales!: `strict` expects `true` or `false`, found `{other}`"
+                            ),
+                        ));
+                    }
+                }
+            }
+            other => {
+                return Err((
+                    key_span,
+                    format!(
+                        "include_locales!: unknown option `{other}` (supported: `default`, `strict`)"
+                    ),
+                ));
+            }
+        }
+        i += 1;
+    }
+
+    Ok(LocalesMacroArgs {
+        rel_dir: dir_str,
+        lit_span: dir_lit.span(),
+        default_locale,
+        strict,
+    })
 }
 
 fn decode_string_literal(raw: &str) -> Result<String, String> {
@@ -218,14 +563,14 @@ fn decode_string_literal(raw: &str) -> Result<String, String> {
     }
 }
 
-fn compile_err_at(span: Span, msg: &str) -> TokenStream {
+pub(crate) fn compile_err_at(span: Span, msg: &str) -> TokenStream {
     let ts: TokenStream = format!("::core::compile_error!({msg:?});")
         .parse()
         .expect("compile_error tokens");
     set_span_recursive(ts, span)
 }
 
-fn set_span_recursive(stream: TokenStream, span: Span) -> TokenStream {
+pub(crate) fn set_span_recursive(stream: TokenStream, span: Span) -> TokenStream {
     stream
         .into_iter()
         .map(|mut tt| {
@@ -262,8 +607,10 @@ card(title = "Profile", gap = 12px)
                 badge(tag, accent = true)
 "#;
         let ast = parser::parse_dsl(src).expect("parse dsl");
-        let rust = codegen::generate_file(&ast, None).expect("generate rust");
+        let rust =
+            codegen::generate_file(&ast, None, &CratePaths::direct()).expect("generate rust");
         assert!(rust.contains("::iney_ui::card("));
+        assert!(rust.contains("::iney_reactive::use_context::<::iney_ui::Theme>()"));
         assert!(rust.contains("::iney_math::Color::WHITE"));
         assert!(rust.contains(".p(5.0_f32)"));
         assert!(rust.contains("::iney_core::image_canvas(icon)"));
@@ -276,6 +623,59 @@ card(title = "Profile", gap = 12px)
         assert!(rust.contains(".bind_text_color(move || { theme.get().text })"));
         assert!(rust.contains(".visible_when(move || (count.get() > 0))"));
         assert!(rust.contains("for tag in &tags"));
+    }
+
+    #[test]
+    fn core_primitives_and_custom_components_emit_zero_iney_ui_references() {
+        let src = r#"
+col(w = 100%, gap = 8px)
+    modal(light_dismiss = true, scrim = #00000080)
+        MyCard(title = "Revenue", accent = #2563eb, count = 42)
+            slot header
+                text("Q4", font_weight = bold)
+            text("Body")
+    popover(placement = bottom_end, offset = 8px)
+        text("Menu")
+"#;
+        let ast = parser::parse_dsl(src).expect("parse core + custom");
+        let rust = codegen::generate_file(&ast, None, &CratePaths::with_root("facade"))
+            .expect("generate facade");
+        assert!(!rust.contains("iney_ui"), "must never mention iney_ui");
+        assert!(
+            !rust.contains("facade::ui"),
+            "must never mention facade::ui"
+        );
+        assert!(rust.contains("facade::core::modal_dialog(true,"));
+        assert!(rust.contains("facade::core::popover("));
+        assert!(rust.contains("facade::core::AnchorPlacement::BottomEnd"));
+        assert!(rust.contains("MyCard::builder().title(\"Revenue\")"));
+        assert!(rust.contains(".count(42)"));
+        assert!(rust.contains(".header(facade::core::text(\"Q4\")"));
+        assert!(rust.contains("facade::core::Component::render("));
+    }
+
+    #[test]
+    fn i18n_and_router_shortcuts_capture_context_once_outside_closures() {
+        let src = r#"
+col(gap = 8px)
+    text(@t("hero.title"))
+    text(@t("tasks_status", n = count.get()))
+    button(@t("nav.settings"), variant = secondary, @nav = "/settings")
+    row(@nav = back)
+        text("Back")
+"#;
+        let ast = parser::parse_dsl(src).expect("parse shortcuts");
+        let rust = codegen::generate_file(&ast, None, &CratePaths::direct()).expect("codegen");
+        assert!(rust.contains("let __i18n = ::iney_reactive::use_context::<::iney_i18n::I18n>();"));
+        assert!(rust.contains("__i18n.t(\"hero.title\")"));
+        assert!(rust.contains("__i18n.t_args(\"tasks_status\", &::iney_i18n::Args::with_capacity(1_usize).with(\"n\", count.get()))"));
+        assert!(
+            rust.contains(
+                "let __router = ::iney_reactive::use_context::<::iney_router::Router>();"
+            )
+        );
+        assert!(rust.contains("__router.push(\"/settings\")"));
+        assert!(rust.contains("__router.back()"));
     }
 
     #[test]
@@ -299,8 +699,69 @@ card(title = "Profile", gap = 12px)
 
         let bad_prop = "col(not_a_real_prop = 5px)\n";
         let ast = parser::parse_dsl(bad_prop).expect("parse");
-        let err = codegen::generate_file(&ast, None).expect_err("must reject unknown prop");
+        let err = codegen::generate_file(&ast, None, &CratePaths::direct())
+            .expect_err("must reject unknown prop");
         assert_eq!(err.span.line, 1);
         assert!(err.message.contains("not_a_real_prop"));
+    }
+
+    #[test]
+    fn compile_time_locale_validator_catches_bad_icu_missing_keys_and_placeholder_mismatches() {
+        // 1. ICU validator catches unmatched braces, unknown formatters, bad plural categories.
+        assert_eq!(
+            locales::validate_message_template(
+                "Hello {name}, {n, plural, one {# item} other {# items}}"
+            )
+            .expect("valid icu"),
+            vec![String::from("n"), String::from("name")]
+        );
+        assert!(locales::validate_message_template("Broken {unclosed").is_err());
+        assert!(locales::validate_message_template("Bad {x, bogus}").is_err());
+        assert!(locales::validate_message_template("{n, plural, weird {#}}").is_err());
+
+        // 2. Directory audit catches placeholder mismatches and missing keys in strict mode.
+        let tmp =
+            std::env::temp_dir().join(format!("iney-dsl-locales-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+
+        std::fs::write(
+            tmp.join("en-US.json"),
+            r#"{ "greeting": "Hi {user}", "count": "{n, plural, one {# item} other {# items}}" }"#,
+        )
+        .expect("write en");
+        std::fs::write(
+            tmp.join("ru-RU.json"),
+            r#"{ "greeting": "Привет, {wrong_name}", "count": "{n, plural, one {#} other {#}}" }"#,
+        )
+        .expect("write ru mismatch");
+
+        let mismatch_err = locales::compile_locales_dir(&tmp, Some("en-US"), true, "::iney_i18n")
+            .expect_err("must reject placeholder mismatch");
+        assert!(mismatch_err.contains("placeholder mismatch"));
+
+        // Missing key rejected when strict = true, allowed when strict = false.
+        std::fs::write(
+            tmp.join("ru-RU.json"),
+            r#"{ "greeting": "Привет, {user}" }"#,
+        )
+        .expect("write ru partial");
+        let missing_err = locales::compile_locales_dir(&tmp, Some("en-US"), true, "::iney_i18n")
+            .expect_err("must reject missing key in strict mode");
+        assert!(missing_err.contains("missing 1 key"));
+        assert!(locales::compile_locales_dir(&tmp, Some("en-US"), false, "::iney_i18n").is_ok());
+
+        // Full valid directory succeeds and emits include_str! calls.
+        std::fs::write(
+            tmp.join("ru-RU.json"),
+            r#"{ "greeting": "Привет, {user}", "count": "{n, plural, one {# элемент} few {# элемента} many {# элементов} other {# элементов}}" }"#,
+        )
+        .expect("write ru complete");
+        let code = locales::compile_locales_dir(&tmp, Some("en-US"), true, "::iney_i18n")
+            .expect("valid locales");
+        assert!(code.contains("::iney_i18n::Catalog::new(\"en-US\")"));
+        assert!(code.contains("::core::include_str!"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

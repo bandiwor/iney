@@ -62,7 +62,13 @@ pub enum Stmt {
         children: Vec<Self>,
         span: SpanInfo,
     },
-    /// Raw Rust expression returning a `View`: `@view <expr>`.
+    /// Named child slot passed to a custom component: `slot <name>`.
+    Slot {
+        name: String,
+        children: Vec<Self>,
+        span: SpanInfo,
+    },
+    /// Raw Rust expression returning a `View` (or `impl Component`): `@view <expr>`.
     ViewExpr { code: String, span: SpanInfo },
 }
 
@@ -107,6 +113,7 @@ pub enum Value {
     StringLit(String),
     Px(f64),
     Percent(f64),
+    Int(i64),
     Number(f64),
     HexColor(String),
     Bool(bool),

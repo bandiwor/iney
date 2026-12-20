@@ -1,0 +1,14 @@
+{
+  "hero": {
+    "title": "Workspace",
+    "subtitle": "Zero-cost native UI"
+  },
+  "actions": {
+    "settings": "Settings",
+    "back": "Back",
+    "reset": "Reset"
+  },
+  "tasks": {
+    "status": "{n, plural, =0 {No tasks} one {# task} other {# tasks}}"
+  }
+}

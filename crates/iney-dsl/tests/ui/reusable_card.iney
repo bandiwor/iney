@@ -1,0 +1,4 @@
+// Reusable parameterized `.iney` component compiled via `#[component]`.
+col(padding = 12px, gap = 6px, rounded = radius, bg = bg_color)
+    text(title, font_size = 14px, font_weight = bold, color = #fff)
+    text(value, font_size = 20px, font_weight = 700, color = accent)

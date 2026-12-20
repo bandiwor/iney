@@ -73,15 +73,15 @@ pub fn parse_hex_rgba8(raw: &str, span: SpanInfo) -> Result<[u8; 4], DslError> {
     }
 }
 
-/// Emits a zero-cost `::iney_math::Color` Rust expression for a static DSL color value.
-pub fn emit_color_expr(val: &Value, span: SpanInfo) -> Result<String, DslError> {
+/// Emits a zero-cost `Color` Rust expression for a static DSL color value using `math_path`.
+pub fn emit_color_expr(val: &Value, span: SpanInfo, math_path: &str) -> Result<String, DslError> {
     match val {
-        Value::HexColor(raw) => emit_hex_const(raw, span),
-        Value::StringLit(s) if s.starts_with('#') => emit_hex_const(s, span),
+        Value::HexColor(raw) => emit_hex_const(raw, span, math_path),
+        Value::StringLit(s) if s.starts_with('#') => emit_hex_const(s, span, math_path),
         Value::Ident(name) => match name.as_str() {
-            "transparent" => Ok(String::from("::iney_math::Color::TRANSPARENT")),
-            "black" => Ok(String::from("::iney_math::Color::BLACK")),
-            "white" => Ok(String::from("::iney_math::Color::WHITE")),
+            "transparent" => Ok(format!("{math_path}::Color::TRANSPARENT")),
+            "black" => Ok(format!("{math_path}::Color::BLACK")),
+            "white" => Ok(format!("{math_path}::Color::WHITE")),
             // Treat any other identifier as a Rust `Color` variable in scope.
             other => Ok(other.to_owned()),
         },
@@ -91,25 +91,25 @@ pub fn emit_color_expr(val: &Value, span: SpanInfo) -> Result<String, DslError> 
                 .strip_prefix("oklch(")
                 .and_then(|s| s.strip_suffix(')'))
             {
-                return Ok(format!("::iney_math::Color::oklch({inner})"));
+                return Ok(format!("{math_path}::Color::oklch({inner})"));
             }
             if let Some(inner) = trimmed
                 .strip_prefix("oklcha(")
                 .and_then(|s| s.strip_suffix(')'))
             {
-                return Ok(format!("::iney_math::Color::oklcha({inner})"));
+                return Ok(format!("{math_path}::Color::oklcha({inner})"));
             }
             if let Some(inner) = trimmed
                 .strip_prefix("rgb(")
                 .and_then(|s| s.strip_suffix(')'))
             {
-                return Ok(format!("::iney_math::Color::from_rgb8({inner})"));
+                return Ok(format!("{math_path}::Color::from_rgb8({inner})"));
             }
             if let Some(inner) = trimmed
                 .strip_prefix("rgba(")
                 .and_then(|s| s.strip_suffix(')'))
             {
-                return Ok(format!("::iney_math::Color::from_rgba8({inner})"));
+                return Ok(format!("{math_path}::Color::from_rgba8({inner})"));
             }
             Ok(trimmed.to_owned())
         }
@@ -123,22 +123,22 @@ pub fn emit_color_expr(val: &Value, span: SpanInfo) -> Result<String, DslError> 
     }
 }
 
-fn emit_hex_const(raw: &str, span: SpanInfo) -> Result<String, DslError> {
+fn emit_hex_const(raw: &str, span: SpanInfo, math_path: &str) -> Result<String, DslError> {
     let [r, g, b, a] = parse_hex_rgba8(raw, span)?;
     if a == 0 && r == 0 && g == 0 && b == 0 {
-        return Ok(String::from("::iney_math::Color::TRANSPARENT"));
+        return Ok(format!("{math_path}::Color::TRANSPARENT"));
     }
     if a == 255 && r == 0 && g == 0 && b == 0 {
-        return Ok(String::from("::iney_math::Color::BLACK"));
+        return Ok(format!("{math_path}::Color::BLACK"));
     }
     if a == 255 && r == 255 && g == 255 && b == 255 {
-        return Ok(String::from("::iney_math::Color::WHITE"));
+        return Ok(format!("{math_path}::Color::WHITE"));
     }
     let lr = srgb_u8_to_linear(r);
     let lg = srgb_u8_to_linear(g);
     let lb = srgb_u8_to_linear(b);
     let la = f32::from(a) / 255.0;
     Ok(format!(
-        "::iney_math::Color::from_linear({lr:?}_f32, {lg:?}_f32, {lb:?}_f32, {la:?}_f32)"
+        "{math_path}::Color::from_linear({lr:?}_f32, {lg:?}_f32, {lb:?}_f32, {la:?}_f32)"
     ))
 }

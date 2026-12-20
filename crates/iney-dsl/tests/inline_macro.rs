@@ -6,7 +6,7 @@ use iney_core::{HeadlessApp, ImageFrame, Role, col, row, text, text_reactive};
 use iney_dsl::ui;
 use iney_math::Color;
 use iney_platform::CursorShape;
-use iney_reactive::{create_signal, reset_runtime};
+use iney_reactive::{create_signal, provide_context, reset_runtime};
 use iney_ui::{Theme, ThemeTokens};
 
 fn tiny_icon() -> ImageFrame {
@@ -31,6 +31,7 @@ fn inline_ui_macro_preserves_sass_indentation_colors_px_reactive_and_events() {
 
     let mut app = HeadlessApp::new(720, 360, 1.0, ThemeTokens::dark(false).bg, move |_, _| {
         let theme = Theme::new(ThemeTokens::dark_with_hue(255.0, false));
+        provide_context(theme);
         let icon = tiny_icon();
         let tags = ["Inline ui!", "Zero-Cost", "Sass"];
         let show_note = true;
@@ -223,6 +224,7 @@ fn inline_ui_async_click_submit_async_button_and_action_button_work_end_to_end()
 
     let mut app = HeadlessApp::new(640, 320, 1.0, ThemeTokens::dark(false).bg, move |_, _| {
         let theme = Theme::new(ThemeTokens::dark(false));
+        provide_context(theme);
         ui! {
             col(w = 100%, h = 100%, padding = 16px, gap = 12px)
                 row(gap = 8px)
@@ -332,6 +334,7 @@ fn dsl_regressions_when_child_visible_button_variant_parity_and_async_button_unm
     let tokens = ThemeTokens::dark(false);
     let mut app = HeadlessApp::new(720, 420, 1.0, tokens.bg, move |_, _| {
         let theme = Theme::new(tokens);
+        provide_context(theme);
         let drop_arc = Arc::clone(&dropped_cap);
 
         let upload_handler = move || {
