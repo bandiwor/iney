@@ -1,0 +1,273 @@
+//! Unit, persistence-integration, and Headless UI tests for `iney-router`.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::{
+    GuardDecision, NavDirection, NavOutcome, RouteLocation, RoutePattern, Router, RouterSnapshot,
+    TypedRoute, TypedRouter,
+};
+
+#[test]
+fn route_pattern_matches_static_params_wildcards_query_and_deep_links() {
+    let loc = RouteLocation::parse("iney://chat/42?tab=media&q=hello%20world#msg-9");
+    assert_eq!(loc.path, "/chat/42");
+    assert_eq!(loc.query.get("tab"), Some("media"));
+    assert_eq!(loc.query.get("q"), Some("hello world"));
+    assert_eq!(loc.hash.as_deref(), Some("msg-9"));
+
+    let https_deep = RouteLocation::parse("https://app.iney.dev/video/abc123?t=95");
+    assert_eq!(https_deep.path, "/video/abc123");
+    assert_eq!(https_deep.query.get_parsed::<u32>("t"), Some(95));
+
+    let pat_chat = RoutePattern::compile("/chat/:chat_id");
+    let params = pat_chat.matches("/chat/42").expect("match chat");
+    assert_eq!(params.get_parsed::<u64>("chat_id"), Some(42));
+    assert!(pat_chat.matches("/chat/42/extra").is_none());
+
+    let pat_files = RoutePattern::compile("/files/*path");
+    let fparams = pat_files
+        .matches("/files/docs/2026/report%20v2.pdf")
+        .expect("match wildcard");
+    assert_eq!(fparams.get("path"), Some("docs/2026/report v2.pdf"));
+
+    // Roundtrip URI serialization.
+    let rebuilt = RouteLocation::parse(&loc.to_uri_string());
+    assert_eq!(rebuilt, loc);
+}
+
+#[test]
+fn router_handles_specificity_history_guards_redirects_and_storage_snapshots() {
+    #[cfg(feature = "reactive")]
+    iney_reactive::reset_runtime();
+
+    let authed = Arc::new(AtomicBool::new(false));
+    let router = Router::new("/");
+    router
+        .route("home", "/")
+        .route("chat_new", "/chat/new")
+        .route("chat_detail", "/chat/:id")
+        .route("admin", "/admin")
+        .route("login", "/login")
+        .fallback("not_found");
+
+    // Auth guard redirects `/admin` -> `/login?next=%2Fadmin` when logged out!
+    {
+        let auth = Arc::clone(&authed);
+        router.before_each(move |_from, to| {
+            if to.path == "/admin" && !auth.load(Ordering::Relaxed) {
+                GuardDecision::Redirect(
+                    RouteLocation::new("/login").with_query("next", to.path.clone()),
+                )
+            } else {
+                GuardDecision::Allow
+            }
+        });
+    }
+
+    // Specificity: static `/chat/new` beats dynamic `/chat/:id`!
+    assert_eq!(
+        router.push("/chat/new"),
+        NavOutcome::Committed(RouteLocation::new("/chat/new"))
+    );
+    assert_eq!(router.current_match().expect("match").id, "chat_new");
+
+    // Dynamic `/chat/99` extracts `:id = 99`.
+    router.push("/chat/99");
+    let m = router.current_match().expect("chat 99");
+    assert_eq!(m.id, "chat_detail");
+    assert_eq!(m.params.get_parsed::<u64>("id"), Some(99));
+    assert!(router.is_prefix("/chat"));
+    assert!(router.can_back());
+    assert!(!router.can_forward());
+
+    // Guard redirect when unauthenticated.
+    router.push("/admin");
+    assert_eq!(router.location().path, "/login");
+    assert_eq!(router.location().query.get("next"), Some("/admin"));
+
+    // Authenticate and push `/admin` cleanly.
+    authed.store(true, Ordering::Relaxed);
+    router.replace("/admin");
+    assert_eq!(router.location().path, "/admin");
+    assert_eq!(router.direction(), NavDirection::Replace);
+
+    // Back / Forward stack navigation.
+    router.back();
+    assert_eq!(router.location().path, "/chat/99");
+    assert_eq!(router.direction(), NavDirection::Back);
+    assert!(router.can_forward());
+
+    router.forward();
+    assert_eq!(router.location().path, "/admin");
+    assert_eq!(router.direction(), NavDirection::Forward);
+
+    // Fallback route for unknown path.
+    router.push("/does/not/exist");
+    assert_eq!(router.current_match().expect("fallback").id, "not_found");
+
+    // Persist router snapshot inside `iney-storage::KvStore` and restore into a brand new Router!
+    let store = iney_storage::KvStore::in_memory();
+    let snap = router.snapshot();
+    store
+        .set("nav.entries", &snap.entries)
+        .expect("save entries");
+    store.set("nav.index", &snap.index).expect("save index");
+
+    let restored_snap = RouterSnapshot {
+        entries: store.get("nav.entries").expect("load entries"),
+        index: store.get("nav.index").expect("load index"),
+    };
+    let fresh_router = Router::new("/");
+    fresh_router.restore(&restored_snap);
+    assert_eq!(fresh_router.location().path, "/does/not/exist");
+    assert!(fresh_router.can_back());
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AppRoute {
+    Home,
+    Chat { id: u64, tab: Option<String> },
+    Settings,
+}
+
+impl TypedRoute for AppRoute {
+    fn to_location(&self) -> RouteLocation {
+        match self {
+            Self::Home => RouteLocation::new("/"),
+            Self::Chat { id, tab } => {
+                let mut loc = RouteLocation::new(format!("/chat/{id}"));
+                if let Some(t) = tab {
+                    loc = loc.with_query("tab", t.clone());
+                }
+                loc
+            }
+            Self::Settings => RouteLocation::new("/settings"),
+        }
+    }
+
+    fn from_location(location: &RouteLocation) -> Option<Self> {
+        if location.path == "/" {
+            return Some(Self::Home);
+        }
+        if location.path == "/settings" {
+            return Some(Self::Settings);
+        }
+        let pat = RoutePattern::compile("/chat/:id");
+        let params = pat.matches(&location.path)?;
+        let id = params.get_parsed::<u64>("id")?;
+        let tab = location.query.get("tab").map(ToOwned::to_owned);
+        Some(Self::Chat { id, tab })
+    }
+}
+
+#[test]
+fn typed_router_supports_enum_navigation_and_deep_links() {
+    #[cfg(feature = "reactive")]
+    iney_reactive::reset_runtime();
+
+    let router = TypedRouter::new(AppRoute::Home);
+    assert_eq!(router.current(), AppRoute::Home);
+
+    router.open_url("iney://chat/777?tab=pinned");
+    assert_eq!(
+        router.current(),
+        AppRoute::Chat {
+            id: 777,
+            tab: Some(String::from("pinned"))
+        }
+    );
+
+    router.push(&AppRoute::Settings);
+    assert_eq!(router.current(), AppRoute::Settings);
+    router.back();
+    assert_eq!(
+        router.current(),
+        AppRoute::Chat {
+            id: 777,
+            tab: Some(String::from("pinned"))
+        }
+    );
+}
+
+#[cfg(feature = "ui")]
+#[test]
+fn router_outlet_animates_transitions_and_swaps_visible_views_in_headless_app() {
+    use iney_core::{HeadlessApp, Role, col, reset_animations, text};
+    use iney_math::Color;
+    use iney_reactive::reset_runtime;
+
+    use crate::{TransitionKind, router_outlet};
+
+    reset_runtime();
+    reset_animations();
+
+    let router = Router::new("/");
+    router.route("home", "/").route("settings", "/settings");
+    let r_nav = router.clone();
+
+    let mut app = HeadlessApp::new(480, 240, 1.0, Color::BLACK, move |_, _| {
+        col().w_full().h_full().child(router_outlet(
+            &r_nav,
+            TransitionKind::SlideFade,
+            || false,
+            vec![
+                (
+                    "home",
+                    text("Home Screen")
+                        .role(Role::Generic)
+                        .aria_label("Home view"),
+                ),
+                (
+                    "settings",
+                    text("Settings Screen")
+                        .role(Role::Generic)
+                        .aria_label("Settings view"),
+                ),
+            ],
+        ))
+    });
+
+    app.render_frame().expect("home frame");
+    let is_visible_label = |app: &HeadlessApp, label: &str| {
+        let scene = app.scene();
+        let Some((mut cur, _)) = scene
+            .iter_nodes()
+            .find(|(_, n)| n.semantics.label() == Some(label))
+        else {
+            return false;
+        };
+        loop {
+            let Some(node) = scene.node(cur) else {
+                return false;
+            };
+            if !node.is_visible() {
+                return false;
+            }
+            match node.parent {
+                Some(p) => cur = p,
+                None => return true,
+            }
+        }
+    };
+    assert!(is_visible_label(&app, "Home view"));
+    assert!(!is_visible_label(&app, "Settings view"));
+
+    // Navigate forward to `/settings` and step transition springs to settlement!
+    router.push("/settings");
+    for _ in 0..35 {
+        app.step_animations(1.0 / 60.0);
+    }
+    app.render_frame().expect("settings frame");
+    assert!(!is_visible_label(&app, "Home view"));
+    assert!(is_visible_label(&app, "Settings view"));
+
+    // Navigate back to `/`!
+    router.back();
+    for _ in 0..35 {
+        app.step_animations(1.0 / 60.0);
+    }
+    app.render_frame().expect("back home frame");
+    assert!(is_visible_label(&app, "Home view"));
+    assert!(!is_visible_label(&app, "Settings view"));
+}

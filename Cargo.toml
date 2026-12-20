@@ -4,6 +4,8 @@ members = [
     "crates/iney-math",
     "crates/iney-reactive",
     "crates/iney-i18n",
+    "crates/iney-storage",
+    "crates/iney-router",
     "crates/iney-runtime",
     "crates/iney-platform",
     "crates/iney-render",
@@ -51,6 +53,8 @@ too_many_lines = "allow"
 iney-math = { path = "crates/iney-math" }
 iney-reactive = { path = "crates/iney-reactive" }
 iney-i18n = { path = "crates/iney-i18n" }
+iney-storage = { path = "crates/iney-storage" }
+iney-router = { path = "crates/iney-router" }
 iney-runtime = { path = "crates/iney-runtime" }
 iney-platform = { path = "crates/iney-platform" }
 iney-render = { path = "crates/iney-render" }

@@ -1,0 +1,23 @@
+[package]
+name = "iney-router"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["reactive", "ui"]
+reactive = ["dep:iney-reactive"]
+ui = ["reactive", "dep:iney-core", "dep:iney-math"]
+
+[dependencies]
+iney-reactive = { workspace = true, optional = true }
+iney-core = { workspace = true, optional = true }
+iney-math = { workspace = true, optional = true }
+
+[dev-dependencies]
+iney-platform.workspace = true
+iney-storage.workspace = true

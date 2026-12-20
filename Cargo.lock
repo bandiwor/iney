@@ -426,6 +426,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "iney-router"
+version = "0.1.0"
+dependencies = [
+ "iney-core",
+ "iney-math",
+ "iney-platform",
+ "iney-reactive",
+ "iney-storage",
+]
+
+[[package]]
 name = "iney-runtime"
 version = "0.1.0"
 dependencies = [
@@ -444,6 +455,13 @@ dependencies = [
  "iney-text",
  "iney-ui",
  "png",
+]
+
+[[package]]
+name = "iney-storage"
+version = "0.1.0"
+dependencies = [
+ "iney-reactive",
 ]
 
 [[package]]

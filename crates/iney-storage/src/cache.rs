@@ -1,0 +1,315 @@
+//! Bounded LRU disk blob cache with safe hashed filenames, TTL, and automatic byte-budget eviction.
+//!
+//! Ideal for caching avatars, video thumbnails, media chunks, and HTTP responses without blowing up disk space.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use crate::atomic::{Durability, read_opt, write_atomic};
+use crate::kv::{StorageError, now_epoch_ms};
+
+const CACHE_MAGIC: &[u8; 4] = b"INYC";
+const HEADER_LEN: usize = 12; // 4 magic + 8 expires_at_ms (0 = no expiry)
+
+#[derive(Debug, Clone)]
+struct CacheMeta {
+    file_name: String,
+    size_bytes: u64,
+    last_access_seq: u64,
+    expires_at_ms: u64,
+}
+
+#[derive(Debug)]
+struct CacheInner {
+    dir: PathBuf,
+    max_bytes: u64,
+    total_bytes: u64,
+    access_seq: u64,
+    entries: HashMap<String, CacheMeta>,
+}
+
+/// Thread-safe, bounded-size LRU disk cache for binary blobs.
+#[derive(Debug, Clone)]
+pub struct DiskCache {
+    inner: Arc<Mutex<CacheInner>>,
+}
+
+impl DiskCache {
+    /// Opens or initializes a disk cache in `dir` capped at `max_bytes`.
+    pub fn open(dir: impl AsRef<Path>, max_bytes: u64) -> Result<Self, StorageError> {
+        let dir = dir.as_ref().to_path_buf();
+        fs::create_dir_all(&dir)?;
+
+        let mut entries = HashMap::new();
+        let mut total_bytes = 0_u64;
+        let mut access_seq = 0_u64;
+        let now = now_epoch_ms();
+
+        // Re-index existing cache files on startup and prune expired entries.
+        for item in fs::read_dir(&dir)? {
+            let item = item?;
+            let path = item.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("bin"))
+            {
+                continue;
+            }
+            let Ok(meta) = item.metadata() else {
+                continue;
+            };
+            let len = meta.len();
+            if len < HEADER_LEN as u64 {
+                let _ = fs::remove_file(&path);
+                continue;
+            }
+            let expires_at_ms = read_expiry_header(&path).unwrap_or(0);
+            if expires_at_ms != 0 && now >= expires_at_ms {
+                let _ = fs::remove_file(&path);
+                continue;
+            }
+            access_seq += 1;
+            let stem = name.trim_end_matches(".bin").to_owned();
+            total_bytes = total_bytes.saturating_add(len);
+            entries.insert(
+                stem,
+                CacheMeta {
+                    file_name: name.to_owned(),
+                    size_bytes: len,
+                    last_access_seq: access_seq,
+                    expires_at_ms,
+                },
+            );
+        }
+
+        let cache = Self {
+            inner: Arc::new(Mutex::new(CacheInner {
+                dir,
+                max_bytes: max_bytes.max(1024),
+                total_bytes,
+                access_seq,
+                entries,
+            })),
+        };
+        cache.evict_to_budget()?;
+        Ok(cache)
+    }
+
+    /// Reads a cached blob by arbitrary string `key`, updating its LRU recency.
+    /// Returns `Ok(None)` on cache miss or TTL expiration.
+    pub fn get(&self, key: &str) -> Result<Option<Vec<u8>>, StorageError> {
+        let hash_key = fnv1a_128_hex(key);
+        let now = now_epoch_ms();
+        let path_opt = {
+            let mut guard = self.inner.lock().expect("disk cache lock poisoned");
+            if let Some(meta) = guard.entries.get(&hash_key).cloned() {
+                if meta.expires_at_ms != 0 && now >= meta.expires_at_ms {
+                    let path = guard.dir.join(&meta.file_name);
+                    guard.entries.remove(&hash_key);
+                    guard.total_bytes = guard.total_bytes.saturating_sub(meta.size_bytes);
+                    let _ = fs::remove_file(path);
+                    return Ok(None);
+                }
+                guard.access_seq += 1;
+                let seq = guard.access_seq;
+                if let Some(m) = guard.entries.get_mut(&hash_key) {
+                    m.last_access_seq = seq;
+                }
+                Some(guard.dir.join(&meta.file_name))
+            } else {
+                None
+            }
+        };
+
+        let Some(path) = path_opt else {
+            return Ok(None);
+        };
+        let Some(raw) = read_opt(&path)? else {
+            let mut guard = self.inner.lock().expect("disk cache lock poisoned");
+            if let Some(m) = guard.entries.remove(&hash_key) {
+                guard.total_bytes = guard.total_bytes.saturating_sub(m.size_bytes);
+            }
+            return Ok(None);
+        };
+        if raw.len() < HEADER_LEN || &raw[0..4] != CACHE_MAGIC {
+            return Ok(None);
+        }
+        let exp = u64::from_le_bytes([
+            raw[4], raw[5], raw[6], raw[7], raw[8], raw[9], raw[10], raw[11],
+        ]);
+        if exp != 0 && now >= exp {
+            let _ = self.remove(key);
+            return Ok(None);
+        }
+        Ok(Some(raw[HEADER_LEN..].to_vec()))
+    }
+
+    /// Inserts or replaces a blob under `key` with optional `ttl`, evicting LRU entries if over budget.
+    pub fn put(
+        &self,
+        key: &str,
+        payload: &[u8],
+        ttl: Option<Duration>,
+    ) -> Result<(), StorageError> {
+        let hash_key = fnv1a_128_hex(key);
+        let file_name = format!("{hash_key}.bin");
+        let expires_at_ms = ttl.map_or(0, |d| now_epoch_ms().saturating_add(d.as_millis() as u64));
+
+        let mut framed = Vec::with_capacity(HEADER_LEN + payload.len());
+        framed.extend_from_slice(CACHE_MAGIC);
+        framed.extend_from_slice(&expires_at_ms.to_le_bytes());
+        framed.extend_from_slice(payload);
+        let written_len = framed.len() as u64;
+
+        let path = {
+            let guard = self.inner.lock().expect("disk cache lock poisoned");
+            guard.dir.join(&file_name)
+        };
+        write_atomic(&path, &framed, Durability::Fast)?;
+
+        {
+            let mut guard = self.inner.lock().expect("disk cache lock poisoned");
+            if let Some(old) = guard.entries.remove(&hash_key) {
+                guard.total_bytes = guard.total_bytes.saturating_sub(old.size_bytes);
+            }
+            guard.access_seq += 1;
+            let seq = guard.access_seq;
+            guard.total_bytes = guard.total_bytes.saturating_add(written_len);
+            guard.entries.insert(
+                hash_key,
+                CacheMeta {
+                    file_name,
+                    size_bytes: written_len,
+                    last_access_seq: seq,
+                    expires_at_ms,
+                },
+            );
+        }
+
+        self.evict_to_budget()
+    }
+
+    /// Removes a specific cached entry.
+    pub fn remove(&self, key: &str) -> Result<bool, StorageError> {
+        let hash_key = fnv1a_128_hex(key);
+        let path_opt = {
+            let mut guard = self.inner.lock().expect("disk cache lock poisoned");
+            guard.entries.remove(&hash_key).map(|m| {
+                guard.total_bytes = guard.total_bytes.saturating_sub(m.size_bytes);
+                guard.dir.join(m.file_name)
+            })
+        };
+        if let Some(path) = path_opt {
+            let _ = fs::remove_file(path);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Evicts least-recently-used entries until `total_bytes <= max_bytes`.
+    pub fn evict_to_budget(&self) -> Result<(), StorageError> {
+        let to_delete: Vec<PathBuf> = {
+            let mut guard = self.inner.lock().expect("disk cache lock poisoned");
+            if guard.total_bytes <= guard.max_bytes {
+                return Ok(());
+            }
+            let mut ordered: Vec<(String, u64, u64, String)> = guard
+                .entries
+                .iter()
+                .map(|(k, m)| {
+                    (
+                        k.clone(),
+                        m.last_access_seq,
+                        m.size_bytes,
+                        m.file_name.clone(),
+                    )
+                })
+                .collect();
+            ordered.sort_by_key(|(_, seq, _, _)| *seq);
+
+            let mut paths = Vec::new();
+            for (key, _, sz, fname) in ordered {
+                if guard.total_bytes <= guard.max_bytes {
+                    break;
+                }
+                guard.entries.remove(&key);
+                guard.total_bytes = guard.total_bytes.saturating_sub(sz);
+                paths.push(guard.dir.join(fname));
+            }
+            paths
+        };
+
+        for p in to_delete {
+            let _ = fs::remove_file(p);
+        }
+        Ok(())
+    }
+
+    /// Clears all cached files from disk.
+    pub fn clear(&self) -> Result<(), StorageError> {
+        let paths: Vec<PathBuf> = {
+            let mut guard = self.inner.lock().expect("disk cache lock poisoned");
+            guard.total_bytes = 0;
+            let dir = guard.dir.clone();
+            guard
+                .entries
+                .drain()
+                .map(|(_, m)| dir.join(m.file_name))
+                .collect()
+        };
+        for p in paths {
+            let _ = fs::remove_file(p);
+        }
+        Ok(())
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        self.inner
+            .lock()
+            .expect("disk cache lock poisoned")
+            .total_bytes
+    }
+
+    pub fn entry_count(&self) -> usize {
+        self.inner
+            .lock()
+            .expect("disk cache lock poisoned")
+            .entries
+            .len()
+    }
+}
+
+fn read_expiry_header(path: &Path) -> Option<u64> {
+    use std::io::Read as _;
+    let mut f = fs::File::open(path).ok()?;
+    let mut buf = [0_u8; HEADER_LEN];
+    f.read_exact(&mut buf).ok()?;
+    if &buf[0..4] != CACHE_MAGIC {
+        return None;
+    }
+    Some(u64::from_le_bytes([
+        buf[4], buf[5], buf[6], buf[7], buf[8], buf[9], buf[10], buf[11],
+    ]))
+}
+
+/// Deterministic 128-bit FNV-1a hash encoded as 32 lowercase hex characters (safe filename).
+pub fn fnv1a_128_hex(input: &str) -> String {
+    const OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+    let mut h = OFFSET;
+    for &b in input.as_bytes() {
+        h ^= u128::from(b);
+        h = h.wrapping_mul(PRIME);
+    }
+    format!("{h:032x}")
+}
