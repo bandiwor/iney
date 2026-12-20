@@ -14,10 +14,11 @@ pub use iney_core::headless::{
     SelectionState,
 };
 pub use iney_core::{
-    Align, AnchorPlacement, Component, DisplayMode, GridTrack, ImageFrame, Justify, Length, NodeId,
-    Overflow, Role, Scene, View, col, context_provider, grid, image_canvas, modal_dialog, popover,
-    render_component, rich_text, row, scoped_view, scroll_x, scroll_y, stack, text, text_input,
-    text_reactive, virtual_list,
+    A11yAction, A11yTree, Align, AnchorPlacement, CanvasContext, Component, DisplayMode, DockNode,
+    DockTab, DockTree, DropZone, GridTrack, ImageFrame, Justify, Length, NodeId, Overflow, PaneId,
+    Role, Scene, SplitAxis, SplitId, View, canvas, col, context_provider, grid, image_canvas,
+    modal_dialog, popover, render_component, rich_text, row, scoped_view, scroll_x, scroll_y,
+    stack, text, text_input, text_reactive, virtual_list,
 };
 
 pub use iney_math::{Color, Corners, Edges, Point, Rect, Size, Transform2D, Vec2};

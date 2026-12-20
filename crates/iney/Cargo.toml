@@ -21,6 +21,7 @@ audio = ["dep:iney-audio"]
 video = ["dep:iney-video"]
 media = ["audio", "video"]
 full = ["ui", "dsl", "router", "i18n", "storage", "net", "audio", "video"]
+devtools = ["iney-core/devtools"]
 
 [dependencies]
 # Core engine (always compiled — zero unnecessary third-party stacks)

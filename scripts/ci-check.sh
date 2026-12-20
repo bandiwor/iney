@@ -34,6 +34,8 @@ cargo test -p iney --no-default-features --features dsl
 cargo clippy -p iney --no-default-features --features ui -- -D warnings
 cargo clippy -p iney --no-default-features --features router -- -D warnings
 cargo test -p iney --features full
+cargo test -p iney-core --features devtools
+cargo clippy -p iney --features devtools --all-targets -- -D warnings
 cargo test -p iney-storage --no-default-features
 cargo test -p iney-storage --no-default-features --features reactive
 cargo test -p iney-storage --no-default-features --features async

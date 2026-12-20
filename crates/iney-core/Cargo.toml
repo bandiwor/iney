@@ -8,6 +8,10 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+devtools = []
+
 [dependencies]
 iney-math.workspace = true
 iney-platform.workspace = true

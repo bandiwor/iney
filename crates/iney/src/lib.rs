@@ -23,6 +23,8 @@ pub type Result<T> = std::io::Result<T>;
 
 // ---- Core engine layers (always available, zero wrappers) ----
 pub use iney_core as core;
+#[cfg(feature = "devtools")]
+pub use iney_core::devtools;
 pub use iney_math as math;
 pub use iney_platform as platform;
 pub use iney_reactive as reactive;

@@ -1,8 +1,12 @@
 //! Core UI framework: flat arena scene graph, fluent builder API, layout engine,
 //! top-layer + anchor positioning, `VirtualList`, focus/gestures, motion, and A11y semantics.
 
+pub mod a11y;
 pub mod app;
 pub mod builder;
+#[cfg(feature = "devtools")]
+pub mod devtools;
+pub mod dock;
 pub mod headless;
 pub mod motion;
 pub mod scene;
@@ -13,14 +17,22 @@ use std::num::NonZeroU32;
 
 use iney_math::Size;
 
+pub use a11y::{
+    A11yAction, A11yBridge, A11yDiff, A11yNode, A11yTree, AtSpiBridge, NsAccessibilityBridge,
+    UiaBridge, atspi_state_bits, politeness_to_ns_priority, role_to_atspi,
+    role_to_ns_accessibility, role_to_uia_control_type,
+};
 pub use app::{
     App, HeadlessApp, PerfTelemetry, WindowHandle, WindowManager, WindowOpenRequest, current_rss_mb,
 };
 pub use builder::{
-    Component, View, col, context_provider, grid, image_canvas, modal_dialog, popover,
+    Component, View, canvas, col, context_provider, grid, image_canvas, modal_dialog, popover,
     render_component, rich_text, row, scoped_view, scroll_x, scroll_y, stack, text, text_input,
     text_reactive, virtual_list,
 };
+#[cfg(feature = "devtools")]
+pub use devtools::{FrameTimingRing, InspectorNodeSummary, SceneInspection, devtools_overlay};
+pub use dock::{DockNode, DockTab, DockTree, DropZone, PaneId, SplitAxis, SplitId};
 pub use headless::{
     Disclosure, FieldValidation, NavOrientation, RovingAction, RovingNav, SelectionKind,
     SelectionState,
@@ -31,8 +43,8 @@ pub use motion::{
     use_spring_with_reduced_motion,
 };
 pub use scene::{
-    DragPayload, ImageFrame, LiveAnnouncement, NodePatch, PatchQueue, Scene, WindowCommand,
-    WindowCommandQueue,
+    CanvasCallback, CanvasContext, DragPayload, ImageFrame, LiveAnnouncement, NodePatch,
+    PatchQueue, Scene, WindowCommand, WindowCommandQueue,
 };
 pub use style::{
     Align, AnchorPlacement, BackdropBlurStyle, DisplayMode, GridTrack, Justify, Length, Overflow,
@@ -1409,5 +1421,84 @@ mod tests {
         drop(app);
         assert_eq!(primary_cleanups.load(Ordering::SeqCst), 1);
         assert_eq!(root_cleanups.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn programmable_canvas_caches_idle_frames_and_invalidates_reactively() {
+        use iney_math::{Corners, Rect};
+        use iney_render::{Brush, CustomShaderPass, SPIRV_MAGIC, StrokeStyle, VectorPath};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        reset_runtime();
+        let draw_calls = Arc::new(AtomicUsize::new(0));
+        let draw_calls_cb = Arc::clone(&draw_calls);
+        let accent = create_signal(Color::from_srgb(0.95, 0.1, 0.1, 1.0));
+
+        let mut app = HeadlessApp::new(160, 120, 1.0, Color::BLACK, move |_, _| {
+            col().w_full().h_full().child(
+                canvas(move |ctx| {
+                    draw_calls_cb.fetch_add(1, Ordering::SeqCst);
+                    let col_now = accent.get_untracked();
+                    // 1. GPU-native SDF quad in top-left quadrant.
+                    ctx.fill_rect(
+                        Rect::new(8.0, 8.0, 48.0, 48.0),
+                        Corners::all(6.0),
+                        Brush::Solid(col_now),
+                    );
+                    // 2. Anti-aliased 2D vector circle + stroke in bottom-right quadrant.
+                    let mut path = VectorPath::new();
+                    path.add_circle(110.0, 72.0, 24.0);
+                    ctx.fill_path(&path, Color::from_srgb(0.1, 0.9, 0.2, 1.0));
+                    ctx.stroke_path(&path, Color::WHITE, StrokeStyle::new(2.0));
+                    // 3. Validated custom SPIR-V shader pass header.
+                    let spirv: Arc<[u32]> = Arc::from([SPIRV_MAGIC, 0x0001_0300, 0, 16, 0]);
+                    let pass = CustomShaderPass::new(
+                        Rect::new(0.0, 0.0, 16.0, 16.0),
+                        spirv,
+                        "main",
+                        &[1, 2, 3, 4],
+                    )
+                    .expect("valid SPIR-V header");
+                    ctx.custom_shader(pass).expect("push custom shader");
+                })
+                .w(160.0)
+                .h(120.0)
+                .invalidate_canvas_when(move || {
+                    let _ = accent.get();
+                }),
+            )
+        });
+
+        // Frame 1 invokes draw callback once and renders both SDF quad and vector circle!
+        app.render_frame().expect("frame 1");
+        assert_eq!(draw_calls.load(Ordering::SeqCst), 1);
+        let px = app.renderer().pixels_rgba8();
+        let quad_px = &px[(24 * 160 + 24) * 4..(24 * 160 + 24) * 4 + 4];
+        let vec_px = &px[(72 * 160 + 110) * 4..(72 * 160 + 110) * 4 + 4];
+        assert!(
+            quad_px[0] > 200 && quad_px[2] < 50,
+            "expected red quad: {quad_px:?}"
+        );
+        assert!(
+            vec_px[1] > 200 && vec_px[0] < 50,
+            "expected green circle: {vec_px:?}"
+        );
+
+        // Idle frames 2 & 3 must NOT re-invoke the user's canvas callback (0.0% idle work!).
+        app.render_frame().expect("frame 2");
+        app.render_frame().expect("frame 3");
+        assert_eq!(draw_calls.load(Ordering::SeqCst), 1);
+
+        // Mutating tracked signal invalidates the canvas and redraws with new blue color!
+        accent.set(Color::from_srgb(0.1, 0.2, 0.95, 1.0));
+        app.render_frame().expect("frame 4");
+        assert_eq!(draw_calls.load(Ordering::SeqCst), 2);
+        let px2 = app.renderer().pixels_rgba8();
+        let quad_px2 = &px2[(24 * 160 + 24) * 4..(24 * 160 + 24) * 4 + 4];
+        assert!(
+            quad_px2[2] > 200 && quad_px2[0] < 50,
+            "expected blue quad: {quad_px2:?}"
+        );
     }
 }

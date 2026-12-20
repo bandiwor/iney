@@ -1,6 +1,7 @@
 //! Pure-Rust text shaping, `BiDi`, color emoji, glyph atlas caching, and text editing engine
 //! built on `parley` (backed by `harfrust`) + `swash` + `fontique`.
 
+pub mod document;
 pub mod editor;
 pub mod markdown;
 pub mod rich;
@@ -21,6 +22,10 @@ use swash::scale::image::Content;
 use swash::scale::{Render, ScaleContext, Source, StrikeWith};
 use swash::zeno::{Format, Vector};
 
+pub use document::{
+    CodeDocument, Cursor, Diagnostic, DiagnosticSeverity, HighlightSpan, SyntaxKind,
+    highlight_iney_line, highlight_rust_line,
+};
 pub use editor::TextEditor;
 pub use markdown::{
     DEFAULT_ALLOWED_URL_SCHEMES, MarkdownLimits, MdBlock, is_safe_markdown_url,

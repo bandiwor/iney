@@ -19,9 +19,9 @@ use iney_runtime::{CancelHandle, spawn_local};
 use iney_text::{RichText, RichTextPalette, TextAlign, TextEditor, TextStyle, TextWrap};
 
 use crate::scene::{
-    DragPayload, ImageFrame, ImageNodeData, NodeContent, NodePatch, NodeRare, PatchQueue,
-    RichTextNodeData, Scene, Semantics, TextInputData, TextNodeData, VirtualItemBuilder,
-    VirtualListData,
+    CanvasContext, CanvasNodeData, DragPayload, ImageFrame, ImageNodeData, NodeContent, NodePatch,
+    NodeRare, PatchQueue, RichTextNodeData, Scene, Semantics, TextInputData, TextNodeData,
+    VirtualItemBuilder, VirtualListData,
 };
 use crate::style::{
     Align, AnchorPlacement, BackdropBlurStyle, DisplayMode, GridTrack, Justify, Length, Overflow,
@@ -1159,6 +1159,18 @@ impl View {
         self
     }
 
+    /// Reactively invalidates a [`canvas`] node whenever any reactive signal read inside `track`
+    /// changes — guaranteeing `0.0%` redraw work when idle.
+    pub fn invalidate_canvas_when(mut self, track: impl Fn() + 'static) -> Self {
+        self.post_mount.push(Box::new(move |id, patches| {
+            create_effect(move || {
+                track();
+                patches.push(NodePatch::InvalidateCanvas(id));
+            });
+        }));
+        self
+    }
+
     // ---- Children ----
 
     pub fn child(mut self, child: Self) -> Self {
@@ -1210,6 +1222,27 @@ pub fn image_canvas(initial: ImageFrame) -> View {
         rgba: initial.rgba,
         dirty: true,
         atlas_slot: None,
+    }));
+    v
+}
+
+/// Programmable GPU & 2D vector canvas node (`NodeContent::Canvas`) with cached dirty-invalidation.
+///
+/// The `draw` callback runs ONLY on mount, resize, or reactive [`View::invalidate_canvas_when`]
+/// triggers — never on idle frames (`0.0%` CPU/GPU idle invariant).
+pub fn canvas(draw: impl FnMut(&mut CanvasContext<'_>) + 'static) -> View {
+    let mut v = View::container(DisplayMode::FlexColumn);
+    v.semantics.role = Role::Image;
+    v.content = NodeContent::Canvas(Box::new(CanvasNodeData {
+        draw: Box::new(draw),
+        dirty: true,
+        last_bounds: Rect::ZERO,
+        last_scale: 0.0,
+        cached_commands: iney_render::DisplayList::default(),
+        vector_buf: None,
+        vector_atlas_slot: None,
+        has_vector_pixels: false,
+        vector_dirty: false,
     }));
     v
 }

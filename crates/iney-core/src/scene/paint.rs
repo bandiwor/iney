@@ -7,7 +7,7 @@ use iney_render::{
 };
 use iney_text::TextEngine;
 
-use super::{NodeContent, Scene};
+use super::{CanvasContext, NodeContent, Scene};
 use crate::NodeId;
 use crate::style::{Overflow, OverlayKind};
 
@@ -43,28 +43,73 @@ impl Scene {
         for _pass in 0..2 {
             let start_gen = text_engine.rgba_atlas_generation();
             for &id in &ids {
+                let rect = self.rects[id.index as usize];
+                let dpi_scale = self.scale_factor;
                 let Some(n) = self.node_mut(id) else {
                     continue;
                 };
                 if !n.is_displayed() {
                     continue;
                 }
-                let NodeContent::Image(img) = &mut n.content else {
-                    continue;
-                };
-                if !img.has_valid_pixels() {
-                    img.atlas_slot = None;
-                    img.dirty = false;
-                    continue;
-                }
-                let stale = img
-                    .atlas_slot
-                    .is_none_or(|(_, g, _)| g != text_engine.rgba_atlas_generation());
-                if img.dirty || stale {
-                    let prev = img.atlas_slot.map(|(_, g, a)| (g, a));
-                    img.atlas_slot =
-                        text_engine.upsert_rgba_image(prev, img.width, img.height, &img.rgba);
-                    img.dirty = false;
+                match &mut n.content {
+                    NodeContent::Image(img) => {
+                        if !img.has_valid_pixels() {
+                            img.atlas_slot = None;
+                            img.dirty = false;
+                            continue;
+                        }
+                        let stale = img
+                            .atlas_slot
+                            .is_none_or(|(_, g, _)| g != text_engine.rgba_atlas_generation());
+                        if img.dirty || stale {
+                            let prev = img.atlas_slot.map(|(_, g, a)| (g, a));
+                            img.atlas_slot = text_engine
+                                .upsert_rgba_image(prev, img.width, img.height, &img.rgba);
+                            img.dirty = false;
+                        }
+                    }
+                    NodeContent::Canvas(canvas) => {
+                        let needs_redraw = canvas.dirty
+                            || canvas.last_bounds != rect
+                            || (canvas.last_scale - dpi_scale).abs() > 1e-4;
+                        if needs_redraw && rect.width() >= 1.0 && rect.height() >= 1.0 {
+                            canvas.cached_commands.clear(Color::TRANSPARENT);
+                            canvas.has_vector_pixels = false;
+                            let mut ctx = CanvasContext::new(
+                                rect,
+                                dpi_scale,
+                                &mut canvas.cached_commands,
+                                &mut canvas.vector_buf,
+                                &mut canvas.has_vector_pixels,
+                            );
+                            (canvas.draw)(&mut ctx);
+                            canvas.last_bounds = rect;
+                            canvas.last_scale = dpi_scale;
+                            canvas.dirty = false;
+                            canvas.vector_dirty = canvas.has_vector_pixels;
+                            if !canvas.has_vector_pixels {
+                                canvas.vector_atlas_slot = None;
+                            }
+                        }
+                        if canvas.has_vector_pixels
+                            && let Some(buf) = canvas.vector_buf.as_ref()
+                        {
+                            let stale = canvas
+                                .vector_atlas_slot
+                                .is_none_or(|(_, g, _)| g != text_engine.rgba_atlas_generation());
+                            if canvas.vector_dirty || stale {
+                                let prev = canvas.vector_atlas_slot.map(|(_, g, a)| (g, a));
+                                canvas.vector_atlas_slot = text_engine.upsert_rgba_image(
+                                    prev,
+                                    buf.width(),
+                                    buf.height(),
+                                    buf.pixels(),
+                                );
+                                canvas.vector_dirty = false;
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             if text_engine.rgba_atlas_generation() == start_gen {
@@ -505,6 +550,24 @@ impl Scene {
                         img.atlas_slot = None;
                         img.dirty = false;
                     }
+                    None
+                }
+                NodeContent::Canvas(canvas) => {
+                    list.push_clip(rect, corners);
+                    if canvas.has_vector_pixels
+                        && let Some((tex_id, _, alloc)) = canvas.vector_atlas_slot
+                    {
+                        list.push_textured_quad(TexturedQuad {
+                            bounds: rect,
+                            uv: alloc.uv,
+                            texture: tex_id,
+                            tint: Color::WHITE,
+                            corners,
+                            is_alpha_mask: false,
+                        });
+                    }
+                    list.append_from(&canvas.cached_commands);
+                    list.pop_clip();
                     None
                 }
             };
