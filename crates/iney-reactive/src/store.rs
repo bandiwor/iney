@@ -1,6 +1,7 @@
 //! Thread-local generational arena storing signals, effects, and reactive scopes.
 
 use std::any::Any;
+use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
@@ -79,6 +80,7 @@ pub(crate) struct ReactiveStore {
     pub(crate) free_effects: Vec<u32>,
     pub(crate) scopes: Vec<ScopeSlot>,
     pub(crate) free_scopes: Vec<u32>,
+    pub(crate) scope_cleanups: HashMap<u32, Vec<Box<dyn FnOnce()>>>,
     pub(crate) root_scope: ScopeId,
     pub(crate) current_scope: ScopeId,
     pub(crate) tracking_stack: Vec<Option<EffectId>>,
@@ -91,7 +93,7 @@ pub(crate) struct ReactiveStore {
 
 impl ReactiveStore {
     pub(crate) fn new() -> Self {
-        let root_id = ScopeId(SlotId {
+        let root_id = ScopeId::new(SlotId {
             index: 0,
             generation: NonZeroU32::MIN,
         });
@@ -110,6 +112,7 @@ impl ReactiveStore {
             free_effects: Vec::new(),
             scopes: vec![root_slot],
             free_scopes: Vec::new(),
+            scope_cleanups: HashMap::new(),
             root_scope: root_id,
             current_scope: root_id,
             tracking_stack: Vec::new(),
@@ -157,7 +160,7 @@ impl ReactiveStore {
             slot.flags = EFFECT_ALIVE;
             slot.callback = Some(callback);
             slot.dependencies.clear();
-            EffectId(SlotId {
+            EffectId::new(SlotId {
                 index,
                 generation: slot.generation,
             })
@@ -170,7 +173,7 @@ impl ReactiveStore {
                 callback: Some(callback),
                 dependencies: Vec::new(),
             });
-            EffectId(SlotId {
+            EffectId::new(SlotId {
                 index,
                 generation: NonZeroU32::MIN,
             })
@@ -189,7 +192,7 @@ impl ReactiveStore {
             slot.children.clear();
             slot.signals.clear();
             slot.effects.clear();
-            ScopeId(SlotId {
+            ScopeId::new(SlotId {
                 index,
                 generation: slot.generation,
             })
@@ -203,7 +206,7 @@ impl ReactiveStore {
                 signals: Vec::new(),
                 effects: Vec::new(),
             });
-            ScopeId(SlotId {
+            ScopeId::new(SlotId {
                 index,
                 generation: NonZeroU32::MIN,
             })
@@ -320,7 +323,22 @@ impl ReactiveStore {
         }
     }
 
-    pub(crate) fn dispose_scope(&mut self, scope_id: ScopeId) {
+    pub(crate) fn add_cleanup(&mut self, scope_id: ScopeId, cb: Box<dyn FnOnce()>) {
+        if self.scope_mut(scope_id).is_some() {
+            self.scope_cleanups
+                .entry(scope_id.0.index)
+                .or_default()
+                .push(cb);
+        }
+    }
+
+    pub(crate) fn dispose_scope(&mut self, scope_id: ScopeId) -> Vec<Box<dyn FnOnce()>> {
+        let mut cleanups = Vec::new();
+        self.dispose_scope_into(scope_id, &mut cleanups);
+        cleanups
+    }
+
+    fn dispose_scope_into(&mut self, scope_id: ScopeId, out_cleanups: &mut Vec<Box<dyn FnOnce()>>) {
         if scope_id == self.root_scope {
             return;
         }
@@ -337,10 +355,13 @@ impl ReactiveStore {
                 scope.parent.take(),
             )
         };
+        if let Some(mut cbs) = self.scope_cleanups.remove(&scope_id.0.index) {
+            out_cleanups.append(&mut cbs);
+        }
         self.free_scopes.push(scope_id.0.index);
 
         for child in children {
-            self.dispose_scope(child);
+            self.dispose_scope_into(child, out_cleanups);
         }
         for eff in effects {
             self.dispose_effect(eff);

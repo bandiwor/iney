@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use iney_reactive::{Signal, batch, create_effect, create_signal};
+use iney_reactive::{Signal, batch, create_effect, create_signal, on_cleanup};
 
 /// Reduced-motion policy aligned with Modern Web Guidance:
 /// either snap cleanly to final state (for spatial transforms) or use a gentle opacity fade.
@@ -132,6 +132,7 @@ impl SpringValue {
 }
 
 struct SpringTrack {
+    generation: u64,
     spring: SpringValue,
     output: Signal<f32>,
     reduced_motion_fn: Option<Rc<dyn Fn() -> bool>>,
@@ -139,6 +140,7 @@ struct SpringTrack {
 }
 
 struct LoopTrack {
+    generation: u64,
     phase: f32,
     period_secs: f32,
     output: Signal<f32>,
@@ -148,8 +150,69 @@ struct LoopTrack {
 
 #[derive(Default)]
 struct Animator {
-    springs: Vec<SpringTrack>,
-    loops: Vec<LoopTrack>,
+    springs: Vec<Option<SpringTrack>>,
+    free_springs: Vec<usize>,
+    loops: Vec<Option<LoopTrack>>,
+    free_loops: Vec<usize>,
+    next_gen: u64,
+}
+
+impl Animator {
+    fn alloc_gen(&mut self) -> u64 {
+        self.next_gen = self.next_gen.wrapping_add(1).max(1);
+        self.next_gen
+    }
+
+    fn insert_spring(&mut self, mut track: SpringTrack) -> (usize, u64) {
+        let generation = self.alloc_gen();
+        track.generation = generation;
+        if let Some(idx) = self.free_springs.pop() {
+            self.springs[idx] = Some(track);
+            (idx, generation)
+        } else {
+            let idx = self.springs.len();
+            self.springs.push(Some(track));
+            (idx, generation)
+        }
+    }
+
+    fn remove_spring(&mut self, idx: usize, generation: u64) {
+        if let Some(slot) = self.springs.get_mut(idx)
+            && slot.as_ref().is_some_and(|t| t.generation == generation)
+        {
+            *slot = None;
+            self.free_springs.push(idx);
+        }
+    }
+
+    fn spring_mut(&mut self, idx: usize, generation: u64) -> Option<&mut SpringTrack> {
+        self.springs
+            .get_mut(idx)?
+            .as_mut()
+            .filter(|t| t.generation == generation)
+    }
+
+    fn insert_loop(&mut self, mut track: LoopTrack) -> (usize, u64) {
+        let generation = self.alloc_gen();
+        track.generation = generation;
+        if let Some(idx) = self.free_loops.pop() {
+            self.loops[idx] = Some(track);
+            (idx, generation)
+        } else {
+            let idx = self.loops.len();
+            self.loops.push(Some(track));
+            (idx, generation)
+        }
+    }
+
+    fn remove_loop(&mut self, idx: usize, generation: u64) {
+        if let Some(slot) = self.loops.get_mut(idx)
+            && slot.as_ref().is_some_and(|t| t.generation == generation)
+        {
+            *slot = None;
+            self.free_loops.push(idx);
+        }
+    }
 }
 
 thread_local! {
@@ -161,19 +224,21 @@ pub fn reset_animations() {
     ANIMATOR.with(|a| {
         let mut anim = a.borrow_mut();
         anim.springs.clear();
+        anim.free_springs.clear();
         anim.loops.clear();
+        anim.free_loops.clear();
     });
 }
 
 /// Creates a reactive spring-animated `Signal<f32>` driven automatically by the frame loop.
-/// Settles to exact `target` so idle CPU drops back to `0.0%`.
+/// Automatically unregisters when the enclosing reactive scope is disposed.
 pub fn use_spring(
     initial: f32,
     config: SpringConfig,
     behavior: ReducedMotionBehavior,
     target: impl Fn() -> f32 + 'static,
 ) -> Signal<f32> {
-    register_spring(initial, config, behavior, None, target)
+    register_spring(initial, config, behavior, None, None, target)
 }
 
 /// Like [`use_spring`], also consulting a reactive `reduced_motion` signal (e.g. `theme.get().reduced_motion`).
@@ -189,6 +254,27 @@ pub fn use_spring_with_reduced_motion(
         config,
         behavior,
         Some(Rc::new(reduced_motion)),
+        None,
+        target,
+    )
+}
+
+/// Like [`use_spring_with_reduced_motion`], also snapping immediately to `target` without
+/// scheduling any animation frames whenever `snap_instant()` returns `true` (e.g. `TransitionKind::None`).
+pub fn use_spring_snappable(
+    initial: f32,
+    config: SpringConfig,
+    behavior: ReducedMotionBehavior,
+    reduced_motion: impl Fn() -> bool + 'static,
+    snap_instant: impl Fn() -> bool + 'static,
+    target: impl Fn() -> f32 + 'static,
+) -> Signal<f32> {
+    register_spring(
+        initial,
+        config,
+        behavior,
+        Some(Rc::new(reduced_motion)),
+        Some(Rc::new(snap_instant)),
         target,
     )
 }
@@ -198,6 +284,7 @@ pub fn use_spring_with_reduced_motion(
 /// - Starts settled at `1.0` if already open on mount, or `0.0` if closed (zero boot CPU).
 /// - Opening animates smoothly `0.0 -> 1.0` with `config` (or crisp `REDUCED_FADE` under reduced motion).
 /// - Closing snaps the hidden spring immediately back to `0.0` so invisible overlays consume zero ticks.
+/// - Automatically unregisters when the enclosing reactive scope is disposed.
 pub fn use_entry_spring(
     config: SpringConfig,
     open: impl Fn() -> bool + 'static,
@@ -209,16 +296,17 @@ pub fn use_entry_spring(
     spring.reduced_motion = ReducedMotionBehavior::GentleFade;
     let reduced_rc: Rc<dyn Fn() -> bool> = Rc::new(reduced_motion);
 
-    let idx = ANIMATOR.with(|a| {
-        let mut anim = a.borrow_mut();
-        let idx = anim.springs.len();
-        anim.springs.push(SpringTrack {
+    let (idx, generation) = ANIMATOR.with(|a| {
+        a.borrow_mut().insert_spring(SpringTrack {
+            generation: 0,
             spring,
             output,
             reduced_motion_fn: Some(Rc::clone(&reduced_rc)),
             active: false,
-        });
-        idx
+        })
+    });
+    on_cleanup(move || {
+        ANIMATOR.with(|a| a.borrow_mut().remove_spring(idx, generation));
     });
 
     create_effect(move || {
@@ -226,7 +314,7 @@ pub fn use_entry_spring(
         let reduced = reduced_rc();
         let snapped = ANIMATOR.with(|a| {
             let mut anim = a.borrow_mut();
-            let track = anim.springs.get_mut(idx)?;
+            let track = anim.spring_mut(idx, generation)?;
             if !is_open {
                 // Hidden: snap cleanly back to 0.0 with zero idle ticks.
                 track.spring.value = 0.0;
@@ -260,29 +348,39 @@ fn register_spring(
     config: SpringConfig,
     behavior: ReducedMotionBehavior,
     reduced_motion_fn: Option<Rc<dyn Fn() -> bool>>,
+    snap_instant_fn: Option<Rc<dyn Fn() -> bool>>,
     target: impl Fn() -> f32 + 'static,
 ) -> Signal<f32> {
     let output = create_signal(initial);
     let mut spring = SpringValue::new(initial, config);
     spring.reduced_motion = behavior;
-    let idx = ANIMATOR.with(|a| {
-        let mut anim = a.borrow_mut();
-        let idx = anim.springs.len();
-        anim.springs.push(SpringTrack {
+    let (idx, generation) = ANIMATOR.with(|a| {
+        a.borrow_mut().insert_spring(SpringTrack {
+            generation: 0,
             spring,
             output,
             reduced_motion_fn: reduced_motion_fn.clone(),
             active: false,
-        });
-        idx
+        })
+    });
+    on_cleanup(move || {
+        ANIMATOR.with(|a| a.borrow_mut().remove_spring(idx, generation));
     });
 
     create_effect(move || {
         let next_target = target();
         let reduced = reduced_motion_fn.as_ref().is_some_and(|f| f());
+        let instant = snap_instant_fn.as_ref().is_some_and(|f| f());
         let snapped = ANIMATOR.with(|a| {
             let mut anim = a.borrow_mut();
-            let track = anim.springs.get_mut(idx)?;
+            let track = anim.spring_mut(idx, generation)?;
+            if instant {
+                track.spring.value = next_target;
+                track.spring.velocity = 0.0;
+                track.spring.target = next_target;
+                track.active = false;
+                return Some(next_target);
+            }
             track.spring.set_target(next_target, reduced);
             if track.spring.is_settled() {
                 track.active = false;
@@ -302,22 +400,27 @@ fn register_spring(
 
 /// Creates a continuous `0.0..1.0` phase signal for opt-in loading animations (spinners, shimmers).
 ///
-/// Only ticks when `active()` returns `true` (keeping idle/hidden views at `0.0%` CPU) and slows
-/// down gently (`5×` slower) under `reduced_motion` per Modern Web Guidance.
+/// Only ticks when `active()` returns `true` (keeping idle/hidden views at `0.0%` CPU), slows
+/// down gently (`5×` slower) under `reduced_motion`, and automatically unregisters when the
+/// enclosing reactive scope is disposed.
 pub fn use_animation_loop(
     period_secs: f32,
     active: impl Fn() -> bool + 'static,
     reduced_motion: impl Fn() -> bool + 'static,
 ) -> Signal<f32> {
     let output = create_signal(0.0_f32);
-    ANIMATOR.with(|a| {
-        a.borrow_mut().loops.push(LoopTrack {
+    let (idx, generation) = ANIMATOR.with(|a| {
+        a.borrow_mut().insert_loop(LoopTrack {
+            generation: 0,
             phase: 0.0,
             period_secs: period_secs.max(0.2),
             output,
             enabled_fn: Rc::new(active),
             reduced_motion_fn: Some(Rc::new(reduced_motion)),
-        });
+        })
+    });
+    on_cleanup(move || {
+        ANIMATOR.with(|a| a.borrow_mut().remove_loop(idx, generation));
     });
     output
 }
@@ -326,7 +429,8 @@ pub fn use_animation_loop(
 pub fn has_active_animations() -> bool {
     ANIMATOR.with(|a| {
         let anim = a.borrow();
-        anim.springs.iter().any(|s| s.active) || anim.loops.iter().any(|l| (l.enabled_fn)())
+        anim.springs.iter().flatten().any(|s| s.active)
+            || anim.loops.iter().flatten().any(|l| (l.enabled_fn)())
     })
 }
 
@@ -339,7 +443,7 @@ pub fn tick_animations(dt_secs: f32, global_reduced_motion: bool) -> bool {
 
     ANIMATOR.with(|a| {
         let mut anim = a.borrow_mut();
-        for track in &mut anim.springs {
+        for track in anim.springs.iter_mut().flatten() {
             if !track.active {
                 continue;
             }
@@ -352,7 +456,7 @@ pub fn tick_animations(dt_secs: f32, global_reduced_motion: bool) -> bool {
                 any_running = true;
             }
         }
-        for lp in &mut anim.loops {
+        for lp in anim.loops.iter_mut().flatten() {
             if !(lp.enabled_fn)() {
                 continue;
             }

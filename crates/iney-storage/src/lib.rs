@@ -28,7 +28,7 @@ pub use cache::{DiskCache, fnv1a_128_hex};
 pub use dirs::AppDirs;
 pub use kv::{KvStore, NamespaceView, StorageError, StorageFormat};
 #[cfg(feature = "reactive")]
-pub use reactive::persisted_signal;
+pub use reactive::{persisted_signal, persisted_signal_with_error};
 pub use value::{
     CodecError, StorageCodec, StorageValue, crc32, decode_binary, decode_json, encode_binary,
     encode_json,

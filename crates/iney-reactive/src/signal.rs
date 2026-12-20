@@ -21,7 +21,11 @@ impl<T: 'static> Signal<T> {
         T: Send,
     {
         let hub = STORE.with(|s| Arc::clone(&s.borrow().hub));
-        SignalSender { signal: self, hub }
+        SignalSender {
+            id: self.id,
+            hub,
+            _marker: PhantomData,
+        }
     }
 
     /// Reads and clones the value while subscribing the active effect (if any).
@@ -62,7 +66,9 @@ impl<T: 'static> Signal<T> {
         let out = f(val_ref);
         STORE.with(|s| {
             let mut store = s.borrow_mut();
-            if let Some(slot) = store.signal_slot_mut(self.id) {
+            if let Some(slot) = store.signal_slot_mut(self.id)
+                && slot.value.is_none()
+            {
                 slot.value = Some(boxed);
             }
         });
@@ -99,13 +105,17 @@ impl<T: 'static> Signal<T> {
 
     /// Mutates the stored value in place and notifies subscribers.
     pub fn update<R>(self, f: impl FnOnce(&mut T) -> R) -> R {
+        self.try_update(f)
+            .expect("attempted to update a disposed Signal")
+    }
+
+    /// Mutates the stored value in place if the signal is still alive, returning `None` if disposed.
+    pub fn try_update<R>(self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
         let mut boxed = STORE.with(|s| {
             let mut store = s.borrow_mut();
-            let slot = store
-                .signal_slot_mut(self.id)
-                .expect("attempted to update a disposed Signal");
-            slot.value.take().expect("re-entrant update of same Signal")
-        });
+            let slot = store.signal_slot_mut(self.id)?;
+            Some(slot.value.take().expect("re-entrant update of same Signal"))
+        })?;
         let val_mut = boxed
             .downcast_mut::<T>()
             .expect("Signal type mismatch in arena");
@@ -115,14 +125,16 @@ impl<T: 'static> Signal<T> {
             let Some(slot) = store.signal_slot_mut(self.id) else {
                 return false;
             };
-            slot.value = Some(boxed);
+            if slot.value.is_none() {
+                slot.value = Some(boxed);
+            }
             store.notify_signal(self.id);
             store.batch_depth == 0
         });
         if should_flush {
             flush_dirty_effects();
         }
-        out
+        Some(out)
     }
 }
 

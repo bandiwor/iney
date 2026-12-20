@@ -140,13 +140,15 @@ impl RouteLocation {
     pub fn parse(raw: &str) -> Self {
         let trimmed = raw.trim();
 
-        // Strip scheme + authority if this is a deep link (`iney://chat/42` or `https://host/chat/42`).
-        let without_scheme = if let Some((_, rest)) = trimmed.split_once("://") {
-            // For custom app schemes like `iney://chat/42`, `chat` is the first path segment!
-            // For `http://` / `https://`, strip the host authority up to the first `/`.
-            let lower = trimmed.to_ascii_lowercase();
-            if lower.starts_with("http://") || lower.starts_with("https://") {
-                rest.find('/').map_or("/", |idx| &rest[idx..])
+        // Strip leading URI scheme + authority (`iney://chat/42` or `https://host/chat/42`).
+        // Only recognize a valid RFC 3986 scheme at the very start (before `/`, `?`, or `#`)
+        // so query values like `/preview?url=https://example.org/a` are never misparsed.
+        let without_scheme = if let Some((scheme, rest)) = split_leading_scheme(trimmed) {
+            if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+                match rest.find(['/', '?', '#']) {
+                    Some(idx) => &rest[idx..],
+                    None => "/",
+                }
             } else {
                 rest
             }
@@ -252,6 +254,7 @@ impl RoutePattern {
         let mut segments = Vec::new();
         let mut specificity = 0_u32;
 
+        let mut has_wildcard = false;
         for part in norm.split('/').filter(|s| !s.is_empty()) {
             if let Some(name) = part.strip_prefix(':') {
                 segments.push(Segment::Param(name.to_owned()));
@@ -263,6 +266,7 @@ impl RoutePattern {
                     name.to_owned()
                 }));
                 specificity += 1;
+                has_wildcard = true;
                 break;
             } else {
                 segments.push(Segment::Static(part.to_owned()));
@@ -270,9 +274,11 @@ impl RoutePattern {
             }
         }
 
-        // Exact root `/` gets high base specificity.
+        // Exact routes (including root `/`) outrank trailing `*wildcard` routes with an empty tail.
         if segments.is_empty() {
-            specificity = 100;
+            specificity = 105;
+        } else if !has_wildcard {
+            specificity += 5;
         }
 
         Self {
@@ -333,6 +339,20 @@ impl RoutePattern {
             None
         }
     }
+}
+
+fn split_leading_scheme(s: &str) -> Option<(&str, &str)> {
+    let sep = s.find("://")?;
+    let scheme = &s[..sep];
+    let mut chars = scheme.chars();
+    let first = chars.next()?;
+    if !first.is_ascii_alphabetic() {
+        return None;
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
+        return None;
+    }
+    Some((scheme, &s[sep + 3..]))
 }
 
 /// Normalizes a route path: ensures leading `/`, collapses duplicate `//`, removes trailing `/` (except `/`).

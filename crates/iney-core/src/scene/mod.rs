@@ -15,6 +15,7 @@ use std::time::Instant;
 
 use iney_math::{Color, Edges, Point, Rect, Size, Transform2D, Vec2};
 use iney_platform::{CursorShape, DecorationMode, Key, Modifiers, SystemPreferences};
+use iney_reactive::{ScopeId, dispose_scope};
 use iney_render::{AtlasAlloc, Brush, TextureId};
 use iney_text::{RichText, RichTextPalette, ShapedText, TextEditor, TextStyle};
 
@@ -486,6 +487,7 @@ pub struct ScrollState {
 /// Cold per-node callbacks, interactive state backgrounds, and scroll state (`Option<Box<NodeRare>>` = 8 B).
 #[derive(Default)]
 pub struct NodeRare {
+    pub scope: Option<ScopeId>,
     pub hover_bg: Option<Brush>,
     pub active_bg: Option<Brush>,
     pub drop_bg: Option<Brush>,
@@ -1086,22 +1088,24 @@ impl Scene {
         self.needs_redraw = true;
     }
 
-    /// Recursively frees `id` and all its descendants back into the arena freelist.
+    /// Recursively frees `id` and all its descendants back into the arena freelist,
+    /// disposing any reactive scopes owned by unmounted nodes so effects stop immediately.
     pub fn remove_subtree(&mut self, id: NodeId) {
         self.layout_dirty = true;
-        let (children, virtual_slots) = {
+        let (children, virtual_slots, scope) = {
             let Some(n) = self.node_mut(id) else {
                 return;
             };
             n.set_alive(false);
             n.generation = next_generation(n.generation);
+            let scope = n.rare.as_mut().and_then(|r| r.scope.take());
             let ch = std::mem::take(&mut n.children);
             let vslots = if let NodeContent::VirtualList(vl) = &mut n.content {
                 vl.visible_slots.drain().map(|(_, cid)| cid).collect()
             } else {
                 Vec::new()
             };
-            (ch, vslots)
+            (ch, vslots, scope)
         };
         self.rects[id.index as usize] = Rect::ZERO;
         self.free_list.push(id.index);
@@ -1142,6 +1146,9 @@ impl Scene {
         for vc in virtual_slots {
             self.remove_subtree(vc);
         }
+        if let Some(sc) = scope {
+            dispose_scope(sc);
+        }
     }
 
     pub fn mark_all_dirty(&mut self) {
@@ -1166,20 +1173,43 @@ impl Scene {
                     let was_modal = self.node(id).is_some_and(|n| {
                         matches!(n.style.overlay(), OverlayKind::ModalDialog { .. })
                     });
-                    if let Some(n) = self.node_mut(id)
+                    let changed = if let Some(n) = self.node_mut(id)
                         && n.is_visible() != vis
                     {
                         n.set_visible(vis);
                         n.dirty = DirtyFlags::ALL;
                         self.layout_dirty = true;
+                        true
+                    } else {
+                        false
+                    };
+                    if changed {
+                        if !vis
+                            && let Some(fid) = self.focused_node
+                            && self.is_descendant_or_eq(fid, id)
+                        {
+                            if let Some(fn_node) = self.node_mut(fid)
+                                && let NodeContent::TextInput(data) = &mut fn_node.content
+                            {
+                                data.editor.set_preedit(None);
+                            }
+                            self.set_focus(None, false);
+                        }
                         if was_modal {
                             if vis {
                                 if let Some(prev) = self.focused_node {
                                     self.focus_return_stack.push(prev);
                                 }
-                                self.focus_first_inside(id);
-                            } else if let Some(prev) = self.focus_return_stack.pop() {
-                                self.set_focus(Some(prev), self.keyboard_navigation);
+                                if !self.focus_first_inside(id) {
+                                    self.set_focus(None, false);
+                                }
+                            } else {
+                                while let Some(prev) = self.focus_return_stack.pop() {
+                                    if self.is_node_interactive_in_tree(prev) {
+                                        self.set_focus(Some(prev), self.keyboard_navigation);
+                                        break;
+                                    }
+                                }
                             }
                         }
                     }
@@ -1451,4 +1481,20 @@ impl Scene {
 
     // =========================================================================
     // Single-Pass Layout Engine (Constraints -> Size + Top-Layer + VirtualList)
+}
+
+impl Drop for Scene {
+    fn drop(&mut self) {
+        let mut scopes = Vec::new();
+        for n in &mut self.nodes {
+            if n.is_alive()
+                && let Some(sc) = n.rare.as_mut().and_then(|r| r.scope.take())
+            {
+                scopes.push(sc);
+            }
+        }
+        for sc in scopes {
+            dispose_scope(sc);
+        }
+    }
 }

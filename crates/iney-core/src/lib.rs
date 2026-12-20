@@ -19,7 +19,7 @@ pub use builder::{
 };
 pub use motion::{
     ReducedMotionBehavior, SpringConfig, SpringValue, has_active_animations, reset_animations,
-    tick_animations, use_animation_loop, use_entry_spring, use_spring,
+    tick_animations, use_animation_loop, use_entry_spring, use_spring, use_spring_snappable,
     use_spring_with_reduced_motion,
 };
 pub use scene::{
@@ -615,5 +615,121 @@ mod tests {
         );
         assert!(!file_hover.get());
         assert_eq!(dropped_files.get().len(), 2);
+    }
+
+    #[test]
+    fn core_regressions_u1_through_u6() {
+        use iney_math::Transform2D;
+        use iney_platform::ImeEvent;
+        use iney_reactive::{create_scope, dispose_scope};
+
+        reset_runtime();
+        reset_animations();
+
+        // U1: Removing subtrees disposes reactive effects so unmounted nodes emit 0 patches.
+        let mut s = Scene::new(Size::new(320.0, 200.0), 1.0);
+        let count = create_signal(0_i32);
+        for _ in 0..100 {
+            let id = text_reactive(move || count.get().to_string()).mount(&mut s);
+            s.remove_subtree(id);
+        }
+        s.apply_patches();
+        assert_eq!(s.live_node_count(), 0);
+        count.set(1);
+        assert_eq!(s.apply_patches(), 0);
+
+        // U2: Disposing a scope unregisters its animations so tick_animations never panics.
+        let (scope, _) = create_scope(|_| use_animation_loop(1.0, || true, || false));
+        dispose_scope(scope);
+        assert!(!tick_animations(1.0 / 60.0, false));
+
+        // U3: Hiding a parent clears focus and stops keyboard + IME delivery.
+        let mut s3 = Scene::new(Size::new(320.0, 200.0), 1.0);
+        let show = create_signal(true);
+        let val = create_signal(String::new());
+        let r3 = col()
+            .visible_when(move || show.get())
+            .child(text_input("").on_text_change(move |t| val.set(t.to_owned())))
+            .mount(&mut s3);
+        s3.set_root(r3);
+        s3.apply_patches();
+        s3.handle_key(Key::Tab, true, Modifiers::default(), None, None);
+        assert!(s3.focused_node().is_some());
+        show.set(false);
+        s3.apply_patches();
+        s3.handle_key(
+            Key::Character('a'),
+            true,
+            Modifiers::default(),
+            Some("a"),
+            None,
+        );
+        s3.handle_ime(ImeEvent::Commit(String::from("б")));
+        assert_eq!(val.get(), "");
+
+        // U4: Modal dialog with zero focusable controls still blocks background typing.
+        let open = create_signal(false);
+        let bg_typed = create_signal(false);
+        let mut app4 = HeadlessApp::new(320, 200, 1.0, Color::BLACK, move |_, _| {
+            col()
+                .child(text_input("").on_text_change(move |_| bg_typed.set(true)))
+                .child(
+                    modal_dialog(false, Color::BLACK)
+                        .w(100.0)
+                        .h(60.0)
+                        .visible_when(move || open.get()),
+                )
+        });
+        app4.render_frame().expect("u4 f1");
+        app4.press_key(Key::Tab, Modifiers::default(), None);
+        assert!(app4.scene().focused_node().is_some());
+        open.set(true);
+        app4.render_frame().expect("u4 f2");
+        app4.type_text("a");
+        assert!(!bg_typed.get());
+
+        // U5: Translated button receives click at its visual center.
+        let clicked = create_signal(false);
+        let mut app5 = HeadlessApp::new(320, 200, 1.0, Color::BLACK, move |_, _| {
+            col().child(
+                col()
+                    .w(40.0)
+                    .h(40.0)
+                    .bg(Color::WHITE)
+                    .transform(Transform2D::translate(0.0, 100.0))
+                    .on_click(move || clicked.set(true)),
+            )
+        });
+        app5.render_frame().expect("u5 f1");
+        let root5 = app5.scene().root().expect("root5");
+        let btn5 = app5.scene().node(root5).expect("n5").children[0];
+        let c5 = app5.scene().node_rect(btn5).center();
+        app5.click(Point::new(c5.x, c5.y + 100.0));
+        assert!(clicked.get());
+
+        // U6: VirtualList with short actual rows (12px) vs tall estimate (100px) fills viewport on frame 1.
+        let mut app6 = HeadlessApp::new(320, 600, 1.0, Color::BLACK, |_, _| {
+            virtual_list(1000, 100.0, false, |_| {
+                col().h(12.0).w_full().bg(Color::WHITE)
+            })
+            .w_full()
+            .h_full()
+        });
+        app6.render_frame().expect("u6 f1");
+        let root6 = app6.scene().root().expect("root6");
+        let scene::NodeContent::VirtualList(vl) = &app6.scene().node(root6).expect("vl").content
+        else {
+            panic!("expected virtual list");
+        };
+        let bottom = vl
+            .visible_slots
+            .values()
+            .map(|&id| app6.scene().node_rect(id).bottom())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            bottom + vl.state.item_gap >= app6.scene().node_rect(root6).height(),
+            "bottom={bottom}, mounted={}",
+            vl.visible_slots.len()
+        );
     }
 }

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::atomic::{Durability, read_opt, write_atomic};
@@ -70,7 +70,8 @@ struct StoreInner {
     format: StorageFormat,
     durability: Durability,
     auto_flush: bool,
-    dirty: bool,
+    revision: u64,
+    flushed_revision: u64,
     schema_version: u32,
     records: BTreeMap<String, StoredRecord>,
 }
@@ -78,10 +79,11 @@ struct StoreInner {
 /// Thread-safe, crash-safe persistent key-value store.
 ///
 /// Cheap to clone (`Arc<RwLock<...>>`), supports both JSON and CRC32 binary formats,
-/// optional per-key TTL expiration, namespace prefixes, and schema migrations.
+/// optional per-key TTL expiration, namespace prefixes, and atomic schema migrations.
 #[derive(Debug, Clone)]
 pub struct KvStore {
     inner: Arc<RwLock<StoreInner>>,
+    flush_lock: Arc<Mutex<()>>,
 }
 
 impl KvStore {
@@ -103,10 +105,12 @@ impl KvStore {
                 format: StorageFormat::Memory,
                 durability: Durability::Fast,
                 auto_flush: false,
-                dirty: false,
+                revision: 0,
+                flushed_revision: 0,
                 schema_version: 0,
                 records: BTreeMap::new(),
             })),
+            flush_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -141,10 +145,12 @@ impl KvStore {
                 format,
                 durability,
                 auto_flush: true,
-                dirty: false,
+                revision: 0,
+                flushed_revision: 0,
                 schema_version,
                 records,
             })),
+            flush_lock: Arc::new(Mutex::new(())),
         })
     }
 
@@ -163,32 +169,55 @@ impl KvStore {
             .schema_version
     }
 
-    /// Runs a forward migration closure whenever `self.schema_version() < target_version`.
+    /// Runs an atomic forward migration closure whenever `self.schema_version() < target_version`.
+    ///
+    /// Executes `migrate_fn` against an isolated staging copy so partial mutations are rolled back
+    /// automatically if `migrate_fn` returns `Err(_)`. Data and the new schema version are published
+    /// together only on success.
     pub fn migrate(
         &self,
         target_version: u32,
         migrate_fn: impl FnOnce(u32, &Self) -> Result<(), StorageError>,
     ) -> Result<bool, StorageError> {
-        let current = self.schema_version();
-        if current >= target_version {
-            return Ok(false);
-        }
-        let prev_auto = {
-            let mut guard = self.inner.write().expect("kv store lock poisoned");
-            let prev = guard.auto_flush;
-            guard.auto_flush = false;
-            prev
+        let (current, staged_records) = {
+            let guard = self.inner.read().expect("kv store lock poisoned");
+            if guard.schema_version >= target_version {
+                return Ok(false);
+            }
+            (guard.schema_version, guard.records.clone())
         };
-        let res = migrate_fn(current, self);
+
+        let staging = Self {
+            inner: Arc::new(RwLock::new(StoreInner {
+                path: None,
+                format: StorageFormat::Memory,
+                durability: Durability::Fast,
+                auto_flush: false,
+                revision: 0,
+                flushed_revision: 0,
+                schema_version: current,
+                records: staged_records,
+            })),
+            flush_lock: Arc::new(Mutex::new(())),
+        };
+
+        migrate_fn(current, &staging)?;
+
+        let final_records = staging
+            .inner
+            .read()
+            .expect("staging kv lock poisoned")
+            .records
+            .clone();
         {
             let mut guard = self.inner.write().expect("kv store lock poisoned");
-            guard.auto_flush = prev_auto;
-            if res.is_ok() {
-                guard.schema_version = target_version;
-                guard.dirty = true;
+            if guard.schema_version >= target_version {
+                return Ok(false);
             }
+            guard.records = final_records;
+            guard.schema_version = target_version;
+            guard.revision = guard.revision.wrapping_add(1);
         }
-        res?;
         self.flush()?;
         Ok(true)
     }
@@ -238,20 +267,22 @@ impl KvStore {
         self.set_raw(key.into(), value.into(), None)
     }
 
-    /// Removes `key`, returning `true` if a live entry was removed.
+    /// Removes `key`, returning `true` only if a live (non-expired) entry was removed.
     pub fn remove(&self, key: &str) -> Result<bool, StorageError> {
-        let should_flush = {
+        let now = now_epoch_ms();
+        let (was_live, should_flush) = {
             let mut guard = self.inner.write().expect("kv store lock poisoned");
-            let removed = guard.records.remove(key).is_some();
-            if removed {
-                guard.dirty = true;
+            let removed = guard.records.remove(key);
+            let live = removed.as_ref().is_some_and(|rec| !rec.is_expired(now));
+            if removed.is_some() {
+                guard.revision = guard.revision.wrapping_add(1);
             }
-            removed && guard.auto_flush
+            (live, removed.is_some() && guard.auto_flush)
         };
         if should_flush {
             self.flush()?;
         }
-        Ok(should_flush || !self.contains(key))
+        Ok(was_live)
     }
 
     /// Returns `true` if `key` exists and is not expired.
@@ -281,7 +312,7 @@ impl KvStore {
         let should_flush = {
             let mut guard = self.inner.write().expect("kv store lock poisoned");
             guard.records.clear();
-            guard.dirty = true;
+            guard.revision = guard.revision.wrapping_add(1);
             guard.auto_flush
         };
         if should_flush {
@@ -299,33 +330,43 @@ impl KvStore {
     }
 
     /// Atomically flushes pending changes to disk (no-op for `Memory` stores or clean stores).
+    ///
+    /// Serialized across concurrent clones; if an I/O error occurs, pending revisions remain
+    /// marked dirty so a subsequent [`Self::flush`] retry reliably persists them.
     pub fn flush(&self) -> Result<(), StorageError> {
-        let now = now_epoch_ms();
-        let payload_opt = {
+        let _flush_guard = self.flush_lock.lock().expect("kv flush lock poisoned");
+        loop {
+            let now = now_epoch_ms();
+            let snapshot = {
+                let mut guard = self.inner.write().expect("kv store lock poisoned");
+                guard.records.retain(|_, rec| !rec.is_expired(now));
+                if guard.revision == guard.flushed_revision
+                    || matches!(guard.format, StorageFormat::Memory)
+                {
+                    return Ok(());
+                }
+                let Some(path) = guard.path.clone() else {
+                    guard.flushed_revision = guard.revision;
+                    return Ok(());
+                };
+                let envelope = pack_envelope(guard.schema_version, &guard.records);
+                let bytes = match guard.format {
+                    StorageFormat::Json => encode_json(&envelope).into_bytes(),
+                    StorageFormat::Binary => encode_binary(&envelope),
+                    StorageFormat::Memory => Vec::new(),
+                };
+                (path, bytes, guard.durability, guard.revision)
+            };
+
+            let (path, bytes, durability, snap_rev) = snapshot;
+            write_atomic(&path, &bytes, durability)?;
+
             let mut guard = self.inner.write().expect("kv store lock poisoned");
-            guard.records.retain(|_, rec| !rec.is_expired(now));
-            if !guard.dirty || matches!(guard.format, StorageFormat::Memory) {
+            guard.flushed_revision = snap_rev;
+            if guard.revision == guard.flushed_revision {
                 return Ok(());
             }
-            let Some(path) = guard.path.clone() else {
-                guard.dirty = false;
-                return Ok(());
-            };
-            let envelope = pack_envelope(guard.schema_version, &guard.records);
-            let bytes = match guard.format {
-                StorageFormat::Json => encode_json(&envelope).into_bytes(),
-                StorageFormat::Binary => encode_binary(&envelope),
-                StorageFormat::Memory => Vec::new(),
-            };
-            let durability = guard.durability;
-            guard.dirty = false;
-            Some((path, bytes, durability))
-        };
-
-        if let Some((path, bytes, durability)) = payload_opt {
-            write_atomic(&path, &bytes, durability)?;
         }
-        Ok(())
     }
 
     fn set_raw(
@@ -343,7 +384,7 @@ impl KvStore {
                     expires_at_ms,
                 },
             );
-            guard.dirty = true;
+            guard.revision = guard.revision.wrapping_add(1);
             guard.auto_flush
         };
         if should_flush {

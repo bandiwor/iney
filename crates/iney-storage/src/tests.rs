@@ -234,3 +234,80 @@ fn persisted_signal_auto_loads_and_saves_reactively() {
         assert_eq!(lang.get_untracked(), "ru-RU");
     }
 }
+
+#[test]
+fn storage_safety_regressions_s1_through_s5() {
+    // S1: Failed write keeps dirty revision so retry flush succeeds.
+    let tmp = TempDir::new("s1_retry");
+    let data_path = tmp.path.join("data.json");
+    let store = KvStore::open_json(&data_path).expect("open");
+    fs::create_dir(&data_path).expect("block rename with dir");
+    assert!(store.set("count", &17_i32).is_err());
+    fs::remove_dir(&data_path).expect("unblock");
+    store.flush().expect("retry flush");
+    assert_eq!(
+        KvStore::open_json(&data_path)
+            .expect("reopen")
+            .get::<i32>("count"),
+        Some(17)
+    );
+
+    // S2: Failed migration rolls back atomically (no partial writes or version bump).
+    let tmp_m = TempDir::new("s2_migrate");
+    let m_path = tmp_m.path.join("m.json");
+    let m_store = KvStore::open_json(&m_path).expect("open m");
+    m_store.set("count", &1_i32).expect("set 1");
+    let mig_res = m_store.migrate(1, |_, s| {
+        s.set("count", &2_i32)?;
+        Err(std::io::Error::other("rollback").into())
+    });
+    assert!(mig_res.is_err());
+    m_store.set("other", &3_i32).expect("set other");
+    let reopened = KvStore::open_json(&m_path).expect("reopen m");
+    assert_eq!(reopened.schema_version(), 0);
+    assert_eq!(reopened.get::<i32>("count"), Some(1));
+    assert_eq!(reopened.get::<i32>("other"), Some(3));
+
+    // S3: Reserved prefix strings roundtrip losslessly in JSON alongside legacy `$iney_hex:` bytes.
+    for literal in [
+        "$iney_hex:4142",
+        "$iney_esc:$iney_hex:4142",
+        "$iney_esc:plain",
+    ] {
+        let v = StorageValue::Str(literal.to_owned());
+        assert_eq!(decode_json(&encode_json(&v)).expect("roundtrip"), v);
+    }
+    assert_eq!(
+        decode_json("\"$iney_hex:4142\"").expect("legacy bytes"),
+        StorageValue::Bytes(vec![0x41, 0x42])
+    );
+
+    // S4: remove() returns false for missing or already-expired keys, true once for live keys.
+    let mem = KvStore::in_memory();
+    assert!(!mem.remove("missing").expect("remove missing"));
+    mem.set("live", &1_i32).expect("set live");
+    assert!(mem.remove("live").expect("remove live"));
+    assert!(!mem.remove("live").expect("remove twice"));
+    mem.set_with_ttl("exp", &1_i32, Duration::from_millis(15))
+        .expect("set ttl");
+    thread::sleep(Duration::from_millis(30));
+    assert!(!mem.remove("exp").expect("remove expired"));
+
+    // S5: DiskCache never deletes foreign files during open, eviction, or clear.
+    let tmp_c = TempDir::new("s5_cache");
+    let foreign_short = tmp_c.path.join("notes.bin");
+    let foreign_hex_fake = tmp_c.path.join("0123456789abcdef0123456789abcdef.bin");
+    fs::write(&foreign_short, b"hello").expect("write short");
+    fs::write(&foreign_hex_fake, b"NOT_INYC_PAYLOAD_OVER_12_BYTES").expect("write fake");
+    let cache = DiskCache::open(&tmp_c.path, 1024).expect("open cache");
+    assert!(foreign_short.is_file());
+    assert!(foreign_hex_fake.is_file());
+    cache.put("a", &[1_u8; 600], None).expect("put a");
+    cache.put("b", &[2_u8; 600], None).expect("put b");
+    cache.clear().expect("clear");
+    assert_eq!(fs::read(&foreign_short).expect("read short"), b"hello");
+    assert_eq!(
+        fs::read(&foreign_hex_fake).expect("read fake"),
+        b"NOT_INYC_PAYLOAD_OVER_12_BYTES"
+    );
+}

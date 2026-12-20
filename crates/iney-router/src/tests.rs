@@ -358,3 +358,143 @@ fn all_transition_presets_and_custom_spec_produce_valid_styles_and_key_roundtrip
     assert!((st.opacity - 0.5).abs() < 1e-5);
     assert!(st.transform.m[1].abs() > 0.01);
 }
+
+#[test]
+fn router_regressions_n1_through_n4() {
+    // N1: Exact path beats trailing wildcard regardless of registration order.
+    for reversed in [false, true] {
+        let router = Router::new("/files");
+        if reversed {
+            router
+                .route("nested", "/files/*rest")
+                .route("index", "/files");
+        } else {
+            router
+                .route("index", "/files")
+                .route("nested", "/files/*rest");
+        }
+        assert_eq!(router.current_match().expect("match").id, "index");
+    }
+
+    // N2: URL inside query parameter never alters the path.
+    let loc2 = RouteLocation::parse("/preview?url=https://example.org/a");
+    assert_eq!(loc2.path, "/preview");
+    assert_eq!(loc2.query.get("url"), Some("https://example.org/a"));
+
+    // N3: Root HTTPS URL preserves query & fragment cleanly.
+    let loc3 = RouteLocation::parse("https://example.org?lang=ru#top");
+    assert_eq!(loc3.to_uri_string(), "/?lang=ru#top");
+
+    // N4: restore() enforces max_history while preserving active entry (tail AND middle).
+    let r_tail = Router::new("/");
+    r_tail.max_history(2);
+    r_tail.restore(&RouterSnapshot {
+        entries: vec!["/a".into(), "/b".into(), "/c".into()],
+        index: 2,
+    });
+    assert_eq!(r_tail.history_len(), 2);
+    assert_eq!(r_tail.location().path, "/c");
+
+    let r_mid = Router::new("/");
+    r_mid.max_history(2);
+    r_mid.restore(&RouterSnapshot {
+        entries: vec!["/a".into(), "/b".into(), "/c".into()],
+        index: 1,
+    });
+    assert_eq!(r_mid.history_len(), 2);
+    assert_eq!(r_mid.location().path, "/b");
+}
+
+#[cfg(feature = "ui")]
+#[test]
+fn router_regressions_n5_n6_n7() {
+    use crate::{RoutePanel, TransitionKind, router_outlet, router_outlet_dynamic};
+    use iney_core::{
+        HeadlessApp, Scene, col, has_active_animations, reset_animations, tick_animations,
+    };
+    use iney_math::{Color, Point, Size};
+    use iney_reactive::{create_signal, reset_runtime};
+
+    // N5: Instant `TransitionKind::None` schedules zero animation ticks.
+    reset_runtime();
+    reset_animations();
+    let r5 = Router::new("/a");
+    r5.route("a", "/a").route("b", "/b");
+    let mut s5 = Scene::new(Size::new(320.0, 200.0), 1.0);
+    let root5 = router_outlet(
+        &r5,
+        TransitionKind::None,
+        || false,
+        vec![("a", col()), ("b", col())],
+    )
+    .mount(&mut s5);
+    s5.set_root(root5);
+    s5.apply_patches();
+    assert!(!has_active_animations());
+    r5.push("/b");
+    s5.apply_patches();
+    assert!(!has_active_animations());
+
+    // N6: Transparent incoming panel during `Fade` cannot receive clicks.
+    reset_runtime();
+    reset_animations();
+    let r6 = Router::new("/a");
+    r6.route("a", "/a").route("b", "/b");
+    let r6_ui = r6.clone();
+    let clicked = create_signal(false);
+    let mut app6 = HeadlessApp::new(320, 200, 1.0, Color::BLACK, move |_, _| {
+        col().w_full().h_full().child(router_outlet(
+            &r6_ui,
+            TransitionKind::Fade,
+            || false,
+            vec![
+                ("a", col().w_full().h_full().bg(Color::WHITE)),
+                (
+                    "b",
+                    col()
+                        .w_full()
+                        .h_full()
+                        .bg(Color::BLACK)
+                        .on_click(move || clicked.set(true)),
+                ),
+            ],
+        ))
+    });
+    app6.render_frame().expect("n6 f1");
+    r6.push("/b");
+    app6.step_animations(1.0 / 60.0);
+    app6.render_frame().expect("n6 f2");
+    app6.click(Point::new(160.0, 100.0));
+    assert!(!clicked.get());
+
+    // N7: Mixed transition (`Fade` exit + per-route `None` enter) never overlaps visible panels.
+    reset_runtime();
+    reset_animations();
+    let r7 = Router::new("/a");
+    r7.route("a", "/a").route("b", "/b");
+    let mut s7 = Scene::new(Size::new(320.0, 200.0), 1.0);
+    let root7 = router_outlet_dynamic(
+        &r7,
+        || TransitionKind::Fade,
+        || false,
+        vec![
+            RoutePanel::new("a", col()),
+            RoutePanel::new("b", col()).with_transition(TransitionKind::None),
+        ],
+    )
+    .mount(&mut s7);
+    s7.set_root(root7);
+    s7.apply_patches();
+    r7.push("/b");
+    tick_animations(1.0 / 60.0, false);
+    s7.apply_patches();
+    let visible_opaque = s7
+        .node(root7)
+        .expect("root7")
+        .children
+        .iter()
+        .filter_map(|&id| s7.node(id))
+        .filter(|n| n.is_visible() && n.style.opacity > 0.005)
+        .count();
+    assert!(visible_opaque <= 1);
+}

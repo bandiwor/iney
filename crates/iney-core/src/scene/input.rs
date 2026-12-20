@@ -7,6 +7,7 @@ use iney_math::Point;
 use iney_platform::{CursorShape, ImeEvent, Key, Modifiers, MouseButton};
 use iney_text::word_bounds_at;
 
+use super::paint::effective_node_transform;
 use super::{ActiveUiDrag, DirtyFlags, NodeContent, Scene};
 use crate::style::{DisplayMode, Overflow, OverlayKind, ScrollDirection};
 use crate::{NodeId, Role};
@@ -66,13 +67,79 @@ impl Scene {
         self.hit_test_subtree(root, point)
     }
 
+    /// Returns `true` if `candidate` equals `ancestor` or descends from it.
+    pub(super) fn is_descendant_or_eq(&self, mut candidate: NodeId, ancestor: NodeId) -> bool {
+        loop {
+            if candidate == ancestor {
+                return true;
+            }
+            let Some(parent) = self.node(candidate).and_then(|n| n.parent) else {
+                return false;
+            };
+            candidate = parent;
+        }
+    }
+
+    /// Returns `true` iff `id` and every ancestor up to root is alive, visible, non-inert,
+    /// non-transparent, and not blocked behind an active top-layer modal dialog.
+    pub(super) fn is_node_interactive_in_tree(&self, id: NodeId) -> bool {
+        if let Some(modal) = self.active_modal()
+            && !self.is_descendant_or_eq(id, modal)
+        {
+            return false;
+        }
+        let mut cur = Some(id);
+        while let Some(cid) = cur {
+            let Some(n) = self.node(cid) else {
+                return false;
+            };
+            if !n.is_visible()
+                || n.semantics.inert()
+                || n.style.display == DisplayMode::None
+                || n.style.opacity <= 0.005
+            {
+                return false;
+            }
+            cur = n.parent;
+        }
+        true
+    }
+
+    /// Maps a viewport/world point into the untransformed layout coordinate space of `id`.
+    fn world_to_local(&self, id: NodeId, mut point: Point) -> Point {
+        let mut chain = self.ancestor_chain(Some(id));
+        chain.reverse();
+        for cid in chain {
+            if let Some(n) = self.node(cid) {
+                let eff = effective_node_transform(self.rect_unchecked(cid), n.style.transform());
+                if !eff.is_identity()
+                    && let Some(inv) = eff.inverse()
+                {
+                    point = inv.transform_point(point);
+                }
+            }
+        }
+        point
+    }
+
     fn hit_test_subtree(&self, id: NodeId, point: Point) -> Option<NodeId> {
         let n = self.node(id)?;
-        if !n.is_visible() || n.semantics.inert() || n.style.display == DisplayMode::None {
+        if !n.is_visible()
+            || n.semantics.inert()
+            || n.style.display == DisplayMode::None
+            || n.style.opacity <= 0.005
+        {
             return None;
         }
-        let hit_rect = self.rect_unchecked(id).outset(n.style.hit_slop());
-        if n.style.overflow != Overflow::Visible && !hit_rect.contains(point) {
+        let rect = self.rect_unchecked(id);
+        let eff = effective_node_transform(rect, n.style.transform());
+        let local_point = if eff.is_identity() {
+            point
+        } else {
+            eff.inverse()?.transform_point(point)
+        };
+        let hit_rect = rect.outset(n.style.hit_slop());
+        if n.style.overflow != Overflow::Visible && !hit_rect.contains(local_point) {
             return None;
         }
 
@@ -80,7 +147,7 @@ impl Scene {
             let mut ids: Vec<NodeId> = vl.visible_slots.values().copied().collect();
             ids.reverse();
             for cid in ids {
-                if let Some(hit) = self.hit_test_subtree(cid, point) {
+                if let Some(hit) = self.hit_test_subtree(cid, local_point) {
                     return Some(hit);
                 }
             }
@@ -88,14 +155,14 @@ impl Scene {
             for &cid in n.children.iter().rev() {
                 if let Some(c) = self.node(cid)
                     && matches!(c.style.overlay(), OverlayKind::None)
-                    && let Some(hit) = self.hit_test_subtree(cid, point)
+                    && let Some(hit) = self.hit_test_subtree(cid, local_point)
                 {
                     return Some(hit);
                 }
             }
         }
 
-        if hit_rect.contains(point) {
+        if hit_rect.contains(local_point) {
             Some(id)
         } else {
             None
@@ -387,6 +454,7 @@ impl Scene {
                 self.needs_redraw = true;
                 return;
             }
+            let local_cap_pos = self.world_to_local(cap_id, pos);
             let text_dragged = if let Some(n) = self.node_mut(cap_id) {
                 match &mut n.content {
                     NodeContent::TextInput(data) => {
@@ -394,8 +462,8 @@ impl Scene {
                             && let Some(shaped) = data.cached.as_ref()
                         {
                             let local = Point::new(
-                                pos.x - (cap_rect.left() + n.style.padding.left),
-                                pos.y - (cap_rect.top() + n.style.padding.top),
+                                local_cap_pos.x - (cap_rect.left() + n.style.padding.left),
+                                local_cap_pos.y - (cap_rect.top() + n.style.padding.top),
                             );
                             let idx = shaped.hit_byte_index(
                                 data.editor.text(),
@@ -1122,10 +1190,14 @@ impl Scene {
             return;
         }
 
-        // Route into focused node.
+        // Route into focused node (verifying the full ancestor chain is visible & not behind a modal).
         let Some(fid) = self.focused_node else {
             return;
         };
+        if !self.is_node_interactive_in_tree(fid) {
+            self.set_focus(None, false);
+            return;
+        }
 
         if let Some(on_key) = self
             .node(fid)
@@ -1319,6 +1391,10 @@ impl Scene {
         let Some(fid) = self.focused_node else {
             return;
         };
+        if !self.is_node_interactive_in_tree(fid) {
+            self.set_focus(None, false);
+            return;
+        }
         let mut changed_text = None;
         let mut needs_layout = false;
         if let Some(n) = self.node_mut(fid)
@@ -1414,11 +1490,14 @@ impl Scene {
         }
     }
 
-    pub(super) fn focus_first_inside(&mut self, container: NodeId) {
+    pub(super) fn focus_first_inside(&mut self, container: NodeId) -> bool {
         let mut list = Vec::new();
         self.collect_focusables(container, &mut list, true);
         if let Some(&first) = list.first() {
             self.set_focus(Some(first), self.keyboard_navigation);
+            true
+        } else {
+            false
         }
     }
 
@@ -1446,7 +1525,11 @@ impl Scene {
 
     fn collect_focusables(&self, id: NodeId, out: &mut Vec<NodeId>, allow_root_overlay: bool) {
         let Some(n) = self.node(id) else { return };
-        if !n.is_visible() || n.semantics.inert() || n.style.display == DisplayMode::None {
+        if !n.is_visible()
+            || n.semantics.inert()
+            || n.style.display == DisplayMode::None
+            || n.style.opacity <= 0.005
+        {
             return;
         }
         if !allow_root_overlay && !matches!(n.style.overlay(), OverlayKind::None) {

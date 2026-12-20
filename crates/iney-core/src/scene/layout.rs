@@ -800,128 +800,96 @@ impl Scene {
         text_engine: &mut TextEngine,
         overlays: &mut Vec<NodeId>,
     ) {
-        let (initial_positions, builder, pad) = {
-            let Some(n) = self.node_mut(id) else {
+        let (builder, pad) = {
+            let Some(n) = self.node(id) else {
                 return;
             };
             let pad = n.style.padding;
-            let vh = (viewport_size.height - pad.vertical_sum()).max(1.0);
-            let NodeContent::VirtualList(vl) = &mut n.content else {
+            let NodeContent::VirtualList(vl) = &n.content else {
                 return;
             };
-            let positions = vl.state.layout_window(vh);
-            (positions, Rc::clone(&vl.builder), pad)
+            (Rc::clone(&vl.builder), pad)
         };
 
-        // Pass 1: mount & measure every item in the initial window.
+        let vh = (viewport_size.height - pad.vertical_sum()).max(1.0);
         let inner_w = (viewport_size.width - pad.horizontal_sum()).max(1.0);
-        let mut needed: Vec<usize> = initial_positions.iter().map(|&(i, _)| i).collect();
 
-        for &idx in &needed {
-            let existing = self.node(id).and_then(|n| {
-                if let NodeContent::VirtualList(vl) = &n.content {
-                    vl.visible_slots.get(&idx).copied()
-                } else {
-                    None
-                }
-            });
-            let cid = if let Some(cid) = existing {
-                cid
-            } else {
-                let view = builder(idx);
-                let cid = view.mount(self);
-                if let Some(c) = self.node_mut(cid) {
-                    c.parent = Some(id);
-                }
-                if let Some(n) = self.node_mut(id)
-                    && let NodeContent::VirtualList(vl) = &mut n.content
-                {
-                    vl.visible_slots.insert(idx, cid);
-                }
-                cid
+        // Converge visible window across measured heights (handles short rows vs large estimates
+        // on the very first frame without leaving blank space at the bottom!).
+        let mut settled_positions = Vec::new();
+        for pass in 0..64_usize {
+            let positions = {
+                let Some(n) = self.node_mut(id) else {
+                    return;
+                };
+                let NodeContent::VirtualList(vl) = &mut n.content else {
+                    return;
+                };
+                vl.state.layout_window(vh)
             };
 
-            let sz = self.layout_node(
-                cid,
-                BoxConstraints {
-                    min: Size::new(inner_w, 0.0),
-                    max: Size::new(inner_w, f32::INFINITY),
-                },
-                text_engine,
-                overlays,
-            );
-            if let Some(n) = self.node_mut(id)
-                && let NodeContent::VirtualList(vl) = &mut n.content
-            {
-                vl.state.record_measured_height(idx, sz.height);
-            }
-        }
+            let mut newly_mounted = 0_usize;
+            let mut height_changed = false;
 
-        // Pass 2: recompute exact positions using true measured heights, and mount any newly exposed
-        // item if real heights were shorter than `estimated_height` (guarantees 100% full viewport!).
-        let final_positions = {
-            let Some(n) = self.node_mut(id) else { return };
-            let vh = (viewport_size.height - pad.vertical_sum()).max(1.0);
-            if let NodeContent::VirtualList(vl) = &mut n.content {
-                vl.state.layout_window(vh)
-            } else {
-                Vec::new()
-            }
-        };
-
-        let mut measured_new = false;
-        for &(idx, _) in &final_positions {
-            let has = self.node(id).is_some_and(|n| {
-                if let NodeContent::VirtualList(vl) = &n.content {
-                    vl.visible_slots.contains_key(&idx)
+            for &(idx, _) in &positions {
+                let existing = self.node(id).and_then(|n| {
+                    if let NodeContent::VirtualList(vl) = &n.content {
+                        vl.visible_slots.get(&idx).copied()
+                    } else {
+                        None
+                    }
+                });
+                let (cid, is_new) = if let Some(cid) = existing {
+                    (cid, false)
                 } else {
-                    false
+                    // Scope BOTH `builder(idx)` and `mount(self)` so off-screen eviction disposes
+                    // all signals, effects, and animations created for this virtual row!
+                    let (row_scope, cid) = iney_reactive::create_scope(|_| {
+                        let view = builder(idx);
+                        view.mount(self)
+                    });
+                    if let Some(c) = self.node_mut(cid) {
+                        c.parent = Some(id);
+                        c.rare_mut().scope = Some(row_scope);
+                    }
+                    if let Some(n) = self.node_mut(id)
+                        && let NodeContent::VirtualList(vl) = &mut n.content
+                    {
+                        vl.visible_slots.insert(idx, cid);
+                    }
+                    newly_mounted += 1;
+                    (cid, true)
+                };
+
+                if is_new || pass == 0 {
+                    let sz = self.layout_node(
+                        cid,
+                        BoxConstraints {
+                            min: Size::new(inner_w, 0.0),
+                            max: Size::new(inner_w, f32::INFINITY),
+                        },
+                        text_engine,
+                        overlays,
+                    );
+                    if let Some(n) = self.node_mut(id)
+                        && let NodeContent::VirtualList(vl) = &mut n.content
+                    {
+                        let prev_h = vl.state.item_height(idx);
+                        vl.state.record_measured_height(idx, sz.height);
+                        if (prev_h - sz.height).abs() > 0.5 {
+                            height_changed = true;
+                        }
+                    }
                 }
-            });
-            if !has {
-                let view = builder(idx);
-                let cid = view.mount(self);
-                if let Some(c) = self.node_mut(cid) {
-                    c.parent = Some(id);
-                }
-                if let Some(n) = self.node_mut(id)
-                    && let NodeContent::VirtualList(vl) = &mut n.content
-                {
-                    vl.visible_slots.insert(idx, cid);
-                }
-                let sz = self.layout_node(
-                    cid,
-                    BoxConstraints {
-                        min: Size::new(inner_w, 0.0),
-                        max: Size::new(inner_w, f32::INFINITY),
-                    },
-                    text_engine,
-                    overlays,
-                );
-                if let Some(n) = self.node_mut(id)
-                    && let NodeContent::VirtualList(vl) = &mut n.content
-                {
-                    vl.state.record_measured_height(idx, sz.height);
-                }
-                measured_new = true;
+            }
+
+            settled_positions = positions;
+            if newly_mounted == 0 && !height_changed {
+                break;
             }
         }
 
-        let settled_positions = if measured_new {
-            let vh = (viewport_size.height - pad.vertical_sum()).max(1.0);
-            if let Some(n) = self.node_mut(id)
-                && let NodeContent::VirtualList(vl) = &mut n.content
-            {
-                vl.state.layout_window(vh)
-            } else {
-                final_positions
-            }
-        } else {
-            final_positions
-        };
-
-        needed.clear();
-        needed.extend(settled_positions.iter().map(|&(i, _)| i));
+        let needed: Vec<usize> = settled_positions.iter().map(|&(i, _)| i).collect();
 
         // Recycle ALL items outside the settled visible + overscan window (including Pass-1 extras).
         let current_keys: Vec<usize> = self

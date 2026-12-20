@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use iney_math::{Color, Corners, Edges, Point, Rect, Transform2D};
 use iney_platform::{CursorShape, Key, Modifiers};
-use iney_reactive::{ReadSignal, Signal, create_effect};
+use iney_reactive::{ReadSignal, Signal, create_effect, create_scope};
 use iney_render::Brush;
 use iney_text::{RichText, RichTextPalette, TextAlign, TextEditor, TextStyle, TextWrap};
 
@@ -85,8 +85,16 @@ impl View {
             let cid = child.mount(scene);
             scene.add_child(id, cid);
         }
-        for hook in self.post_mount {
-            hook(id, patches.clone());
+        if !self.post_mount.is_empty() {
+            let hooks = self.post_mount;
+            let (scope, ()) = create_scope(|_| {
+                for hook in hooks {
+                    hook(id, patches.clone());
+                }
+            });
+            if let Some(n) = scene.node_mut(id) {
+                n.rare_mut().scope = Some(scope);
+            }
         }
         id
     }

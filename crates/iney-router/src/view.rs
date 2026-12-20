@@ -8,9 +8,7 @@ use std::fmt;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use iney_core::{
-    ReducedMotionBehavior, SpringConfig, View, col, stack, use_spring_with_reduced_motion,
-};
+use iney_core::{ReducedMotionBehavior, SpringConfig, View, col, stack, use_spring_snappable};
 use iney_math::Transform2D;
 
 use crate::router::{NavDirection, Router, TypedRoute, TypedRouter};
@@ -376,6 +374,26 @@ pub fn router_outlet_dynamic(
 ) -> View {
     let mut container = stack().w_full().flex_grow(1.0).clip();
 
+    // Track which routes override transition to `None` so mixed transitions (`Fade` -> `None`)
+    // coordinate cleanly at the outlet level and never overlap an opaque incoming panel over a
+    // still-fading outgoing panel.
+    let instant_ids: Rc<Vec<&'static str>> = Rc::new(
+        panels
+            .iter()
+            .filter(|p| p.transition.as_ref().is_some_and(TransitionSpec::is_none))
+            .map(|p| p.id)
+            .collect(),
+    );
+    let r_instant = router.clone();
+    let outlet_instant_fn: Rc<dyn Fn() -> bool> = Rc::new(move || {
+        if default_transition() == TransitionKind::None {
+            return true;
+        }
+        r_instant
+            .current_match()
+            .is_some_and(|m| instant_ids.contains(&m.id.as_str()))
+    });
+
     for panel_def in panels {
         let route_id = panel_def.id;
         let override_spec = panel_def.transition;
@@ -388,6 +406,7 @@ pub fn router_outlet_dynamic(
             panel_def.view,
             active_fn,
             Rc::new(move || r_dir.direction()),
+            Rc::clone(&outlet_instant_fn),
             override_spec,
             default_transition,
             reduced_motion,
@@ -419,6 +438,8 @@ pub fn typed_router_outlet_dynamic<R: TypedRoute>(
     panels: Vec<(RouteMatcher<R>, View)>,
 ) -> View {
     let mut container = stack().w_full().flex_grow(1.0).clip();
+    let outlet_instant_fn: Rc<dyn Fn() -> bool> =
+        Rc::new(move || default_transition() == TransitionKind::None);
 
     for (matcher, view) in panels {
         let r_active = router.clone();
@@ -429,6 +450,7 @@ pub fn typed_router_outlet_dynamic<R: TypedRoute>(
             view,
             active_fn,
             Rc::new(move || r_dir.direction()),
+            Rc::clone(&outlet_instant_fn),
             None,
             default_transition,
             reduced_motion,
@@ -443,6 +465,7 @@ fn build_animated_panel(
     view: View,
     is_active: Rc<dyn Fn() -> bool>,
     direction_fn: Rc<dyn Fn() -> NavDirection>,
+    outlet_instant: Rc<dyn Fn() -> bool>,
     override_spec: Option<TransitionSpec>,
     default_transition: impl Fn() -> TransitionKind + Copy + 'static,
     reduced_motion: impl Fn() -> bool + Copy + 'static,
@@ -454,33 +477,41 @@ fn build_animated_panel(
     );
 
     let act_spring = Rc::clone(&is_active);
-    let progress = use_spring_with_reduced_motion(
+    let inst_spring = Rc::clone(&outlet_instant);
+    let ov_is_none = override_spec.as_ref().is_some_and(TransitionSpec::is_none);
+    let progress = use_spring_snappable(
         initial,
         spring_cfg,
         ReducedMotionBehavior::GentleFade,
         reduced_motion,
+        move || ov_is_none || inst_spring(),
         move || if act_spring() { 1.0 } else { 0.0 },
     );
 
     let act_vis = Rc::clone(&is_active);
     let ov_vis = override_spec.clone();
     let dir_vis = Rc::clone(&direction_fn);
+    let inst_vis = Rc::clone(&outlet_instant);
     let act_op = Rc::clone(&is_active);
     let ov_op = override_spec.clone();
     let dir_op = Rc::clone(&direction_fn);
+    let inst_op = Rc::clone(&outlet_instant);
     let act_tr = is_active;
     let ov_tr = override_spec;
     let dir_tr = direction_fn;
+    let inst_tr = outlet_instant;
 
     let eval_style = move |ov: &Option<TransitionSpec>,
                            dir: NavDirection,
+                           instant: bool,
                            active: bool,
                            p: f32|
           -> TransitionStyle {
-        let effective_none = ov.as_ref().map_or_else(
-            || default_transition() == TransitionKind::None,
-            TransitionSpec::is_none,
-        );
+        let effective_none = instant
+            || ov.as_ref().map_or_else(
+                || default_transition() == TransitionKind::None,
+                TransitionSpec::is_none,
+            );
         if effective_none {
             return TransitionStyle {
                 opacity: if active { 1.0 } else { 0.0 },
@@ -518,9 +549,13 @@ fn build_animated_panel(
             if active {
                 return true;
             }
-            eval_style(&ov_vis, dir_vis(), false, progress.get()).opacity > 0.005
+            eval_style(&ov_vis, dir_vis(), inst_vis(), false, progress.get()).opacity > 0.005
         })
-        .bind_opacity(move || eval_style(&ov_op, dir_op(), act_op(), progress.get()).opacity)
-        .bind_transform(move || eval_style(&ov_tr, dir_tr(), act_tr(), progress.get()).transform)
+        .bind_opacity(move || {
+            eval_style(&ov_op, dir_op(), inst_op(), act_op(), progress.get()).opacity
+        })
+        .bind_transform(move || {
+            eval_style(&ov_tr, dir_tr(), inst_tr(), act_tr(), progress.get()).transform
+        })
         .child(view)
 }

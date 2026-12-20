@@ -493,6 +493,7 @@ pub fn crc32(bytes: &[u8]) -> u32 {
 // ============================================================================
 
 const BYTES_HEX_PREFIX: &str = "$iney_hex:";
+const STR_ESC_PREFIX: &str = "$iney_esc:";
 
 /// Serializes `value` into deterministic pretty-printed UTF-8 JSON.
 pub fn encode_json(value: &StorageValue) -> String {
@@ -530,7 +531,16 @@ fn write_json(val: &StorageValue, indent: usize, out: &mut String) {
                 out.push_str("null");
             }
         }
-        StorageValue::Str(s) => write_json_str(s, out),
+        StorageValue::Str(s) => {
+            if s.starts_with(BYTES_HEX_PREFIX) || s.starts_with(STR_ESC_PREFIX) {
+                let mut escaped = String::with_capacity(STR_ESC_PREFIX.len() + s.len());
+                escaped.push_str(STR_ESC_PREFIX);
+                escaped.push_str(s);
+                write_json_str(&escaped, out);
+            } else {
+                write_json_str(s, out);
+            }
+        }
         StorageValue::Bytes(bytes) => {
             let mut tagged = String::with_capacity(BYTES_HEX_PREFIX.len() + bytes.len() * 2);
             tagged.push_str(BYTES_HEX_PREFIX);
@@ -678,6 +688,9 @@ impl<'a> JsonReader<'a> {
             }
             Some('"') => {
                 let s = self.parse_string()?;
+                if let Some(unescaped) = s.strip_prefix(STR_ESC_PREFIX) {
+                    return Ok(StorageValue::Str(unescaped.to_owned()));
+                }
                 if let Some(hex) = s.strip_prefix(BYTES_HEX_PREFIX)
                     && let Some(bytes) = decode_hex_bytes(hex)
                 {

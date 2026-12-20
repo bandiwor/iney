@@ -11,6 +11,27 @@ use super::{NodeContent, Scene};
 use crate::NodeId;
 use crate::style::{Overflow, OverlayKind};
 
+/// Computes the exact 2D transform applied during both paint and hit-testing
+/// (CSS-standard `transform-origin: center` for scales/rotations, identity passthrough for pure translations).
+#[inline]
+pub(super) fn effective_node_transform(rect: Rect, raw: Transform2D) -> Transform2D {
+    if raw.is_identity() {
+        return Transform2D::IDENTITY;
+    }
+    let is_pure_translation = (raw.m[0] - 1.0).abs() < 1e-6
+        && raw.m[1].abs() < 1e-6
+        && raw.m[2].abs() < 1e-6
+        && (raw.m[3] - 1.0).abs() < 1e-6;
+    if is_pure_translation {
+        raw
+    } else {
+        let c = rect.center();
+        Transform2D::translate(c.x, c.y)
+            .then(raw)
+            .then(Transform2D::translate(-c.x, -c.y))
+    }
+}
+
 impl Scene {
     pub fn paint(&mut self, text_engine: &mut TextEngine, list: &mut DisplayList) {
         let Some(root) = self.root else {
@@ -162,21 +183,7 @@ impl Scene {
             let raw_transform = style.transform();
             let pushed_transform = !raw_transform.is_identity();
             if pushed_transform {
-                // CSS-standard `transform-origin: center`: pure translations pass through untouched,
-                // while scales and rotations pivot cleanly around the node's layout center.
-                let is_pure_translation = (raw_transform.m[0] - 1.0).abs() < 1e-6
-                    && raw_transform.m[1].abs() < 1e-6
-                    && raw_transform.m[2].abs() < 1e-6
-                    && (raw_transform.m[3] - 1.0).abs() < 1e-6;
-                let transform = if is_pure_translation {
-                    raw_transform
-                } else {
-                    let c = rect.center();
-                    Transform2D::translate(c.x, c.y)
-                        .then(raw_transform)
-                        .then(Transform2D::translate(-c.x, -c.y))
-                };
-                list.push_transform(transform);
+                list.push_transform(effective_node_transform(rect, raw_transform));
             }
             let pushed_opacity = style.opacity < 0.999;
             if pushed_opacity {

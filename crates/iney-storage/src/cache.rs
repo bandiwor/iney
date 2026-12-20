@@ -48,7 +48,8 @@ impl DiskCache {
         let mut access_seq = 0_u64;
         let now = now_epoch_ms();
 
-        // Re-index existing cache files on startup and prune expired entries.
+        // Re-index existing verified INYC cache files on startup and prune expired entries.
+        // Never touch or delete foreign/unrelated files residing in the same directory.
         for item in fs::read_dir(&dir)? {
             let item = item?;
             let path = item.path();
@@ -58,30 +59,27 @@ impl DiskCache {
             let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
-            if !path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("bin"))
-            {
+            let Some(stem) = owned_cache_stem(name) else {
                 continue;
-            }
+            };
             let Ok(meta) = item.metadata() else {
                 continue;
             };
             let len = meta.len();
             if len < HEADER_LEN as u64 {
-                let _ = fs::remove_file(&path);
                 continue;
             }
-            let expires_at_ms = read_expiry_header(&path).unwrap_or(0);
+            let Some(expires_at_ms) = read_expiry_header(&path) else {
+                continue;
+            };
             if expires_at_ms != 0 && now >= expires_at_ms {
                 let _ = fs::remove_file(&path);
                 continue;
             }
             access_seq += 1;
-            let stem = name.trim_end_matches(".bin").to_owned();
             total_bytes = total_bytes.saturating_add(len);
             entries.insert(
-                stem,
+                stem.to_owned(),
                 CacheMeta {
                     file_name: name.to_owned(),
                     size_bytes: len,
@@ -286,6 +284,15 @@ impl DiskCache {
             .expect("disk cache lock poisoned")
             .entries
             .len()
+    }
+}
+
+fn owned_cache_stem(name: &str) -> Option<&str> {
+    let stem = name.strip_suffix(".bin")?;
+    if stem.len() == 32 && stem.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        Some(stem)
+    } else {
+        None
     }
 }
 

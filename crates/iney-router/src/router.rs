@@ -462,27 +462,40 @@ impl Router {
         }
     }
 
-    /// Restores history state from a previously saved [`RouterSnapshot`].
+    /// Restores history state from a previously saved [`RouterSnapshot`], respecting `max_history`
+    /// while preserving the active entry.
     pub fn restore(&self, snap: &RouterSnapshot) {
         if snap.entries.is_empty() {
             return;
         }
-        let entries: Vec<RouteLocation> = snap
+        let parsed: Vec<RouteLocation> = snap
             .entries
             .iter()
             .map(|s| RouteLocation::parse(s))
             .collect();
-        let idx = snap.index.min(entries.len() - 1);
-        let active = entries[idx].clone();
-        let can_b = idx > 0;
-        let can_f = idx + 1 < entries.len();
-        let seq = {
+        let raw_idx = snap.index.min(parsed.len() - 1);
+        let (active, can_b, can_f, seq) = {
             let mut guard = self.core.write().expect("router lock poisoned");
+            let max_hist = guard.max_history.max(1);
+            let (entries, idx) = if parsed.len() > max_hist {
+                let start = if raw_idx + 1 >= max_hist {
+                    (raw_idx + 1 - max_hist).min(parsed.len() - max_hist)
+                } else {
+                    0
+                };
+                let end = (start + max_hist).min(parsed.len());
+                (parsed[start..end].to_vec(), raw_idx - start)
+            } else {
+                (parsed, raw_idx)
+            };
+            let active = entries[idx].clone();
+            let can_b = idx > 0;
+            let can_f = idx + 1 < entries.len();
             guard.history = entries;
             guard.index = idx;
             guard.last_direction = NavDirection::Initial;
             guard.nav_seq = guard.nav_seq.wrapping_add(1);
-            guard.nav_seq
+            (active, can_b, can_f, guard.nav_seq)
         };
         self.sync_signals(active, NavDirection::Initial, seq, can_b, can_f);
     }

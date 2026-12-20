@@ -31,12 +31,30 @@ pub(crate) const fn next_generation(g: NonZeroU32) -> NonZeroU32 {
 }
 
 /// Lifetime scope handle (`Option<ScopeId>` is 8 bytes via `NonZeroU32` niche optimization).
+///
+/// Strictly thread-local (`!Send + !Sync`) because scopes live in the thread-local reactive arena.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ScopeId(pub(crate) SlotId);
+pub struct ScopeId(pub(crate) SlotId, pub(crate) PhantomData<*const ()>);
+
+impl ScopeId {
+    #[inline]
+    pub(crate) const fn new(id: SlotId) -> Self {
+        Self(id, PhantomData)
+    }
+}
 
 /// Identifier of an effect / memo computation node (`Option<EffectId>` is 8 bytes).
+///
+/// Strictly thread-local (`!Send + !Sync`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct EffectId(pub(crate) SlotId);
+pub struct EffectId(pub(crate) SlotId, pub(crate) PhantomData<*const ()>);
+
+impl EffectId {
+    #[inline]
+    pub(crate) const fn new(id: SlotId) -> Self {
+        Self(id, PhantomData)
+    }
+}
 
 const _: () = {
     assert!(size_of::<SlotId>() == 8);
@@ -48,10 +66,18 @@ const _: () = {
     assert!(size_of::<Option<Signal<u32>>>() == 8);
 };
 
-/// Copyable handle to a reactive value stored in the thread-local reactive arena.
+/// Copyable thread-local handle (`!Send + !Sync`) to a reactive value stored in the reactive arena.
+///
+/// To update a signal from background threads, create a [`SignalSender<T>`] via [`Signal::sender`].
+///
+/// ```compile_fail
+/// use iney_reactive::create_signal;
+/// let sig = create_signal(1_i32);
+/// std::thread::spawn(move || sig.set(2));
+/// ```
 pub struct Signal<T: 'static> {
     pub(crate) id: SlotId,
-    pub(crate) _marker: PhantomData<fn() -> T>,
+    pub(crate) _marker: PhantomData<*const T>,
 }
 
 impl<T: 'static> Clone for Signal<T> {
@@ -79,10 +105,10 @@ impl<T: 'static> fmt::Debug for Signal<T> {
     }
 }
 
-/// Read-only view of a `Signal<T>` or `Memo<T>`.
+/// Read-only thread-local view (`!Send + !Sync`) of a `Signal<T>` or `Memo<T>`.
 pub struct ReadSignal<T: 'static> {
     pub(crate) id: SlotId,
-    pub(crate) _marker: PhantomData<fn() -> T>,
+    pub(crate) _marker: PhantomData<*const T>,
 }
 
 impl<T: 'static> Clone for ReadSignal<T> {
@@ -204,11 +230,21 @@ pub fn with_scope<R>(scope_id: ScopeId, f: impl FnOnce() -> R) -> R {
     result
 }
 
-/// Disposes `scope_id` and all signals, effects, and child scopes owned by it.
-pub fn dispose_scope(scope_id: ScopeId) {
+/// Registers a cleanup callback executed automatically when the current reactive scope is disposed.
+pub fn on_cleanup(f: impl FnOnce() + 'static) {
     STORE.with(|s| {
-        s.borrow_mut().dispose_scope(scope_id);
+        let mut store = s.borrow_mut();
+        let scope = store.current_scope;
+        store.add_cleanup(scope, Box::new(f));
     });
+}
+
+/// Disposes `scope_id` and all signals, effects, cleanups, and child scopes owned by it.
+pub fn dispose_scope(scope_id: ScopeId) {
+    let cleanups = STORE.with(|s| s.borrow_mut().dispose_scope(scope_id));
+    for cleanup in cleanups {
+        cleanup();
+    }
 }
 
 /// Creates a reactive `Signal<T>` in the current scope.
@@ -489,5 +525,34 @@ mod tests {
         let applied = drain_cross_thread_updates();
         assert_eq!(applied, 1);
         assert_eq!(msg.get(), "from-worker");
+    }
+
+    #[test]
+    fn reactive_regressions_r2_r3_and_scope_cleanups() {
+        reset_runtime();
+
+        // R2: Late cross-thread `sender.update` after scope disposal is safely ignored.
+        let (scope, tx) = create_scope(|_| create_signal(1_i32).sender());
+        tx.update(|v| *v += 1);
+        dispose_scope(scope);
+        drain_cross_thread_updates();
+
+        // R3: Nested write inside `with()` preserves the new value and keeps subscribers consistent.
+        let s = create_signal(1_i32);
+        let seen = Rc::new(Cell::new(0));
+        let out = Rc::clone(&seen);
+        create_effect(move || out.set(s.get()));
+        s.with(|v| s.set(v + 1));
+        assert_eq!((s.get(), seen.get()), (2, 2));
+
+        // Scope `on_cleanup` executes automatically upon disposal.
+        let cleaned = Rc::new(Cell::new(false));
+        let cl = Rc::clone(&cleaned);
+        let (c_scope, ()) = create_scope(|_| {
+            on_cleanup(move || cl.set(true));
+        });
+        assert!(!cleaned.get());
+        dispose_scope(c_scope);
+        assert!(cleaned.get());
     }
 }
