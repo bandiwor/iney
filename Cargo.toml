@@ -75,9 +75,39 @@ symphonia = { version = "0.6", default-features = false, features = ["opt-simd",
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 webpki-roots = "1.0"
 
+[profile.dev]
+opt-level = 0
+debug = "line-tables-only"
+incremental = true
+
+# Proc-macros and build scripts don't need debuginfo in dev/test builds.
+[profile.dev.build-override]
+opt-level = 0
+debug = false
+
+# Compile third-party crates once with optimizations and without DWARF debuginfo:
+# cuts link time & disk I/O across incremental rebuilds and accelerates headless
+# UI/PNG/font/audio/TLS tests (inherited automatically by `[profile.test]`).
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
 [profile.release]
 opt-level = 3
 lto = "thin"
+strip = "symbols"
+panic = "abort"
+
+# Distribution profile (`cargo build --profile dist`): full fat LTO + single CGU
+# for maximum runtime throughput and smallest stripped binaries.
+[profile.dist]
+inherits = "release"
+opt-level = 3
+lto = "fat"
 codegen-units = 1
 strip = "symbols"
 panic = "abort"
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
