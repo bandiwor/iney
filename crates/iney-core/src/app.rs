@@ -360,7 +360,7 @@ pub mod desktop {
         let phys_h = initial_size.height.round().max(1.0) as u32;
 
         let mut renderer = if !force_cpu && platform.supports_dmabuf() {
-            match VulkanRenderer::new(phys_w, phys_h, 1.0, true) {
+            match VulkanRenderer::new_for_window(phys_w, phys_h, 1.0, true) {
                 Ok(vk) if vk.supports_dmabuf_export() => ActiveRenderer::VulkanDmabuf {
                     vk,
                     wl_buffers: [None, None, None],
@@ -373,7 +373,7 @@ pub mod desktop {
                 },
             }
         } else if !force_cpu {
-            match VulkanRenderer::new(phys_w, phys_h, 1.0, false) {
+            match VulkanRenderer::new_for_window(phys_w, phys_h, 1.0, false) {
                 Ok(vk) => ActiveRenderer::VulkanShm { vk },
                 Err(_) => ActiveRenderer::Cpu {
                     cpu: CpuRenderer::new(phys_w, phys_h, 1.0),
@@ -615,12 +615,19 @@ pub mod desktop {
                         ..
                     } => {
                         if *size == (pw, ph) {
-                            (0..wl_buffers.len()).find_map(|offset| {
-                                let idx = (*next_slot + offset) % wl_buffers.len();
-                                let busy =
-                                    wl_buffers[idx].is_some_and(|id| platform.is_buffer_busy(id));
-                                (!busy).then_some(idx)
-                            })
+                            // Reuse any already-allocated free slot first; only grow the DMA-BUF
+                            // swapchain ring when the compositor still holds every existing buffer.
+                            (0..wl_buffers.len())
+                                .filter_map(|offset| {
+                                    let idx = (*next_slot + offset) % wl_buffers.len();
+                                    let busy = wl_buffers[idx]
+                                        .is_some_and(|id| platform.is_buffer_busy(id));
+                                    (!busy).then_some(idx)
+                                })
+                                .min_by_key(|&idx| {
+                                    let unallocated = wl_buffers[idx].is_none();
+                                    (unallocated, if unallocated { idx } else { 0 })
+                                })
                         } else {
                             for b in wl_buffers.iter_mut() {
                                 if let Some(old_id) = b.take() {
@@ -667,9 +674,11 @@ pub mod desktop {
                             next_slot,
                             ..
                         } => {
-                            vk.resize(Size::new(pw as f32, ph as f32), scale);
-                            vk.set_active_target(cur_slot);
-                            text_engine.sync_atlases(vk);
+                            vk.try_resize(Size::new(pw as f32, ph as f32), scale)?;
+                            vk.prepare_target(cur_slot)?;
+                            if display_list.has_textured_quads() {
+                                text_engine.sync_atlases(vk);
+                            }
                             let stats = vk.render(&display_list)?;
 
                             let buf_id = if let Some(id) = wl_buffers[cur_slot] {
@@ -700,8 +709,10 @@ pub mod desktop {
                             stats
                         }
                         ActiveRenderer::VulkanShm { vk } => {
-                            vk.resize(Size::new(pw as f32, ph as f32), scale);
-                            text_engine.sync_atlases(vk);
+                            vk.try_resize(Size::new(pw as f32, ph as f32), scale)?;
+                            if display_list.has_textured_quads() {
+                                text_engine.sync_atlases(vk);
+                            }
                             let stats = vk.render(&display_list)?;
                             platform.present_shm_with(window_id, pw, ph, |dst| {
                                 vk.readback_bgra8_into(dst)
@@ -710,7 +721,9 @@ pub mod desktop {
                         }
                         ActiveRenderer::Cpu { cpu } => {
                             cpu.resize(Size::new(pw as f32, ph as f32), scale);
-                            text_engine.sync_atlases(cpu);
+                            if display_list.has_textured_quads() {
+                                text_engine.sync_atlases(cpu);
+                            }
                             let stats = cpu.render(&display_list)?;
                             platform.present_shm_rgba8(window_id, pw, ph, cpu.pixels_rgba8())?;
                             stats

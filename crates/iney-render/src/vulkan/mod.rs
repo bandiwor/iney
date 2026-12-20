@@ -136,9 +136,10 @@ pub struct VulkanRenderer {
     r8_atlas_img: GpuImage,
     rgba_atlas_img: GpuImage,
 
-    // Triple-buffered render targets (exportable as DMA-BUF when `export_dmabuf == true`,
-    // guaranteeing flicker-free fullscreen direct scanout with wl_buffer::release tracking).
-    targets: [GpuImage; 3],
+    // Up to 3 swapchain render targets (allocated eagerly for `new`, or on-demand 1->3 for
+    // `new_for_window` when the compositor still holds existing DMA-BUF buffers).
+    targets: Vec<GpuImage>,
+    on_demand: bool,
     active_target: usize,
     export_dmabuf: bool,
 
@@ -224,7 +225,7 @@ impl VulkanRenderer {
         self.export_dmabuf
     }
 
-    /// Returns the exported DMA-BUF descriptor of the active swapchain target (`slot 0` or `1`).
+    /// Returns the exported DMA-BUF descriptor of swapchain `slot`, if allocated.
     pub fn dmabuf_target(&self, slot: usize) -> Option<ExportedDmabuf> {
         let img = self.targets.get(slot)?;
         let fd = img.dmabuf_fd.as_ref()?.as_raw_fd();
@@ -238,9 +239,129 @@ impl VulkanRenderer {
         })
     }
 
-    /// Selects which triple-buffered swapchain slot (`0`, `1`, or `2`) will be rendered next.
+    /// Selects an already-allocated swapchain slot. For [`Self::new_for_window`], call
+    /// [`Self::prepare_target`] to grow the swapchain ring on demand.
     pub fn set_active_target(&mut self, slot: usize) {
         self.active_target = slot % self.targets.len();
+    }
+
+    /// Ensures swapchain target `slot` (`0..3`) is allocated and makes it active.
+    pub fn prepare_target(&mut self, slot: usize) -> io::Result<()> {
+        if slot >= 3 {
+            return Err(io::Error::other("invalid Vulkan swapchain slot"));
+        }
+        while self.targets.len() <= slot {
+            let image = create_render_target(
+                self.device,
+                &self.fns,
+                &self.mem_props,
+                self.width,
+                self.height,
+                self.targets[0].format,
+                self.export_dmabuf,
+            )?;
+            self.targets.push(image);
+        }
+        self.active_target = slot;
+        Ok(())
+    }
+
+    /// Resizes swapchain targets, allocating the replacement ring before destroying old images.
+    /// Keeps existing glyph/image atlases intact and defers blur target allocation until needed.
+    pub fn try_resize(&mut self, physical_size: Size, scale_factor: f32) -> io::Result<()> {
+        let w = (physical_size.width.round() as u32).max(1);
+        let h = (physical_size.height.round() as u32).max(1);
+        if w != self.width || h != self.height {
+            // SAFETY: waiting idle so no in-flight commands reference old render targets.
+            check("vkDeviceWaitIdle", unsafe {
+                (self.fns.device_wait_idle)(self.device)
+            })?;
+            let count = if self.on_demand { 1 } else { 3 };
+            let target_format = self.targets[0].format;
+            let mut next = Vec::with_capacity(3);
+            for _ in 0..count {
+                match create_render_target(
+                    self.device,
+                    &self.fns,
+                    &self.mem_props,
+                    w,
+                    h,
+                    target_format,
+                    self.export_dmabuf,
+                ) {
+                    Ok(img) => next.push(img),
+                    Err(err) => {
+                        for img in &next {
+                            destroy_gpu_image(self.device, &self.fns, img);
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+            for old in &self.targets {
+                destroy_gpu_image(self.device, &self.fns, old);
+            }
+            self.targets = next;
+            if self.on_demand || self.active_target >= self.targets.len() {
+                self.active_target = 0;
+            }
+            self.width = w;
+            self.height = h;
+            self.update_descriptors();
+        }
+        self.scale_factor = scale_factor.max(0.5);
+        Ok(())
+    }
+
+    fn ensure_blur(&mut self) -> io::Result<()> {
+        let bw = (self.width / 2).max(1);
+        let bh = (self.height / 2).max(1);
+        if (self.blur_ping.width, self.blur_ping.height) == (bw, bh)
+            && self.blur_ping.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+        {
+            return Ok(());
+        }
+        let make = || {
+            create_gpu_image(
+                self.device,
+                &self.fns,
+                &self.mem_props,
+                bw,
+                bh,
+                VK_FORMAT_R8G8B8A8_SRGB,
+                VK_IMAGE_TILING_OPTIMAL,
+                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                false,
+            )
+        };
+        let down_img = make()?;
+        let up_img = match make() {
+            Ok(img) => img,
+            Err(err) => {
+                destroy_gpu_image(self.device, &self.fns, &down_img);
+                return Err(err);
+            }
+        };
+        // Previous submission already completed on its fence; transition only the new blur images
+        // so existing glyph/image atlases remain untouched.
+        destroy_gpu_image(self.device, &self.fns, &self.blur_ping);
+        destroy_gpu_image(self.device, &self.fns, &self.blur_pong);
+        self.blur_ping = down_img;
+        self.blur_pong = up_img;
+        self.record_and_submit(|fns, cmd| {
+            for img in [&self.blur_ping, &self.blur_pong] {
+                cmd_transition(
+                    fns,
+                    cmd,
+                    img.image,
+                    VK_IMAGE_LAYOUT_UNDEFINED,
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                );
+            }
+        })?;
+        self.blur_ping.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        self.blur_pong.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        Ok(())
     }
 
     fn flush_staging(&self) -> io::Result<()> {
@@ -371,10 +492,11 @@ impl VulkanRenderer {
     }
 
     fn recreate_staging_buffer(&mut self, min_size: u64) -> io::Result<()> {
-        // SAFETY: waiting idle before freeing staging buffer.
-        unsafe { (self.fns.device_wait_idle)(self.device) };
-        destroy_gpu_buffer(self.device, &self.fns, &self.staging_buf);
-        self.staging_buf = create_host_buffer(
+        // SAFETY: waiting idle before replacing staging buffer.
+        check("vkDeviceWaitIdle", unsafe {
+            (self.fns.device_wait_idle)(self.device)
+        })?;
+        let next = create_host_buffer(
             self.device,
             &self.fns,
             &self.mem_props,
@@ -382,14 +504,17 @@ impl VulkanRenderer {
             VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
             true,
         )?;
+        destroy_gpu_buffer(self.device, &self.fns, &self.staging_buf);
+        self.staging_buf = next;
         Ok(())
     }
 
     fn recreate_instance_buffer(&mut self, min_size: u64) -> io::Result<()> {
-        // SAFETY: waiting idle before freeing instance SSBO.
-        unsafe { (self.fns.device_wait_idle)(self.device) };
-        destroy_gpu_buffer(self.device, &self.fns, &self.instance_buf);
-        self.instance_buf = create_host_buffer(
+        // SAFETY: waiting idle before replacing instance SSBO.
+        check("vkDeviceWaitIdle", unsafe {
+            (self.fns.device_wait_idle)(self.device)
+        })?;
+        let next = create_host_buffer(
             self.device,
             &self.fns,
             &self.mem_props,
@@ -397,6 +522,8 @@ impl VulkanRenderer {
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
             false,
         )?;
+        destroy_gpu_buffer(self.device, &self.fns, &self.instance_buf);
+        self.instance_buf = next;
         Ok(())
     }
 
@@ -614,87 +741,7 @@ impl VulkanRenderer {
 
 impl RenderBackend for VulkanRenderer {
     fn resize(&mut self, physical_size: Size, scale_factor: f32) {
-        let w = (physical_size.width.round() as u32).max(1);
-        let h = (physical_size.height.round() as u32).max(1);
-        self.scale_factor = scale_factor.max(0.5);
-        if w == self.width && h == self.height {
-            return;
-        }
-        // SAFETY: ensuring no GPU work references old targets before recreation.
-        unsafe { (self.fns.device_wait_idle)(self.device) };
-
-        let target_format = self.targets[0].format;
-        for t in &self.targets {
-            destroy_gpu_image(self.device, &self.fns, t);
-        }
-        destroy_gpu_image(self.device, &self.fns, &self.blur_ping);
-        destroy_gpu_image(self.device, &self.fns, &self.blur_pong);
-
-        if let (Ok(t0), Ok(t1), Ok(t2)) = (
-            create_render_target(
-                self.device,
-                &self.fns,
-                &self.mem_props,
-                w,
-                h,
-                target_format,
-                self.export_dmabuf,
-            ),
-            create_render_target(
-                self.device,
-                &self.fns,
-                &self.mem_props,
-                w,
-                h,
-                target_format,
-                self.export_dmabuf,
-            ),
-            create_render_target(
-                self.device,
-                &self.fns,
-                &self.mem_props,
-                w,
-                h,
-                target_format,
-                self.export_dmabuf,
-            ),
-        ) {
-            self.targets = [t0, t1, t2];
-            self.width = w;
-            self.height = h;
-        }
-
-        let bw = (w / 2).max(1);
-        let bh = (h / 2).max(1);
-        if let (Ok(ping), Ok(pong)) = (
-            create_gpu_image(
-                self.device,
-                &self.fns,
-                &self.mem_props,
-                bw,
-                bh,
-                VK_FORMAT_R8G8B8A8_SRGB,
-                VK_IMAGE_TILING_OPTIMAL,
-                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-                false,
-            ),
-            create_gpu_image(
-                self.device,
-                &self.fns,
-                &self.mem_props,
-                bw,
-                bh,
-                VK_FORMAT_R8G8B8A8_SRGB,
-                VK_IMAGE_TILING_OPTIMAL,
-                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-                false,
-            ),
-        ) {
-            self.blur_ping = ping;
-            self.blur_pong = pong;
-            let _ = self.transition_initial_textures();
-        }
-        self.update_descriptors();
+        let _ = self.try_resize(physical_size, scale_factor);
     }
 
     fn upload_texture(
@@ -940,6 +987,10 @@ impl RenderBackend for VulkanRenderer {
         let start = Instant::now();
         let batches = self.encode_display_list(list);
         let total_instances = self.staged_instances.len() as u32;
+
+        if batches.iter().any(|batch| batch.2.is_some()) {
+            self.ensure_blur()?;
+        }
 
         // Upload staged instances into persistent host-coherent SSBO, growing dynamically if needed.
         if !self.staged_instances.is_empty() {
@@ -1296,5 +1347,58 @@ mod tests {
         let rgba = vk.readback_rgba8().expect("readback");
         let idx = (358 * 420 + 398) * 4;
         assert_eq!(&rgba[idx..idx + 4], &[255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn live_vulkan_on_demand_grows_targets_ssbo_and_blur_lazily() {
+        let Ok(mut vk) = VulkanRenderer::new_for_window(160, 120, 1.0, true) else {
+            return;
+        };
+        assert_eq!(vk.targets.len(), 1);
+        assert_eq!((vk.blur_ping.width, vk.blur_ping.height), (1, 1));
+        if vk.supports_dmabuf_export() {
+            assert!(vk.dmabuf_target(0).is_some());
+            assert!(vk.dmabuf_target(1).is_none());
+        }
+
+        // Grow swapchain ring on demand to slots 1 and 2.
+        vk.prepare_target(1).expect("prepare slot 1");
+        vk.prepare_target(2).expect("prepare slot 2");
+        assert_eq!(vk.targets.len(), 3);
+        if vk.supports_dmabuf_export() {
+            assert!(vk.dmabuf_target(2).is_some());
+        }
+
+        // First blur allocates half-resolution blur targets lazily and survives resize.
+        let mut list = DisplayList::default();
+        list.clear(Color::from_hex(0x0010_141E));
+        for i in 0..70 {
+            list.push_solid_quad(
+                Rect::new((i % 10) as f32 * 10.0, (i / 10) as f32 * 10.0, 8.0, 8.0),
+                Corners::ZERO,
+                Color::WHITE,
+                Color::TRANSPARENT,
+                0.0,
+            );
+        }
+        list.push_backdrop_blur(BackdropBlur {
+            bounds: Rect::new(20.0, 20.0, 80.0, 40.0),
+            corners: Corners::all(6.0),
+            radius: 6.0,
+            tint: Color::WHITE.with_alpha(0.15),
+        });
+        let stats = vk
+            .render(&list)
+            .expect("render with lazy SSBO growth + blur");
+        assert_eq!(stats.instances, 71);
+        assert_eq!((vk.blur_ping.width, vk.blur_ping.height), (80, 60));
+
+        // Resize collapses ring back to 1 target and recreates blur lazily on next blur render.
+        vk.try_resize(Size::new(200.0, 140.0), 1.0)
+            .expect("try_resize");
+        assert_eq!(vk.targets.len(), 1);
+        assert_eq!((vk.blur_ping.width, vk.blur_ping.height), (80, 60));
+        vk.render(&list).expect("render after resize");
+        assert_eq!((vk.blur_ping.width, vk.blur_ping.height), (100, 70));
     }
 }

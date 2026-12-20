@@ -22,6 +22,40 @@ impl VulkanRenderer {
         scale_factor: f32,
         export_dmabuf: bool,
     ) -> io::Result<Self> {
+        Self::init(
+            physical_width,
+            physical_height,
+            scale_factor,
+            export_dmabuf,
+            false,
+        )
+    }
+
+    /// Creates a low-VRAM windowed renderer starting with a single render target, compact SSBO/staging
+    /// buffers, and `1×1` blur placeholders. Additional swapchain slots are allocated on demand via
+    /// [`Self::prepare_target`] only when the compositor still holds existing buffers.
+    pub fn new_for_window(
+        physical_width: u32,
+        physical_height: u32,
+        scale_factor: f32,
+        export_dmabuf: bool,
+    ) -> io::Result<Self> {
+        Self::init(
+            physical_width,
+            physical_height,
+            scale_factor,
+            export_dmabuf,
+            true,
+        )
+    }
+
+    fn init(
+        physical_width: u32,
+        physical_height: u32,
+        scale_factor: f32,
+        export_dmabuf: bool,
+        on_demand: bool,
+    ) -> io::Result<Self> {
         let lib = VkLib::load().ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "libvulkan.so.1 not available")
         })?;
@@ -431,13 +465,14 @@ impl VulkanRenderer {
         })?;
         let [sdf_desc_set, blur_desc_down, blur_desc_up] = desc_sets;
 
-        // Growable host-coherent instance SSBO (starts at 1 MiB for 8k instances) +
-        // CPU-cached growable staging buffer for fast atlas uploads and GPU->CPU readback.
+        // Growable host-coherent instance SSBO and CPU-cached staging buffer
+        // (start compact in `on_demand` window mode to minimize idle GTT/VRAM).
+        let initial_instances = if on_demand { 64 } else { INITIAL_INSTANCES };
         let instance_buf = create_host_buffer(
             device,
             &fns,
             &mem_props,
-            (INITIAL_INSTANCES * size_of::<GpuInstance>()) as u64,
+            (initial_instances * size_of::<GpuInstance>()) as u64,
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
             false,
         )?;
@@ -445,7 +480,7 @@ impl VulkanRenderer {
             device,
             &fns,
             &mem_props,
-            512 * 1024,
+            if on_demand { 4096 } else { 512 * 1024 },
             VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
             true,
         )?;
@@ -478,14 +513,22 @@ impl VulkanRenderer {
             false,
         )?;
 
-        let target0 =
-            create_render_target(device, &fns, &mem_props, w, h, target_format, use_dmabuf)?;
-        let target1 =
-            create_render_target(device, &fns, &mem_props, w, h, target_format, use_dmabuf)?;
-        let target2 =
-            create_render_target(device, &fns, &mem_props, w, h, target_format, use_dmabuf)?;
-        let blur_w = (w / 2).max(1);
-        let blur_h = (h / 2).max(1);
+        let target_count = if on_demand { 1 } else { 3 };
+        let mut targets = Vec::with_capacity(3);
+        for _ in 0..target_count {
+            targets.push(create_render_target(
+                device,
+                &fns,
+                &mem_props,
+                w,
+                h,
+                target_format,
+                use_dmabuf,
+            )?);
+        }
+        // Keep 1x1 sampled placeholders until a display list first requests `BackdropBlur`.
+        let blur_w = 1;
+        let blur_h = 1;
         let blur_down_img = create_gpu_image(
             device,
             &fns,
@@ -537,7 +580,8 @@ impl VulkanRenderer {
             staging_buf,
             r8_atlas_img,
             rgba_atlas_img,
-            targets: [target0, target1, target2],
+            targets,
+            on_demand,
             active_target: 0,
             export_dmabuf: use_dmabuf,
             blur_ping: blur_down_img,
@@ -545,7 +589,7 @@ impl VulkanRenderer {
             width: w,
             height: h,
             scale_factor: scale_factor.max(0.5),
-            staged_instances: Vec::with_capacity(512),
+            staged_instances: Vec::with_capacity(if on_demand { 64 } else { 512 }),
         };
 
         renderer.transition_initial_textures()?;

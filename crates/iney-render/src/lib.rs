@@ -246,6 +246,7 @@ pub struct DisplayList {
     pub borders: Vec<QuadBorder>,
     pub shadows: Vec<BoxShadow>,
     pub corners: Vec<Corners>,
+    has_textured_quads: bool,
 }
 
 impl DisplayList {
@@ -256,10 +257,19 @@ impl DisplayList {
         self.borders.clear();
         self.shadows.clear();
         self.corners.clear();
+        self.has_textured_quads = false;
+    }
+
+    #[inline]
+    pub fn has_textured_quads(&self) -> bool {
+        self.has_textured_quads
     }
 
     #[inline]
     pub fn push(&mut self, cmd: RenderCmd) {
+        if matches!(cmd, RenderCmd::TexturedQuad { .. }) {
+            self.has_textured_quads = true;
+        }
         self.commands.push(cmd);
     }
 
@@ -372,6 +382,7 @@ impl DisplayList {
 
     #[inline]
     pub fn push_textured_quad(&mut self, quad: TexturedQuad) {
+        self.has_textured_quads = true;
         let corners = if quad.corners.max_radius() > 0.01 {
             self.corners.push(quad.corners);
             NonZeroU32::new(self.corners.len() as u32).map(CornersId)
