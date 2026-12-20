@@ -2,8 +2,10 @@
 //!
 //! - **Linux:** pure-Rust Wayland wire protocol (zero `libwayland-client` dependency) + dynamic
 //!   `libxkbcommon` + XDG Desktop Portal.
-//! - **Windows / macOS / Android:** clean trait contracts compiled into the crate so upper layers
-//!   remain 100% OS-agnostic (including mobile lifecycle and safe-area insets).
+//! - **Windows:** pure-Rust Win32 backend via raw `extern "system"` FFI (Per-Monitor DPI v2, CSD +
+//!   Windows 11 DWM, `MsgWaitForMultipleObjectsEx`, IMM32 IME, `CF_UNICODETEXT` clipboard, `WM_DROPFILES`).
+//! - **macOS / Android:** clean trait contracts compiled into the crate so upper layers remain
+//!   100% OS-agnostic (including mobile lifecycle and safe-area insets).
 
 use std::io;
 use std::num::NonZeroU32;
