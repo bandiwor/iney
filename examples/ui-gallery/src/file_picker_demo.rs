@@ -1,8 +1,8 @@
 //! Interactive showcase card for the flexible `iney-ui` File & Folder Picker.
 
-use iney_core::{View, col, row, text, text_reactive};
-use iney_reactive::Signal;
-use iney_ui::{
+use iney::core::{View, col, row, text, text_reactive};
+use iney::reactive::Signal;
+use iney::ui::{
     ButtonSize, ButtonVariant, FileDialogConfig, FileFilter, FileSelectionMode, Theme, button, card,
 };
 

@@ -1,0 +1,56 @@
+//! Curated, conflict-free prelude for `iney` applications.
+//!
+//! `use iney::prelude::*;` imports the core reactive, layout, math, component, and application
+//! types along with whichever optional subsystems (`ui`, `dsl`, `router`, `i18n`, `storage`) are
+//! enabled in `Cargo.toml`.
+
+pub use crate::app::{App, AppContext, PerfTelemetry, Shell, WindowConfig};
+
+pub use iney_core::headless::{
+    Disclosure, FieldValidation, NavOrientation, RovingAction, RovingNav, SelectionKind,
+    SelectionState,
+};
+pub use iney_core::{
+    Align, AnchorPlacement, Component, DisplayMode, GridTrack, ImageFrame, Justify, Length, NodeId,
+    Overflow, Role, Scene, View, col, context_provider, grid, image_canvas, modal_dialog, popover,
+    render_component, rich_text, row, scoped_view, scroll_x, scroll_y, stack, text, text_input,
+    text_reactive, virtual_list,
+};
+
+pub use iney_math::{Color, Corners, Edges, Point, Rect, Size, Transform2D, Vec2};
+pub use iney_platform::{ColorScheme, CursorShape, Key, Modifiers, SystemPreferences};
+pub use iney_reactive::{
+    ActionState, AsyncAction, Memo, ReadSignal, Resource, ResourceState, ScopeId, Signal, batch,
+    create_async_action, create_effect, create_memo, create_resource, create_scope, create_signal,
+    current_scope, dispose_scope, on_cleanup, provide_context, try_use_context, untrack,
+    use_context, with_scope,
+};
+
+#[cfg(feature = "ui")]
+pub use crate::app::ToastController;
+#[cfg(feature = "ui")]
+pub use iney_ui::{
+    ButtonSize, ButtonVariant, Theme, ThemeMode, ThemeTokens, ToastItem, ToastTone, badge, button,
+    card, checkbox, divider, icon_button, kbd, progress, slider, switch, titlebar,
+};
+
+#[cfg(all(feature = "dsl", feature = "i18n"))]
+pub use crate::include_locales;
+#[cfg(feature = "dsl")]
+pub use crate::{component, include_ui, ui};
+
+#[cfg(feature = "router")]
+pub use iney_router::{
+    DeepLinkPolicy, NavDirection, NavOutcome, RouteLocation, RoutePanel, Router, RouterSnapshot,
+    TransitionKind, TransitionSpec, TypedRoute, TypedRouter, router_outlet, router_outlet_dynamic,
+};
+
+#[cfg(feature = "i18n")]
+pub use crate::app::t;
+#[cfg(feature = "i18n")]
+pub use iney_i18n::{
+    ArgValue, Args, Catalog, I18n, LocaleId, ScopedI18n, TextDirection, i18n_args,
+};
+
+#[cfg(feature = "storage")]
+pub use iney_storage::{AppDirs, DiskCache, KvStore, persisted_signal};

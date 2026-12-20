@@ -1,0 +1,27 @@
+{
+  "hero": {
+    "title": "iney-dsl Mini Workspace",
+    "subtitle": "Sass-style .iney + inline ui! + iney-router + iney-storage — 0 B DSL overhead."
+  },
+  "stat": {
+    "tasks": "Active Tasks",
+    "tasks_hint": "Persisted & CLDR plural",
+    "files": "Attached Files",
+    "files_hint": "Via file_dialog",
+    "frame": "Frame Time",
+    "frame_hint": "Live telemetry"
+  },
+  "task": {
+    "title": "Task Detail & Deep Links",
+    "subtitle": "Demonstrates dynamic :id path params, ?query strings, and Back/Forward spring transitions."
+  },
+  "storage": {
+    "title": "Local Storage & Disk Cache",
+    "subtitle": "Atomic JSON KvStore + schema migrations + bounded LRU DiskCache persisted to XDG dirs."
+  },
+  "tasks_status": "{n, plural, =0 {No tasks queued yet} one {# task in your queue} other {# tasks in your queue}}",
+  "milestone": "Sprint ready! Tags:",
+  "footer": {
+    "hint": "closes modal overlays"
+  }
+}

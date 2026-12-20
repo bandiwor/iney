@@ -1,0 +1,7 @@
+// Level 1 screen: uses only `iney::prelude::*` + implicit Theme/I18n/Router context!
+col(w = 100%, padding = 16px, gap = 12px)
+    card(title = @t("home.title"), gap = 10px)
+        text(@t("notes.count", n = note_count.get()), font_size = 14px)
+        row(gap = 8px)
+            button(@t("home.open_settings"), variant = primary, aria_label = "Open Settings", @nav = "/settings")
+            button(@t("home.notify"), variant = secondary, aria_label = "Notify", @click = toasts.success("Saved!"))

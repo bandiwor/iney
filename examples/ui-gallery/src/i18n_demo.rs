@@ -1,10 +1,10 @@
 //! Interactive showcase card for the reactive `iney-i18n` crate in `iney-ui-gallery`.
 
-use iney_core::{View, col, grid, row, text, text_reactive};
-use iney_i18n::{Catalog, I18n, ListStyle, RelativeStyle, i18n_args};
-use iney_reactive::create_signal;
-use iney_text::TextWrap;
-use iney_ui::{ButtonSize, ButtonVariant, Theme, button, card, number_stepper, segmented_control};
+use iney::core::{View, col, grid, row, text, text_reactive};
+use iney::i18n::{Catalog, I18n, ListStyle, RelativeStyle, i18n_args};
+use iney::reactive::create_signal;
+use iney::text::TextWrap;
+use iney::ui::{ButtonSize, ButtonVariant, Theme, button, card, number_stepper, segmented_control};
 
 const EN_JSON: &str = r#"{
     "@brand": "iney",
@@ -116,8 +116,8 @@ pub fn build_i18n_card(theme: Theme) -> View {
             .py(6.0)
             .rounded(8.0)
             .align_center()
-            .cursor(iney_platform::CursorShape::Pointer)
-            .role(iney_core::Role::Button)
+            .cursor(iney::platform::CursorShape::Pointer)
+            .role(iney::core::Role::Button)
             .aria_label(format!("Locale {tag}"))
             .bind_hover_bg(move || {
                 let t = theme.get();
@@ -365,7 +365,7 @@ pub fn build_i18n_card(theme: Theme) -> View {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iney_i18n::LocaleId;
+    use iney::i18n::LocaleId;
 
     #[test]
     fn demo_catalog_passes_i18n_audit_with_zero_missing_keys_or_placeholder_mismatches() {

@@ -1,7 +1,7 @@
 // Reusable KPI stat tile component — compiled from `.iney` with zero runtime overhead.
 col(padding = (12px, 14px), gap = 6px, rounded = 12px, bg = @theme.get().surface_elevated, border = @(1px, theme.get().border_subtle))
     row(w = 100%, align = center, justify = between)
-        text(@tr(loc, label_key), font_size = 11.5px, font_weight = 650, color = @theme.get().text_muted)
+        text(@t(label_key), font_size = 11.5px, font_weight = 650, color = @theme.get().text_muted)
         row(size = 8px, rounded = 999px, bg = accent_dot)
     text(@value_fn(), font_size = 20px, font_weight = 700, font_family = "monospace", color = @theme.get().text)
-    text(@tr(loc, hint_key), font_size = 11px, color = @theme.get().text_muted)
+    text(@t(hint_key), font_size = 11px, color = @theme.get().text_muted)

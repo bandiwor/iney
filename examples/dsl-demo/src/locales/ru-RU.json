@@ -1,0 +1,27 @@
+{
+  "hero": {
+    "title": "Мини-пространство iney-dsl",
+    "subtitle": "Sass .iney + инлайн ui! + iney-router + iney-storage — 0 Б оверхеда DSL."
+  },
+  "stat": {
+    "tasks": "Активные задачи",
+    "tasks_hint": "На диске + CLDR",
+    "files": "Прикреплено файлов",
+    "files_hint": "Через file_dialog",
+    "frame": "Время кадра",
+    "frame_hint": "Живая телеметрия"
+  },
+  "task": {
+    "title": "Карточка задачи и Deep Links",
+    "subtitle": "Динамический параметр :id, query-строка ?tab и пружинные переходы Назад/Вперёд."
+  },
+  "storage": {
+    "title": "Хранилище и дисковый кэш",
+    "subtitle": "Атомарный JSON KvStore, миграции схемы и LRU DiskCache в системных XDG-каталогах."
+  },
+  "tasks_status": "{n, plural, =0 {Пока нет задач в очереди} one {# задача в очереди} few {# задачи в очереди} many {# задач в очереди} other {# задачи в очереди}}",
+  "milestone": "Спринт готов! Теги:",
+  "footer": {
+    "hint": "закрывает модальные окна"
+  }
+}

@@ -1,0 +1,30 @@
+// Level 3 `.iney` screen: 100% custom design system, ZERO `iney-ui` widgets!
+col(w = 100%, h = 100%, padding = 20px, gap = 14px, bg = @brand.get().canvas)
+    row(w = 100%, align = center, justify = between)
+        col(gap = 2px)
+            text("Bespoke Custom UI", font_size = 20px, font_weight = 700, color = @brand.get().ink)
+            text("Compiled with default-features = false, features = [\"dsl\"] — 0 bytes of iney-ui.", font_size = 12px, color = @brand.get().ink_muted)
+        BrandButton(label = "Toggle Palette", primary = false, @click = toggle_palette())
+
+    SurfacePanel(title = "Channel Composer")
+        slot header
+            text(@format!("Channel: {}", active_channel.get()), font_size = 12px, font_weight = 650, color = @brand.get().accent)
+
+        row(w = 100%, gap = 8px, flex_wrap = true)
+            for (idx, name) in channels.iter().enumerate()
+                row(
+                    padding = (6px, 12px),
+                    rounded = 999px,
+                    cursor = pointer,
+                    role = tab,
+                    aria_label = *name,
+                    bg = @if roving.active.get() == Some(idx) { brand.get().accent } else { brand.get().surface_hover },
+                    @click = select_channel(idx)
+                )
+                    text(*name, font_size = 12px, font_weight = 650, color = @if roving.active.get() == Some(idx) { brand.get().accent_ink } else { brand.get().ink })
+
+        ValidatedInput(placeholder = "Enter handle (min 3 chars)...", value = handle, validation = handle_validation)
+
+        row(w = 100%, align = center, justify = between)
+            text(@format!("Sent messages: {}", sent_count.get()), font_size = 12.5px, color = @brand.get().ink_muted)
+            BrandButton(label = "Send Message", primary = true, @click = submit_message())

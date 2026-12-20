@@ -1,11 +1,11 @@
-// Screen 3 (`/settings`): Live `iney-storage` inspector (`KvStore` + `DiskCache` + `persisted_signal`).
+// Screen 3 (`/settings`): Live `iney::storage` inspector (`KvStore` + `DiskCache` + `persisted_signal`).
 scroll_area
     col(w = 100%, padding = 14px, gap = 12px)
         col(gap = 4px)
             row(gap = 8px, align = center)
-                text(@tr(lang, "storage.title"), font_size = 19px, font_weight = bold, color = @theme.get().text)
-                badge("iney-storage • Atomic KV + LRU Cache", accent = true)
-            text(@tr(lang, "storage.subtitle"), font_size = 12.5px, color = @theme.get().text_muted)
+                text(@t("storage.title"), font_size = 19px, font_weight = bold, color = @theme.get().text)
+                badge("iney::storage • Atomic KV + LRU Cache", accent = true)
+            text(@t("storage.subtitle"), font_size = 12.5px, color = @theme.get().text_muted)
 
         card(title = "Persistent KV Store & Disk LRU Cache", gap = 12px)
             grid(w = 100%, auto_fit = 210px, gap = 10px)
@@ -19,7 +19,7 @@ scroll_area
 
                 col(padding = (10px, 12px), gap = 4px, rounded = 9px, bg = @theme.get().surface, border = @(1px, theme.get().border_subtle))
                     text("DiskCache Size", font_size = 11px, font_weight = 650, color = @theme.get().text_muted)
-                    text(@format_cache_size(lang, cache_bytes.get()), font_size = 18px, font_weight = 700, font_family = "monospace", color = @theme.get().text)
+                    text(@i18n.format_bytes(cache_bytes.get()), font_size = 18px, font_weight = 700, font_family = "monospace", color = @theme.get().text)
 
             col(w = 100%, padding = (10px, 12px), gap = 4px, rounded = 9px, bg = @theme.get().surface, border = @(1px, theme.get().border_subtle))
                 text("Config Path (XDG / AppDirs)", font_size = 11px, font_weight = 650, color = @theme.get().text_muted)

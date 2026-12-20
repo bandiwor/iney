@@ -1,11 +1,11 @@
-// Root shell of `iney-dsl-demo` — combines Sass `.iney` + inline `ui!` + `iney-router` + `iney-storage`.
+// Root shell of `iney-dsl-demo` — combines Sass `.iney` + inline `ui!` + `iney::App` router & storage.
 col(w = 100%, h = 100%, bg = @theme.get().bg)
     @view titlebar_view
 
-    // Router navigation & history bar (`←`, `→`, route tabs, live URI pill, RU/EN/Theme)
+    // Router navigation & history bar (`←`, `→`, route tabs, transition FX, RU/EN/Theme)
     @view nav_bar_view
 
-    // Animated `iney-router` outlet (`TransitionKind::SlideFade`)
+    // Animated `iney::router` outlet (`TransitionKind`)
     col(w = 100%, grow = 1.0)
         @view outlet_view
 
@@ -14,7 +14,7 @@ col(w = 100%, h = 100%, bg = @theme.get().bg)
         text(@format!("{} | RAM {:.1} MB | {} draws | Route: {}", telemetry.get().backend, telemetry.get().rss_mb, telemetry.get().draw_calls, loc_sig.get().to_uri_string()), font_size = 11px, font_family = "monospace", color = @theme.get().text_muted)
         row(gap = 6px, align = center)
             kbd("Esc")
-            text(@tr(lang, "footer.hint"), font_size = 11px, color = @theme.get().text_muted)
+            text(@t("footer.hint"), font_size = 11px, color = @theme.get().text_muted)
 
     // Top-layer flexible file picker modal
     @view picker_view

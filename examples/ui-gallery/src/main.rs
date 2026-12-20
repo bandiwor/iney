@@ -14,14 +14,14 @@ mod motion_tab;
 
 use std::rc::Rc;
 
-use iney_core::{
-    AnchorPlacement, Justify, Length, NodeId, PerfTelemetry, Scene, View, col, grid, row, text,
-    text_reactive,
+use iney::core::{
+    AnchorPlacement, Justify, Length, NodeId, PerfTelemetry, View, WindowCommandQueue, col, grid,
+    row, text, text_reactive,
 };
-use iney_math::Size;
-use iney_platform::{ColorScheme, WindowConfig};
-use iney_reactive::{Signal, create_effect, create_signal};
-use iney_ui::{
+use iney::platform::{ColorScheme, DecorationMode};
+use iney::prelude::App;
+use iney::reactive::{Signal, create_effect, create_signal};
+use iney::ui::{
     ButtonSize, ButtonVariant, CommandItem, FileDialogResult, MenuEntry, Theme, ThemeTokens,
     ToastItem, ToastTone, accordion_item, adaptive_split, anchored_popover, badge, button, card,
     checkbox, command_palette, dialog, field_input, file_dialog, icon_button, menu,
@@ -30,7 +30,16 @@ use iney_ui::{
     with_hover_card, with_tooltip,
 };
 
-fn build_gallery(telemetry: Signal<PerfTelemetry>, scene: &Scene) -> View {
+#[cfg(test)]
+fn build_gallery(telemetry: Signal<PerfTelemetry>, scene: &iney::core::Scene) -> View {
+    build_gallery_with(telemetry, scene.decoration_mode(), scene.window_commands())
+}
+
+fn build_gallery_with(
+    telemetry: Signal<PerfTelemetry>,
+    decoration_mode: DecorationMode,
+    window_commands: WindowCommandQueue,
+) -> View {
     let hue = create_signal(255.0_f32);
     let theme = Theme::new(ThemeTokens::dark_with_hue(255.0, false));
     let always_dark = Theme::fixed(ThemeTokens::dark_with_hue(165.0, false));
@@ -505,8 +514,8 @@ fn build_gallery(telemetry: Signal<PerfTelemetry>, scene: &Scene) -> View {
             Some(String::from("OKLCH • WCAG AA")),
             None,
             Some(theme_toolbar),
-            scene.decoration_mode(),
-            scene.window_commands(),
+            decoration_mode,
+            window_commands,
         ))
         .child(
             col()
@@ -756,57 +765,42 @@ fn build_gallery(telemetry: Signal<PerfTelemetry>, scene: &Scene) -> View {
 
 fn volume_ratio(volume: Signal<f32>) -> Signal<f32> {
     let ratio = create_signal(volume.get_untracked() / 100.0);
-    iney_reactive::create_effect(move || {
+    iney::reactive::create_effect(move || {
         ratio.set((volume.get() / 100.0).clamp(0.0, 1.0));
     });
     ratio
 }
 
-fn main() -> std::io::Result<()> {
-    let config = WindowConfig {
-        title: String::from("iney-ui — Design System Gallery"),
-        app_id: String::from("dev.iney.ui-gallery"),
-        size: Size::new(1120.0, 760.0),
-        min_size: Some(Size::new(360.0, 480.0)),
-        prefer_client_decorations: true,
-        transparent: false,
-        max_fps: None,
-    };
-
-    #[cfg(target_os = "linux")]
-    {
-        let final_stats = iney_core::app::desktop::run_window(
-            config,
-            ThemeTokens::dark(false).bg,
-            build_gallery,
-        )?;
-        println!(
-            "[iney-ui-gallery] backend={} | RSS={:.2} MB | frame={:.2} ms | draws={} | instances={}",
-            final_stats.backend,
-            final_stats.rss_mb,
-            final_stats.frame_ms,
-            final_stats.draw_calls,
-            final_stats.instances,
-        );
-        Ok(())
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = config;
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "Desktop runner currently implemented for Linux Wayland",
-        ))
-    }
+fn main() -> iney::Result<()> {
+    let final_stats = App::new("dev.iney.ui-gallery")
+        .title("iney-ui — Design System Gallery")
+        .size(1120.0, 760.0)
+        .min_size(360.0, 480.0)
+        .clear_color(ThemeTokens::dark(false).bg)
+        .run_view_with_stats(|ctx| {
+            build_gallery_with(
+                ctx.telemetry(),
+                ctx.decoration_mode(),
+                ctx.window_commands(),
+            )
+        })?;
+    println!(
+        "[iney-ui-gallery] backend={} | RSS={:.2} MB | frame={:.2} ms | draws={} | instances={}",
+        final_stats.backend,
+        final_stats.rss_mb,
+        final_stats.frame_ms,
+        final_stats.draw_calls,
+        final_stats.instances,
+    );
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iney_core::HeadlessApp;
-    use iney_math::Point;
-    use iney_reactive::reset_runtime;
+    use iney::core::{HeadlessApp, Scene};
+    use iney::math::{Point, Size};
+    use iney::reactive::reset_runtime;
 
     #[test]
     fn gallery_renders_desktop_dark_light_high_contrast_and_mobile_360px_snapshots() {
@@ -845,8 +839,8 @@ mod tests {
     fn gallery_vulkan_gpu_snapshot_renders_cleanly() {
         #[cfg(target_os = "linux")]
         {
-            use iney_render::{DisplayList, RenderBackend, VulkanRenderer};
-            use iney_text::TextEngine;
+            use iney::render::{DisplayList, RenderBackend, VulkanRenderer};
+            use iney::text::TextEngine;
 
             reset_runtime();
             let Ok(mut vk) = VulkanRenderer::new(1120, 760, 1.0, true) else {
@@ -888,7 +882,7 @@ mod tests {
 
     #[test]
     fn gallery_nested_menu_opens_and_renders_submenu_compactly() {
-        use iney_core::Role;
+        use iney::core::Role;
 
         reset_runtime();
         let mut app = HeadlessApp::new(1120, 760, 1.0, ThemeTokens::dark(false).bg, build_gallery);
@@ -962,7 +956,7 @@ mod tests {
 
     #[test]
     fn gallery_light_hover_motion_tab_and_command_palette_render_cleanly() {
-        use iney_core::{Role, reset_animations};
+        use iney::core::{Role, reset_animations};
 
         reset_runtime();
         reset_animations();
@@ -1063,7 +1057,7 @@ mod tests {
 
     #[test]
     fn gallery_tab2_adaptive_grid_fills_viewport_and_never_clips_pause_button() {
-        use iney_core::{Role, reset_animations};
+        use iney::core::{Role, reset_animations};
 
         for (w, h, out_name) in [
             (1920_u32, 900_u32, "iney-gallery-tab2-1920.png"),
@@ -1124,7 +1118,7 @@ mod tests {
 
     #[test]
     fn gallery_desktop_and_rich_tab_renders_cleanly_and_handles_interactions() {
-        use iney_core::{Role, reset_animations};
+        use iney::core::{Role, reset_animations};
 
         reset_runtime();
         reset_animations();

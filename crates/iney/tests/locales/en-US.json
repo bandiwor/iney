@@ -1,0 +1,14 @@
+{
+  "home": {
+    "title": "Notes Home",
+    "open_settings": "Open Settings",
+    "notify": "Show Toast"
+  },
+  "settings": {
+    "title": "App Settings",
+    "back": "Back Home"
+  },
+  "notes": {
+    "count": "{n, plural, =0 {No notes} one {# note} other {# notes}}"
+  }
+}

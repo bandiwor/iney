@@ -4,11 +4,11 @@
 
 use std::rc::Rc;
 
-use iney_core::{View, col, grid, row, text, text_reactive};
-use iney_platform::CursorShape;
-use iney_reactive::create_signal;
-use iney_text::TextAlign;
-use iney_ui::{
+use iney::core::{View, col, grid, row, text, text_reactive};
+use iney::platform::CursorShape;
+use iney::reactive::create_signal;
+use iney::text::TextAlign;
+use iney::ui::{
     DataTableState, SplitConfig, SplitOrientation, TableColumn, Theme, ToastTone, TreeNode,
     TreeViewState, badge, card, data_table, file_drop_zone, markdown_view, resizable_split,
     tree_view,

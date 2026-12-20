@@ -2,9 +2,9 @@
 
 use std::rc::Rc;
 
-use iney_core::{Length, View, col, grid, row, text, text_reactive};
-use iney_reactive::{Signal, create_effect, create_signal};
-use iney_ui::{
+use iney::core::{Length, View, col, grid, row, text, text_reactive};
+use iney::reactive::{Signal, create_effect, create_signal};
+use iney::ui::{
     AvatarStatus, ButtonSize, ButtonVariant, Theme, ToastTone, adaptive_split, alert_banner,
     avatar, breadcrumb, button, card, chip, divider, kbd, number_stepper, pagination, progress,
     progress_ring, rating, search_input, segmented_control, skeleton_shimmer, spinner_animated,

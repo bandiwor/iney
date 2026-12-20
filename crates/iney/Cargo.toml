@@ -1,0 +1,43 @@
+[package]
+name = "iney"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Native-first, zero-cost Rust GUI framework — progressive API from declarative .iney screens to engine-level control."
+
+[lints]
+workspace = true
+
+[features]
+default = ["ui", "dsl", "router", "i18n", "storage"]
+ui = ["dep:iney-ui"]
+dsl = ["dep:iney-dsl"]
+router = ["dep:iney-router"]
+i18n = ["dep:iney-i18n"]
+storage = ["dep:iney-storage"]
+net = ["dep:iney-net"]
+audio = ["dep:iney-audio"]
+video = ["dep:iney-video"]
+media = ["audio", "video"]
+full = ["ui", "dsl", "router", "i18n", "storage", "net", "audio", "video"]
+
+[dependencies]
+# Core engine (always compiled — zero unnecessary third-party stacks)
+iney-core.workspace = true
+iney-math.workspace = true
+iney-platform.workspace = true
+iney-reactive.workspace = true
+iney-render.workspace = true
+iney-runtime.workspace = true
+iney-text.workspace = true
+
+# Optional subsystems (strictly Pay Only for What You Use)
+iney-ui = { workspace = true, optional = true }
+iney-dsl = { workspace = true, optional = true }
+iney-router = { workspace = true, optional = true }
+iney-i18n = { workspace = true, optional = true }
+iney-storage = { workspace = true, optional = true }
+iney-net = { workspace = true, optional = true }
+iney-audio = { workspace = true, optional = true }
+iney-video = { workspace = true, optional = true }

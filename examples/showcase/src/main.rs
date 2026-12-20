@@ -11,19 +11,24 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use iney_core::{
-    Align, AnchorPlacement, NodePatch, PerfTelemetry, Role, Scene, View, col, modal_dialog,
-    popover, row, stack, text, text_input, text_reactive, virtual_list,
+use iney::core::{
+    Align, AnchorPlacement, NodePatch, PerfTelemetry, Role, View, col, modal_dialog, popover, row,
+    stack, text, text_input, text_reactive, virtual_list,
 };
-use iney_math::{Color, Corners, Edges, Point, Size};
-use iney_platform::WindowConfig;
-use iney_reactive::{Signal, create_signal};
-use iney_text::TextWrap;
-use iney_ui::ThemeTokens;
+use iney::math::{Color, Corners, Edges, Point};
+use iney::prelude::App;
+use iney::reactive::{Signal, create_signal};
+use iney::text::TextWrap;
+use iney::ui::ThemeTokens;
 
 const BASE_HISTORY_COUNT: usize = 100_000;
 
-fn build_showcase(telemetry: Signal<PerfTelemetry>, scene: &Scene) -> View {
+#[cfg(test)]
+fn build_showcase(telemetry: Signal<PerfTelemetry>, scene: &iney::core::Scene) -> View {
+    build_showcase_with(telemetry, &scene.patches())
+}
+
+fn build_showcase_with(telemetry: Signal<PerfTelemetry>, patches: &iney::core::PatchQueue) -> View {
     let dark_mode = create_signal(true);
     let sent_messages: Signal<Vec<String>> = create_signal(Vec::new());
     let total_count = create_signal(BASE_HISTORY_COUNT);
@@ -33,7 +38,6 @@ fn build_showcase(telemetry: Signal<PerfTelemetry>, scene: &Scene) -> View {
     let ctx_menu_open = create_signal(false);
     let ctx_menu_pos = create_signal(Point::new(240.0, 200.0));
 
-    let patches = scene.patches();
     let vlist_id = Rc::new(Cell::new(None));
     let input_id = Rc::new(Cell::new(None));
 
@@ -199,9 +203,9 @@ fn build_showcase(telemetry: Signal<PerfTelemetry>, scene: &Scene) -> View {
                             t.surface
                         };
                         let align_row = if is_self {
-                            iney_core::Justify::End
+                            iney::core::Justify::End
                         } else {
-                            iney_core::Justify::Start
+                            iney::core::Justify::Start
                         };
 
                         row()
@@ -270,7 +274,7 @@ fn build_showcase(telemetry: Signal<PerfTelemetry>, scene: &Scene) -> View {
                         ),
                 )
                 .align(Align::End)
-                .justify(iney_core::Justify::End),
+                .justify(iney::core::Justify::End),
         )
         // Bottom message composer bar.
         .child(
@@ -341,7 +345,7 @@ fn build_showcase(telemetry: Signal<PerfTelemetry>, scene: &Scene) -> View {
                 .child(
                     row()
                         .w_full()
-                        .justify(iney_core::Justify::End)
+                        .justify(iney::core::Justify::End)
                         .child(
                             row()
                                 .px(16.0)
@@ -412,52 +416,35 @@ fn build_showcase(telemetry: Signal<PerfTelemetry>, scene: &Scene) -> View {
         )
 }
 
-fn main() -> std::io::Result<()> {
-    let config = WindowConfig {
-        title: String::from("iney — 100k Virtual Chat Showcase"),
-        app_id: String::from("dev.iney.showcase"),
-        size: Size::new(1040.0, 720.0),
-        min_size: Some(Size::new(380.0, 480.0)),
-        prefer_client_decorations: true,
-        transparent: false,
-        max_fps: None,
-    };
-
-    #[cfg(target_os = "linux")]
-    {
-        let final_stats = iney_core::app::desktop::run_window(
-            config,
-            ThemeTokens::dark(false).bg,
-            build_showcase,
-        )?;
-        println!(
-            "[iney-showcase] backend={} | RSS={:.2} MB | frame={:.2} ms ({:.0} FPS) | draws={} | instances={} | live_nodes={}",
-            final_stats.backend,
-            final_stats.rss_mb,
-            final_stats.frame_ms,
-            final_stats.fps,
-            final_stats.draw_calls,
-            final_stats.instances,
-            final_stats.live_nodes,
-        );
-        Ok(())
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = config;
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "Desktop runner currently implemented for Linux Wayland",
-        ))
-    }
+fn main() -> iney::Result<()> {
+    let final_stats = App::new("dev.iney.showcase")
+        .title("iney — 100k Virtual Chat Showcase")
+        .size(1040.0, 720.0)
+        .min_size(380.0, 480.0)
+        .clear_color(ThemeTokens::dark(false).bg)
+        .run_view_with_stats(|ctx| {
+            let patches = ctx.patches();
+            build_showcase_with(ctx.telemetry(), &patches)
+        })?;
+    println!(
+        "[iney-showcase] backend={} | RSS={:.2} MB | frame={:.2} ms ({:.0} FPS) | draws={} | instances={} | live_nodes={}",
+        final_stats.backend,
+        final_stats.rss_mb,
+        final_stats.frame_ms,
+        final_stats.fps,
+        final_stats.draw_calls,
+        final_stats.instances,
+        final_stats.live_nodes,
+    );
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iney_core::HeadlessApp;
-    use iney_reactive::reset_runtime;
+    use iney::core::{HeadlessApp, Scene};
+    use iney::math::Size;
+    use iney::reactive::reset_runtime;
 
     #[test]
     fn showcase_renders_100k_chat_and_saves_headless_snapshot() {
@@ -484,8 +471,8 @@ mod tests {
 
         // Dismiss modal with Escape, then click "Light" button to switch to OKLCH Light theme.
         app.press_key(
-            iney_platform::Key::Escape,
-            iney_platform::Modifiers::default(),
+            iney::platform::Key::Escape,
+            iney::platform::Modifiers::default(),
             None,
         );
         let _ = app.render_frame().expect("render post-modal frame");
@@ -517,8 +504,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn showcase_vulkan_1_3_live_gpu_text_and_blur_snapshot() {
-        use iney_render::{DisplayList, RenderBackend, VulkanRenderer};
-        use iney_text::TextEngine;
+        use iney::render::{DisplayList, RenderBackend, VulkanRenderer};
+        use iney::text::TextEngine;
         reset_runtime();
 
         let Ok(mut vk) = VulkanRenderer::new(960, 640, 1.0, true) else {

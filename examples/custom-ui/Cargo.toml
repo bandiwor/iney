@@ -1,0 +1,15 @@
+[package]
+name = "iney-custom-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+# Level 3: custom UI / bespoke design system — strictly ZERO `iney-ui`, `iney-router`,
+# `iney-i18n`, `iney-storage`, `iney-net`, `iney-audio`, or `iney-video` compiled!
+iney = { workspace = true, default-features = false, features = ["dsl"] }

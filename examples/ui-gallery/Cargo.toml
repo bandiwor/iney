@@ -10,14 +10,7 @@ publish = false
 workspace = true
 
 [dependencies]
-iney-core.workspace = true
-iney-i18n.workspace = true
-iney-math.workspace = true
-iney-platform.workspace = true
-iney-reactive.workspace = true
-iney-text.workspace = true
-iney-ui.workspace = true
+iney = { workspace = true, default-features = false, features = ["ui", "i18n"] }
 
 [dev-dependencies]
-iney-render.workspace = true
 png.workspace = true

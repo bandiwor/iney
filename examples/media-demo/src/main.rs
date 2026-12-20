@@ -14,18 +14,20 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use iney_audio::{AudioBackend, AudioSpec, NativeAudio, decode_audio_bytes, encode_wav_pcm16};
-use iney_core::{ImageFrame, PerfTelemetry, Scene, View, col, image_canvas, row, text_reactive};
-use iney_math::Size;
-use iney_net::{CancelToken, HttpRequest, send_streaming, tls13_client_config};
-use iney_platform::WindowConfig;
-use iney_reactive::{Signal, create_signal};
-use iney_render::YcbcrMatrix;
-use iney_ui::{
+use iney::audio::{AudioBackend, AudioSpec, NativeAudio, decode_audio_bytes, encode_wav_pcm16};
+use iney::core::{
+    ImageFrame, PerfTelemetry, View, WindowCommandQueue, col, image_canvas, row, text_reactive,
+};
+use iney::net::{CancelToken, HttpRequest, send_streaming, tls13_client_config};
+use iney::platform::DecorationMode;
+use iney::prelude::App;
+use iney::reactive::{Signal, create_signal};
+use iney::render::YcbcrMatrix;
+use iney::ui::{
     ButtonSize, ButtonVariant, Theme, ThemeTokens, adaptive_split, badge, button, card, progress,
     progress_ring, scroll_area, slider, titlebar,
 };
-use iney_video::{
+use iney::video::{
     AvSyncClock, FrameDecision, VideoCapabilities, generate_animated_nv12_frame, nv12_to_rgba8,
     probe_capabilities,
 };
@@ -48,7 +50,8 @@ fn render_video_frame(time_sec: f32) -> ImageFrame {
 
 fn build_media_demo(
     telemetry: Signal<PerfTelemetry>,
-    scene: &Scene,
+    decoration_mode: DecorationMode,
+    window_commands: WindowCommandQueue,
     caps: VideoCapabilities,
     enable_bg_workers: bool,
 ) -> View {
@@ -206,7 +209,7 @@ fn build_media_demo(
     let p_toggle = Arc::clone(&playing_flag);
     let a_toggle = Arc::clone(&audio_flag);
     let v_sync = Arc::clone(&vol_bits);
-    iney_reactive::create_effect(move || {
+    iney::reactive::create_effect(move || {
         v_sync.store(volume.get().to_bits(), Ordering::Relaxed);
     });
 
@@ -420,8 +423,8 @@ fn build_media_demo(
             Some(String::from("Milestone 2 • Audio / Video / Net")),
             None,
             None,
-            scene.decoration_mode(),
-            scene.window_commands(),
+            decoration_mode,
+            window_commands,
         ))
         .child(
             col().w_full().flex_grow(1.0).child(scroll_area(
@@ -436,58 +439,52 @@ fn build_media_demo(
         )
 }
 
-fn main() -> std::io::Result<()> {
+fn main() -> iney::Result<()> {
     let caps = probe_capabilities();
-    let config = WindowConfig {
-        title: String::from("iney — Milestone 2 Media & Network Demo"),
-        app_id: String::from("dev.iney.media-demo"),
-        size: Size::new(1080.0, 760.0),
-        min_size: Some(Size::new(380.0, 520.0)),
-        prefer_client_decorations: true,
-        transparent: false,
-        max_fps: None,
-    };
-
-    #[cfg(target_os = "linux")]
-    {
-        let final_stats = iney_core::app::desktop::run_window(
-            config,
-            ThemeTokens::dark(false).bg,
-            move |telemetry, scene| build_media_demo(telemetry, scene, caps, true),
-        )?;
-        println!(
-            "[iney-media-demo] backend={} | RSS={:.2} MB | frame={:.2} ms | draws={} | instances={}",
-            final_stats.backend,
-            final_stats.rss_mb,
-            final_stats.frame_ms,
-            final_stats.draw_calls,
-            final_stats.instances,
-        );
-        Ok(())
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (config, caps);
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "Desktop runner currently implemented for Linux Wayland",
-        ))
-    }
+    let final_stats = App::new("dev.iney.media-demo")
+        .title("iney — Milestone 2 Media & Network Demo")
+        .size(1080.0, 760.0)
+        .min_size(380.0, 520.0)
+        .clear_color(ThemeTokens::dark(false).bg)
+        .run_view_with_stats(move |ctx| {
+            build_media_demo(
+                ctx.telemetry(),
+                ctx.decoration_mode(),
+                ctx.window_commands(),
+                caps,
+                true,
+            )
+        })?;
+    println!(
+        "[iney-media-demo] backend={} | RSS={:.2} MB | frame={:.2} ms | draws={} | instances={}",
+        final_stats.backend,
+        final_stats.rss_mb,
+        final_stats.frame_ms,
+        final_stats.draw_calls,
+        final_stats.instances,
+    );
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iney_core::HeadlessApp;
-    use iney_reactive::reset_runtime;
+    use iney::core::{HeadlessApp, Scene};
+    use iney::math::Size;
+    use iney::reactive::reset_runtime;
 
     #[test]
     fn media_demo_renders_video_audio_and_net_panels_headless_and_vulkan() {
         reset_runtime();
         let caps = probe_capabilities();
         let mut app = HeadlessApp::new(1080, 760, 1.0, ThemeTokens::dark(false).bg, |t, s| {
-            build_media_demo(t, s, caps.clone(), false)
+            build_media_demo(
+                t,
+                s.decoration_mode(),
+                s.window_commands(),
+                caps.clone(),
+                false,
+            )
         });
         let _ = app.render_frame().expect("media demo frame 1");
         let stats = app.render_frame().expect("media demo frame 2");
@@ -539,8 +536,8 @@ mod tests {
 
         #[cfg(target_os = "linux")]
         {
-            use iney_render::{DisplayList, RenderBackend, VulkanRenderer};
-            use iney_text::TextEngine;
+            use iney::render::{DisplayList, RenderBackend, VulkanRenderer};
+            use iney::text::TextEngine;
 
             reset_runtime();
             let Ok(mut vk) = VulkanRenderer::new(1080, 760, 1.0, true) else {
@@ -557,7 +554,14 @@ mod tests {
                 live_nodes: 78,
                 dirty_nodes: 0,
             });
-            let root = build_media_demo(telemetry, &scene, caps, false).mount(&mut scene);
+            let root = build_media_demo(
+                telemetry,
+                scene.decoration_mode(),
+                scene.window_commands(),
+                caps,
+                false,
+            )
+            .mount(&mut scene);
             scene.set_root(root);
 
             let mut text_engine = TextEngine::new();

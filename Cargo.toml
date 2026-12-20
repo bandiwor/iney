@@ -16,10 +16,12 @@ members = [
     "crates/iney-audio",
     "crates/iney-video",
     "crates/iney-net",
+    "crates/iney",
     "examples/showcase",
     "examples/ui-gallery",
     "examples/media-demo",
     "examples/dsl-demo",
+    "examples/custom-ui",
 ]
 
 [workspace.package]
@@ -65,6 +67,7 @@ iney-dsl = { path = "crates/iney-dsl" }
 iney-audio = { path = "crates/iney-audio" }
 iney-video = { path = "crates/iney-video" }
 iney-net = { path = "crates/iney-net" }
+iney = { path = "crates/iney" }
 
 libc = "0.2"
 parley = "0.14"

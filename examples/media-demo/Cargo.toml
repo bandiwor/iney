@@ -10,16 +10,7 @@ publish = false
 workspace = true
 
 [dependencies]
-iney-audio.workspace = true
-iney-core.workspace = true
-iney-math.workspace = true
-iney-net.workspace = true
-iney-platform.workspace = true
-iney-reactive.workspace = true
-iney-render.workspace = true
-iney-ui.workspace = true
-iney-video.workspace = true
+iney = { workspace = true, default-features = false, features = ["ui", "net", "media"] }
 
 [dev-dependencies]
-iney-text.workspace = true
 png.workspace = true
