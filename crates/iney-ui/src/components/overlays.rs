@@ -394,7 +394,6 @@ impl TooltipGroupState {
 }
 
 thread_local! {
-    #[allow(clippy::missing_const_for_thread_local)]
     static TOOLTIP_GROUP: RefCell<TooltipGroupState> = const { RefCell::new(TooltipGroupState::new()) };
 }
 

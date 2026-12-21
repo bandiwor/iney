@@ -158,6 +158,16 @@ struct Animator {
 }
 
 impl Animator {
+    const fn new() -> Self {
+        Self {
+            springs: Vec::new(),
+            free_springs: Vec::new(),
+            loops: Vec::new(),
+            free_loops: Vec::new(),
+            next_gen: 0,
+        }
+    }
+
     fn alloc_gen(&mut self) -> u64 {
         self.next_gen = self.next_gen.wrapping_add(1).max(1);
         self.next_gen
@@ -216,7 +226,7 @@ impl Animator {
 }
 
 thread_local! {
-    static ANIMATOR: RefCell<Animator> = RefCell::new(Animator::default());
+    static ANIMATOR: RefCell<Animator> = const { RefCell::new(Animator::new()) };
 }
 
 /// Clears all registered animations (call alongside `iney_reactive::reset_runtime()` in tests).
