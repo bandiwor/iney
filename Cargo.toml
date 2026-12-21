@@ -23,6 +23,7 @@ members = [
     "examples/media-demo",
     "examples/dsl-demo",
     "examples/custom-ui",
+    "examples/code-editor",
 ]
 
 [workspace.package]

@@ -1,0 +1,47 @@
+{
+  "app": {
+    "title": "Iney Studio",
+    "subtitle": "Нативная Rust IDE",
+    "quick_open": "Поиск файлов и команд...",
+    "welcome_title": "Iney Studio",
+    "welcome_hint": "Откройте файл в Проводнике или нажмите Ctrl+P для быстрого перехода."
+  },
+  "sidebar": {
+    "explorer": "ПРОВОДНИК",
+    "search": "ПОИСК",
+    "outline": "СТРУКТУРА",
+    "search_placeholder": "Поиск по открытым буферам...",
+    "no_matches": "Совпадений в открытых буферах нет",
+    "no_symbols": "Символы в активном файле не найдены"
+  },
+  "find": {
+    "find_placeholder": "Найти в файле...",
+    "replace_placeholder": "Заменить на...",
+    "case_sensitive": "Aa",
+    "replace": "Заменить",
+    "replace_all": "Все",
+    "no_results": "0 совпадений"
+  },
+  "panel": {
+    "problems": "Проблемы",
+    "output": "Вывод",
+    "metrics": "Метрики",
+    "no_problems": "Ошибок и предупреждений в активном буфере нет."
+  },
+  "actions": {
+    "new_file": "Новый файл",
+    "save": "Сохранить",
+    "detach": "Открепить окно",
+    "toggle_sidebar": "Боковая панель",
+    "toggle_panel": "Нижняя панель",
+    "toggle_minimap": "Миникарта",
+    "toggle_theme": "Сменить тему",
+    "toggle_locale": "EN / RU"
+  },
+  "toast": {
+    "saved_disk": "Файл сохранён на диск",
+    "saved_memory": "Буфер сохранён в памяти",
+    "detached": "Вкладка открыта в отдельном окне ОС",
+    "new_buffer": "Создан новый буфер"
+  }
+}

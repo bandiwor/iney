@@ -354,6 +354,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "iney-code-editor"
+version = "0.1.0"
+dependencies = [
+ "iney",
+]
+
+[[package]]
 name = "iney-core"
 version = "0.1.0"
 dependencies = [

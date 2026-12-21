@@ -1,0 +1,47 @@
+{
+  "app": {
+    "title": "Iney Studio",
+    "subtitle": "Native Rust IDE",
+    "quick_open": "Search files & commands...",
+    "welcome_title": "Iney Studio",
+    "welcome_hint": "Select a file from Explorer or press Ctrl+P to jump anywhere."
+  },
+  "sidebar": {
+    "explorer": "EXPLORER",
+    "search": "SEARCH",
+    "outline": "OUTLINE",
+    "search_placeholder": "Search across open buffers...",
+    "no_matches": "No matches in open buffers",
+    "no_symbols": "No symbols found in active file"
+  },
+  "find": {
+    "find_placeholder": "Find in file...",
+    "replace_placeholder": "Replace with...",
+    "case_sensitive": "Aa",
+    "replace": "Replace",
+    "replace_all": "All",
+    "no_results": "0 results"
+  },
+  "panel": {
+    "problems": "Problems",
+    "output": "Output",
+    "metrics": "Metrics",
+    "no_problems": "No problems detected in active buffer."
+  },
+  "actions": {
+    "new_file": "New File",
+    "save": "Save",
+    "detach": "Detach Window",
+    "toggle_sidebar": "Toggle Sidebar",
+    "toggle_panel": "Toggle Panel",
+    "toggle_minimap": "Toggle Minimap",
+    "toggle_theme": "Cycle Theme",
+    "toggle_locale": "EN / RU"
+  },
+  "toast": {
+    "saved_disk": "Saved to disk",
+    "saved_memory": "Saved scratch buffer",
+    "detached": "Detached tab into a floating OS window",
+    "new_buffer": "Created new scratch buffer"
+  }
+}
