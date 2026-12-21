@@ -4,6 +4,7 @@
 
 use std::fmt;
 use std::future::Future;
+use std::num::NonZeroU64;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -77,11 +78,16 @@ pub struct CancelHandle {
     pub(super) cancelled: Arc<AtomicBool>,
     pub(super) finished: Arc<AtomicBool>,
     /// Optional `(executor_id, task_id, generation)` for synchronous cancellation when called on
-    /// the exact owning UI-thread executor.
-    pub(super) local_slot: Option<(u64, usize, u64)>,
+    /// the exact owning UI-thread executor (`NonZeroU64` niche keeps `Option<...>` at `24 B` vs `32 B`).
+    pub(super) local_slot: Option<(NonZeroU64, usize, u64)>,
     /// Callback invoked on cancellation (marks `JoinState` cancelled & wakes the task for immediate drop).
     pub(super) on_cancel: CancelCallbackSlot,
 }
+
+const _: () = {
+    assert!(size_of::<Option<(NonZeroU64, usize, u64)>>() == 24);
+    assert!(size_of::<CancelHandle>() == 48);
+};
 
 impl fmt::Debug for CancelHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

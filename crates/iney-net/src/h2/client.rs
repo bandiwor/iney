@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
+use std::num::NonZeroU32;
 
 use crate::http::HttpResponse;
 
@@ -11,15 +12,57 @@ use super::frames::{
 };
 use super::hpack::{HPACK_DEFAULT_TABLE_SIZE, HpackDecoder, HpackEncoder};
 
+const H2_STREAM_HEADERS_COMPLETE: u8 = 1 << 0;
+const H2_STREAM_END_STREAM: u8 = 1 << 1;
+const H2_STREAM_HAS_RESET: u8 = 1 << 2;
+
 #[derive(Debug, Default)]
 struct H2StreamBuffer {
-    status: u16,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
-    headers_complete: bool,
-    end_stream: bool,
-    reset_error: Option<u32>,
+    /// Error code valid iff `(flags & H2_STREAM_HAS_RESET) != 0` (preserves `0 = NO_ERROR` while
+    /// avoiding `Option<u32>` 8-byte bloat -> `56 B` vs `64 B`).
+    reset_error: u32,
+    status: u16,
+    flags: u8,
 }
+
+impl H2StreamBuffer {
+    #[inline]
+    const fn is_end_stream(&self) -> bool {
+        (self.flags & H2_STREAM_END_STREAM) != 0
+    }
+
+    #[inline]
+    fn set_end_stream(&mut self) {
+        self.flags |= H2_STREAM_END_STREAM;
+    }
+
+    #[inline]
+    fn set_headers_complete(&mut self) {
+        self.flags |= H2_STREAM_HEADERS_COMPLETE;
+    }
+
+    #[inline]
+    const fn reset_error(&self) -> Option<u32> {
+        if (self.flags & H2_STREAM_HAS_RESET) != 0 {
+            Some(self.reset_error)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn set_reset_error(&mut self, code: u32) {
+        self.reset_error = code;
+        self.flags |= H2_STREAM_HAS_RESET;
+    }
+}
+
+const _: () = {
+    assert!(size_of::<H2StreamBuffer>() == 56);
+    assert!(size_of::<Option<NonZeroU32>>() == 4);
+};
 
 /// Multiplexed RFC 9113 HTTP/2 client connection over any `Read + Write` stream (e.g. TLS ALPN `h2`
 /// or plain TCP/h2c), supporting concurrent interleaved streams, flow control, `CONTINUATION`,
@@ -31,7 +74,9 @@ pub struct H2Client<S> {
     next_stream_id: u32,
     peer_max_frame_size: usize,
     peer_conn_window: i64,
-    goaway_last_stream: Option<u32>,
+    /// Last stream ID from peer `GOAWAY`, stored as `stream_id + 1` (RFC 9113 stream IDs are 31-bit
+    /// `0..=0x7FFF_FFFF`, so `id + 1` never overflows and fits in `Option<NonZeroU32>` = `4 B`).
+    goaway_last_stream: Option<NonZeroU32>,
     continuing_headers: Option<(u32, Vec<u8>)>,
     streams: HashMap<u32, H2StreamBuffer>,
 }
@@ -173,7 +218,7 @@ impl<S: Read + Write> H2Client<S> {
     ) -> io::Result<HashMap<u32, HttpResponse>> {
         while stream_ids
             .iter()
-            .any(|sid| self.streams.get(sid).is_some_and(|s| !s.end_stream))
+            .any(|sid| self.streams.get(sid).is_some_and(|s| !s.is_end_stream()))
         {
             self.step()?;
         }
@@ -182,7 +227,7 @@ impl<S: Read + Write> H2Client<S> {
             let st = self.streams.remove(&sid).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, format!("unknown H2 stream {sid}"))
             })?;
-            if let Some(code) = st.reset_error {
+            if let Some(code) = st.reset_error() {
                 return Err(io::Error::new(
                     io::ErrorKind::ConnectionReset,
                     format!("HTTP/2 stream {sid} reset with error code {code}"),
@@ -289,11 +334,15 @@ impl<S: Read + Write> H2Client<S> {
         let last =
             u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) & 0x7FFF_FFFF;
         let error_code = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
-        self.goaway_last_stream = Some(self.goaway_last_stream.map_or(last, |prev| prev.min(last)));
+        let encoded_last = NonZeroU32::new(last + 1).expect("31-bit stream id + 1 is non-zero");
+        self.goaway_last_stream = Some(
+            self.goaway_last_stream
+                .map_or(encoded_last, |prev| prev.min(encoded_last)),
+        );
         for (&open_sid, st) in &mut self.streams {
-            if open_sid > last && !st.end_stream {
-                st.reset_error = Some(error_code);
-                st.end_stream = true;
+            if open_sid > last && !st.is_end_stream() {
+                st.set_reset_error(error_code);
+                st.set_end_stream();
             }
         }
         Ok(())
@@ -308,8 +357,8 @@ impl<S: Read + Write> H2Client<S> {
         }
         if let Some(st) = self.streams.get_mut(&sid) {
             let code = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
-            st.reset_error = Some(code);
-            st.end_stream = true;
+            st.set_reset_error(code);
+            st.set_end_stream();
         }
         Ok(())
     }
@@ -348,7 +397,7 @@ impl<S: Read + Write> H2Client<S> {
         if (flags & H2FrameHeader::END_STREAM) != 0
             && let Some(st) = self.streams.get_mut(&sid)
         {
-            st.end_stream = true;
+            st.set_end_stream();
         }
         if (flags & H2FrameHeader::END_HEADERS) != 0 {
             self.decode_and_apply_headers(sid, frag)?;
@@ -409,7 +458,7 @@ impl<S: Read + Write> H2Client<S> {
                     st.headers.push((k, v));
                 }
             }
-            st.headers_complete = true;
+            st.set_headers_complete();
         }
         Ok(())
     }
@@ -439,7 +488,7 @@ impl<S: Read + Write> H2Client<S> {
         if let Some(st) = self.streams.get_mut(&sid) {
             st.body.extend_from_slice(data);
             if (flags & H2FrameHeader::END_STREAM) != 0 {
-                st.end_stream = true;
+                st.set_end_stream();
             }
         }
         if !payload.is_empty() {

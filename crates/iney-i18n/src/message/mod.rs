@@ -18,6 +18,7 @@ mod eval;
 mod parser;
 
 use std::fmt;
+use std::num::NonZeroU32;
 
 use crate::format::RelativeStyle;
 use crate::locale::LocaleId;
@@ -36,6 +37,29 @@ pub enum VarFormat {
     Relative(RelativeStyle),
 }
 
+/// Compact 0-based branch index stored as `idx + 1` in `NonZeroU32` so `Option<BranchIndex>` is
+/// 4 bytes instead of `Option<usize>`'s 16 bytes (shrinking [`MessageNode`] from `104 B` to `88 B`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BranchIndex(NonZeroU32);
+
+impl BranchIndex {
+    #[inline]
+    pub const fn new(index: usize) -> Option<Self> {
+        if index >= u32::MAX as usize {
+            return None;
+        }
+        match NonZeroU32::new((index as u32) + 1) {
+            Some(nz) => Some(Self(nz)),
+            None => None,
+        }
+    }
+
+    #[inline]
+    pub const fn get(self) -> usize {
+        (self.0.get() - 1) as usize
+    }
+}
+
 /// Compiled node inside a [`MessageTemplate`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MessageNode {
@@ -52,14 +76,19 @@ pub enum MessageNode {
         offset: i64,
         exact: Vec<(i64, Vec<Self>)>,
         branches: Vec<(PluralCategory, Vec<Self>)>,
-        fallback_idx: Option<usize>,
+        fallback_idx: Option<BranchIndex>,
     },
     Select {
         var: String,
         branches: Vec<(String, Vec<Self>)>,
-        fallback_idx: Option<usize>,
+        fallback_idx: Option<BranchIndex>,
     },
 }
+
+const _: () = {
+    assert!(size_of::<Option<BranchIndex>>() == 4);
+    assert!(size_of::<MessageNode>() == 88);
+};
 
 /// Syntax error produced while compiling a message template.
 #[derive(Debug, Clone, PartialEq, Eq)]

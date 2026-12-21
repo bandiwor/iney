@@ -157,14 +157,21 @@ impl DynamicTable {
     }
 }
 
+const NO_PENDING_SIZE_UPDATE: usize = usize::MAX;
+
 /// Stateful RFC 7541 HPACK encoder with static + dynamic header table compression.
 #[derive(Debug, Clone)]
 pub struct HpackEncoder {
     table: DynamicTable,
+    /// Pending RFC 7541 §4.2 dynamic table size updates (`usize::MAX` = none pending; `16 B` vs `24 B`).
+    pending_min_table_size: usize,
+    pending_final_table_size: usize,
     use_huffman: bool,
-    /// Pending RFC 7541 §4.2 dynamic table size updates as `(min_size, final_size)`.
-    pending_table_size_update: Option<(usize, usize)>,
 }
+
+const _: () = {
+    assert!(size_of::<HpackEncoder>() == size_of::<DynamicTable>() + 24);
+};
 
 impl Default for HpackEncoder {
     fn default() -> Self {
@@ -177,8 +184,9 @@ impl HpackEncoder {
     pub fn new(max_table_size: usize) -> Self {
         Self {
             table: DynamicTable::new(max_table_size),
+            pending_min_table_size: NO_PENDING_SIZE_UPDATE,
+            pending_final_table_size: NO_PENDING_SIZE_UPDATE,
             use_huffman: false,
-            pending_table_size_update: None,
         }
     }
 
@@ -191,20 +199,29 @@ impl HpackEncoder {
     /// Updates the encoder's dynamic table capacity and schedules the required RFC 7541 §6.3
     /// dynamic table size update(s) at the start of the next encoded header block.
     pub fn set_max_table_size(&mut self, max_size: usize) {
-        if self.table.max_size == max_size && self.pending_table_size_update.is_none() {
+        let clamped = max_size.min(NO_PENDING_SIZE_UPDATE - 1);
+        let has_pending = self.pending_final_table_size != NO_PENDING_SIZE_UPDATE;
+        if self.table.max_size == clamped && !has_pending {
             return;
         }
-        self.table.set_max_size(max_size);
-        self.pending_table_size_update = Some(match self.pending_table_size_update {
-            Some((min_seen, _)) => (min_seen.min(max_size), max_size),
-            None => (max_size, max_size),
-        });
+        self.table.set_max_size(clamped);
+        if has_pending {
+            self.pending_min_table_size = self.pending_min_table_size.min(clamped);
+            self.pending_final_table_size = clamped;
+        } else {
+            self.pending_min_table_size = clamped;
+            self.pending_final_table_size = clamped;
+        }
     }
 
     /// Encodes a slice of `(name, value)` header pairs into an HPACK header block fragment.
     pub fn encode(&mut self, headers: &[(&str, &str)]) -> Vec<u8> {
         let mut out = Vec::with_capacity(headers.len() * 24);
-        if let Some((min_size, final_size)) = self.pending_table_size_update.take() {
+        if self.pending_final_table_size != NO_PENDING_SIZE_UPDATE {
+            let min_size = self.pending_min_table_size;
+            let final_size = self.pending_final_table_size;
+            self.pending_min_table_size = NO_PENDING_SIZE_UPDATE;
+            self.pending_final_table_size = NO_PENDING_SIZE_UPDATE;
             if min_size < final_size {
                 hpack_encode_int(&mut out, 5, 0x20, min_size);
             }

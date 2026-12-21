@@ -210,6 +210,8 @@ pub trait VideoSource: Send {
     fn next_frame(&mut self) -> Option<DecodedFrame>;
 }
 
+const UNLIMITED_FRAMES: u64 = u64::MAX;
+
 /// Deterministic animated NV12 procedural frame source (handy for tests & live media demos).
 #[derive(Debug, Clone)]
 pub struct Nv12GeneratorSource {
@@ -217,27 +219,35 @@ pub struct Nv12GeneratorSource {
     height: u32,
     fps: u32,
     frame_idx: u64,
-    total_frames: Option<u64>,
+    /// `UNLIMITED_FRAMES` (`u64::MAX`) encodes `None` (`32 B` struct vs `40 B`; preserves `Some(0)`).
+    total_frames: u64,
 }
+
+const _: () = {
+    assert!(size_of::<Nv12GeneratorSource>() == 32);
+};
 
 impl Nv12GeneratorSource {
     #[must_use]
     pub const fn new(width: u32, height: u32, fps: u32, total_frames: Option<u64>) -> Self {
+        let encoded = match total_frames {
+            Some(n) if n < UNLIMITED_FRAMES => n,
+            Some(_) => UNLIMITED_FRAMES - 1,
+            None => UNLIMITED_FRAMES,
+        };
         Self {
             width,
             height,
             fps,
             frame_idx: 0,
-            total_frames,
+            total_frames: encoded,
         }
     }
 }
 
 impl VideoSource for Nv12GeneratorSource {
     fn next_frame(&mut self) -> Option<DecodedFrame> {
-        if let Some(limit) = self.total_frames
-            && self.frame_idx >= limit
-        {
+        if self.total_frames != UNLIMITED_FRAMES && self.frame_idx >= self.total_frames {
             return None;
         }
         let fps = u64::from(self.fps.max(1));

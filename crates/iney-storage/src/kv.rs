@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
@@ -62,12 +63,23 @@ pub enum StorageFormat {
 #[derive(Debug, Clone)]
 struct StoredRecord {
     value: StorageValue,
-    expires_at_ms: Option<u64>,
+    /// Expiration timestamp in Unix epoch milliseconds (`NonZeroU64` niche: `8 B` vs `16 B`;
+    /// `None` = never expires, epoch `0` is clamped to `1` so already-expired records stay expired).
+    expires_at_ms: Option<NonZeroU64>,
 }
 
+const _: () = {
+    assert!(size_of::<StoredRecord>() == size_of::<StorageValue>() + 8);
+};
+
 impl StoredRecord {
+    #[inline]
+    fn encode_expiry(ms: Option<u64>) -> Option<NonZeroU64> {
+        ms.map(|v| NonZeroU64::new(v.max(1)).expect("clamped >= 1"))
+    }
+
     fn is_expired(&self, now_ms: u64) -> bool {
-        self.expires_at_ms.is_some_and(|exp| now_ms >= exp)
+        self.expires_at_ms.is_some_and(|exp| now_ms >= exp.get())
     }
 }
 
@@ -698,7 +710,7 @@ impl KvStore {
                 key,
                 StoredRecord {
                     value,
-                    expires_at_ms,
+                    expires_at_ms: StoredRecord::encode_expiry(expires_at_ms),
                 },
             );
             guard.revision = guard.revision.wrapping_add(1);
@@ -766,7 +778,7 @@ fn pack_envelope(schema_version: u32, records: &BTreeMap<String, StoredRecord>) 
     for (k, rec) in records {
         values_map.insert(k.clone(), rec.value.clone());
         if let Some(exp) = rec.expires_at_ms {
-            ttl_map.insert(k.clone(), StorageValue::Int(exp as i64));
+            ttl_map.insert(k.clone(), StorageValue::Int(exp.get() as i64));
         }
     }
     let mut root = BTreeMap::new();
@@ -799,10 +811,12 @@ fn unpack_envelope(
     let ttl_map = map.get("_expires_ms").and_then(StorageValue::as_map);
     if let Some(data_map) = map.get("data").and_then(StorageValue::as_map) {
         for (k, v) in data_map {
-            let expires_at_ms = ttl_map
-                .and_then(|m| m.get(k))
-                .and_then(StorageValue::as_i64)
-                .and_then(|v| u64::try_from(v).ok());
+            let expires_at_ms = StoredRecord::encode_expiry(
+                ttl_map
+                    .and_then(|m| m.get(k))
+                    .and_then(StorageValue::as_i64)
+                    .and_then(|v| u64::try_from(v).ok()),
+            );
             records.insert(
                 k.clone(),
                 StoredRecord {

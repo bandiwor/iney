@@ -5,6 +5,7 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::fmt;
 use std::future::Future;
+use std::num::NonZeroU64;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -87,6 +88,9 @@ impl fmt::Display for Elapsed {
 
 impl std::error::Error for Elapsed {}
 
+/// Sentinel `registered_target` for the background timer thread (`local_executor_id >= 2`).
+const BG_TIMER_TARGET: NonZeroU64 = NonZeroU64::MIN;
+
 /// Future returned by [`sleep`] and [`sleep_until`].
 ///
 /// On the UI thread this integrates directly with `LocalExecutor` and `Reactor::poll` (0 extra threads,
@@ -94,10 +98,15 @@ impl std::error::Error for Elapsed {}
 /// threads it falls back transparently to a single lazily spawned timer thread.
 pub struct Sleep {
     deadline: Instant,
-    /// `None` = not registered yet, `Some(0)` = background timer driver, `Some(id)` = local executor `id`.
-    registered_target: Option<u64>,
+    /// `None` = not registered yet, `Some(BG_TIMER_TARGET)` (`1`) = background timer driver,
+    /// `Some(id)` (`>= 2`) = local executor `id` (`Option<NonZeroU64>` = `8 B` vs `16 B`).
+    registered_target: Option<NonZeroU64>,
     slot: Arc<TimerSlot>,
 }
+
+const _: () = {
+    assert!(size_of::<Sleep>() == size_of::<Instant>() + 16);
+};
 
 impl fmt::Debug for Sleep {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -122,7 +131,7 @@ impl Future for Sleep {
             self.slot.cancelled.store(true, Ordering::Release);
             return Poll::Ready(());
         }
-        let target = current_local_executor_id().unwrap_or(0);
+        let target = current_local_executor_id().unwrap_or(BG_TIMER_TARGET);
         if self.registered_target == Some(target) {
             // Update waker in place on the existing timer entry without changing deadline.
             self.slot.update_waker(cx.waker());
@@ -135,11 +144,13 @@ impl Future for Sleep {
             } else {
                 self.slot.update_waker(cx.waker());
             }
-            if target != 0 && register_local_timer(self.deadline, Arc::clone(&self.slot)) {
+            if target != BG_TIMER_TARGET
+                && register_local_timer(self.deadline, Arc::clone(&self.slot))
+            {
                 self.registered_target = Some(target);
             } else {
                 global_bg_timers().register(self.deadline, Arc::clone(&self.slot));
-                self.registered_target = Some(0);
+                self.registered_target = Some(BG_TIMER_TARGET);
             }
         }
         Poll::Pending

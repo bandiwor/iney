@@ -41,8 +41,8 @@ pub use format::{
 };
 pub use locale::{LocaleId, LocaleParseError, TextDirection, negotiate_locale};
 pub use message::{
-    ArgValue, Args, FormatContext, MessageNode, MessageParseError, MessageTemplate, TermResolver,
-    VarFormat,
+    ArgValue, Args, BranchIndex, FormatContext, MessageNode, MessageParseError, MessageTemplate,
+    TermResolver, VarFormat,
 };
 pub use parser::{ResourceParseError, parse_json_messages, parse_kv_messages};
 pub use plural::{

@@ -15,6 +15,8 @@ pub enum FrameDecision {
     DropLate,
 }
 
+const AUDIO_ORIGIN_UNSET: i64 = i64::MIN;
+
 /// Master A/V synchronizer locked to `iney_audio::AudioBackend::playback_clock_ns()`
 /// (or monotonic wall time when audio is muted/unavailable), with smooth inter-quantum
 /// interpolation (eliminating staircase stuttering on 21ms–85ms `PipeWire` / Bluetooth audio
@@ -23,7 +25,8 @@ pub enum FrameDecision {
 pub struct AvSyncClock {
     start_instant: Instant,
     base_offset_ns: i64,
-    audio_origin_ns: Option<i64>,
+    /// `AUDIO_ORIGIN_UNSET` (`i64::MIN`) encodes `None` (`8 B` vs `Option<i64>`'s `16 B`).
+    audio_origin_ns: i64,
     last_audio_clk_ns: u64,
     last_audio_update: Instant,
     last_master_ns: u64,
@@ -45,7 +48,7 @@ impl AvSyncClock {
         Self {
             start_instant: now,
             base_offset_ns: 0,
-            audio_origin_ns: None,
+            audio_origin_ns: AUDIO_ORIGIN_UNSET,
             last_audio_clk_ns: 0,
             last_audio_update: now,
             last_master_ns: 0,
@@ -61,7 +64,7 @@ impl AvSyncClock {
         let now = Instant::now();
         self.start_instant = now;
         self.base_offset_ns = offset_ns;
-        self.audio_origin_ns = None;
+        self.audio_origin_ns = AUDIO_ORIGIN_UNSET;
         self.last_audio_clk_ns = 0;
         self.last_audio_update = now;
         self.last_master_ns = offset_ns.max(0) as u64;
@@ -78,11 +81,13 @@ impl AvSyncClock {
             .map(AudioBackend::playback_clock_ns)
             .filter(|&c| c > 0)
         {
-            self.audio_origin_ns = Some((clk.min(i64::MAX as u64) as i64) - self.base_offset_ns);
+            self.audio_origin_ns = ((clk.min(i64::MAX as u64) as i64)
+                .saturating_sub(self.base_offset_ns))
+            .max(AUDIO_ORIGIN_UNSET + 1);
             self.last_audio_clk_ns = clk;
             self.last_audio_update = now;
         } else {
-            self.audio_origin_ns = None;
+            self.audio_origin_ns = AUDIO_ORIGIN_UNSET;
             self.last_audio_clk_ns = 0;
             self.last_audio_update = now;
         }
@@ -102,14 +107,14 @@ impl AvSyncClock {
             let clk = a.playback_clock_ns();
             if clk > 0 {
                 let clk_i = clk.min(i64::MAX as u64) as i64;
-                let origin = if let Some(o) = self.audio_origin_ns {
-                    o
-                } else {
-                    let o = clk_i - wall_pts;
-                    self.audio_origin_ns = Some(o);
+                let origin = if self.audio_origin_ns == AUDIO_ORIGIN_UNSET {
+                    let o = clk_i.saturating_sub(wall_pts).max(AUDIO_ORIGIN_UNSET + 1);
+                    self.audio_origin_ns = o;
                     self.last_audio_clk_ns = clk;
                     self.last_audio_update = now;
                     o
+                } else {
+                    self.audio_origin_ns
                 };
                 if clk != self.last_audio_clk_ns {
                     self.last_audio_clk_ns = clk;

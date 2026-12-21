@@ -3,7 +3,7 @@
 use crate::format::RelativeStyle;
 use crate::plural::{PluralCategory, PluralKind};
 
-use super::{MessageNode, MessageParseError, VarFormat};
+use super::{BranchIndex, MessageNode, MessageParseError, VarFormat};
 
 const MAX_TEMPLATE_BYTES: usize = 64 * 1024;
 const MAX_AST_DEPTH: usize = 16;
@@ -341,7 +341,9 @@ impl<'a> Parser<'a> {
         self.depth -= 1;
 
         self.expect_close_brace()?;
-        let fallback_idx = fallback_idx.or_else(|| branches.len().checked_sub(1));
+        let fallback_idx = fallback_idx
+            .or_else(|| branches.len().checked_sub(1))
+            .and_then(BranchIndex::new);
 
         Ok(MessageNode::Plural {
             var,
@@ -408,7 +410,9 @@ impl<'a> Parser<'a> {
         self.depth -= 1;
 
         self.expect_close_brace()?;
-        let fallback_idx = fallback_idx.or_else(|| branches.len().checked_sub(1));
+        let fallback_idx = fallback_idx
+            .or_else(|| branches.len().checked_sub(1))
+            .and_then(BranchIndex::new);
 
         Ok(MessageNode::Select {
             var,

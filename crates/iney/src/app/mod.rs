@@ -8,6 +8,8 @@ mod shell;
 use std::cell::RefCell;
 use std::io;
 #[cfg(feature = "storage")]
+use std::num::NonZeroU64;
+#[cfg(feature = "storage")]
 use std::path::PathBuf;
 #[cfg(feature = "router")]
 use std::rc::Rc;
@@ -18,7 +20,7 @@ pub use iney_core::app::{PerfTelemetry, WindowHandle, WindowManager};
 use iney_core::{HeadlessApp, Scene, View};
 #[cfg(feature = "i18n")]
 use iney_i18n::{Catalog, I18n};
-use iney_math::{Color, Size};
+use iney_math::{Color, OptColor, Size};
 #[cfg(feature = "ui")]
 use iney_platform::{ColorScheme, SystemPreferences};
 pub use iney_platform::{WindowConfig, WindowId, WindowKind};
@@ -71,7 +73,7 @@ enum StorageMode {
 pub struct App {
     config: WindowConfig,
     subtitle: Option<String>,
-    clear_color: Option<Color>,
+    clear_color: OptColor,
     executor: Option<Arc<dyn Executor>>,
     shell: Shell,
     setup_hooks: Vec<SetupFn>,
@@ -88,7 +90,7 @@ pub struct App {
     #[cfg(feature = "storage")]
     storage: StorageMode,
     #[cfg(feature = "storage")]
-    disk_cache_bytes: Option<u64>,
+    disk_cache_bytes: Option<NonZeroU64>,
     #[cfg(feature = "router")]
     routes: Option<RoutesBuilder>,
 }
@@ -118,7 +120,7 @@ impl App {
         Self {
             config,
             subtitle: None,
-            clear_color: None,
+            clear_color: OptColor::NONE,
             executor: None,
             shell: Shell::none(),
             setup_hooks: Vec::new(),
@@ -164,7 +166,7 @@ impl App {
     }
 
     pub fn clear_color(mut self, color: Color) -> Self {
-        self.clear_color = Some(color);
+        self.clear_color = OptColor::some(color);
         self
     }
 
@@ -316,7 +318,8 @@ impl App {
     /// Opens a bounded LRU [`DiskCache`] (in bytes) alongside storage and provides it in context.
     #[cfg(feature = "storage")]
     pub const fn disk_cache(mut self, max_bytes: u64) -> Self {
-        self.disk_cache_bytes = Some(max_bytes);
+        let clamped = if max_bytes == 0 { 1 } else { max_bytes };
+        self.disk_cache_bytes = NonZeroU64::new(clamped);
         self
     }
 
@@ -385,7 +388,7 @@ impl App {
     }
 
     fn resolve_initial_clear_color(&self) -> Color {
-        if let Some(c) = self.clear_color {
+        if let Some(c) = self.clear_color.get() {
             return c;
         }
         #[cfg(feature = "ui")]
@@ -767,7 +770,7 @@ fn tokens_for_mode(mode: ThemeMode, hue: f32, prefs: SystemPreferences) -> Theme
 fn init_storage(
     app_id: &str,
     mode: &mut StorageMode,
-    disk_cache_bytes: Option<u64>,
+    disk_cache_bytes: Option<NonZeroU64>,
 ) -> io::Result<(Option<KvStore>, Option<AppDirs>, Option<DiskCache>)> {
     let taken = std::mem::replace(mode, StorageMode::None);
     let (store, dirs) = match taken {
@@ -796,7 +799,7 @@ fn init_storage(
             |d| d.cache_dir.clone(),
         );
         let _ = std::fs::create_dir_all(&cache_dir);
-        Some(DiskCache::open(&cache_dir, max_bytes).map_err(io::Error::other)?)
+        Some(DiskCache::open(&cache_dir, max_bytes.get()).map_err(io::Error::other)?)
     } else {
         None
     };

@@ -350,35 +350,40 @@ mod imp {
         get_position: unsafe extern "system" fn(*mut c_void, *mut u64, *mut u64) -> HResult,
     }
 
-    /// RAII COM pointer that invokes `IUnknown::Release` on drop.
+    /// RAII non-null COM pointer that invokes `IUnknown::Release` on drop (`Option<ComPtr>` = `8 B`).
     struct ComPtr {
-        ptr: *mut c_void,
+        ptr: ptr::NonNull<c_void>,
     }
+
+    const _: () = {
+        assert!(size_of::<Option<ComPtr>>() == size_of::<*mut c_void>());
+        assert!(size_of::<Option<(ComPtr, u64)>>() == size_of::<*mut c_void>() + size_of::<u64>());
+    };
 
     impl ComPtr {
         fn new(ptr: *mut c_void) -> Option<Self> {
-            if ptr.is_null() {
-                None
-            } else {
-                Some(Self { ptr })
-            }
+            ptr::NonNull::new(ptr).map(|ptr| Self { ptr })
+        }
+
+        #[inline]
+        const fn as_ptr(&self) -> *mut c_void {
+            self.ptr.as_ptr()
         }
 
         #[inline]
         unsafe fn vtbl<T>(&self) -> &T {
             // SAFETY: every valid COM object's first pointer-sized field is its vtable pointer.
-            unsafe { &*(*self.ptr.cast::<*const T>()) }
+            unsafe { &*(*self.ptr.as_ptr().cast::<*const T>()) }
         }
     }
 
     impl Drop for ComPtr {
         fn drop(&mut self) {
-            if !self.ptr.is_null() {
-                // SAFETY: invoking standard IUnknown::Release on a live COM object.
-                unsafe {
-                    let vtbl = &*(*self.ptr.cast::<*const IUnknownVtbl>());
-                    (vtbl.release)(self.ptr);
-                }
+            // SAFETY: invoking standard IUnknown::Release on a live non-null COM object.
+            unsafe {
+                let raw = self.ptr.as_ptr();
+                let vtbl = &*(*raw.cast::<*const IUnknownVtbl>());
+                (vtbl.release)(raw);
             }
         }
     }
@@ -525,7 +530,7 @@ mod imp {
             let hr = unsafe {
                 let vtbl = enumerator.vtbl::<ImmDeviceEnumeratorVtbl>();
                 (vtbl.get_default_audio_endpoint)(
-                    enumerator.ptr,
+                    enumerator.as_ptr(),
                     data_flow,
                     E_CONSOLE,
                     &raw mut dev_raw,
@@ -539,7 +544,7 @@ mod imp {
             let hr = unsafe {
                 let vtbl = device.vtbl::<ImmDeviceVtbl>();
                 (vtbl.activate)(
-                    device.ptr,
+                    device.as_ptr(),
                     &raw const IID_IAUDIO_CLIENT,
                     CLSCTX_ALL,
                     ptr::null_mut(),
@@ -555,7 +560,11 @@ mod imp {
             // SAFETY: querying device period for shared-mode buffer sizing.
             let _ = unsafe {
                 let vtbl = client.vtbl::<IAudioClientVtbl>();
-                (vtbl.get_device_period)(client.ptr, &raw mut default_period, &raw mut min_period)
+                (vtbl.get_device_period)(
+                    client.as_ptr(),
+                    &raw mut default_period,
+                    &raw mut min_period,
+                )
             };
             let buffer_duration = default_period.max(100_000).saturating_mul(2);
 
@@ -567,7 +576,7 @@ mod imp {
             let hr = unsafe {
                 let vtbl = client.vtbl::<IAudioClientVtbl>();
                 (vtbl.initialize)(
-                    client.ptr,
+                    client.as_ptr(),
                     AUDCLNT_SHAREMODE_SHARED,
                     stream_flags,
                     buffer_duration,
@@ -582,7 +591,7 @@ mod imp {
             // SAFETY: registering Win32 auto-reset event handle for low-latency buffer callbacks.
             let hr = unsafe {
                 let vtbl = client.vtbl::<IAudioClientVtbl>();
-                (vtbl.set_event_handle)(client.ptr, audio_event.handle)
+                (vtbl.set_event_handle)(client.as_ptr(), audio_event.handle)
             };
             hr_to_io("IAudioClient::SetEventHandle", hr)?;
 
@@ -590,7 +599,7 @@ mod imp {
             // SAFETY: querying negotiated shared buffer frame capacity.
             let hr = unsafe {
                 let vtbl = client.vtbl::<IAudioClientVtbl>();
-                (vtbl.get_buffer_size)(client.ptr, &raw mut buffer_frames)
+                (vtbl.get_buffer_size)(client.as_ptr(), &raw mut buffer_frames)
             };
             hr_to_io("IAudioClient::GetBufferSize", hr)?;
 
@@ -602,7 +611,7 @@ mod imp {
             // SAFETY: acquiring render/capture client service from initialized IAudioClient.
             let hr = unsafe {
                 let vtbl = client.vtbl::<IAudioClientVtbl>();
-                (vtbl.get_service)(client.ptr, service_iid, &raw mut svc_raw)
+                (vtbl.get_service)(client.as_ptr(), service_iid, &raw mut svc_raw)
             };
             hr_to_io("IAudioClient::GetService(Render/Capture)", hr)?;
             let service = ComPtr::new(svc_raw)
@@ -612,7 +621,11 @@ mod imp {
             // SAFETY: optionally querying IAudioClock for hardware-accurate playback timestamps.
             let clock_hr = unsafe {
                 let vtbl = client.vtbl::<IAudioClientVtbl>();
-                (vtbl.get_service)(client.ptr, &raw const IID_IAUDIO_CLOCK, &raw mut clock_raw)
+                (vtbl.get_service)(
+                    client.as_ptr(),
+                    &raw const IID_IAUDIO_CLOCK,
+                    &raw mut clock_raw,
+                )
             };
             let clock = if clock_hr >= 0 {
                 ComPtr::new(clock_raw).and_then(|clk| {
@@ -620,7 +633,7 @@ mod imp {
                     // SAFETY: querying IAudioClock::GetFrequency.
                     let f_hr = unsafe {
                         let vtbl = clk.vtbl::<IAudioClockVtbl>();
-                        (vtbl.get_frequency)(clk.ptr, &raw mut freq)
+                        (vtbl.get_frequency)(clk.as_ptr(), &raw mut freq)
                     };
                     if f_hr >= 0 && freq > 0 {
                         Some((clk, freq))
@@ -635,7 +648,7 @@ mod imp {
             // SAFETY: starting the WASAPI audio engine.
             let hr = unsafe {
                 let vtbl = client.vtbl::<IAudioClientVtbl>();
-                (vtbl.start)(client.ptr)
+                (vtbl.start)(client.as_ptr())
             };
             hr_to_io("IAudioClient::Start", hr)?;
 
@@ -690,7 +703,7 @@ mod imp {
                     // SAFETY: querying currently queued padding frames.
                     let hr = unsafe {
                         let vtbl = client.vtbl::<IAudioClientVtbl>();
-                        (vtbl.get_current_padding)(client.ptr, &raw mut padding)
+                        (vtbl.get_current_padding)(client.as_ptr(), &raw mut padding)
                     };
                     if hr < 0 {
                         break;
@@ -703,7 +716,7 @@ mod imp {
                     // SAFETY: requesting render buffer slice from WASAPI.
                     let hr = unsafe {
                         let vtbl = service.vtbl::<IAudioRenderClientVtbl>();
-                        (vtbl.get_buffer)(service.ptr, frames_avail, &raw mut data_ptr)
+                        (vtbl.get_buffer)(service.as_ptr(), frames_avail, &raw mut data_ptr)
                     };
                     if hr < 0 || data_ptr.is_null() {
                         break;
@@ -733,7 +746,7 @@ mod imp {
                     // SAFETY: releasing render buffer back to WASAPI mixer.
                     let rel_hr = unsafe {
                         let vtbl = service.vtbl::<IAudioRenderClientVtbl>();
-                        (vtbl.release_buffer)(service.ptr, frames_avail, flags)
+                        (vtbl.release_buffer)(service.as_ptr(), frames_avail, flags)
                     };
                     if rel_hr < 0 {
                         break;
@@ -745,7 +758,7 @@ mod imp {
                     // SAFETY: querying next available microphone packet size.
                     let hr = unsafe {
                         let vtbl = service.vtbl::<IAudioCaptureClientVtbl>();
-                        (vtbl.get_next_packet_size)(service.ptr, &raw mut packet_frames)
+                        (vtbl.get_next_packet_size)(service.as_ptr(), &raw mut packet_frames)
                     };
                     if hr < 0 || packet_frames == 0 {
                         break;
@@ -759,7 +772,7 @@ mod imp {
                     let hr = unsafe {
                         let vtbl = service.vtbl::<IAudioCaptureClientVtbl>();
                         (vtbl.get_buffer)(
-                            service.ptr,
+                            service.as_ptr(),
                             &raw mut data_ptr,
                             &raw mut num_frames,
                             &raw mut flags,
@@ -790,7 +803,7 @@ mod imp {
                     // SAFETY: releasing captured packet back to WASAPI.
                     let _ = unsafe {
                         let vtbl = service.vtbl::<IAudioCaptureClientVtbl>();
-                        (vtbl.release_buffer)(service.ptr, num_frames)
+                        (vtbl.release_buffer)(service.as_ptr(), num_frames)
                     };
                     frames_processed = frames_processed.saturating_add(u64::from(num_frames));
                 },
@@ -802,7 +815,7 @@ mod imp {
                 // SAFETY: querying IAudioClock::GetPosition on the owning thread.
                 let pos_hr = unsafe {
                     let vtbl = clk.vtbl::<IAudioClockVtbl>();
-                    (vtbl.get_position)(clk.ptr, &raw mut pos, &raw mut qpc)
+                    (vtbl.get_position)(clk.as_ptr(), &raw mut pos, &raw mut qpc)
                 };
                 if pos_hr >= 0 {
                     audio_clock_to_ns(pos, freq)
@@ -818,7 +831,7 @@ mod imp {
         // SAFETY: cleanly stopping WASAPI stream before COM objects drop.
         unsafe {
             let vtbl = client.vtbl::<IAudioClientVtbl>();
-            let _ = (vtbl.stop)(client.ptr);
+            let _ = (vtbl.stop)(client.as_ptr());
         }
     }
 

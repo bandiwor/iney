@@ -9,7 +9,7 @@ use crate::locale::LocaleId;
 use crate::plural::{PluralCategory, PluralKind, PluralOperands, select_cardinal, select_ordinal};
 
 use super::args::TWO_POW_63;
-use super::{ArgValue, Args, FormatContext, MessageNode, VarFormat};
+use super::{ArgValue, Args, BranchIndex, FormatContext, MessageNode, VarFormat};
 
 const MAX_TERM_DEPTH: usize = 8;
 
@@ -87,7 +87,7 @@ pub(super) fn eval_nodes(
                 let chosen = branches
                     .iter()
                     .find(|(k, _)| k == key.as_ref())
-                    .or_else(|| fallback_idx.and_then(|idx| branches.get(idx)))
+                    .or_else(|| fallback_idx.and_then(|idx| branches.get(idx.get())))
                     .map_or(&[][..], |(_, body)| body.as_slice());
                 eval_nodes(chosen, ctx, args, plural_hash, depth, out);
             }
@@ -102,7 +102,7 @@ fn eval_plural(
     offset: i64,
     exact: &[(i64, Vec<MessageNode>)],
     branches: &[(PluralCategory, Vec<MessageNode>)],
-    fallback_idx: Option<usize>,
+    fallback_idx: Option<BranchIndex>,
     ctx: &FormatContext<'_>,
     args: &Args<'_>,
     depth: usize,
@@ -169,7 +169,7 @@ fn eval_plural(
     let chosen = branches
         .iter()
         .find(|(c, _)| *c == cat)
-        .or_else(|| fallback_idx.and_then(|idx| branches.get(idx)))
+        .or_else(|| fallback_idx.and_then(|idx| branches.get(idx.get())))
         .map_or(&[][..], |(_, body)| body.as_slice());
     eval_nodes(chosen, ctx, args, Some(&hash_str), depth, out);
 }

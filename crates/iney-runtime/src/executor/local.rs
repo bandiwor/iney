@@ -5,6 +5,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 use std::fmt;
 use std::future::Future;
+use std::num::NonZeroU64;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -17,7 +18,9 @@ use crate::timer::{TimerEntry, TimerId, TimerSlot};
 
 use super::{CancelHandle, JoinChannel, TaskCancelled, TaskHandle};
 
-static NEXT_EXECUTOR_ID: AtomicU64 = AtomicU64::new(1);
+/// Local executor IDs start at `2` so `0` is the `NonZeroU64` niche and `1` identifies the
+/// shared background timer driver.
+static NEXT_EXECUTOR_ID: AtomicU64 = AtomicU64::new(2);
 
 struct LocalTask {
     future: RefCell<Option<Pin<Box<dyn Future<Output = ()>>>>>,
@@ -57,7 +60,7 @@ impl Wake for TaskWaker {
 }
 
 struct LocalExecutorInner {
-    executor_id: u64,
+    executor_id: NonZeroU64,
     tasks: RefCell<Vec<Option<Rc<LocalTask>>>>,
     free_slots: RefCell<Vec<usize>>,
     next_generation: RefCell<u64>,
@@ -69,7 +72,8 @@ struct LocalExecutorInner {
 
 impl LocalExecutorInner {
     fn new(reactor_waker: Option<WakerHandle>) -> Self {
-        let executor_id = NEXT_EXECUTOR_ID.fetch_add(1, Ordering::Relaxed);
+        let raw = NEXT_EXECUTOR_ID.fetch_add(1, Ordering::Relaxed);
+        let executor_id = NonZeroU64::new(raw.max(2)).expect("local executor id >= 2");
         Self {
             executor_id,
             tasks: RefCell::new(Vec::new()),
@@ -178,7 +182,7 @@ impl LocalExecutorInner {
 
     fn cancel_slot(
         &self,
-        executor_id: u64,
+        executor_id: NonZeroU64,
         task_id: usize,
         generation: u64,
         cancelled_flag: &Arc<AtomicBool>,
@@ -449,7 +453,7 @@ fn current_local_inner() -> Rc<LocalExecutorInner> {
     })
 }
 
-pub(crate) fn current_local_executor_id() -> Option<u64> {
+pub(crate) fn current_local_executor_id() -> Option<NonZeroU64> {
     CURRENT_LOCAL.with(|cell| cell.borrow().as_ref().map(|e| e.executor_id))
 }
 
@@ -466,7 +470,7 @@ pub(crate) fn register_local_timer(deadline: Instant, slot: Arc<TimerSlot>) -> b
 }
 
 pub(super) fn cancel_current_local_slot(
-    executor_id: u64,
+    executor_id: NonZeroU64,
     task_id: usize,
     generation: u64,
     cancelled_flag: &Arc<AtomicBool>,

@@ -1,6 +1,8 @@
 //! Reconstructs Sass-style indentation and original spacing from a `proc_macro::TokenStream`
 //! using stable `Span::start()` / `Span::end()` (`LineColumn`) coordinates.
 
+use std::num::NonZeroUsize;
+
 use proc_macro::{Delimiter, Spacing, Span, TokenStream, TokenTree};
 
 /// Reconstructed DSL source text plus a line-to-`Span` map for precise `rustc` diagnostics.
@@ -27,7 +29,7 @@ pub fn reconstruct_from_tokens(stream: TokenStream) -> ReconstructedSource {
     state.emit_stream(stream);
     ReconstructedSource {
         text: state.out,
-        base_line: state.base_line.unwrap_or(1),
+        base_line: state.base_line.map_or(1, NonZeroUsize::get),
         line_spans: state.line_spans,
     }
 }
@@ -35,12 +37,17 @@ pub fn reconstruct_from_tokens(stream: TokenStream) -> ReconstructedSource {
 #[derive(Default)]
 struct ReconstructState {
     out: String,
-    base_line: Option<usize>,
+    /// 1-based starting line (`Span::start().line() >= 1`), `8 B` vs `16 B`.
+    base_line: Option<NonZeroUsize>,
     cur_line: usize,
     cur_col: usize,
     prev_joint: bool,
     line_spans: Vec<(usize, Span)>,
 }
+
+const _: () = {
+    assert!(size_of::<Option<NonZeroUsize>>() == size_of::<usize>());
+};
 
 impl ReconstructState {
     fn emit_stream(&mut self, stream: TokenStream) {
@@ -102,7 +109,7 @@ impl ReconstructState {
         let tok_col = start.column().saturating_sub(1);
 
         if self.base_line.is_none() {
-            self.base_line = Some(tok_line);
+            self.base_line = NonZeroUsize::new(tok_line.max(1));
             self.cur_line = tok_line;
             self.cur_col = 0;
             // Preserve exact leading indentation of the very first line!
@@ -158,7 +165,7 @@ impl ReconstructState {
     }
 
     fn record_line_span(&mut self, src_line: usize, span: Span) {
-        let base = self.base_line.unwrap_or(src_line);
+        let base = self.base_line.map_or(src_line, NonZeroUsize::get);
         let dsl_line = src_line.saturating_sub(base) + 1;
         if self.line_spans.last().is_none_or(|(l, _)| *l != dsl_line) {
             self.line_spans.push((dsl_line, span));

@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::num::NonZeroU64;
 use std::time::Duration;
 
 use crate::http::HttpResponse;
@@ -406,9 +407,15 @@ struct H3StreamState {
 pub struct H3Connection {
     config: Http3Config,
     next_bidi_stream_id: u64,
-    goaway_stream_id: Option<u64>,
+    /// Last stream ID from peer `GOAWAY`, stored as `stream_id + 1` (RFC 9000 QUIC varints are
+    /// 62-bit `< 2^62`, so `id + 1` never overflows and fits in `Option<NonZeroU64>` = `8 B`).
+    goaway_stream_id: Option<NonZeroU64>,
     streams: HashMap<u64, H3StreamState>,
 }
+
+const _: () = {
+    assert!(size_of::<Option<NonZeroU64>>() == 8);
+};
 
 impl H3Connection {
     #[must_use]
@@ -438,7 +445,8 @@ impl H3Connection {
             let (frame, used) = H3Frame::decode(&bytes[pos..])?;
             pos += used;
             if let H3Frame::GoAway(id) = frame {
-                self.goaway_stream_id = Some(id);
+                self.goaway_stream_id =
+                    NonZeroU64::new(id.saturating_add(1)).or(Some(NonZeroU64::MAX));
             }
         }
         Ok(())
