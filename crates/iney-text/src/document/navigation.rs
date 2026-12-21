@@ -14,6 +14,7 @@ impl CodeDocument {
         let pos = self.clamp_char_boundary(byte_pos);
         self.cursors.clear();
         self.cursors.push(Cursor::caret(pos));
+        self.break_undo_group();
     }
 
     /// Resets selection to a single anchor..head cursor range.
@@ -22,12 +23,14 @@ impl CodeDocument {
         let h = self.clamp_char_boundary(head);
         self.cursors.clear();
         self.cursors.push(Cursor::new(a, h));
+        self.break_undo_group();
     }
 
     /// Selects the entire document with a single cursor.
     pub fn select_all(&mut self) {
         self.cursors.clear();
         self.cursors.push(Cursor::new(0, self.text.len()));
+        self.break_undo_group();
     }
 
     /// Returns the word byte range around `byte_pos` without mutating cursor state.
@@ -153,6 +156,7 @@ impl CodeDocument {
 
         self.cursors = next;
         self.normalize_cursors();
+        self.break_undo_group();
     }
 
     /// Concatenates the selected text across all active cursors (joined with `\n`).
@@ -248,6 +252,7 @@ impl CodeDocument {
         let head = self.clamp_char_boundary(cursor.head);
         self.cursors.push(Cursor::new(anchor, head));
         self.normalize_cursors();
+        self.break_undo_group();
     }
 
     /// Adds a secondary collapsed caret at `(line, col_bytes)`.
@@ -262,6 +267,7 @@ impl CodeDocument {
         if self.cursors.is_empty() {
             self.cursors.push(Cursor::caret(0));
         }
+        self.break_undo_group();
     }
 }
 

@@ -40,6 +40,9 @@ pub enum TextWrap {
     /// Avoids typographic orphans in body paragraphs.
     Pretty,
     NoWrap,
+    /// Single-line visual truncation with a trailing `…` when exceeding `max_width`,
+    /// preserving the full text intact in the underlying node/accessibility model.
+    Ellipsis,
 }
 
 /// Horizontal text alignment within the layout box.

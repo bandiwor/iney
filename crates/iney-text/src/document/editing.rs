@@ -2,9 +2,11 @@
 //! Undo/Redo for [`CodeDocument`].
 
 use std::ops::Range;
+use std::time::Instant;
 
 use super::{
-    CodeDocument, Cursor, TextEdit, clamp_boundary, next_char_boundary, prev_char_boundary,
+    CodeDocument, Cursor, TextEdit, UndoGroupKind, clamp_boundary, next_char_boundary,
+    prev_char_boundary,
 };
 
 impl CodeDocument {
@@ -451,6 +453,46 @@ impl CodeDocument {
         }
         self.finish_edits(&edits, first_line, false);
         let after_cursors = self.cursors.clone();
+
+        // Coalesce single-character collapsed typing into logical word/token/whitespace chunks.
+        let single_char = single_non_newline_char(inserted);
+        let all_collapsed_insert =
+            single_char.is_some() && before_cursors.iter().all(|c| c.is_collapsed());
+        if let Some(ch) = single_char
+            && all_collapsed_insert
+        {
+            let now = Instant::now();
+            let class = classify_undo_char(ch);
+            if let Some(next_group) = coalesce_insert_group(self.undo_group, class)
+                && self.within_undo_coalesce_window(now)
+                && let Some(prev) = self.undo_stack.back_mut()
+                && prev.after_cursors == before_cursors
+                && prev.edits.len() == edits.len()
+                && prev.edits.iter().all(|e| e.removed.is_empty())
+            {
+                for (prev_edit, cur_edit) in prev.edits.iter_mut().zip(&edits) {
+                    prev_edit.inserted.push_str(&cur_edit.inserted);
+                }
+                prev.after_cursors = after_cursors;
+                self.redo_stack.clear();
+                self.undo_group = next_group;
+                self.last_edit_at = Some(now);
+                return;
+            }
+            let new_group = match class {
+                UndoCharClass::Word => UndoGroupKind::InsertWord,
+                UndoCharClass::Space => UndoGroupKind::InsertSpace,
+                UndoCharClass::Punct => UndoGroupKind::InsertPunct,
+            };
+            self.push_undo_entry_with_group(
+                edits,
+                before_cursors,
+                after_cursors,
+                new_group,
+                Some(now),
+            );
+            return;
+        }
         self.push_undo_entry(edits, before_cursors, after_cursors);
     }
 
@@ -505,6 +547,64 @@ impl CodeDocument {
         self.cursors = new_cursors;
         self.finish_edits(&edits, first_line, false);
         let after_cursors = self.cursors.clone();
+
+        // Coalesce consecutive collapsed single-char Backspaces into word/whitespace chunks.
+        let all_collapsed = before_cursors.iter().all(|c| c.is_collapsed());
+        let first_char = if all_collapsed && edits.len() == before_cursors.len() {
+            edits
+                .first()
+                .and_then(|e| single_non_newline_char(&e.removed))
+                .filter(|_| {
+                    edits
+                        .iter()
+                        .all(|e| single_non_newline_char(&e.removed).is_some())
+                })
+        } else {
+            None
+        };
+        if let Some(ch) = first_char {
+            let now = Instant::now();
+            let class = classify_undo_char(ch);
+            let strictly_disjoint = edits.iter().enumerate().all(|(i, e)| {
+                e.start + e.removed.len() == before_cursors[i].head
+                    && (i == 0 || e.start > before_cursors[i - 1].head)
+            });
+            if strictly_disjoint
+                && let Some(next_group) = coalesce_backspace_group(self.undo_group, class)
+                && self.within_undo_coalesce_window(now)
+                && let Some(prev) = self.undo_stack.back_mut()
+                && prev.after_cursors == before_cursors
+                && prev.edits.len() == edits.len()
+                && prev
+                    .edits
+                    .iter()
+                    .zip(&edits)
+                    .all(|(pe, ce)| pe.inserted.is_empty() && pe.start >= ce.removed.len())
+            {
+                for (prev_edit, cur_edit) in prev.edits.iter_mut().zip(&edits) {
+                    prev_edit.start -= cur_edit.removed.len();
+                    prev_edit.removed.insert_str(0, &cur_edit.removed);
+                }
+                prev.after_cursors = after_cursors;
+                self.redo_stack.clear();
+                self.undo_group = next_group;
+                self.last_edit_at = Some(now);
+                return;
+            }
+            let new_group = match class {
+                UndoCharClass::Word => UndoGroupKind::BackspaceWord,
+                UndoCharClass::Space => UndoGroupKind::BackspaceSpace,
+                UndoCharClass::Punct => UndoGroupKind::BackspacePunct,
+            };
+            self.push_undo_entry_with_group(
+                edits,
+                before_cursors,
+                after_cursors,
+                new_group,
+                Some(now),
+            );
+            return;
+        }
         self.push_undo_entry(edits, before_cursors, after_cursors);
     }
 
@@ -555,11 +655,66 @@ impl CodeDocument {
         self.cursors = new_cursors;
         self.finish_edits(&edits, first_line, false);
         let after_cursors = self.cursors.clone();
+
+        // Coalesce consecutive collapsed single-char forward Deletes into word/whitespace chunks.
+        let all_collapsed = before_cursors.iter().all(|c| c.is_collapsed());
+        let first_char = if all_collapsed && edits.len() == before_cursors.len() {
+            edits
+                .first()
+                .and_then(|e| single_non_newline_char(&e.removed))
+                .filter(|_| {
+                    edits
+                        .iter()
+                        .all(|e| single_non_newline_char(&e.removed).is_some())
+                })
+        } else {
+            None
+        };
+        if let Some(ch) = first_char {
+            let now = Instant::now();
+            let class = classify_undo_char(ch);
+            let strictly_disjoint = edits.iter().enumerate().all(|(i, e)| {
+                e.start == before_cursors[i].head
+                    && (i + 1 == edits.len()
+                        || e.start + e.removed.len() < before_cursors[i + 1].head)
+            });
+            if strictly_disjoint
+                && let Some(next_group) = coalesce_delete_group(self.undo_group, class)
+                && self.within_undo_coalesce_window(now)
+                && let Some(prev) = self.undo_stack.back_mut()
+                && prev.after_cursors == before_cursors
+                && prev.edits.len() == edits.len()
+                && prev.edits.iter().all(|pe| pe.inserted.is_empty())
+            {
+                for (prev_edit, cur_edit) in prev.edits.iter_mut().zip(&edits) {
+                    prev_edit.removed.push_str(&cur_edit.removed);
+                }
+                prev.after_cursors = after_cursors;
+                self.redo_stack.clear();
+                self.undo_group = next_group;
+                self.last_edit_at = Some(now);
+                return;
+            }
+            let new_group = match class {
+                UndoCharClass::Word => UndoGroupKind::DeleteWord,
+                UndoCharClass::Space => UndoGroupKind::DeleteSpace,
+                UndoCharClass::Punct => UndoGroupKind::DeletePunct,
+            };
+            self.push_undo_entry_with_group(
+                edits,
+                before_cursors,
+                after_cursors,
+                new_group,
+                Some(now),
+            );
+            return;
+        }
         self.push_undo_entry(edits, before_cursors, after_cursors);
     }
 
     /// Reverts the last multi-cursor edit atomically using compact forward delta replay.
     pub fn undo(&mut self) -> bool {
+        self.break_undo_group();
         let Some(entry) = self.undo_stack.pop_back() else {
             return false;
         };
@@ -581,6 +736,7 @@ impl CodeDocument {
 
     /// Reapplies the last undone multi-cursor edit atomically using reverse delta replay.
     pub fn redo(&mut self) -> bool {
+        self.break_undo_group();
         let Some(entry) = self.redo_stack.pop_back() else {
             return false;
         };
@@ -634,4 +790,79 @@ fn merge_ranges(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
         }
     }
     out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UndoCharClass {
+    Word,
+    Space,
+    Punct,
+}
+
+#[inline]
+fn single_non_newline_char(s: &str) -> Option<char> {
+    let mut chars = s.chars();
+    let ch = chars.next()?;
+    if chars.next().is_some() || ch == '\n' || ch == '\r' {
+        return None;
+    }
+    Some(ch)
+}
+
+#[inline]
+fn classify_undo_char(ch: char) -> UndoCharClass {
+    if ch.is_alphanumeric() || ch == '_' {
+        UndoCharClass::Word
+    } else if ch == ' ' || ch == '\t' {
+        UndoCharClass::Space
+    } else {
+        UndoCharClass::Punct
+    }
+}
+
+#[inline]
+const fn coalesce_insert_group(prev: UndoGroupKind, cur: UndoCharClass) -> Option<UndoGroupKind> {
+    match (prev, cur) {
+        (UndoGroupKind::InsertWord, UndoCharClass::Word) => Some(UndoGroupKind::InsertWord),
+        // Trailing whitespace attaches to the preceding word/operator chunk; the next word starts fresh.
+        (
+            UndoGroupKind::InsertWord | UndoGroupKind::InsertPunct | UndoGroupKind::InsertSpace,
+            UndoCharClass::Space,
+        ) => Some(UndoGroupKind::InsertSpace),
+        (UndoGroupKind::InsertPunct, UndoCharClass::Punct) => Some(UndoGroupKind::InsertPunct),
+        _ => None,
+    }
+}
+
+#[inline]
+const fn coalesce_backspace_group(
+    prev: UndoGroupKind,
+    cur: UndoCharClass,
+) -> Option<UndoGroupKind> {
+    match (prev, cur) {
+        (UndoGroupKind::BackspaceWord, UndoCharClass::Word) => Some(UndoGroupKind::BackspaceWord),
+        (
+            UndoGroupKind::BackspaceWord
+            | UndoGroupKind::BackspacePunct
+            | UndoGroupKind::BackspaceSpace,
+            UndoCharClass::Space,
+        ) => Some(UndoGroupKind::BackspaceSpace),
+        (UndoGroupKind::BackspacePunct, UndoCharClass::Punct) => {
+            Some(UndoGroupKind::BackspacePunct)
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+const fn coalesce_delete_group(prev: UndoGroupKind, cur: UndoCharClass) -> Option<UndoGroupKind> {
+    match (prev, cur) {
+        (UndoGroupKind::DeleteWord, UndoCharClass::Word) => Some(UndoGroupKind::DeleteWord),
+        (
+            UndoGroupKind::DeleteWord | UndoGroupKind::DeletePunct | UndoGroupKind::DeleteSpace,
+            UndoCharClass::Space,
+        ) => Some(UndoGroupKind::DeleteSpace),
+        (UndoGroupKind::DeletePunct, UndoCharClass::Punct) => Some(UndoGroupKind::DeletePunct),
+        _ => None,
+    }
 }

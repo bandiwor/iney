@@ -289,3 +289,115 @@ fn compact_rich_span_delta_undo_redo_all_ops_ascii_utf8_search_and_first_token_k
         Some(SyntaxKind::Type)
     );
 }
+
+#[test]
+fn grouped_undo_redo_coalesces_words_punctuation_backspace_delete_and_multicursor() {
+    // 1. Typing character-by-character coalesces into logical word/token chunks (like VS Code).
+    let mut doc = CodeDocument::new("");
+    for ch in "let count = 42;".chars() {
+        let mut buf = [0_u8; 4];
+        doc.insert_all(ch.encode_utf8(&mut buf));
+    }
+    assert_eq!(doc.text(), "let count = 42;");
+
+    // Undo steps back one word/operator chunk at a time instead of one character!
+    assert!(doc.undo());
+    assert_eq!(doc.text(), "let count = 42");
+    assert!(doc.undo());
+    assert_eq!(doc.text(), "let count = ");
+    assert!(doc.undo());
+    assert_eq!(doc.text(), "let count ");
+    assert!(doc.undo());
+    assert_eq!(doc.text(), "let ");
+    assert!(doc.undo());
+    assert_eq!(doc.text(), "");
+    assert!(!doc.undo());
+
+    // Redo replays every grouped chunk cleanly back to full text.
+    let expected_redo = [
+        "let ",
+        "let count ",
+        "let count = ",
+        "let count = 42",
+        "let count = 42;",
+    ];
+    for expected in expected_redo {
+        assert!(doc.redo());
+        assert_eq!(doc.text(), expected);
+    }
+    assert!(!doc.redo());
+
+    // 2. Explicit break_undo_group() (e.g. save checkpoint) splits otherwise-contiguous words.
+    let mut doc_break = CodeDocument::new("");
+    for ch in "abc".chars() {
+        let mut buf = [0_u8; 4];
+        doc_break.insert_all(ch.encode_utf8(&mut buf));
+    }
+    doc_break.break_undo_group();
+    for ch in "def".chars() {
+        let mut buf = [0_u8; 4];
+        doc_break.insert_all(ch.encode_utf8(&mut buf));
+    }
+    assert_eq!(doc_break.text(), "abcdef");
+    assert!(doc_break.undo());
+    assert_eq!(doc_break.text(), "abc");
+    assert!(doc_break.undo());
+    assert_eq!(doc_break.text(), "");
+
+    // 3. Consecutive Backspaces coalesce word+space and split when crossing into the prior word.
+    let mut doc_bs = CodeDocument::new("hello foo");
+    doc_bs.set_cursor(doc_bs.text().len());
+    for _ in 0..9 {
+        doc_bs.backspace_all();
+    }
+    assert_eq!(doc_bs.text(), "");
+    assert!(doc_bs.undo());
+    assert_eq!(doc_bs.text(), "hello");
+    assert!(doc_bs.undo());
+    assert_eq!(doc_bs.text(), "hello foo");
+    assert!(!doc_bs.undo());
+    assert!(doc_bs.redo());
+    assert_eq!(doc_bs.text(), "hello");
+    assert!(doc_bs.redo());
+    assert_eq!(doc_bs.text(), "");
+
+    // 4. Consecutive forward Deletes coalesce word+space cleanly.
+    let mut doc_del = CodeDocument::new("alpha beta");
+    doc_del.set_cursor(0);
+    for _ in 0..10 {
+        doc_del.delete_all();
+    }
+    assert_eq!(doc_del.text(), "");
+    assert!(doc_del.undo());
+    assert_eq!(doc_del.text(), "beta");
+    assert!(doc_del.undo());
+    assert_eq!(doc_del.text(), "alpha beta");
+    assert!(doc_del.redo());
+    assert_eq!(doc_del.text(), "beta");
+    assert!(doc_del.redo());
+    assert_eq!(doc_del.text(), "");
+
+    // 5. Multi-cursor single-char typing, Backspace, and Delete all coalesce & roundtrip cleanly!
+    let mut mc = CodeDocument::new("fn a()\nfn b()");
+    mc.set_cursor(4); // right after `a`
+    mc.add_cursor(Cursor::caret(11)); // right after `b`
+    for ch in "_val".chars() {
+        let mut buf = [0_u8; 4];
+        mc.insert_all(ch.encode_utf8(&mut buf));
+    }
+    assert_eq!(mc.text(), "fn a_val()\nfn b_val()");
+    assert!(mc.undo());
+    assert_eq!(mc.text(), "fn a()\nfn b()");
+    assert!(mc.redo());
+    assert_eq!(mc.text(), "fn a_val()\nfn b_val()");
+
+    // Multi-cursor Backspace 4 chars (`_val`) coalesces into 1 undo step!
+    for _ in 0..4 {
+        mc.backspace_all();
+    }
+    assert_eq!(mc.text(), "fn a()\nfn b()");
+    assert!(mc.undo());
+    assert_eq!(mc.text(), "fn a_val()\nfn b_val()");
+    assert!(mc.redo());
+    assert_eq!(mc.text(), "fn a()\nfn b()");
+}

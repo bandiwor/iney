@@ -570,7 +570,7 @@ impl TextEngine {
         layout.set_alignment(align, AlignmentOptions::default());
 
         let phys_max = match base_style.wrap {
-            TextWrap::NoWrap => None,
+            TextWrap::NoWrap | TextWrap::Ellipsis => None,
             _ => max_width
                 .filter(|w| w.is_finite() && *w > 0.0)
                 .map(|w| w * scale),
@@ -578,14 +578,8 @@ impl TextEngine {
         layout.break_all_lines(phys_max);
 
         let inv_scale = 1.0 / scale;
-        let trim_top = if base_style.trim_vertical_box {
-            (base_style.size * (base_style.line_height - 1.0) * 0.35).max(0.0)
-        } else {
-            0.0
-        };
         let logical_w = layout.width() * inv_scale;
-        let logical_h = (layout.height() * inv_scale - trim_top * 2.0)
-            .max(base_style.size * inv_scale.min(1.0));
+        let (trim_top, logical_h) = crate::engine::compute_trim_metrics(&layout, base_style, scale);
 
         ShapedText {
             layout,

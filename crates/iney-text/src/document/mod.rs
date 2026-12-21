@@ -12,6 +12,7 @@ mod tests;
 
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
+use std::time::{Duration, Instant};
 
 use crate::{ShapedText, TextAlign, TextEngine, TextStyle, TextWrap};
 
@@ -193,6 +194,24 @@ pub(super) struct UndoEntry {
 }
 
 const MAX_UNDO_DEPTH: usize = 256;
+/// Maximum idle pause between consecutive single-character edits before starting a fresh undo step.
+const UNDO_COALESCE_WINDOW: Duration = Duration::from_millis(800);
+
+/// Active edit-coalescing group so `Ctrl+Z` undoes logical words/chunks instead of single keystrokes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum UndoGroupKind {
+    #[default]
+    None,
+    InsertWord,
+    InsertSpace,
+    InsertPunct,
+    BackspaceWord,
+    BackspaceSpace,
+    BackspacePunct,
+    DeleteWord,
+    DeleteSpace,
+    DeletePunct,
+}
 
 /// Compact 16-byte optional dirty line range (`start >= end` encodes `None`; saves 8 B vs `Option<Range<usize>>`).
 #[derive(Debug, Clone, Copy, Default)]
@@ -248,6 +267,8 @@ pub struct CodeDocument {
     cursors: Vec<Cursor>,
     undo_stack: VecDeque<UndoEntry>,
     redo_stack: VecDeque<UndoEntry>,
+    undo_group: UndoGroupKind,
+    last_edit_at: Option<Instant>,
     version: u64,
     dirty_lines: DirtyLines,
     diagnostics: Vec<Diagnostic>,
@@ -285,6 +306,8 @@ impl CodeDocument {
             cursors: vec![Cursor::caret(0)],
             undo_stack: VecDeque::new(),
             redo_stack: VecDeque::new(),
+            undo_group: UndoGroupKind::None,
+            last_edit_at: None,
             version: 1,
             dirty_lines: DirtyLines::range(0, line_count),
             diagnostics: Vec::new(),
@@ -438,6 +461,13 @@ impl CodeDocument {
         !self.redo_stack.is_empty()
     }
 
+    /// Seals the current typing/deletion undo group so the next edit always creates a fresh
+    /// undo step (called automatically on navigation, save checkpoints, newlines, and pastes).
+    pub fn break_undo_group(&mut self) {
+        self.undo_group = UndoGroupKind::None;
+        self.last_edit_at = None;
+    }
+
     /// Replaces the inline diagnostics layer (e.g. from `.iney` LSP or compiler output).
     pub fn set_diagnostics(&mut self, diagnostics: Vec<Diagnostic>) {
         self.diagnostics = diagnostics;
@@ -547,6 +577,23 @@ impl CodeDocument {
         before_cursors: Vec<Cursor>,
         after_cursors: Vec<Cursor>,
     ) {
+        self.push_undo_entry_with_group(
+            edits,
+            before_cursors,
+            after_cursors,
+            UndoGroupKind::None,
+            None,
+        );
+    }
+
+    pub(super) fn push_undo_entry_with_group(
+        &mut self,
+        edits: Vec<TextEdit>,
+        before_cursors: Vec<Cursor>,
+        after_cursors: Vec<Cursor>,
+        group: UndoGroupKind,
+        now: Option<Instant>,
+    ) {
         if edits.is_empty() {
             return;
         }
@@ -559,6 +606,14 @@ impl CodeDocument {
             before_cursors,
             after_cursors,
         });
+        self.undo_group = group;
+        self.last_edit_at = now;
+    }
+
+    #[inline]
+    pub(super) fn within_undo_coalesce_window(&self, now: Instant) -> bool {
+        self.last_edit_at
+            .is_some_and(|prev| now.saturating_duration_since(prev) <= UNDO_COALESCE_WINDOW)
     }
 
     /// Updates `line_starts`, `dirty_lines`, `line_cache`, `cursors`, and `version` incrementally
@@ -727,6 +782,7 @@ fn style_cache_hash(style: &TextStyle, scale_factor: f32) -> u64 {
         TextWrap::Balance => 1,
         TextWrap::Pretty => 2,
         TextWrap::NoWrap => 3,
+        TextWrap::Ellipsis => 4,
     };
     let align_tag: u8 = match style.align {
         TextAlign::Start => 0,

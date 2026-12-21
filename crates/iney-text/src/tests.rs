@@ -356,3 +356,84 @@ fn markdown_list_number_niche_preserves_zero_and_formatting() {
         MdBlock::ListItem { ordered: None, .. }
     ));
 }
+
+#[test]
+fn text_wrap_ellipsis_truncates_utf8_within_max_width_and_optical_trim_centers_cap_box() {
+    use crate::TextWrap;
+
+    let mut engine = TextEngine::new();
+    let style = TextStyle {
+        size: 13.5,
+        wrap: TextWrap::Ellipsis,
+        trim_vertical_box: true,
+        ..TextStyle::default()
+    };
+
+    for sample in [
+        "iney.tmLanguage.json",
+        "language-configuration.json",
+        "Длинное_название_файла_кириллицей.rs",
+    ] {
+        let full = engine.shape(sample, &style, Some(500.0), 1.0);
+        assert_eq!(full.layout.len(), 1);
+        assert!(full.logical_size.width > 90.0);
+
+        let tight = engine.shape(sample, &style, Some(80.0), 1.0);
+        assert_eq!(tight.layout.len(), 1, "ellipsis must remain single-line");
+        assert!(
+            tight.logical_size.width <= 80.5,
+            "ellipsized `{sample}` width {} exceeded max_width 80.0",
+            tight.logical_size.width
+        );
+        assert!(
+            tight.logical_size.width < full.logical_size.width,
+            "ellipsized `{sample}` must be narrower than full width"
+        );
+    }
+
+    // Zero width collapses cleanly instead of overflowing unbounded.
+    let zero = engine.shape("iney.tmLanguage.json", &style, Some(0.0), 1.0);
+    assert!(zero.logical_size.width <= 0.5);
+
+    // Optical cap-to-alphabetic trim shrinks logical height below untrimmed line height.
+    let untrimmed = engine.shape(
+        "Search across open buffers...",
+        &TextStyle {
+            size: 13.0,
+            trim_vertical_box: false,
+            ..TextStyle::default()
+        },
+        None,
+        1.0,
+    );
+    let trimmed = engine.shape(
+        "Search across open buffers...",
+        &TextStyle {
+            size: 13.0,
+            trim_vertical_box: true,
+            ..TextStyle::default()
+        },
+        None,
+        1.0,
+    );
+    assert!(trimmed.trim_top > 0.5);
+    assert!(
+        trimmed.logical_size.height < untrimmed.logical_size.height - 3.0,
+        "trimmed box {} should trim leading & descent from untrimmed {}",
+        trimmed.logical_size.height,
+        untrimmed.logical_size.height
+    );
+
+    // Empty trimmed text remains safe and non-zero height.
+    let empty_trimmed = engine.shape(
+        "",
+        &TextStyle {
+            size: 13.0,
+            trim_vertical_box: true,
+            ..TextStyle::default()
+        },
+        None,
+        1.0,
+    );
+    assert!(empty_trimmed.logical_size.height >= 8.0);
+}

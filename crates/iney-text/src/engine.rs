@@ -310,15 +310,13 @@ impl TextEngine {
         self.glyph_cache.retain(|_, v| v.is_none_or(|g| g.is_color));
     }
 
-    /// Shapes, wraps, and aligns `text` at `scale_factor` inside an optional `max_width` (logical px).
-    pub fn shape(
+    fn build_plain_layout(
         &mut self,
         text: &str,
         style: &TextStyle,
-        max_width: Option<f32>,
-        scale_factor: f32,
-    ) -> ShapedText {
-        let scale = scale_factor.max(0.5);
+        scale: f32,
+        align: Alignment,
+    ) -> parley::Layout<TextBrush> {
         let mut builder = self
             .layout_cx
             .ranged_builder(&mut self.font_cx, text, scale, true);
@@ -338,52 +336,101 @@ impl TextEngine {
         builder.push_default(StyleProperty::Brush(TextBrush(style.color)));
 
         let mut layout = builder.build(text);
+        layout.set_alignment(align, AlignmentOptions::default());
+        layout
+    }
 
+    /// Shapes, wraps, and aligns `text` at `scale_factor` inside an optional `max_width` (logical px).
+    pub fn shape(
+        &mut self,
+        text: &str,
+        style: &TextStyle,
+        max_width: Option<f32>,
+        scale_factor: f32,
+    ) -> ShapedText {
+        let scale = scale_factor.max(0.5);
         let align = match style.align {
             TextAlign::Start => Alignment::Start,
             TextAlign::Center => Alignment::Center,
             TextAlign::End => Alignment::End,
         };
-        layout.set_alignment(align, AlignmentOptions::default());
 
-        let phys_max = match style.wrap {
-            TextWrap::NoWrap => None,
-            _ => max_width
-                .filter(|w| w.is_finite() && *w > 0.0)
-                .map(|w| w * scale),
-        };
+        let mut layout = self.build_plain_layout(text, style, scale, align);
 
-        layout.break_all_lines(phys_max);
-
-        // `text-wrap: balance`: tighten width via binary search while preserving line count (<= 4 lines).
-        if style.wrap == TextWrap::Balance
-            && let Some(limit) = phys_max
-            && (2..=4).contains(&layout.len())
-        {
-            let target_lines = layout.len();
-            let mut lo = limit * 0.45;
-            let mut hi = layout.width().min(limit);
-            for _ in 0..7 {
-                let mid = f32::midpoint(lo, hi);
-                layout.break_all_lines(Some(mid));
-                if layout.len() <= target_lines {
-                    hi = mid;
+        if style.wrap == TextWrap::Ellipsis {
+            layout.break_all_lines(None);
+            if let Some(limit) = max_width
+                .filter(|w| w.is_finite() && *w >= 0.0)
+                .map(|w| w * scale)
+                && layout.width() > limit + 0.5
+            {
+                if limit <= 0.5 {
+                    layout = self.build_plain_layout("", style, scale, align);
+                    layout.break_all_lines(None);
                 } else {
-                    lo = mid;
+                    let char_starts: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+                    let mut lo = 0_usize;
+                    let mut hi = char_starts.len();
+                    let mut best = 0_usize;
+                    let mut candidate = String::with_capacity(text.len().min(128) + 4);
+                    while lo < hi {
+                        let mid = lo + (hi - lo) / 2;
+                        let cut = char_starts[mid];
+                        candidate.clear();
+                        candidate.push_str(text[..cut].trim_end_matches(' '));
+                        candidate.push('…');
+                        let mut trial = self.build_plain_layout(&candidate, style, scale, align);
+                        trial.break_all_lines(None);
+                        if trial.width() <= limit + 0.5 {
+                            best = mid;
+                            lo = mid + 1;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    candidate.clear();
+                    if let Some(&cut) = char_starts.get(best) {
+                        candidate.push_str(text[..cut].trim_end_matches(' '));
+                    }
+                    candidate.push('…');
+                    layout = self.build_plain_layout(&candidate, style, scale, align);
+                    layout.break_all_lines(None);
                 }
             }
-            layout.break_all_lines(Some(hi + 0.5));
+        } else {
+            let phys_max = match style.wrap {
+                TextWrap::NoWrap | TextWrap::Ellipsis => None,
+                _ => max_width
+                    .filter(|w| w.is_finite() && *w > 0.0)
+                    .map(|w| w * scale),
+            };
+
+            layout.break_all_lines(phys_max);
+
+            // `text-wrap: balance`: tighten width via binary search while preserving line count (<= 4 lines).
+            if style.wrap == TextWrap::Balance
+                && let Some(limit) = phys_max
+                && (2..=4).contains(&layout.len())
+            {
+                let target_lines = layout.len();
+                let mut lo = limit * 0.45;
+                let mut hi = layout.width().min(limit);
+                for _ in 0..7 {
+                    let mid = f32::midpoint(lo, hi);
+                    layout.break_all_lines(Some(mid));
+                    if layout.len() <= target_lines {
+                        hi = mid;
+                    } else {
+                        lo = mid;
+                    }
+                }
+                layout.break_all_lines(Some(hi + 0.5));
+            }
         }
 
         let inv_scale = 1.0 / scale;
-        let trim_top = if style.trim_vertical_box {
-            (style.size * (style.line_height - 1.0) * 0.35).max(0.0)
-        } else {
-            0.0
-        };
         let logical_w = layout.width() * inv_scale;
-        let logical_h =
-            (layout.height() * inv_scale - trim_top * 2.0).max(style.size * inv_scale.min(1.0));
+        let (trim_top, logical_h) = compute_trim_metrics(&layout, style, scale);
 
         ShapedText {
             layout,
@@ -610,6 +657,37 @@ impl TextEngine {
         self.glyph_cache.insert(key, result);
         result
     }
+}
+
+/// Computes `(trim_top, logical_height)` in logical pixels. When `style.trim_vertical_box` is
+/// enabled, trims ghost leading above cap-height on the first line and below the alphabetic
+/// baseline on the last line (equivalent to CSS `text-box: trim-both cap alphabetic`) so single-line
+/// text centers optically flush beside icons and inside input boxes.
+pub(crate) fn compute_trim_metrics(
+    layout: &parley::Layout<TextBrush>,
+    style: &TextStyle,
+    scale: f32,
+) -> (f32, f32) {
+    let inv_scale = 1.0 / scale;
+    if !style.trim_vertical_box {
+        return (
+            0.0,
+            (layout.height() * inv_scale).max(style.size * inv_scale.min(1.0)),
+        );
+    }
+    if let (Some(first), Some(last)) = (layout.get(0), layout.get(layout.len().saturating_sub(1))) {
+        let fm = first.metrics();
+        let lm = last.metrics();
+        let ascent = (fm.baseline - fm.content_block_min_coord).max(0.0);
+        let cap_h = (ascent * 0.73).max(style.size * 0.62 * scale);
+        let cap_top = (fm.baseline - cap_h).max(0.0);
+        let trim_top = cap_top * inv_scale;
+        let trimmed_h = ((lm.baseline - cap_top) * inv_scale).max(style.size * 0.65);
+        return (trim_top, trimmed_h);
+    }
+    let fallback_trim = (style.size * (style.line_height - 1.0) * 0.35).max(0.0);
+    let fallback_h = (layout.height() * inv_scale - fallback_trim * 2.0).max(style.size * 0.72);
+    (fallback_trim, fallback_h)
 }
 
 pub(crate) fn hash_coords(coords: &[i16]) -> u64 {
