@@ -6,6 +6,8 @@ mod serde;
 #[cfg(test)]
 mod tests;
 
+use std::num::NonZeroU32;
+
 use iney_math::{Color, Rect};
 use iney_platform::{WindowConfig, WindowId};
 use iney_reactive::Signal;
@@ -14,13 +16,62 @@ use crate::app::{PerfTelemetry, WindowHandle, WindowManager};
 use crate::builder::View;
 use crate::scene::Scene;
 
-/// Unique identifier for a tabbed pane leaf inside a [`DockTree`].
+/// Unique non-zero identifier for a tabbed pane leaf inside a [`DockTree`].
+///
+/// Backed by [`NonZeroU32`] so `Option<PaneId>` is 4 bytes (no enum tag bloat).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct PaneId(pub u32);
+pub struct PaneId(pub NonZeroU32);
 
-/// Unique identifier for a resizable split node inside a [`DockTree`].
+impl PaneId {
+    /// Initial root pane identifier (`1`).
+    pub const FIRST: Self = Self(NonZeroU32::MIN);
+
+    #[inline]
+    #[must_use]
+    pub const fn new(id: u32) -> Option<Self> {
+        match NonZeroU32::new(id) {
+            Some(nz) => Some(Self(nz)),
+            None => None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0.get()
+    }
+}
+
+/// Unique non-zero identifier for a resizable split node inside a [`DockTree`].
+///
+/// Backed by [`NonZeroU32`] so `Option<SplitId>` is 4 bytes (no enum tag bloat).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct SplitId(pub u32);
+pub struct SplitId(pub NonZeroU32);
+
+impl SplitId {
+    /// Initial split identifier (`1`).
+    pub const FIRST: Self = Self(NonZeroU32::MIN);
+
+    #[inline]
+    #[must_use]
+    pub const fn new(id: u32) -> Option<Self> {
+        match NonZeroU32::new(id) {
+            Some(nz) => Some(Self(nz)),
+            None => None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0.get()
+    }
+}
+
+const _: () = {
+    assert!(size_of::<Option<PaneId>>() == 4);
+    assert!(size_of::<Option<SplitId>>() == 4);
+};
 
 /// Split orientation of a [`DockNode::Split`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -124,7 +175,7 @@ impl DockTree {
     pub fn single_pane(tabs: Vec<DockTab>) -> Self {
         Self {
             root: Some(DockNode::Tabs {
-                id: PaneId(1),
+                id: PaneId::FIRST,
                 tabs,
                 active: 0,
             }),
@@ -152,7 +203,7 @@ impl DockTree {
                 tabs: vec![tab],
                 active: 0,
             });
-            self.next_pane_id = self.next_pane_id.max(pane.0.saturating_add(1));
+            self.next_pane_id = self.next_pane_id.max(pane.get().saturating_add(1));
             return true;
         }
         if let Some(root) = &mut self.root {
@@ -198,14 +249,16 @@ impl DockTree {
     }
 
     fn alloc_pane(&mut self) -> PaneId {
-        let id = PaneId(self.next_pane_id);
-        self.next_pane_id = self.next_pane_id.saturating_add(1);
+        let raw = self.next_pane_id.max(1);
+        let id = PaneId(NonZeroU32::new(raw).expect("pane id is non-zero"));
+        self.next_pane_id = raw.saturating_add(1);
         id
     }
 
     fn alloc_split(&mut self) -> SplitId {
-        let id = SplitId(self.next_split_id);
-        self.next_split_id = self.next_split_id.saturating_add(1);
+        let raw = self.next_split_id.max(1);
+        let id = SplitId(NonZeroU32::new(raw).expect("split id is non-zero"));
+        self.next_split_id = raw.saturating_add(1);
         id
     }
 
@@ -381,7 +434,7 @@ fn split_node(
             let existing = std::mem::replace(
                 node,
                 DockNode::Tabs {
-                    id: PaneId(0),
+                    id: PaneId::FIRST,
                     tabs: Vec::new(),
                     active: 0,
                 },

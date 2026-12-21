@@ -111,7 +111,7 @@ pub(super) unsafe extern "system" fn wndproc(
             if !mmi.is_null()
                 && let Ok(st) = shared.try_borrow()
                 && let Some(win) = st.windows.get(&window_id)
-                && let Some(min_sz) = win.min_size
+                && let Some(min_sz) = win.min_size.get()
             {
                 let s = win.scale_factor.max(0.5);
                 // SAFETY: Win32 guarantees `lparam` points to a mutable `MINMAXINFO` struct.

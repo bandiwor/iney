@@ -10,7 +10,7 @@ fn dock_tree_splits_moves_persists_json_and_detaches_to_multi_window() {
     ]);
     let right = dock
         .split_pane(
-            PaneId(1),
+            PaneId::FIRST,
             SplitAxis::Horizontal,
             0.7,
             vec![DockTab::new("inspector", "Inspector")],
@@ -74,11 +74,17 @@ fn dock_json_roundtrips_control_chars_and_unicode_escapes() {
     let external = r#"{"next_pane_id":1,"next_split_id":1,"root":{"type":"tabs","id":3,"active":0,"tabs":[{"id":"x","title":"A\/B\b\f\u0043\uD83D\uDE00","closable":true}]}}"#;
     let parsed = DockTree::from_json(external).expect("parse standard JSON escapes");
     assert_eq!(
-        parsed.active_tab_in(PaneId(3)).map(|t| t.title.as_str()),
+        parsed
+            .active_tab_in(PaneId::new(3).expect("pane 3"))
+            .map(|t| t.title.as_str()),
         Some("A/B\x08\x0cC😀")
     );
     // Stale `next_pane_id: 1` is bumped above existing PaneId(3) to prevent duplicate IDs.
     assert!(parsed.next_pane_id > 3);
+
+    // Zero pane IDs are rejected cleanly (PaneId is NonZeroU32).
+    let zero_id = r#"{"next_pane_id":2,"next_split_id":1,"root":{"type":"tabs","id":0,"active":0,"tabs":[]}}"#;
+    assert!(DockTree::from_json(zero_id).is_err());
 
     // Unpaired surrogates are rejected cleanly without panicking.
     let bad = r#"{"next_pane_id":2,"next_split_id":1,"root":{"type":"tabs","id":1,"active":0,"tabs":[{"id":"x","title":"\uD83D","closable":true}]}}"#;
@@ -95,18 +101,18 @@ fn dock_move_tab_invalid_target_preserves_tab_and_close_keeps_active_tab() {
     ]);
 
     // Invalid target pane must return false without dropping the tab.
-    assert!(!dock.move_tab("a", PaneId(999), DropZone::Center));
-    assert_eq!(dock.tabs_in(PaneId(1)).len(), 4);
+    assert!(!dock.move_tab("a", PaneId::new(999).expect("pane 999"), DropZone::Center));
+    assert_eq!(dock.tabs_in(PaneId::FIRST).len(), 4);
 
     // Closing an earlier tab preserves the currently active tab ("c").
-    assert!(dock.set_active_tab(PaneId(1), "c"));
+    assert!(dock.set_active_tab(PaneId::FIRST, "c"));
     assert_eq!(
-        dock.active_tab_in(PaneId(1)).map(|t| t.id.as_str()),
+        dock.active_tab_in(PaneId::FIRST).map(|t| t.id.as_str()),
         Some("c")
     );
     assert!(dock.close_tab("a"));
     assert_eq!(
-        dock.active_tab_in(PaneId(1)).map(|t| t.id.as_str()),
+        dock.active_tab_in(PaneId::FIRST).map(|t| t.id.as_str()),
         Some("c")
     );
 }

@@ -9,8 +9,9 @@
 use std::ffi::c_void;
 use std::io;
 use std::num::NonZeroU32;
+use std::ptr::NonNull;
 
-use iney_math::{Edges, Point, Rect, Size};
+use iney_math::{Edges, OptRect, Point, Rect, Size};
 
 use crate::{
     AppLifecycle, ColorScheme, CursorShape, ImeEvent, Key, Modifiers, PlatformBackend,
@@ -40,18 +41,23 @@ pub enum AndroidLifecycleCommand {
 /// touch DPI scaling, and soft keyboard IME state.
 pub struct AndroidPlatform {
     primary_id: WindowId,
-    native_window: Option<*mut c_void>,
+    native_window: Option<NonNull<c_void>>,
     has_ever_had_surface: bool,
     resumed: bool,
     logical_size: Size,
     scale_factor: f32,
     safe_area: Edges,
     soft_keyboard_visible: bool,
-    ime_anchor: Option<Rect>,
+    ime_anchor: OptRect,
     preferences: SystemPreferences,
     clipboard: Option<String>,
     events: Vec<PlatformEvent>,
 }
+
+const _: () = {
+    assert!(size_of::<Option<NonNull<c_void>>>() == size_of::<*mut c_void>());
+    assert!(size_of::<OptRect>() == 16);
+};
 
 impl std::fmt::Debug for AndroidPlatform {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -85,7 +91,7 @@ impl AndroidPlatform {
             scale_factor: 1.0,
             safe_area: Edges::ZERO,
             soft_keyboard_visible: false,
-            ime_anchor: None,
+            ime_anchor: OptRect::NONE,
             preferences: SystemPreferences {
                 pointer_kind: PointerKind::Coarse,
                 ..SystemPreferences::default()
@@ -134,7 +140,7 @@ impl AndroidPlatform {
 
     #[must_use]
     pub const fn ime_anchor(&self) -> Option<Rect> {
-        self.ime_anchor
+        self.ime_anchor.get()
     }
 
     /// Handles Android `APP_CMD_INIT_WINDOW` (`onNativeWindowCreated`).
@@ -154,7 +160,7 @@ impl AndroidPlatform {
             (phys_width.max(1) as f32) / scale,
             (phys_height.max(1) as f32) / scale,
         );
-        self.native_window = (!a_native_window.is_null()).then_some(a_native_window);
+        self.native_window = NonNull::new(a_native_window);
         if self.has_ever_had_surface {
             self.events
                 .push(PlatformEvent::Lifecycle(AppLifecycle::SurfaceRecreated));
@@ -312,7 +318,11 @@ impl AndroidPlatform {
     /// Requests showing or hiding the Android soft keyboard (`InputMethodManager`) with anchor box.
     pub fn set_soft_keyboard_visible(&mut self, visible: bool, anchor: Option<Rect>) {
         self.soft_keyboard_visible = visible;
-        self.ime_anchor = if visible { anchor } else { None };
+        self.ime_anchor = if visible {
+            OptRect::from_option(anchor)
+        } else {
+            OptRect::NONE
+        };
         let ime_ev = if visible {
             ImeEvent::Enabled
         } else {
@@ -365,8 +375,9 @@ impl PlatformBackend for AndroidPlatform {
 
     fn surface_handle(&self, window: WindowId) -> Option<RawSurfaceHandle> {
         if window == self.primary_id {
-            self.native_window
-                .map(|a_native_window| RawSurfaceHandle::Android { a_native_window })
+            self.native_window.map(|nn| RawSurfaceHandle::Android {
+                a_native_window: nn.as_ptr(),
+            })
         } else {
             None
         }

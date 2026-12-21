@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 use iney_math::{Rect, Size};
@@ -33,10 +34,14 @@ struct ActiveClipboardPaste {
 }
 
 struct WindowDmabufState {
-    wl_buffers: [Option<u32>; 3],
+    wl_buffers: [Option<NonZeroU32>; 3],
     size: (u32, u32),
-    next_slot: usize,
+    next_slot: u8,
 }
+
+const _: () = {
+    assert!(size_of::<WindowDmabufState>() == 24);
+};
 
 enum WaylandRenderer {
     VulkanDmabuf {
@@ -143,7 +148,7 @@ impl DesktopHost for WaylandHost {
             WaylandRenderer::VulkanDmabuf { vk, windows } => {
                 if let Some(state) = windows.remove(&window) {
                     for id in state.wl_buffers.into_iter().flatten() {
-                        self.platform.destroy_wl_buffer(id);
+                        self.platform.destroy_wl_buffer(id.get());
                     }
                 }
                 vk.release_window_surface(window.get());
@@ -299,9 +304,10 @@ impl DesktopHost for WaylandHost {
                 let cur_slot = if dmabuf_win.size == (phys_w, phys_h) {
                     let Some(slot) = (0..dmabuf_win.wl_buffers.len())
                         .filter_map(|offset| {
-                            let idx = (dmabuf_win.next_slot + offset) % dmabuf_win.wl_buffers.len();
+                            let idx = (usize::from(dmabuf_win.next_slot) + offset)
+                                % dmabuf_win.wl_buffers.len();
                             let busy = dmabuf_win.wl_buffers[idx]
-                                .is_some_and(|id| self.platform.is_buffer_busy(id));
+                                .is_some_and(|id| self.platform.is_buffer_busy(id.get()));
                             (!busy).then_some(idx)
                         })
                         .min_by_key(|&idx| {
@@ -315,7 +321,7 @@ impl DesktopHost for WaylandHost {
                 } else {
                     for b in &mut dmabuf_win.wl_buffers {
                         if let Some(old_id) = b.take() {
-                            self.platform.destroy_wl_buffer(old_id);
+                            self.platform.destroy_wl_buffer(old_id.get());
                         }
                     }
                     dmabuf_win.size = (phys_w, phys_h);
@@ -331,7 +337,7 @@ impl DesktopHost for WaylandHost {
                 let stats = vk.render(display_list)?;
 
                 let buf_id = if let Some(id) = dmabuf_win.wl_buffers[cur_slot] {
-                    id
+                    id.get()
                 } else {
                     let dmabuf = vk
                         .dmabuf_target(cur_slot)
@@ -350,12 +356,12 @@ impl DesktopHost for WaylandHost {
                         dmabuf.stride,
                         dmabuf.modifier,
                     )?;
-                    dmabuf_win.wl_buffers[cur_slot] = Some(id);
+                    dmabuf_win.wl_buffers[cur_slot] = NonZeroU32::new(id);
                     id
                 };
                 self.platform
                     .commit_buffer(window, buf_id, phys_w, phys_h)?;
-                dmabuf_win.next_slot = (cur_slot + 1) % dmabuf_win.wl_buffers.len();
+                dmabuf_win.next_slot = ((cur_slot + 1) % dmabuf_win.wl_buffers.len()) as u8;
                 Ok(Some(stats))
             }
             WaylandRenderer::VulkanShm { vk } => {

@@ -516,7 +516,7 @@ impl Scene {
             }
             NodePatch::ScrollChildIntoView(id, child_idx) => {
                 if let Some(n) = self.node_mut(id) {
-                    n.scroll_mut().pending_scroll_child = Some(child_idx);
+                    n.scroll_mut().set_pending_scroll_child(Some(child_idx));
                     n.dirty = DirtyFlags::ALL;
                     self.layout_dirty = true;
                 }
@@ -564,7 +564,7 @@ impl Scene {
                     && let OverlayKind::Popover { anchor_point, .. } =
                         &mut n.style.extras_mut().overlay
                 {
-                    *anchor_point = Some(pt);
+                    *anchor_point = iney_math::OptPoint::some(pt);
                     n.dirty = DirtyFlags::ALL;
                     self.layout_dirty = true;
                 }

@@ -1,6 +1,7 @@
 //! Wayland clipboard & OS drag-and-drop (`wl_data_device` / `wl_data_source` / `wl_data_offer`) helpers.
 
 use std::io::Read;
+use std::num::NonZeroU32;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::time::{Duration, Instant};
 
@@ -99,7 +100,7 @@ impl WaylandPlatform {
         else {
             return;
         };
-        if let Some(old_src) = self.clipboard_source_id.take() {
+        if let Some(old_src) = self.clipboard_source_id.take().map(NonZeroU32::get) {
             let mut destroy = MsgBuilder::new(old_src, 1); // wl_data_source::destroy
             destroy.finish();
             self.conn.send_msg(&destroy);
@@ -108,7 +109,7 @@ impl WaylandPlatform {
 
         let src_id = self.conn.alloc_id();
         self.objects.insert(src_id, ObjectKind::DataSource);
-        let mut create = MsgBuilder::new(manager_id, 0); // create_data_source
+        let mut create = MsgBuilder::new(manager_id.get(), 0); // create_data_source
         create.u32(src_id).finish();
         self.conn.send_msg(&create);
 
@@ -118,12 +119,12 @@ impl WaylandPlatform {
             self.conn.send_msg(&offer);
         }
 
-        let mut set_sel = MsgBuilder::new(device_id, 1); // wl_data_device::set_selection
+        let mut set_sel = MsgBuilder::new(device_id.get(), 1); // wl_data_device::set_selection
         set_sel.u32(src_id).u32(self.last_input_serial).finish();
         self.conn.send_msg(&set_sel);
         let _ = self.conn.flush();
 
-        self.clipboard_source_id = Some(src_id);
+        self.clipboard_source_id = NonZeroU32::new(src_id);
         self.clipboard_owned_text = Some(text);
     }
 
@@ -135,7 +136,7 @@ impl WaylandPlatform {
         {
             return ClipboardRead::Ready(owned.clone());
         }
-        let Some(offer_id) = self.active_selection_offer else {
+        let Some(offer_id) = self.active_selection_offer.map(NonZeroU32::get) else {
             return ClipboardRead::Empty;
         };
         let mime = self
@@ -193,7 +194,7 @@ impl WaylandPlatform {
         {
             return Some(owned.clone());
         }
-        let offer_id = self.active_selection_offer?;
+        let offer_id = self.active_selection_offer?.get();
         let mime = self
             .offer_mimes
             .get(&offer_id)
@@ -340,7 +341,7 @@ impl WaylandPlatform {
     }
 
     fn destroy_offer_id(&mut self, offer_id: u32) {
-        if self.active_selection_offer == Some(offer_id) {
+        if self.active_selection_offer.map(NonZeroU32::get) == Some(offer_id) {
             return;
         }
         let mut destroy = MsgBuilder::new(offer_id, 2); // wl_data_offer::destroy

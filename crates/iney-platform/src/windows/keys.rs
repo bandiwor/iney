@@ -3,6 +3,8 @@
 //!
 //! Kept OS-independent so it compiles and is unit-tested on every target (including Linux CI).
 
+use std::num::NonZeroU16;
+
 use crate::{Key, Modifiers};
 
 // Virtual-Key codes (WinUser.h)
@@ -154,10 +156,17 @@ pub fn vk_to_key(vk: u32, modifiers: Modifiers) -> Option<Key> {
 }
 
 /// Stateful UTF-16 decoder for Win32 `WM_CHAR` code units (handles BMP + surrogate pairs such as emoji).
+///
+/// Uses `Option<NonZeroU16>` (`2 B` vs `4 B`) because valid UTF-16 high surrogates (`0xD800..=0xDBFF`)
+/// are strictly non-zero.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Utf16SurrogateDecoder {
-    high_surrogate: Option<u16>,
+    high_surrogate: Option<NonZeroU16>,
 }
+
+const _: () = {
+    assert!(size_of::<Utf16SurrogateDecoder>() == 2);
+};
 
 impl Utf16SurrogateDecoder {
     /// Clears any unpaired pending high surrogate (call on focus loss).
@@ -172,11 +181,11 @@ impl Utf16SurrogateDecoder {
     /// delivered by `VK_SPACE` on `WM_KEYDOWN`).
     pub fn push(&mut self, unit: u16) -> Option<char> {
         if (0xD800..=0xDBFF).contains(&unit) {
-            self.high_surrogate = Some(unit);
+            self.high_surrogate = NonZeroU16::new(unit);
             return None;
         }
         if (0xDC00..=0xDFFF).contains(&unit) {
-            let hi = self.high_surrogate.take()?;
+            let hi = self.high_surrogate.take()?.get();
             let code_point = 0x10000 + ((u32::from(hi - 0xD800) << 10) | u32::from(unit - 0xDC00));
             return char::from_u32(code_point);
         }

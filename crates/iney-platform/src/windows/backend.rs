@@ -72,7 +72,7 @@ pub(super) struct WindowEntry {
     pub(super) hwnd: HWND,
     pub(super) modal_owner: Option<WindowId>,
     pub(super) logical_size: Size,
-    pub(super) min_size: Option<Size>,
+    pub(super) min_size: iney_math::OptSize,
     pub(super) scale_factor: f32,
     pub(super) client_side_decorations: bool,
     pub(super) cursor_shape: CursorShape,

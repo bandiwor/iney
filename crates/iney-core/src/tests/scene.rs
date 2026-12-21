@@ -570,3 +570,32 @@ fn phase2_core_visibility_scroll_focus_ime_virtual_transform_and_touch_regressio
     a_touch.touch(3, TouchPhase::Cancelled, Point::new(40.0, 40.0));
     assert_eq!(taps.get(), 1, "cancelled touch must not fire click");
 }
+
+#[test]
+fn style_extras_and_scroll_state_niches_preserve_equality_and_zero_index() {
+    let a = crate::style::StyleExtras::default();
+    let b = crate::style::StyleExtras::default();
+    assert_eq!(a, b, "NONE == NONE must hold for NaN-niche style fields");
+
+    let mut s = crate::Style::default();
+    assert_eq!(s.shadow(), None);
+    assert_eq!(s.backdrop_blur(), None);
+    assert_eq!(s.bg_gradient(), None);
+    assert_eq!(s.focus_ring_color(), None);
+    s.set_shadow(Some(crate::ShadowStyle {
+        color: Color::BLACK,
+        blur_radius: 0.0,
+        spread: 0.0,
+        offset: Point::ZERO,
+    }));
+    assert!(s.shadow().is_some());
+    s.set_shadow(None);
+    assert_eq!(s.shadow(), None);
+
+    let mut scroll = crate::scene::ScrollState::default();
+    assert_eq!(scroll.pending_scroll_child(), None);
+    scroll.set_pending_scroll_child(Some(0));
+    assert_eq!(scroll.pending_scroll_child(), Some(0));
+    assert_eq!(scroll.take_pending_scroll_child(), Some(0));
+    assert_eq!(scroll.pending_scroll_child(), None);
+}

@@ -1,8 +1,9 @@
 //! Compact hot/cold layout, visual, overlay, and anchor-positioning style primitives for `iney-core`.
 
+use std::fmt;
 use std::rc::Rc;
 
-use iney_math::{Color, Corners, Edges, Point, Transform2D};
+use iney_math::{Color, Corners, Edges, OptColor, OptPoint, Point, Transform2D};
 use iney_render::{Brush, LinearGradient};
 
 use crate::NodeId;
@@ -107,12 +108,16 @@ pub enum OverlayKind {
     /// Non-modal top-layer popover tethered to an optional anchor node or explicit screen point.
     Popover {
         anchor: Option<NodeId>,
-        anchor_point: Option<Point>,
+        anchor_point: OptPoint,
         placement: AnchorPlacement,
         offset: f32,
         light_dismiss: bool,
     },
 }
+
+const _: () = {
+    assert!(size_of::<OverlayKind>() == 24);
+};
 
 /// Drop shadow visual specification.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -130,8 +135,185 @@ pub struct BackdropBlurStyle {
     pub tint: Color,
 }
 
+/// Niche-optimized optional [`LinearGradient`] (`48 B` vs `52 B`, canonical `NaN` on `start.x`).
+#[derive(Clone, Copy)]
+pub struct OptLinearGradient(LinearGradient);
+
+impl OptLinearGradient {
+    pub const NONE: Self = Self(LinearGradient {
+        start: Point::new(f32::NAN, 0.0),
+        end: Point::ZERO,
+        color_start: Color::TRANSPARENT,
+        color_end: Color::TRANSPARENT,
+    });
+
+    #[inline]
+    pub const fn some(mut g: LinearGradient) -> Self {
+        if g.start.x.is_nan() {
+            g.start.x = 0.0;
+        }
+        Self(g)
+    }
+
+    #[inline]
+    pub const fn from_option(v: Option<LinearGradient>) -> Self {
+        match v {
+            Some(g) => Self::some(g),
+            None => Self::NONE,
+        }
+    }
+
+    #[inline]
+    pub const fn is_some(self) -> bool {
+        !self.0.start.x.is_nan()
+    }
+
+    #[inline]
+    pub const fn get(self) -> Option<LinearGradient> {
+        if self.is_some() { Some(self.0) } else { None }
+    }
+}
+
+impl Default for OptLinearGradient {
+    #[inline]
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+
+impl PartialEq for OptLinearGradient {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.get() == other.get()
+    }
+}
+
+impl fmt::Debug for OptLinearGradient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.get().fmt(f)
+    }
+}
+
+/// Niche-optimized optional [`ShadowStyle`] (`32 B` vs `36 B`, canonical `NaN` on `blur_radius`).
+#[derive(Clone, Copy)]
+pub struct OptShadowStyle(ShadowStyle);
+
+impl OptShadowStyle {
+    pub const NONE: Self = Self(ShadowStyle {
+        color: Color::TRANSPARENT,
+        blur_radius: f32::NAN,
+        spread: 0.0,
+        offset: Point::ZERO,
+    });
+
+    #[inline]
+    pub const fn some(mut s: ShadowStyle) -> Self {
+        if s.blur_radius.is_nan() {
+            s.blur_radius = 0.0;
+        }
+        Self(s)
+    }
+
+    #[inline]
+    pub const fn from_option(v: Option<ShadowStyle>) -> Self {
+        match v {
+            Some(s) => Self::some(s),
+            None => Self::NONE,
+        }
+    }
+
+    #[inline]
+    pub const fn is_some(self) -> bool {
+        !self.0.blur_radius.is_nan()
+    }
+
+    #[inline]
+    pub const fn get(self) -> Option<ShadowStyle> {
+        if self.is_some() { Some(self.0) } else { None }
+    }
+}
+
+impl Default for OptShadowStyle {
+    #[inline]
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+
+impl PartialEq for OptShadowStyle {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.get() == other.get()
+    }
+}
+
+impl fmt::Debug for OptShadowStyle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.get().fmt(f)
+    }
+}
+
+/// Niche-optimized optional [`BackdropBlurStyle`] (`20 B` vs `24 B`, canonical `NaN` on `radius`).
+#[derive(Clone, Copy)]
+pub struct OptBackdropBlurStyle(BackdropBlurStyle);
+
+impl OptBackdropBlurStyle {
+    pub const NONE: Self = Self(BackdropBlurStyle {
+        radius: f32::NAN,
+        tint: Color::TRANSPARENT,
+    });
+
+    #[inline]
+    pub const fn some(mut b: BackdropBlurStyle) -> Self {
+        if b.radius.is_nan() {
+            b.radius = 0.0;
+        }
+        Self(b)
+    }
+
+    #[inline]
+    pub const fn from_option(v: Option<BackdropBlurStyle>) -> Self {
+        match v {
+            Some(b) => Self::some(b),
+            None => Self::NONE,
+        }
+    }
+
+    #[inline]
+    pub const fn is_some(self) -> bool {
+        !self.0.radius.is_nan()
+    }
+
+    #[inline]
+    pub const fn get(self) -> Option<BackdropBlurStyle> {
+        if self.is_some() { Some(self.0) } else { None }
+    }
+}
+
+impl Default for OptBackdropBlurStyle {
+    #[inline]
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+
+impl PartialEq for OptBackdropBlurStyle {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.get() == other.get()
+    }
+}
+
+impl fmt::Debug for OptBackdropBlurStyle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.get().fmt(f)
+    }
+}
+
 /// Cold/rare style properties allocated lazily via `Option<Rc<StyleExtras>>` only for nodes that
 /// set bounds, margins, grids, overlays, gradients, shadows, backdrop blur, transforms, or hit-slop.
+///
+/// Compact `256 B` (exact 4 cache lines, down from `280 B` via `Opt*` niches).
 #[derive(Debug, Clone, PartialEq)]
 pub struct StyleExtras {
     pub min_width: f32,
@@ -145,12 +327,19 @@ pub struct StyleExtras {
     /// Minimum column width for responsive `auto-fit` grids (overrides `grid_columns` when > 0).
     pub grid_auto_fit_min: f32,
     pub overlay: OverlayKind,
-    pub bg_gradient: Option<LinearGradient>,
-    pub shadow: Option<ShadowStyle>,
-    pub backdrop_blur: Option<BackdropBlurStyle>,
+    pub bg_gradient: OptLinearGradient,
+    pub shadow: OptShadowStyle,
+    pub backdrop_blur: OptBackdropBlurStyle,
     pub transform: Transform2D,
-    pub focus_ring_color: Option<Color>,
+    pub focus_ring_color: OptColor,
 }
+
+const _: () = {
+    assert!(size_of::<OptLinearGradient>() == 48);
+    assert!(size_of::<OptShadowStyle>() == 32);
+    assert!(size_of::<OptBackdropBlurStyle>() == 20);
+    assert!(size_of::<StyleExtras>() == 256);
+};
 
 impl Default for StyleExtras {
     fn default() -> Self {
@@ -165,11 +354,11 @@ impl Default for StyleExtras {
             grid_columns: Vec::new(),
             grid_auto_fit_min: 0.0,
             overlay: OverlayKind::None,
-            bg_gradient: None,
-            shadow: None,
-            backdrop_blur: None,
+            bg_gradient: OptLinearGradient::NONE,
+            shadow: OptShadowStyle::NONE,
+            backdrop_blur: OptBackdropBlurStyle::NONE,
             transform: Transform2D::IDENTITY,
-            focus_ring_color: None,
+            focus_ring_color: OptColor::NONE,
         }
     }
 }
@@ -272,7 +461,7 @@ impl Style {
         if let Some(ex) = self.extras.as_mut()
             && ex.bg_gradient.is_some()
         {
-            Rc::make_mut(ex).bg_gradient = None;
+            Rc::make_mut(ex).bg_gradient = OptLinearGradient::NONE;
         }
     }
 
@@ -285,14 +474,14 @@ impl Style {
                 if let Some(ex) = self.extras.as_mut()
                     && ex.bg_gradient.is_some()
                 {
-                    Rc::make_mut(ex).bg_gradient = None;
+                    Rc::make_mut(ex).bg_gradient = OptLinearGradient::NONE;
                 }
             }
             Some(Brush::Solid(c)) => self.set_bg_color(c),
             Some(Brush::LinearGradient(g)) => {
                 self.bg_color = Color::TRANSPARENT;
                 self.flags |= STYLE_HAS_BG;
-                self.extras_mut().bg_gradient = Some(*g);
+                self.extras_mut().bg_gradient = OptLinearGradient::some(*g);
             }
         }
     }
@@ -311,7 +500,7 @@ impl Style {
 
     #[inline]
     pub fn bg_gradient(&self) -> Option<LinearGradient> {
-        self.extras.as_ref().and_then(|e| e.bg_gradient)
+        self.extras.as_ref().and_then(|e| e.bg_gradient.get())
     }
 
     #[inline]
@@ -383,12 +572,28 @@ impl Style {
 
     #[inline]
     pub fn shadow(&self) -> Option<ShadowStyle> {
-        self.extras.as_ref().and_then(|e| e.shadow)
+        self.extras.as_ref().and_then(|e| e.shadow.get())
+    }
+
+    #[inline]
+    pub fn set_shadow(&mut self, shadow: Option<ShadowStyle>) {
+        if shadow.is_none() && self.extras.is_none() {
+            return;
+        }
+        self.extras_mut().shadow = OptShadowStyle::from_option(shadow);
     }
 
     #[inline]
     pub fn backdrop_blur(&self) -> Option<BackdropBlurStyle> {
-        self.extras.as_ref().and_then(|e| e.backdrop_blur)
+        self.extras.as_ref().and_then(|e| e.backdrop_blur.get())
+    }
+
+    #[inline]
+    pub fn set_backdrop_blur(&mut self, blur: Option<BackdropBlurStyle>) {
+        if blur.is_none() && self.extras.is_none() {
+            return;
+        }
+        self.extras_mut().backdrop_blur = OptBackdropBlurStyle::from_option(blur);
     }
 
     #[inline]
@@ -400,7 +605,7 @@ impl Style {
 
     #[inline]
     pub fn focus_ring_color(&self) -> Option<Color> {
-        self.extras.as_ref().and_then(|e| e.focus_ring_color)
+        self.extras.as_ref().and_then(|e| e.focus_ring_color.get())
     }
 
     #[inline]
@@ -408,6 +613,6 @@ impl Style {
         if color.is_none() && self.extras.is_none() {
             return;
         }
-        self.extras_mut().focus_ring_color = color;
+        self.extras_mut().focus_ring_color = OptColor::from_option(color);
     }
 }

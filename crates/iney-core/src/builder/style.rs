@@ -220,17 +220,18 @@ impl View {
     }
 
     pub fn shadow(mut self, blur_radius: f32, offset_y: f32, color: Color) -> Self {
-        self.style.extras_mut().shadow = Some(ShadowStyle {
+        self.style.set_shadow(Some(ShadowStyle {
             color,
             blur_radius,
             spread: 0.0,
             offset: Point::new(0.0, offset_y),
-        });
+        }));
         self
     }
 
     pub fn backdrop_blur(mut self, radius: f32, tint: Color) -> Self {
-        self.style.extras_mut().backdrop_blur = Some(BackdropBlurStyle { radius, tint });
+        self.style
+            .set_backdrop_blur(Some(BackdropBlurStyle { radius, tint }));
         self
     }
 

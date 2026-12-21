@@ -60,7 +60,8 @@ fn encode_node_json(node: &DockNode, out: &mut String) {
             let _ = write!(
                 out,
                 "{{\"type\":\"tabs\",\"id\":{},\"active\":{},\"tabs\":[",
-                id.0, active
+                id.get(),
+                active
             );
             for (i, t) in tabs.iter().enumerate() {
                 if i > 0 {
@@ -88,7 +89,7 @@ fn encode_node_json(node: &DockNode, out: &mut String) {
             let _ = write!(
                 out,
                 "{{\"type\":\"split\",\"id\":{},\"axis\":\"{}\",\"ratio\":{:.4},\"first\":",
-                id.0,
+                id.get(),
                 ax,
                 clamp_ratio(*ratio)
             );
@@ -102,13 +103,13 @@ fn encode_node_json(node: &DockNode, out: &mut String) {
 
 fn max_ids(node: &DockNode) -> (u32, u32) {
     match node {
-        DockNode::Tabs { id, .. } => (id.0, 0),
+        DockNode::Tabs { id, .. } => (id.get(), 0),
         DockNode::Split {
             id, first, second, ..
         } => {
             let (p1, s1) = max_ids(first);
             let (p2, s2) = max_ids(second);
-            (p1.max(p2), id.0.max(s1).max(s2))
+            (p1.max(p2), id.get().max(s1).max(s2))
         }
     }
 }
@@ -399,19 +400,24 @@ impl<'a> JsonCursor<'a> {
 
         match kind.as_str() {
             "tabs" => {
+                let pane_id = PaneId::new(id).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "DockNode tabs id must be >= 1")
+                })?;
                 let active = if tabs.is_empty() {
                     0
                 } else {
                     active.min(tabs.len() - 1)
                 };
                 Ok(DockNode::Tabs {
-                    id: PaneId(id),
+                    id: pane_id,
                     tabs,
                     active,
                 })
             }
             "split" => Ok(DockNode::Split {
-                id: SplitId(id),
+                id: SplitId::new(id).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "DockNode split id must be >= 1")
+                })?,
                 axis,
                 ratio,
                 first: first.ok_or_else(|| {

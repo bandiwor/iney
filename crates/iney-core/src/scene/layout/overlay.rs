@@ -44,7 +44,7 @@ impl Scene {
                 offset,
                 ..
             } => {
-                let anchor_rect = if let Some(pt) = anchor_point {
+                let anchor_rect = if let Some(pt) = anchor_point.get() {
                     Rect::new(pt.x, pt.y, 1.0, 1.0)
                 } else if let Some(aid) = anchor
                     && self.node(aid).is_some()

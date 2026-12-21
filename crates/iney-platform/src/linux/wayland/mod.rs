@@ -83,19 +83,23 @@ enum ObjectKind {
 
 #[derive(Debug, Default)]
 struct Globals {
-    compositor: Option<u32>,
-    shm: Option<u32>,
-    seat: Option<u32>,
-    data_device_manager: Option<u32>,
-    xdg_wm_base: Option<u32>,
-    decoration_manager: Option<u32>,
-    viewporter: Option<u32>,
-    fractional_scale_manager: Option<u32>,
-    cursor_shape_manager: Option<u32>,
-    linux_dmabuf: Option<u32>,
-    presentation: Option<u32>,
-    text_input_manager: Option<u32>,
+    compositor: Option<NonZeroU32>,
+    shm: Option<NonZeroU32>,
+    seat: Option<NonZeroU32>,
+    data_device_manager: Option<NonZeroU32>,
+    xdg_wm_base: Option<NonZeroU32>,
+    decoration_manager: Option<NonZeroU32>,
+    viewporter: Option<NonZeroU32>,
+    fractional_scale_manager: Option<NonZeroU32>,
+    cursor_shape_manager: Option<NonZeroU32>,
+    linux_dmabuf: Option<NonZeroU32>,
+    presentation: Option<NonZeroU32>,
+    text_input_manager: Option<NonZeroU32>,
 }
+
+const _: () = {
+    assert!(size_of::<Globals>() == 48);
+};
 
 struct ShmSlot {
     shm: ShmBuffer,
@@ -108,9 +112,9 @@ struct WaylandWindow {
     surface_id: u32,
     xdg_surface_id: u32,
     xdg_toplevel_id: u32,
-    decoration_id: Option<u32>,
-    viewport_id: Option<u32>,
-    fractional_scale_id: Option<u32>,
+    decoration_id: Option<NonZeroU32>,
+    viewport_id: Option<NonZeroU32>,
+    fractional_scale_id: Option<NonZeroU32>,
     logical_size: Size,
     pending_size: Size,
     scale_factor: f32,
@@ -146,12 +150,12 @@ pub struct WaylandPlatform {
     globals: Globals,
     sync_done: HashSet<u32>,
 
-    pointer_id: Option<u32>,
-    keyboard_id: Option<u32>,
-    touch_id: Option<u32>,
-    cursor_shape_device_id: Option<u32>,
-    data_device_id: Option<u32>,
-    text_input_id: Option<u32>,
+    pointer_id: Option<NonZeroU32>,
+    keyboard_id: Option<NonZeroU32>,
+    touch_id: Option<NonZeroU32>,
+    cursor_shape_device_id: Option<NonZeroU32>,
+    data_device_id: Option<NonZeroU32>,
+    text_input_id: Option<NonZeroU32>,
 
     windows: HashMap<WindowId, WaylandWindow>,
     surface_to_window: HashMap<u32, WindowId>,
@@ -171,9 +175,9 @@ pub struct WaylandPlatform {
 
     // Clipboard & OS Drag-and-Drop (`wl_data_device`) state
     data_device_manager_version: u32,
-    active_selection_offer: Option<u32>,
+    active_selection_offer: Option<NonZeroU32>,
     offer_mimes: HashMap<u32, Vec<String>>,
-    clipboard_source_id: Option<u32>,
+    clipboard_source_id: Option<NonZeroU32>,
     clipboard_owned_text: Option<String>,
     dnd_offer: Option<DndOfferState>,
 
@@ -266,18 +270,18 @@ impl WaylandPlatform {
             if let Some(ddm_id) = platform.globals.data_device_manager {
                 let dd_id = platform.conn.alloc_id();
                 platform.objects.insert(dd_id, ObjectKind::DataDevice);
-                let mut req = MsgBuilder::new(ddm_id, 1); // get_data_device
-                req.u32(dd_id).u32(seat_id).finish();
+                let mut req = MsgBuilder::new(ddm_id.get(), 1); // get_data_device
+                req.u32(dd_id).u32(seat_id.get()).finish();
                 platform.conn.send_msg(&req);
-                platform.data_device_id = Some(dd_id);
+                platform.data_device_id = NonZeroU32::new(dd_id);
             }
             if let Some(tim_id) = platform.globals.text_input_manager {
                 let ti_id = platform.conn.alloc_id();
                 platform.objects.insert(ti_id, ObjectKind::TextInput);
-                let mut req = MsgBuilder::new(tim_id, 1); // get_text_input
-                req.u32(ti_id).u32(seat_id).finish();
+                let mut req = MsgBuilder::new(tim_id.get(), 1); // get_text_input
+                req.u32(ti_id).u32(seat_id.get()).finish();
                 platform.conn.send_msg(&req);
-                platform.text_input_id = Some(ti_id);
+                platform.text_input_id = NonZeroU32::new(ti_id);
             }
             platform.conn.flush()?;
         }
@@ -372,12 +376,16 @@ impl WaylandPlatform {
         stride: u32,
         modifier: u64,
     ) -> io::Result<u32> {
-        let dmabuf_global = self.globals.linux_dmabuf.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::Unsupported,
-                "compositor does not advertise zwp_linux_dmabuf_v1",
-            )
-        })?;
+        let dmabuf_global = self
+            .globals
+            .linux_dmabuf
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "compositor does not advertise zwp_linux_dmabuf_v1",
+                )
+            })?
+            .get();
 
         let params_id = self.conn.alloc_id();
         self.objects
@@ -456,7 +464,7 @@ impl WaylandPlatform {
         self.busy_buffers.insert(buffer_id);
 
         if let Some(vp_id) = viewport_id {
-            let mut set_dst = MsgBuilder::new(vp_id, 2); // wp_viewport::set_destination
+            let mut set_dst = MsgBuilder::new(vp_id.get(), 2); // wp_viewport::set_destination
             set_dst.i32(logical_w).i32(logical_h).finish();
             self.conn.send_msg(&set_dst);
         }
@@ -487,7 +495,7 @@ impl WaylandPlatform {
             let fb_id = self.conn.alloc_id();
             self.objects
                 .insert(fb_id, ObjectKind::PresentationFeedback(window));
-            let mut fb = MsgBuilder::new(pres_id, 1); // wp_presentation::feedback
+            let mut fb = MsgBuilder::new(pres_id.get(), 1); // wp_presentation::feedback
             fb.u32(surface_id).u32(fb_id).finish();
             self.conn.send_msg(&fb);
         }
@@ -527,9 +535,11 @@ impl WaylandPlatform {
         physical_height: u32,
         fill_bgra: impl FnOnce(&mut [u8]) -> io::Result<()>,
     ) -> io::Result<()> {
-        let shm_id = self.globals.shm.ok_or_else(|| {
-            io::Error::new(io::ErrorKind::Unsupported, "compositor missing wl_shm")
-        })?;
+        let shm_id = self
+            .globals
+            .shm
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "compositor missing wl_shm"))?
+            .get();
         let w = physical_width.max(1);
         let h = physical_height.max(1);
 
@@ -659,17 +669,17 @@ impl WaylandPlatform {
             self.conn.send_msg(&dpool);
         }
         if let Some(dec) = win.decoration_id {
-            let mut req = MsgBuilder::new(dec, 0);
+            let mut req = MsgBuilder::new(dec.get(), 0);
             req.finish();
             self.conn.send_msg(&req);
         }
         if let Some(fs) = win.fractional_scale_id {
-            let mut req = MsgBuilder::new(fs, 0);
+            let mut req = MsgBuilder::new(fs.get(), 0);
             req.finish();
             self.conn.send_msg(&req);
         }
         if let Some(vp) = win.viewport_id {
-            let mut req = MsgBuilder::new(vp, 0);
+            let mut req = MsgBuilder::new(vp.get(), 0);
             req.finish();
             self.conn.send_msg(&req);
         }
@@ -689,7 +699,7 @@ impl WaylandPlatform {
     pub fn start_window_resize(&mut self, window: WindowId, edges: u32) {
         if let (Some(win), Some(seat_id)) = (self.windows.get(&window), self.globals.seat) {
             let mut req = MsgBuilder::new(win.xdg_toplevel_id, 6); // xdg_toplevel::resize
-            req.u32(seat_id)
+            req.u32(seat_id.get())
                 .u32(self.last_input_serial)
                 .u32(edges)
                 .finish();
@@ -700,7 +710,7 @@ impl WaylandPlatform {
 
     /// Enables or disables IME composition (`zwp_text_input_v3`) and updates the cursor anchor box.
     pub fn set_ime_state(&mut self, active: bool, cursor_rect: Option<Rect>) {
-        let Some(ti_id) = self.text_input_id else {
+        let Some(ti_id) = self.text_input_id.map(NonZeroU32::get) else {
             return;
         };
         if active {
@@ -733,11 +743,13 @@ impl PlatformBackend for WaylandPlatform {
         let compositor_id = self
             .globals
             .compositor
-            .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "missing wl_compositor"))?;
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "missing wl_compositor"))?
+            .get();
         let xdg_wm_base_id = self
             .globals
             .xdg_wm_base
-            .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "missing xdg_wm_base"))?;
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "missing xdg_wm_base"))?
+            .get();
 
         let window = WindowId(self.next_window_id);
         self.next_window_id = self
@@ -797,7 +809,7 @@ impl PlatformBackend for WaylandPlatform {
             let dec_id = self.conn.alloc_id();
             self.objects
                 .insert(dec_id, ObjectKind::ToplevelDecoration(window));
-            let mut get_dec = MsgBuilder::new(dm_id, 1);
+            let mut get_dec = MsgBuilder::new(dm_id.get(), 1);
             get_dec.u32(dec_id).u32(xdg_toplevel_id).finish();
             self.conn.send_msg(&get_dec);
 
@@ -809,28 +821,28 @@ impl PlatformBackend for WaylandPlatform {
             let mut set_mode = MsgBuilder::new(dec_id, 1);
             set_mode.u32(desired_mode).finish();
             self.conn.send_msg(&set_mode);
-            Some(dec_id)
+            NonZeroU32::new(dec_id)
         } else {
             None
         };
 
         // Attach wp_viewport and wp_fractional_scale_v1 for crisp fractional DPI rendering.
-        let viewport_id = self.globals.viewporter.map(|vp_mgr| {
+        let viewport_id = self.globals.viewporter.and_then(|vp_mgr| {
             let vp = self.conn.alloc_id();
             self.objects.insert(vp, ObjectKind::Viewport(window));
-            let mut req = MsgBuilder::new(vp_mgr, 1);
+            let mut req = MsgBuilder::new(vp_mgr.get(), 1);
             req.u32(vp).u32(surface_id).finish();
             self.conn.send_msg(&req);
-            vp
+            NonZeroU32::new(vp)
         });
 
-        let fractional_scale_id = self.globals.fractional_scale_manager.map(|fs_mgr| {
+        let fractional_scale_id = self.globals.fractional_scale_manager.and_then(|fs_mgr| {
             let fs = self.conn.alloc_id();
             self.objects.insert(fs, ObjectKind::FractionalScale(window));
-            let mut req = MsgBuilder::new(fs_mgr, 1);
+            let mut req = MsgBuilder::new(fs_mgr.get(), 1);
             req.u32(fs).u32(surface_id).finish();
             self.conn.send_msg(&req);
-            fs
+            NonZeroU32::new(fs)
         });
 
         // Initial empty commit triggers compositor's xdg_surface::configure.
@@ -897,7 +909,7 @@ impl PlatformBackend for WaylandPlatform {
                 CursorShape::NeswResize => 28,
                 CursorShape::NwseResize => 29,
             };
-            let mut req = MsgBuilder::new(csd_id, 1); // wp_cursor_shape_device_v1::set_shape
+            let mut req = MsgBuilder::new(csd_id.get(), 1); // wp_cursor_shape_device_v1::set_shape
             req.u32(self.pointer_enter_serial).u32(code).finish();
             self.conn.send_msg(&req);
             let _ = self.conn.flush();
@@ -919,7 +931,7 @@ impl PlatformBackend for WaylandPlatform {
     fn start_window_drag(&mut self, window: WindowId) {
         if let (Some(win), Some(seat_id)) = (self.windows.get(&window), self.globals.seat) {
             let mut req = MsgBuilder::new(win.xdg_toplevel_id, 5); // xdg_toplevel::move
-            req.u32(seat_id).u32(self.last_input_serial).finish();
+            req.u32(seat_id.get()).u32(self.last_input_serial).finish();
             self.conn.send_msg(&req);
             let _ = self.conn.flush();
         }

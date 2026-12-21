@@ -84,7 +84,7 @@ struct WindowInstance {
     pending_resize_commit: bool,
     is_maximized: bool,
     last_ime_focused: bool,
-    last_ime_rect: Option<Rect>,
+    last_ime_rect: iney_math::OptRect,
     last_present_instant: Option<Instant>,
 }
 
@@ -212,7 +212,7 @@ pub(crate) fn run_desktop_loop<H: DesktopHost, S>(
         pending_resize_commit: false,
         is_maximized: false,
         last_ime_focused: false,
-        last_ime_rect: None,
+        last_ime_rect: iney_math::OptRect::NONE,
         last_present_instant: None,
     }];
 
@@ -513,7 +513,7 @@ pub(crate) fn run_desktop_loop<H: DesktopHost, S>(
                             pending_resize_commit: false,
                             is_maximized: false,
                             last_ime_focused: false,
-                            last_ime_rect: None,
+                            last_ime_rect: iney_math::OptRect::NONE,
                             last_present_instant: None,
                         });
                     }
@@ -573,11 +573,11 @@ pub(crate) fn run_desktop_loop<H: DesktopHost, S>(
                 None
             };
             if ime_focused != win.last_ime_focused
-                || (ime_focused && cur_ime_rect != win.last_ime_rect)
+                || (ime_focused && cur_ime_rect != win.last_ime_rect.get())
             {
                 host.set_ime_state(win.id, ime_focused, cur_ime_rect);
                 win.last_ime_focused = ime_focused;
-                win.last_ime_rect = cur_ime_rect;
+                win.last_ime_rect = iney_math::OptRect::from_option(cur_ime_rect);
             }
         }
 

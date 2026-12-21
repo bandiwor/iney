@@ -172,7 +172,7 @@ pub fn popover(
     v.semantics.role = Role::Menu;
     v.style.set_overlay(OverlayKind::Popover {
         anchor,
-        anchor_point: None,
+        anchor_point: iney_math::OptPoint::NONE,
         placement,
         offset,
         light_dismiss,

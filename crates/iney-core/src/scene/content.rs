@@ -2,6 +2,7 @@
 //! and cold per-node rare state (`NodeRare`, `ScrollState`).
 
 use std::collections::HashMap;
+use std::num::NonZeroU32;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -224,15 +225,49 @@ impl std::fmt::Debug for NodeContent {
     }
 }
 
-/// Scroll state stored lazily inside `NodeRare` only for scrollable containers.
+/// Scroll state stored lazily inside `NodeRare` only for scrollable containers (`24 B`, and
+/// `Option<ScrollState>` is also `24 B` via `ScrollDirection` enum niche).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ScrollState {
     pub offset: Vec2,
     pub content_size: Size,
+    /// Optional 0-based visible flow child index stored as `idx + 1` in `Option<NonZeroU32>`
+    /// (4 B instead of `Option<usize>`'s 16 B).
+    pending_scroll_child: Option<NonZeroU32>,
     pub last_dir: ScrollDirection,
-    /// Optional 0-based visible flow child index to scroll minimally into view on next positioning.
-    pub pending_scroll_child: Option<usize>,
 }
+
+impl ScrollState {
+    #[inline]
+    pub const fn pending_scroll_child(&self) -> Option<usize> {
+        match self.pending_scroll_child {
+            Some(nz) => Some((nz.get() - 1) as usize),
+            None => None,
+        }
+    }
+
+    #[inline]
+    pub fn set_pending_scroll_child(&mut self, child_idx: Option<usize>) {
+        self.pending_scroll_child = child_idx.and_then(|idx| {
+            u32::try_from(idx)
+                .ok()
+                .and_then(|v| v.checked_add(1))
+                .and_then(NonZeroU32::new)
+        });
+    }
+
+    #[inline]
+    pub fn take_pending_scroll_child(&mut self) -> Option<usize> {
+        self.pending_scroll_child
+            .take()
+            .map(|nz| (nz.get() - 1) as usize)
+    }
+}
+
+const _: () = {
+    assert!(size_of::<ScrollState>() == 24);
+    assert!(size_of::<Option<ScrollState>>() == 24);
+};
 
 /// Cold per-node callbacks, interactive state backgrounds, and scroll state (`Option<Box<NodeRare>>` = 8 B).
 #[derive(Default)]

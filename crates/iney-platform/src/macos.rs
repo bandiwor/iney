@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::num::NonZeroU32;
+use std::ptr::NonNull;
 
 use iney_math::Size;
 
@@ -23,7 +24,7 @@ struct AppKitWindowRecord {
     scale_factor: f32,
     kind: WindowKind,
     parent: Option<WindowId>,
-    ns_view: Option<*mut std::ffi::c_void>,
+    ns_view: Option<NonNull<std::ffi::c_void>>,
 }
 
 /// macOS `AppKit` platform host contract with multi-window tracking and native menu-bar storage.
@@ -93,7 +94,7 @@ impl AppKitPlatform {
                 scale_factor: scale,
                 kind: config.kind,
                 parent: config.parent,
-                ns_view: (!ns_view.is_null()).then_some(ns_view),
+                ns_view: NonNull::new(ns_view),
             },
         );
         self.events.push(PlatformEvent::DecorationModeChanged {
@@ -178,7 +179,9 @@ impl PlatformBackend for AppKitPlatform {
         self.windows
             .get(&window)
             .and_then(|w| w.ns_view)
-            .map(|ns_view| RawSurfaceHandle::AppKit { ns_view })
+            .map(|ns_view| RawSurfaceHandle::AppKit {
+                ns_view: ns_view.as_ptr(),
+            })
     }
 }
 

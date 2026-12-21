@@ -1,6 +1,7 @@
 //! Wayland incoming wire event dispatch: registry, xdg-shell, input, clipboard offers, and IME.
 
 use std::io::{self, Write};
+use std::num::NonZeroU32;
 use std::os::fd::AsRawFd;
 
 use iney_math::{Point, Size};
@@ -260,7 +261,7 @@ impl WaylandPlatform {
                 5 => {
                     // selection(offer_id)
                     let offer_id = r.u32().unwrap_or(0);
-                    if let Some(old_offer) = self.active_selection_offer
+                    if let Some(old_offer) = self.active_selection_offer.map(NonZeroU32::get)
                         && old_offer != offer_id
                     {
                         let mut destroy = MsgBuilder::new(old_offer, 2); // wl_data_offer::destroy
@@ -269,7 +270,7 @@ impl WaylandPlatform {
                         self.offer_mimes.remove(&old_offer);
                         self.objects.remove(&old_offer);
                     }
-                    self.active_selection_offer = if offer_id == 0 { None } else { Some(offer_id) };
+                    self.active_selection_offer = NonZeroU32::new(offer_id);
                 }
                 _ => {}
             },
@@ -292,7 +293,7 @@ impl WaylandPlatform {
                     }
                 } else if opcode == 2 {
                     // cancelled
-                    if self.clipboard_source_id == Some(obj_id) {
+                    if self.clipboard_source_id.map(NonZeroU32::get) == Some(obj_id) {
                         self.clipboard_source_id = None;
                     }
                     let mut destroy = MsgBuilder::new(obj_id, 1); // wl_data_source::destroy
@@ -333,22 +334,23 @@ impl WaylandPlatform {
         msg.u32(name).string(iface).u32(target_ver).u32(id).finish();
         self.conn.send_msg(&msg);
 
+        let nz = NonZeroU32::new(id);
         match kind {
-            ObjectKind::Compositor => self.globals.compositor = Some(id),
-            ObjectKind::Shm => self.globals.shm = Some(id),
-            ObjectKind::Seat => self.globals.seat = Some(id),
+            ObjectKind::Compositor => self.globals.compositor = nz,
+            ObjectKind::Shm => self.globals.shm = nz,
+            ObjectKind::Seat => self.globals.seat = nz,
             ObjectKind::DataDeviceManager => {
-                self.globals.data_device_manager = Some(id);
+                self.globals.data_device_manager = nz;
                 self.data_device_manager_version = target_ver;
             }
-            ObjectKind::XdgWmBase => self.globals.xdg_wm_base = Some(id),
-            ObjectKind::DecorationManager => self.globals.decoration_manager = Some(id),
-            ObjectKind::Viewporter => self.globals.viewporter = Some(id),
-            ObjectKind::FractionalScaleManager => self.globals.fractional_scale_manager = Some(id),
-            ObjectKind::CursorShapeManager => self.globals.cursor_shape_manager = Some(id),
-            ObjectKind::LinuxDmabuf => self.globals.linux_dmabuf = Some(id),
-            ObjectKind::Presentation => self.globals.presentation = Some(id),
-            ObjectKind::TextInputManager => self.globals.text_input_manager = Some(id),
+            ObjectKind::XdgWmBase => self.globals.xdg_wm_base = nz,
+            ObjectKind::DecorationManager => self.globals.decoration_manager = nz,
+            ObjectKind::Viewporter => self.globals.viewporter = nz,
+            ObjectKind::FractionalScaleManager => self.globals.fractional_scale_manager = nz,
+            ObjectKind::CursorShapeManager => self.globals.cursor_shape_manager = nz,
+            ObjectKind::LinuxDmabuf => self.globals.linux_dmabuf = nz,
+            ObjectKind::Presentation => self.globals.presentation = nz,
+            ObjectKind::TextInputManager => self.globals.text_input_manager = nz,
             _ => {}
         }
     }
@@ -361,15 +363,15 @@ impl WaylandPlatform {
             let mut req = MsgBuilder::new(seat_id, 0); // get_pointer
             req.u32(pid).finish();
             self.conn.send_msg(&req);
-            self.pointer_id = Some(pid);
+            self.pointer_id = NonZeroU32::new(pid);
 
             if let Some(csm_id) = self.globals.cursor_shape_manager {
                 let csd_id = self.conn.alloc_id();
                 self.objects.insert(csd_id, ObjectKind::CursorShapeDevice);
-                let mut creq = MsgBuilder::new(csm_id, 1); // get_pointer
+                let mut creq = MsgBuilder::new(csm_id.get(), 1); // get_pointer
                 creq.u32(csd_id).u32(pid).finish();
                 self.conn.send_msg(&creq);
-                self.cursor_shape_device_id = Some(csd_id);
+                self.cursor_shape_device_id = NonZeroU32::new(csd_id);
             }
         }
         if (caps & 2) != 0 && self.keyboard_id.is_none() {
@@ -378,7 +380,7 @@ impl WaylandPlatform {
             let mut req = MsgBuilder::new(seat_id, 1); // get_keyboard
             req.u32(kid).finish();
             self.conn.send_msg(&req);
-            self.keyboard_id = Some(kid);
+            self.keyboard_id = NonZeroU32::new(kid);
         }
         if (caps & 4) != 0 && self.touch_id.is_none() {
             let tid = self.conn.alloc_id();
@@ -386,7 +388,7 @@ impl WaylandPlatform {
             let mut req = MsgBuilder::new(seat_id, 2); // get_touch
             req.u32(tid).finish();
             self.conn.send_msg(&req);
-            self.touch_id = Some(tid);
+            self.touch_id = NonZeroU32::new(tid);
         }
     }
 

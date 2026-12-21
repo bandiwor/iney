@@ -321,7 +321,7 @@ impl PlatformBackend for Win32Platform {
                     hwnd: ptr::null_mut(),
                     modal_owner,
                     logical_size: config.size,
-                    min_size: config.min_size,
+                    min_size: iney_math::OptSize::from_option(config.min_size),
                     scale_factor: 1.0,
                     client_side_decorations: csd,
                     cursor_shape: CursorShape::Default,

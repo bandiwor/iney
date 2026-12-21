@@ -412,7 +412,11 @@ impl Workspace {
         };
         {
             let mut dock = self.dock.borrow_mut();
-            let pane = dock.all_pane_ids().first().copied().unwrap_or(PaneId(1));
+            let pane = dock
+                .all_pane_ids()
+                .first()
+                .copied()
+                .unwrap_or(PaneId::FIRST);
             dock.add_tab(pane, DockTab::new(entry.id.clone(), entry.title.clone()));
             let _ = dock.set_active_tab(pane, &entry.id);
         }
@@ -511,7 +515,11 @@ impl Workspace {
 
         if new_id != buffer_id {
             let mut dock = self.dock.borrow_mut();
-            let pane = dock.all_pane_ids().first().copied().unwrap_or(PaneId(1));
+            let pane = dock
+                .all_pane_ids()
+                .first()
+                .copied()
+                .unwrap_or(PaneId::FIRST);
             let _ = dock.close_tab(buffer_id);
             dock.add_tab(pane, DockTab::new(new_id.clone(), new_title));
             let _ = dock.set_active_tab(pane, &new_id);

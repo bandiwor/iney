@@ -565,7 +565,7 @@ impl Scene {
             n.rare
                 .as_deref_mut()
                 .and_then(|r| r.scroll.as_mut())
-                .and_then(|sc| sc.pending_scroll_child.take())
+                .and_then(crate::scene::content::ScrollState::take_pending_scroll_child)
         });
         if let Some(child_idx) = pending_child
             && matches!(style.overflow, Overflow::ScrollY | Overflow::ScrollBoth)
