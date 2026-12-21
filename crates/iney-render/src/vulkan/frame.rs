@@ -52,7 +52,12 @@ impl VulkanRenderer {
         Ok(())
     }
 
-    pub(super) fn update_descriptors(&self) {
+    /// Updates the main SDF descriptor set (`SSBO` + `R8` atlas + `RGBA` atlas + `blur_pong`)
+    /// ONLY when one of its underlying buffers or images was created/recreated.
+    pub(super) fn sync_sdf_descriptors(&mut self) {
+        if !self.sdf_desc_dirty {
+            return;
+        }
         let ssbo = VkDescriptorBufferInfo {
             buffer: self.instance_buf.buffer,
             offset: 0,
@@ -71,16 +76,6 @@ impl VulkanRenderer {
         let blur_up_info = VkDescriptorImageInfo {
             sampler: self.sampler,
             image_view: self.blur_pong.view,
-            image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-        };
-        let target_info = VkDescriptorImageInfo {
-            sampler: self.sampler,
-            image_view: self.targets[self.active_target].view,
-            image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-        };
-        let blur_down_info = VkDescriptorImageInfo {
-            sampler: self.sampler,
-            image_view: self.blur_ping.view,
             image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
         };
 
@@ -133,33 +128,9 @@ impl VulkanRenderer {
                 p_buffer_info: ptr::null(),
                 p_texel_buffer_view: ptr::null(),
             },
-            VkWriteDescriptorSet {
-                s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                p_next: ptr::null(),
-                dst_set: self.blur_desc_down,
-                dst_binding: 0,
-                dst_array_element: 0,
-                descriptor_count: 1,
-                descriptor_type: VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                p_image_info: &raw const target_info,
-                p_buffer_info: ptr::null(),
-                p_texel_buffer_view: ptr::null(),
-            },
-            VkWriteDescriptorSet {
-                s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                p_next: ptr::null(),
-                dst_set: self.blur_desc_up,
-                dst_binding: 0,
-                dst_array_element: 0,
-                descriptor_count: 1,
-                descriptor_type: VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                p_image_info: &raw const blur_down_info,
-                p_buffer_info: ptr::null(),
-                p_texel_buffer_view: ptr::null(),
-            },
         ];
 
-        // SAFETY: updating live descriptor sets with live buffer/image handles.
+        // SAFETY: updating live SDF descriptor set with live buffer/image handles.
         unsafe {
             (self.fns.update_descriptor_sets)(
                 self.device,
@@ -169,6 +140,62 @@ impl VulkanRenderer {
                 ptr::null(),
             );
         }
+        self.sdf_desc_dirty = false;
+    }
+
+    /// Updates Dual-Kawase blur descriptor sets ONLY when a frame actually runs a blur pass
+    /// and the active target image view or `blur_ping` view changed.
+    pub(super) fn sync_blur_descriptors(&mut self, target_view: VkImageView) {
+        let update_down = self.blur_bound_target_view != target_view;
+        let update_up = self.blur_up_desc_dirty;
+        if !update_down && !update_up {
+            return;
+        }
+        let target_info = VkDescriptorImageInfo {
+            sampler: self.sampler,
+            image_view: target_view,
+            image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        };
+        let blur_down_info = VkDescriptorImageInfo {
+            sampler: self.sampler,
+            image_view: self.blur_ping.view,
+            image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        };
+        let mut writes = [VkWriteDescriptorSet {
+            s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            p_next: ptr::null(),
+            dst_set: 0,
+            dst_binding: 0,
+            dst_array_element: 0,
+            descriptor_count: 1,
+            descriptor_type: VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            p_image_info: ptr::null(),
+            p_buffer_info: ptr::null(),
+            p_texel_buffer_view: ptr::null(),
+        }; 2];
+        let mut count = 0_usize;
+        if update_down {
+            writes[count].dst_set = self.blur_desc_down;
+            writes[count].p_image_info = &raw const target_info;
+            count += 1;
+        }
+        if update_up {
+            writes[count].dst_set = self.blur_desc_up;
+            writes[count].p_image_info = &raw const blur_down_info;
+            count += 1;
+        }
+        // SAFETY: updating live blur descriptor sets with live image views.
+        unsafe {
+            (self.fns.update_descriptor_sets)(
+                self.device,
+                count as u32,
+                writes.as_ptr(),
+                0,
+                ptr::null(),
+            );
+        }
+        self.blur_bound_target_view = target_view;
+        self.blur_up_desc_dirty = false;
     }
 
     pub(super) fn record_and_submit(

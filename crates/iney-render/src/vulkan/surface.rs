@@ -64,7 +64,7 @@ impl VulkanRenderer {
                 self.width = saved.width;
                 self.height = saved.height;
                 self.active_target = saved.active_target;
-                self.update_descriptors();
+                self.blur_bound_target_view = 0;
             } else {
                 let count = if self.on_demand { 1 } else { 3 };
                 let mut next = Vec::with_capacity(3);
@@ -99,7 +99,7 @@ impl VulkanRenderer {
                 self.width = w;
                 self.height = h;
                 self.active_target = 0;
-                self.update_descriptors();
+                self.blur_bound_target_view = 0;
             }
         }
         self.try_resize(Size::new(w as f32, h as f32), scale_factor)
@@ -124,7 +124,7 @@ impl VulkanRenderer {
                 self.width = saved.width;
                 self.height = saved.height;
                 self.active_target = saved.active_target;
-                self.update_descriptors();
+                self.blur_bound_target_view = 0;
             }
         } else if let Some(saved) = self.extra_window_targets.remove(&window_key) {
             // SAFETY: wait idle before destroying closed window's cached targets.
@@ -203,7 +203,7 @@ impl VulkanRenderer {
             }
             self.width = w;
             self.height = h;
-            self.update_descriptors();
+            self.blur_bound_target_view = 0;
         }
         self.scale_factor = scale_factor.max(0.5);
         Ok(())
@@ -244,7 +244,8 @@ impl VulkanRenderer {
         destroy_gpu_image(self.device, &self.fns, &self.blur_pong);
         self.blur_ping = down_img;
         self.blur_pong = up_img;
-        self.update_descriptors();
+        self.sdf_desc_dirty = true;
+        self.blur_up_desc_dirty = true;
         self.record_and_submit(|fns, cmd| {
             for img in [&self.blur_ping, &self.blur_pong] {
                 cmd_transition(
@@ -423,7 +424,7 @@ impl VulkanRenderer {
         )?;
         destroy_gpu_buffer(self.device, &self.fns, &self.instance_buf);
         self.instance_buf = next;
-        self.update_descriptors();
+        self.sdf_desc_dirty = true;
         Ok(())
     }
 }

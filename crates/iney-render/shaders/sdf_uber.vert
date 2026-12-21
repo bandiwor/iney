@@ -41,10 +41,14 @@ void main() {
     GpuInstance inst = instances[gl_InstanceIndex];
     vec2 uv = QUAD_VERTS[gl_VertexIndex];
 
-    // Expand quad conservatively for shadow blur + anti-alias fringe.
-    float pad = (inst.params.x > 1.5 && inst.params.x < 2.5)
+    // Expand quad tightly by primitive kind:
+    // - kind 2 (shadow): full Gaussian blur + spread fringe
+    // - kind 3 (pixel-snapped R8 glyph): 0px pad (exact texel coverage, zero wasted fringe fragments)
+    // - other SDF quads: 1px pad (strictly covers 0.5px AA fringe + 0.5px pixel-center offset)
+    float k = inst.params.x;
+    float pad = (k > 1.5 && k < 2.5)
         ? (inst.params.y * 2.5 + abs(inst.params.w) + 2.0)
-        : 2.0;
+        : ((k > 2.5 && k < 3.5) ? 0.0 : 1.0);
 
     vec2 origin = inst.bounds.xy - vec2(pad);
     vec2 size = inst.bounds.zw + vec2(pad * 2.0);

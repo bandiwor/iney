@@ -678,6 +678,9 @@ impl VulkanRenderer {
             sdf_desc_set,
             blur_desc_down,
             blur_desc_up,
+            sdf_desc_dirty: true,
+            blur_up_desc_dirty: true,
+            blur_bound_target_view: 0,
             instance_buf,
             staging_buf,
             r8_atlas_img,
@@ -698,13 +701,18 @@ impl VulkanRenderer {
             height: h,
             scale_factor: scale_factor.max(0.5),
             staged_instances: Vec::with_capacity(if on_demand { 64 } else { 512 }),
+            clip_stack: Vec::with_capacity(16),
+            transform_stack: Vec::with_capacity(16),
+            opacity_stack: Vec::with_capacity(16),
+            batches: Vec::with_capacity(8),
+            staged_uploads_scratch: Vec::with_capacity(8),
             pending_uploads: Vec::new(),
             #[cfg(test)]
             fail_next_atlas_alloc: false,
         };
 
         renderer.transition_initial_textures()?;
-        renderer.update_descriptors();
+        renderer.sync_sdf_descriptors();
         Ok(renderer)
     }
 }

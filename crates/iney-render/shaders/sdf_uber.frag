@@ -70,10 +70,16 @@ float erf_approx(float x) {
 void main() {
     GpuInstance inst = instances[v_instance_id];
 
-    // Clip rect SDF mask.
+    // Clip rect SDF mask (warp-uniform fast path when clip corners are sharp).
     vec2 clip_half = inst.clip_rect.zw * 0.5;
     vec2 clip_center = inst.clip_rect.xy + clip_half;
-    float clip_dist = sd_rounded_box(v_pixel_pos - clip_center, clip_half, inst.clip_corners);
+    float clip_dist;
+    if (all(equal(inst.clip_corners, vec4(0.0)))) {
+        vec2 clip_d = abs(v_pixel_pos - clip_center) - clip_half;
+        clip_dist = max(clip_d.x, clip_d.y);
+    } else {
+        clip_dist = sd_rounded_box(v_pixel_pos - clip_center, clip_half, inst.clip_corners);
+    }
     float clip_alpha = clamp(0.5 - clip_dist, 0.0, 1.0);
     if (clip_alpha <= 0.001) {
         discard;
@@ -89,29 +95,37 @@ void main() {
 
     if (kind == 0 || kind == 1) {
         // Solid or OKLab linear-gradient rounded rectangle with optional border.
-        float dist = sd_rounded_box(local_p, half_size, inst.corners);
-        float fill_cov = clamp(0.5 - dist, 0.0, 1.0);
-
-        vec4 fill = inst.color0;
-        if (kind == 1) {
-            vec2 g_start = inst.uv_rect.xy;
-            vec2 g_end = inst.uv_rect.zw;
-            vec2 dir = g_end - g_start;
-            float denom = max(dot(dir, dir), 1e-5);
-            float t = clamp(dot(v_pixel_pos - g_start, dir) / denom, 0.0, 1.0);
-            vec3 lab = mix(linear_srgb_to_oklab(inst.color0.rgb), linear_srgb_to_oklab(inst.color1.rgb), t);
-            fill = vec4(oklab_to_linear_srgb(lab), mix(inst.color0.a, inst.color1.a, t));
-        }
-
         float bw = inst.params.y;
-        if (bw > 0.01 && kind == 0) {
-            float inner_cov = clamp(0.5 - (dist + bw), 0.0, 1.0);
-            float border_cov = clamp(fill_cov - inner_cov, 0.0, 1.0);
-            vec4 premul_fill = vec4(fill.rgb * fill.a, fill.a) * inner_cov;
-            vec4 premul_border = vec4(inst.color1.rgb * inst.color1.a, inst.color1.a) * border_cov;
-            color = premul_border + premul_fill * (1.0 - premul_border.a);
-        } else {
+        if (kind == 0 && bw <= 0.01 && all(equal(inst.corners, vec4(0.0)))) {
+            // Warp-uniform fast path for sharp solid rectangles (zero sqrt).
+            vec2 box_d = abs(local_p) - half_size;
+            float fill_cov = clamp(0.5 - max(box_d.x, box_d.y), 0.0, 1.0);
+            vec4 fill = inst.color0;
             color = vec4(fill.rgb * fill.a, fill.a) * fill_cov;
+        } else {
+            float dist = sd_rounded_box(local_p, half_size, inst.corners);
+            float fill_cov = clamp(0.5 - dist, 0.0, 1.0);
+
+            vec4 fill = inst.color0;
+            if (kind == 1) {
+                vec2 g_start = inst.uv_rect.xy;
+                vec2 g_end = inst.uv_rect.zw;
+                vec2 dir = g_end - g_start;
+                float denom = max(dot(dir, dir), 1e-5);
+                float t = clamp(dot(v_pixel_pos - g_start, dir) / denom, 0.0, 1.0);
+                vec3 lab = mix(linear_srgb_to_oklab(inst.color0.rgb), linear_srgb_to_oklab(inst.color1.rgb), t);
+                fill = vec4(oklab_to_linear_srgb(lab), mix(inst.color0.a, inst.color1.a, t));
+            }
+
+            if (bw > 0.01 && kind == 0) {
+                float inner_cov = clamp(0.5 - (dist + bw), 0.0, 1.0);
+                float border_cov = clamp(fill_cov - inner_cov, 0.0, 1.0);
+                vec4 premul_fill = vec4(fill.rgb * fill.a, fill.a) * inner_cov;
+                vec4 premul_border = vec4(inst.color1.rgb * inst.color1.a, inst.color1.a) * border_cov;
+                color = premul_border + premul_fill * (1.0 - premul_border.a);
+            } else {
+                color = vec4(fill.rgb * fill.a, fill.a) * fill_cov;
+            }
         }
     } else if (kind == 2) {
         // Analytical Gaussian rounded-box shadow.
@@ -129,13 +143,13 @@ void main() {
         }
         vec2 atlas_uv = inst.uv_rect.xy + local_uv * inst.uv_rect.zw;
         float cov = texture(u_r8_atlas, atlas_uv).r;
-        // Perceptual sRGB-matched stem contrast for linear framebuffer compositing:
-        // uses sRGB perceptual lightness so white, muted gray, accent, and dark text all match
-        // native desktop font stem weight cleanly.
-        float lum = clamp(dot(inst.color0.rgb, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
-        float srgb_lum = pow(lum, 1.0 / 2.2);
-        float gamma = mix(0.58, 1.85, srgb_lum);
-        cov = pow(clamp(cov, 0.0, 1.0), gamma);
+        if (cov <= 0.002) {
+            discard;
+        }
+        // Perceptual stem gamma is precomputed on CPU in `inst.params.y`; skip `pow` for opaque core texels.
+        if (cov < 0.998) {
+            cov = pow(cov, inst.params.y);
+        }
         float a = inst.color0.a * cov;
         color = vec4(inst.color0.rgb * a, a);
     } else if (kind == 4) {

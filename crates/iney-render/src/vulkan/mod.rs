@@ -22,6 +22,8 @@ use std::io;
 #[cfg(target_os = "linux")]
 use std::os::fd::{OwnedFd, RawFd};
 
+use iney_math::{Corners, Rect, Transform2D};
+
 use sys::*;
 
 pub(super) const SDF_VERT_SPV: &[u8] =
@@ -158,6 +160,9 @@ pub struct VulkanRenderer {
     sdf_desc_set: VkDescriptorSet,
     blur_desc_down: VkDescriptorSet,
     blur_desc_up: VkDescriptorSet,
+    sdf_desc_dirty: bool,
+    blur_up_desc_dirty: bool,
+    blur_bound_target_view: VkImageView,
 
     instance_buf: GpuBuffer,
     staging_buf: GpuBuffer,
@@ -186,6 +191,11 @@ pub struct VulkanRenderer {
     height: u32,
     scale_factor: f32,
     staged_instances: Vec<GpuInstance>,
+    clip_stack: Vec<(Rect, Corners)>,
+    transform_stack: Vec<Transform2D>,
+    opacity_stack: Vec<f32>,
+    batches: Vec<(usize, usize, Option<f32>)>,
+    staged_uploads_scratch: Vec<(bool, u64, u32, u32, u32, u32)>,
     pending_uploads: Vec<PendingAtlasUpload>,
     #[cfg(test)]
     fail_next_atlas_alloc: bool,

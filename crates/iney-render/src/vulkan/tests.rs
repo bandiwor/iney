@@ -419,3 +419,98 @@ fn live_vulkan_backdrop_blur_as_first_command_blurs_clear_color() {
         &rgba[center..center + 4]
     );
 }
+
+#[test]
+fn live_vulkan_culls_transparent_and_clipped_instances_and_caches_descriptors() {
+    let Some(mut vk) = init_vulkan_or_skip(
+        "live_vulkan_culls_transparent_and_clipped_instances_and_caches_descriptors",
+        VulkanRenderer::new(128, 128, 1.0, false),
+    ) else {
+        return;
+    };
+
+    // Upload a tiny 8x8 opaque R8 glyph block into the R8 atlas to test kind==3 pad=0 + CPU gamma.
+    let r8_pixels = vec![255_u8; 8 * 8];
+    let r8_id = vk
+        .try_upload_texture(None, 8, 8, PixelFormat::R8, &r8_pixels)
+        .expect("upload r8 glyph");
+
+    let mut list = DisplayList::default();
+    list.clear(Color::from_srgb(0.05, 0.05, 0.08, 1.0));
+    list.push_clip(Rect::new(0.0, 0.0, 64.0, 64.0), Corners::ZERO);
+    // 1. Visible solid quad (kept).
+    list.push_solid_quad(
+        Rect::new(8.0, 8.0, 20.0, 20.0),
+        Corners::ZERO,
+        Color::from_srgb(0.9, 0.2, 0.2, 1.0),
+        Color::TRANSPARENT,
+        0.0,
+    );
+    // 2. Transparent quad with no border (culled).
+    list.push_solid_quad(
+        Rect::new(8.0, 8.0, 20.0, 20.0),
+        Corners::ZERO,
+        Color::TRANSPARENT,
+        Color::TRANSPARENT,
+        0.0,
+    );
+    // 3. Zero-opacity quad (culled).
+    list.push_opacity(0.0);
+    list.push_solid_quad(
+        Rect::new(8.0, 8.0, 20.0, 20.0),
+        Corners::ZERO,
+        Color::WHITE,
+        Color::TRANSPARENT,
+        0.0,
+    );
+    list.pop_opacity();
+    // 4. Quad strictly outside active clip rect (culled).
+    list.push_solid_quad(
+        Rect::new(90.0, 90.0, 20.0, 20.0),
+        Corners::ZERO,
+        Color::WHITE,
+        Color::TRANSPARENT,
+        0.0,
+    );
+    // 5. Offscreen R8 glyph strictly outside active clip rect (culled).
+    list.push_textured_quad(crate::TexturedQuad {
+        bounds: Rect::new(96.0, 96.0, 8.0, 8.0),
+        uv: Rect::new(0.0, 0.0, 1.0, 1.0),
+        texture: r8_id,
+        tint: Color::WHITE,
+        corners: Corners::ZERO,
+        is_alpha_mask: true,
+    });
+    // 6. Visible R8 glyph inside clip rect (kept; verifies pad=0 + precomputed gamma).
+    list.push_textured_quad(crate::TexturedQuad {
+        bounds: Rect::new(40.0, 40.0, 8.0, 8.0),
+        uv: Rect::new(0.0, 0.0, 1.0, 1.0),
+        texture: r8_id,
+        tint: Color::from_srgb(0.2, 0.9, 0.4, 1.0),
+        corners: Corners::ZERO,
+        is_alpha_mask: true,
+    });
+    list.pop_clip();
+
+    let st1 = vk.render(&list).expect("render culled frame 1");
+    assert_eq!(
+        st1.instances, 2,
+        "only the 1 visible quad + 1 visible glyph must reach GPU SSBO"
+    );
+    assert!(
+        !vk.sdf_desc_dirty,
+        "SDF descriptor set must stay clean after render"
+    );
+
+    let st2 = vk.render(&list).expect("render culled frame 2");
+    assert_eq!(st2.instances, 2);
+    assert!(!vk.sdf_desc_dirty);
+
+    let rgba = vk.readback_rgba8().expect("readback");
+    let glyph_px = (44 * 128 + 44) * 4;
+    assert!(
+        rgba[glyph_px + 1] > 180 && rgba[glyph_px] < 100,
+        "visible R8 glyph with pad=0 and CPU gamma must render crisp green, got {:?}",
+        &rgba[glyph_px..glyph_px + 4]
+    );
+}

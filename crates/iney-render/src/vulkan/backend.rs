@@ -224,7 +224,7 @@ impl RenderBackend for VulkanRenderer {
                 std::mem::replace(&mut self.rgba_atlas_img, new_img)
             };
             destroy_gpu_image(self.device, &self.fns, &old_img);
-            self.update_descriptors();
+            self.sdf_desc_dirty = true;
         }
 
         // Stage full atlas upload so it executes in the same single command-buffer submit as
@@ -304,10 +304,11 @@ impl RenderBackend for VulkanRenderer {
 
     fn render(&mut self, list: &DisplayList) -> io::Result<FrameStats> {
         let start = Instant::now();
-        let batches = self.encode_display_list(list);
+        self.encode_display_list(list);
         let total_instances = self.staged_instances.len() as u32;
+        let has_blur = self.batches.iter().any(|batch| batch.2.is_some());
 
-        if batches.iter().any(|batch| batch.2.is_some()) {
+        if has_blur {
             self.ensure_blur()?;
         }
 
@@ -329,19 +330,28 @@ impl RenderBackend for VulkanRenderer {
 
         // Pack any pending atlas uploads into `staging_buf` once so atlas transfers and frame
         // rendering execute inside a single `vkQueueSubmit` without extra fence stalls.
-        let mut staged_uploads: Vec<(bool, u64, u32, u32, u32, u32)> = Vec::new();
+        self.staged_uploads_scratch.clear();
         if !self.pending_uploads.is_empty() {
             let mut total_bytes = 0_u64;
             for u in &self.pending_uploads {
                 total_bytes = (total_bytes + 3) & !3;
-                staged_uploads.push((u.is_r8, total_bytes, u.x, u.y, u.width, u.height));
+                self.staged_uploads_scratch.push((
+                    u.is_r8,
+                    total_bytes,
+                    u.x,
+                    u.y,
+                    u.width,
+                    u.height,
+                ));
                 total_bytes += u.bytes.len() as u64;
             }
             if total_bytes > self.staging_buf.size {
                 self.recreate_staging_buffer(total_bytes)?;
             }
-            for (u, &(_, offset, _, _, _, _)) in
-                self.pending_uploads.iter().zip(staged_uploads.iter())
+            for (u, &(_, offset, _, _, _, _)) in self
+                .pending_uploads
+                .iter()
+                .zip(self.staged_uploads_scratch.iter())
             {
                 if !u.bytes.is_empty() {
                     // SAFETY: `staging_buf.mapped` is valid for at least `total_bytes`.
@@ -357,12 +367,15 @@ impl RenderBackend for VulkanRenderer {
             self.flush_staging()?;
         }
 
-        // Update blur descriptor to sample the active target image.
-        self.update_descriptors();
-
         let target_image = self.targets[self.active_target].image;
         let target_view = self.targets[self.active_target].view;
         let target_old_layout = self.targets[self.active_target].layout;
+
+        // Lazily update descriptors ONLY when resources changed (0 Vulkan descriptor writes on normal frames!).
+        self.sync_sdf_descriptors();
+        if has_blur {
+            self.sync_blur_descriptors(target_view);
+        }
         let clear_rgba = list.clear_color.to_linear_array();
         let w = self.width;
         let h = self.height;
@@ -394,7 +407,7 @@ impl RenderBackend for VulkanRenderer {
             // Record batched atlas transfers before any fragment shader samples the atlases.
             let mut touched_r8 = false;
             let mut touched_rgba = false;
-            for &(is_r8, buf_offset, ux, uy, uw, uh) in &staged_uploads {
+            for &(is_r8, buf_offset, ux, uy, uw, uh) in &self.staged_uploads_scratch {
                 let (img, layout_ref, touched) = if is_r8 {
                     (r8_img, &mut r8_layout, &mut touched_r8)
                 } else {
@@ -471,7 +484,7 @@ impl RenderBackend for VulkanRenderer {
             let mut cur_layout = target_old_layout;
             let mut first_pass = true;
 
-            for &(batch_start, batch_count, blur_radius) in &batches {
+            for &(batch_start, batch_count, blur_radius) in &self.batches {
                 if let Some(radius) = blur_radius {
                     // If a BackdropBlur appears before any prior draw pass, clear the target first
                     // so the blur samples `clear_color` instead of undefined or stale frame memory.
