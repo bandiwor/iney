@@ -21,6 +21,8 @@ pub const KNOWN_TAGS: &[(&str, &str)] = &[
     ("row", "Horizontal flex row container (`iney_core::row`)."),
     ("stack", "Layered Z-stack container (`iney_core::stack`)."),
     ("grid", "CSS-like 2D grid container (`iney_core::grid`)."),
+    ("view", "Generic layout box container (`iney_core::col`)."),
+    ("spacer", "Flexible spacer that absorbs remaining space."),
     (
         "scroll_y",
         "Vertically scrollable container (`Overflow::ScrollY`).",
@@ -30,6 +32,7 @@ pub const KNOWN_TAGS: &[(&str, &str)] = &[
         "Horizontally scrollable container (`Overflow::ScrollX`).",
     ),
     ("text", "Static or reactive text label (`iney_core::text`)."),
+    ("label", "Themed text label (`iney_ui::label`)."),
     (
         "rich_text",
         "Inline formatted text with links & spoilers (`iney_core::rich_text`).",
@@ -40,8 +43,20 @@ pub const KNOWN_TAGS: &[(&str, &str)] = &[
     ),
     ("button", "Themed interactive button (`iney_ui::button`)."),
     (
+        "icon",
+        "Crisp vector icon rendered via `iney_ui::icon_view`.",
+    ),
+    (
         "icon_button",
         "Compact icon button (`iney_ui::icon_button`).",
+    ),
+    (
+        "tool_button",
+        "Compact vector toolbar icon button (`iney_ui::tool_button`).",
+    ),
+    (
+        "tool_button_toggle",
+        "Stateful vector toolbar toggle button (`iney_ui::tool_button_toggle`).",
     ),
     ("card", "Elevated surface card container (`iney_ui::card`)."),
     ("badge", "Compact status pill (`iney_ui::badge`)."),
@@ -59,7 +74,16 @@ pub const KNOWN_TAGS: &[(&str, &str)] = &[
         "divider",
         "Horizontal/vertical hair-line separator (`iney_ui::divider`).",
     ),
+    (
+        "hairline",
+        "1px theme-aware horizontal or vertical separator (`iney_ui::hairline`).",
+    ),
     ("kbd", "Keyboard shortcut keycap (`iney_ui::kbd`)."),
+    ("tab_bar", "Themed tab strip (`iney_ui::tab_bar`)."),
+    (
+        "code_editor",
+        "Native code editor widget (`iney_ui::code_editor`).",
+    ),
     (
         "canvas",
         "Programmable GPU/vector canvas (`iney_core::canvas`).",
@@ -81,6 +105,21 @@ pub const KNOWN_TAGS: &[(&str, &str)] = &[
         "O(visible) virtualized list for 100k+ items.",
     ),
     ("slot", "Named component slot placeholder."),
+    (
+        "component",
+        "Declare a reusable pure-`.iney` component compiled via `include_component!`.",
+    ),
+    (
+        "let",
+        "Local Rust binding scoped to the surrounding `.iney` block.",
+    ),
+    ("if", "Conditional branch inside `.iney` template."),
+    (
+        "else",
+        "Fallback branch for an `if` block inside `.iney` template.",
+    ),
+    ("for", "Iterative child loop inside `.iney` template."),
+    ("match", "Pattern-matching branch inside `.iney` template."),
 ];
 
 /// Known `.iney` property keys and hover docs.
@@ -94,8 +133,20 @@ pub const KNOWN_PROPS: &[(&str, &str)] = &[
     ("p", "Uniform padding around all 4 edges (`px`)."),
     ("px", "Horizontal left/right padding (`px`)."),
     ("py", "Vertical top/bottom padding (`px`)."),
+    ("pt", "Top padding (`px`)."),
+    ("pr", "Right padding (`px`)."),
+    ("pb", "Bottom padding (`px`)."),
+    ("pl", "Left padding (`px`)."),
+    ("m", "Uniform margin around all 4 edges (`px`)."),
+    ("mx", "Horizontal left/right margin (`px`)."),
+    ("my", "Vertical top/bottom margin (`px`)."),
+    ("mt", "Top margin (`px`)."),
+    ("mr", "Right margin (`px`)."),
+    ("mb", "Bottom margin (`px`)."),
+    ("ml", "Left margin (`px`)."),
     ("gap", "Flex/grid spacing between children (`px`)."),
     ("flex_grow", "Flex grow factor (e.g. `1.0`)."),
+    ("flex_shrink", "Flex shrink factor (e.g. `0.0`)."),
     (
         "align",
         "Cross-axis alignment (`start`, `center`, `end`, `stretch`).",
@@ -108,13 +159,37 @@ pub const KNOWN_PROPS: &[(&str, &str)] = &[
         "bg",
         "Background color (`#RRGGBB`, `oklch(...)`, or Rust `Color`/`Brush`).",
     ),
-    ("color", "Text foreground color."),
+    ("color", "Text or icon foreground color."),
     ("border", "Border color and width."),
     ("rounded", "Corner border radius (`px`)."),
     ("opacity", "Node opacity (`0.0..=1.0`)."),
     (
+        "hit_slop",
+        "Expands pointer hit-testing bounds (`px` or `Edges`).",
+    ),
+    (
+        "focus_handle",
+        "Attaches a programmatic `FocusHandle` to the node.",
+    ),
+    (
+        "text_align",
+        "Horizontal text alignment (`left`, `center`, `right`).",
+    ),
+    (
+        "role",
+        "Accessibility semantic `Role` (e.g. `tab`, `tablist`, `toolbar`, `status`).",
+    ),
+    (
+        "cursor",
+        "Hover cursor shape (`pointer`, `text`, `col_resize`, etc.).",
+    ),
+    (
+        "overflow",
+        "Overflow behavior (`visible`, `hidden`, `scroll_y`, `scroll_x`).",
+    ),
+    (
         "size",
-        "Font size (`px`) or button size (`sm`, `md`, `lg`).",
+        "Font size (`px`), icon size, or button size (`sm`, `md`, `lg`).",
     ),
     ("weight", "Font weight (`400`, `500`, `600`, `700`)."),
     (
@@ -129,10 +204,19 @@ pub const KNOWN_PROPS: &[(&str, &str)] = &[
     ("on_click", "Click event handler closure."),
     ("on_submit", "Text submission event handler."),
     ("on_change", "Value/text change callback."),
+    ("on_shortcut", "Keyboard shortcut handler closure."),
+    (
+        "@shortcut",
+        "Keyboard shortcut directive (alias for `on_shortcut`).",
+    ),
     ("bind_bg", "Reactive background color binding."),
     (
         "@nav",
         "Context router navigation shortcut (navigates to route path on click).",
+    ),
+    (
+        "@children",
+        "Splice a `Vec<View>` children expression directly into the parent container.",
     ),
 ];
 
@@ -146,6 +230,42 @@ pub struct IneyDiagnostic {
     pub message: String,
 }
 
+/// Strips trailing `//` or `#` comments outside double-quoted string literals,
+/// preserving `#[...]` Rust attributes.
+fn strip_line_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            return &line[..i];
+        }
+        if b == b'#' && bytes.get(i + 1) != Some(&b'[') {
+            return &line[..i];
+        }
+        i += 1;
+    }
+    line
+}
+
 /// Analyzes an `.iney` file for syntax, indentation, property, and `@t("...")` i18n issues.
 #[must_use]
 pub fn analyze_iney_document(
@@ -153,6 +273,9 @@ pub fn analyze_iney_document(
     known_i18n_keys: Option<&BTreeMap<String, String>>,
 ) -> Vec<IneyDiagnostic> {
     let mut diags = Vec::new();
+    let mut in_component_params = false;
+    let mut paren_depth: i32 = 0;
+
     for (idx, raw_line) in source.lines().enumerate() {
         let line_no = idx as u32;
         if raw_line.contains('\t') {
@@ -167,7 +290,10 @@ pub fn analyze_iney_document(
         }
         let indent = raw_line.len() - raw_line.trim_start_matches(' ').len();
         let trimmed = raw_line.trim();
-        if trimmed.is_empty() || trimmed.starts_with("//") {
+        if trimmed.is_empty()
+            || trimmed.starts_with("//")
+            || (trimmed.starts_with('#') && !trimmed.starts_with("#["))
+        {
             continue;
         }
         if !indent.is_multiple_of(2) {
@@ -180,7 +306,7 @@ pub fn analyze_iney_document(
             });
         }
         // Check balanced double quotes outside comments.
-        let code_part = trimmed.split("//").next().unwrap_or(trimmed);
+        let code_part = strip_line_comment(trimmed).trim_end();
         let mut in_str = false;
         let mut escaped = false;
         for ch in code_part.chars() {
@@ -192,6 +318,12 @@ pub fn analyze_iney_document(
                 escaped = true;
             } else if ch == '"' {
                 in_str = !in_str;
+            } else if !in_str {
+                if ch == '(' {
+                    paren_depth += 1;
+                } else if ch == ')' {
+                    paren_depth = paren_depth.saturating_sub(1);
+                }
             }
         }
         if in_str {
@@ -204,15 +336,43 @@ pub fn analyze_iney_document(
             });
         }
 
+        // Skip validation for `component` header/parameter lists, `#[...]` attributes,
+        // `let` bindings, and control-flow lines.
+        let first_word = code_part
+            .split(|c: char| c.is_whitespace() || c == '(' || c == ':')
+            .next()
+            .unwrap_or("");
+        if first_word == "component" {
+            in_component_params = paren_depth > 0;
+            continue;
+        }
+        if in_component_params {
+            if paren_depth == 0 {
+                in_component_params = false;
+            }
+            continue;
+        }
+        if trimmed.starts_with("#[")
+            || matches!(first_word, "let" | "if" | "else" | "for" | "match")
+        {
+            continue;
+        }
+
         // Validate property or tag name.
-        if let Some(colon_rel) = code_part.find(':') {
+        let single_colon = code_part.find(':').filter(|&pos| {
+            let bytes = code_part.as_bytes();
+            bytes.get(pos + 1) != Some(&b':') && (pos == 0 || bytes[pos - 1] != b':')
+        });
+        if let Some(colon_rel) = single_colon {
             let key = code_part[..colon_rel].trim();
             if !key.contains(' ')
                 && !key.contains('"')
+                && !key.contains('(')
                 && !key.is_empty()
                 && !KNOWN_PROPS.iter().any(|&(k, _)| k == key)
                 && !key.starts_with("bind_")
                 && !key.starts_with("on_")
+                && !key.starts_with('@')
             {
                 diags.push(IneyDiagnostic {
                     line: line_no,
@@ -223,7 +383,7 @@ pub fn analyze_iney_document(
                 });
             }
         } else {
-            let tag = code_part.split_whitespace().next().unwrap_or("");
+            let tag = first_word;
             let is_custom_component = tag.as_bytes().first().is_some_and(u8::is_ascii_uppercase);
             if !tag.is_empty()
                 && !is_custom_component
@@ -290,15 +450,21 @@ pub fn load_workspace_i18n_keys(workspace_root: &Path) -> BTreeMap<String, Strin
     map
 }
 
-/// Scans `<workspace>/src/` for `#[component]` Rust function definitions matching `component_name`.
+/// Scans `<workspace>/ui/` and `<workspace>/src/` for pure-`.iney` `component Name`
+/// declarations or `#[component]` Rust function definitions matching `component_name`.
 #[must_use]
 pub fn find_component_definition(
     workspace_root: &Path,
     component_name: &str,
 ) -> Option<(PathBuf, u32, u32)> {
-    let src_dir = workspace_root.join("src");
-    let mut stack = vec![src_dir];
-    let needle = format!("fn {component_name}");
+    let mut stack = vec![workspace_root.join("src"), workspace_root.join("ui")];
+    let rust_needle = format!("fn {component_name}");
+    let iney_needles = [
+        format!("component {component_name}"),
+        format!("component pub {component_name}"),
+        format!("component pub(crate) {component_name}"),
+        format!("component pub(super) {component_name}"),
+    ];
     while let Some(dir) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
@@ -307,11 +473,22 @@ pub fn find_component_definition(
             let path = entry.path();
             if path.is_dir() {
                 stack.push(path);
+            } else if path.extension().is_some_and(|e| e == "iney")
+                && let Ok(text) = std::fs::read_to_string(&path)
+            {
+                for (line_idx, line) in text.lines().enumerate() {
+                    for needle in &iney_needles {
+                        if let Some(col) = line.find(needle) {
+                            let name_col = col + needle.len() - component_name.len();
+                            return Some((path, line_idx as u32, name_col as u32));
+                        }
+                    }
+                }
             } else if path.extension().is_some_and(|e| e == "rs")
                 && let Ok(text) = std::fs::read_to_string(&path)
             {
                 for (line_idx, line) in text.lines().enumerate() {
-                    if let Some(col) = line.find(&needle) {
+                    if let Some(col) = line.find(&rust_needle) {
                         return Some((path, line_idx as u32, col as u32));
                     }
                 }
@@ -731,6 +908,42 @@ mod tests {
         assert!(out_str.contains("\"label\":\"home.title\""));
         assert!(out_str.contains("Vertical flex column container"));
         assert!(out_str.contains("components.rs"));
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn lsp_understands_iney_components_let_children_and_urls() {
+        let ws = std::env::temp_dir().join(format!("iney_lsp_comp_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(ws.join("ui")).expect("mkdir ui");
+        let comp_src = "\
+component pub PanelHeader(
+  title: &str,
+  #[prop(default = true)]
+  compact: bool,
+  #[prop(default)]
+  children: Vec<View>,
+)
+  let url = \"https://iney.dev\"
+  row
+    px: 8px
+    icon(Icon::Search, 14.0, theme.fg)
+    hairline(vertical)
+    text(title)
+    @children children
+";
+        std::fs::write(ws.join("ui/components.iney"), comp_src).expect("write components.iney");
+
+        let diags = analyze_iney_document(comp_src, None);
+        assert!(
+            diags.is_empty(),
+            "expected zero diagnostics, got: {diags:?}"
+        );
+
+        let def = find_component_definition(&ws, "PanelHeader").expect("find .iney component");
+        assert!(def.0.ends_with("ui/components.iney"));
+        assert_eq!(def.1, 0);
 
         let _ = std::fs::remove_dir_all(&ws);
     }

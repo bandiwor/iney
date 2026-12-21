@@ -51,7 +51,7 @@ pub use iney_ui::{
 #[cfg(all(feature = "dsl", feature = "i18n"))]
 pub use crate::include_locales;
 #[cfg(feature = "dsl")]
-pub use crate::{component, include_ui, ui};
+pub use crate::{component, include_component, include_ui, ui};
 
 #[cfg(feature = "router")]
 pub use iney_router::{

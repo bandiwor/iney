@@ -103,6 +103,16 @@ macro_rules! include_ui {
     };
 }
 
+/// Compiles one or more reusable `component Name(params...)` definitions from an external `.iney`
+/// file into zero-cost static `Component` builders reusable across Rust and `.iney` templates.
+#[cfg(feature = "dsl")]
+#[macro_export]
+macro_rules! include_component {
+    ($path:literal) => {
+        $crate::__private::dsl::__include_component_with_root!(($crate::__private) $path);
+    };
+}
+
 /// Parses, validates, and embeds a directory of JSON / KV locale catalogs at compile time.
 ///
 /// Validates JSON/KV syntax, ICU templates, placeholder consistency, and key completeness at

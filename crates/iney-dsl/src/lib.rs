@@ -75,6 +75,31 @@ pub fn __include_ui_with_root(input: TokenStream) -> TokenStream {
     )
 }
 
+/// Compiles one or more reusable `component Name(params...)` definitions directly from a `.iney`
+/// file into zero-cost static `Component` builders usable from both Rust and other `.iney` files.
+///
+/// Paths resolve relative to the calling `.rs` file first, then `CARGO_MANIFEST_DIR`.
+/// Edits automatically trigger Cargo recompilation via `include_bytes!`.
+#[proc_macro]
+pub fn include_component(input: TokenStream) -> TokenStream {
+    expand_include_component_impl(input, &CratePaths::direct(), None)
+}
+
+/// Facade entrypoint used by `iney::include_component!`.
+#[doc(hidden)]
+#[proc_macro]
+pub fn __include_component_with_root(input: TokenStream) -> TokenStream {
+    let (root_tokens, rest) = match split_root_prefix(input, "__include_component_with_root!") {
+        Ok(pair) => pair,
+        Err((span, msg)) => return compile_err_at(span, &msg),
+    };
+    expand_include_component_impl(
+        rest,
+        &CratePaths::with_root(ROOT_SENTINEL),
+        Some(&root_tokens),
+    )
+}
+
 /// Parses, validates, and embeds a directory of JSON / KV translation bundles into an
 /// `iney_i18n::Catalog` at compile time.
 ///
@@ -213,6 +238,96 @@ fn expand_include_ui_impl(
         paths,
         root_tokens,
     )
+}
+
+fn expand_include_component_impl(
+    input: TokenStream,
+    paths: &CratePaths,
+    root_tokens: Option<&TokenStream>,
+) -> TokenStream {
+    let (rel_path, lit_span) = match extract_single_string_literal(input, "include_component!") {
+        Ok(pair) => pair,
+        Err((span, msg)) => return compile_err_at(span, &msg),
+    };
+
+    let resolved = resolve_dsl_path(&rel_path, lit_span, false);
+    let source = match std::fs::read_to_string(&resolved) {
+        Ok(s) => s,
+        Err(e) => {
+            return compile_err_at(
+                lit_span,
+                &format!(
+                    "include_component!: failed to read `{}` (resolved `{}`): {e}",
+                    rel_path,
+                    resolved.display()
+                ),
+            );
+        }
+    };
+
+    let abs_display = resolved.to_string_lossy().into_owned();
+    let defs = match parser::parse_component_file(&source) {
+        Ok(d) => d,
+        Err(e) => return compile_err_at(lit_span, &format!("{abs_display}:{e}")),
+    };
+
+    let mut out_tokens: Vec<TokenTree> = Vec::new();
+    let track_item = format!("const _: &[u8] = ::core::include_bytes!({abs_display:?});");
+    match track_item.parse::<TokenStream>() {
+        Ok(ts) => out_tokens.extend(set_span_recursive(ts, lit_span)),
+        Err(e) => {
+            return compile_err_at(
+                lit_span,
+                &format!("include_component!: internal tracking token error: {e}"),
+            );
+        }
+    }
+
+    for def in defs {
+        let body_file = ast::DslFile { items: def.body };
+        let body_rust = match codegen::generate_file(&body_file, None, paths) {
+            Ok(code) => code,
+            Err(e) => return compile_err_at(lit_span, &format!("{abs_display}:{e}")),
+        };
+        let vis = if def.vis.is_empty() {
+            String::new()
+        } else {
+            format!("{} ", def.vis)
+        };
+        let fn_src = format!(
+            "{vis}fn {}({}) -> {}::View {{ {body_rust} }}",
+            def.name, def.params, paths.core
+        );
+        let fn_ts = match fn_src.parse::<TokenStream>() {
+            Ok(ts) => ts,
+            Err(e) => {
+                return compile_err_at(
+                    lit_span,
+                    &format!(
+                        "{abs_display}:{}: invalid component signature or body: {e}\n--- generated ---\n{fn_src}",
+                        def.span.line
+                    ),
+                );
+            }
+        };
+        let expanded = match component::expand_component_fn(fn_ts, &paths.core) {
+            Ok(ts) => ts,
+            Err((_span, msg)) => {
+                return compile_err_at(
+                    lit_span,
+                    &format!("{abs_display}:{}: {msg}", def.span.line),
+                );
+            }
+        };
+        let final_ts = if let Some(root) = root_tokens {
+            rewrite_tokens_with_root(expanded, lit_span, root)
+        } else {
+            set_span_recursive(expanded, lit_span)
+        };
+        out_tokens.extend(final_ts);
+    }
+
+    out_tokens.into_iter().collect()
 }
 
 fn expand_include_locales_impl(
@@ -763,5 +878,45 @@ col(gap = 8px)
         assert!(code.contains("::core::include_str!"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parses_reusable_iney_components_let_bindings_children_and_vector_icons() {
+        let src = r#"
+pub component PanelBox(
+    #[prop(into)] title: String,
+    children: Vec<View>,
+)
+    let theme = use_context::<Theme>()
+    col(w = 100%, gap = 6px, bg = @theme.get().surface)
+        row(px = 10px, h = 32px, align = center, justify = between)
+            icon(Search, size = 14px, muted = true)
+            text(title, font_size = 12px, trim_text_box = true)
+            tool_button(Close, aria_label = "Close", @click = {})
+        hairline()
+        col(grow = 1)
+            @children children
+"#;
+        let defs = parser::parse_component_file(src).expect("parse component file");
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0].vis, "pub");
+        assert_eq!(defs[0].name, "PanelBox");
+        assert!(defs[0].params.contains("#[prop(into)] title: String"));
+
+        let rust = codegen::generate_file(
+            &ast::DslFile {
+                items: defs[0].body.clone(),
+            },
+            None,
+            &CratePaths::direct(),
+        )
+        .expect("codegen component body");
+        assert!(rust.contains("let theme = use_context::<Theme>();"));
+        assert!(rust.contains("::iney_ui::icon_muted("));
+        assert!(rust.contains("::iney_ui::Icon::Search"));
+        assert!(rust.contains("::iney_ui::tool_button("));
+        assert!(rust.contains("::iney_ui::Icon::Close"));
+        assert!(rust.contains("border_subtle"));
+        assert!(rust.contains(".children(children)"));
     }
 }

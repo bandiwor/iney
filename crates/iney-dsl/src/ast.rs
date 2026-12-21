@@ -37,6 +37,16 @@ pub struct DslFile {
     pub items: Vec<Stmt>,
 }
 
+/// Reusable UI component declared directly inside a `.iney` file via `component Name(params...)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ComponentDef {
+    pub vis: String,
+    pub name: String,
+    pub params: String,
+    pub body: Vec<Stmt>,
+    pub span: SpanInfo,
+}
+
 /// A single statement / node inside an indented block.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Stmt {
@@ -70,6 +80,10 @@ pub enum Stmt {
     },
     /// Raw Rust expression returning a `View` (or `impl Component`): `@view <expr>`.
     ViewExpr { code: String, span: SpanInfo },
+    /// Spread an iterator / `Vec<View>` as children of the enclosing container: `@children <expr>`.
+    ChildrenExpr { code: String, span: SpanInfo },
+    /// Scoped local Rust binding inside a `.iney` file or component body: `let <pat> = <expr>`.
+    Let { code: String, span: SpanInfo },
 }
 
 /// One UI node (`tag(pos_args..., props...)` + indented `children`).

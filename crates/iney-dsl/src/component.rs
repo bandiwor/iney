@@ -8,6 +8,15 @@ use std::fmt::Write as _;
 
 use proc_macro::{Delimiter, Group, Punct, Spacing, Span, TokenStream, TokenTree};
 
+/// Expands `#[component]` directly on a synthesized `fn(...) -> View` `TokenStream` (used by
+/// `include_component!` for pure `.iney` component files).
+pub(crate) fn expand_component_fn(
+    item: TokenStream,
+    core_path: &str,
+) -> Result<TokenStream, (Span, String)> {
+    expand_inner(item, core_path)
+}
+
 /// Expands `#[component]` (or `#[component(core = ...)]`) on a `fn(...) -> View`.
 pub fn expand_component(
     attr: TokenStream,
@@ -549,7 +558,10 @@ fn generate_builder_code(
     out.push_str("        }\n    }\n}\n");
 
     // Setters on `<Name>Builder`.
-    let _ = writeln!(out, "#[allow(dead_code)] impl {builder_name} {{");
+    let _ = writeln!(
+        out,
+        "#[allow(dead_code, clippy::wrong_self_convention)] impl {builder_name} {{"
+    );
     for p in params {
         match &p.kind {
             ParamKind::Children => {

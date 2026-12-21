@@ -1,6 +1,8 @@
 //! Indentation-sensitive Sass-style parser for `.iney` UI screen files.
 
-use crate::ast::{ArgExpr, DslError, DslFile, ElementNode, Prop, PropKind, SpanInfo, Stmt, Value};
+use crate::ast::{
+    ArgExpr, ComponentDef, DslError, DslFile, ElementNode, Prop, PropKind, SpanInfo, Stmt, Value,
+};
 
 #[derive(Debug)]
 struct LogicalLine {
@@ -27,6 +29,118 @@ pub fn parse_dsl(src: &str) -> Result<DslFile, DslError> {
     Ok(DslFile { items })
 }
 
+/// Parses one or more reusable `component Name(params...)` definitions from a `.iney` file.
+pub fn parse_component_file(src: &str) -> Result<Vec<ComponentDef>, DslError> {
+    let lines = collect_logical_lines(src)?;
+    if lines.is_empty() {
+        return Err(DslError::new(
+            1,
+            1,
+            "empty `.iney` component file: expected `component Name(...)`",
+        ));
+    }
+    let base_indent = lines[0].indent;
+    let mut cursor = 0_usize;
+    let mut defs = Vec::new();
+
+    while cursor < lines.len() {
+        let line = &lines[cursor];
+        if line.indent != base_indent {
+            return Err(DslError::new(
+                line.line_no,
+                line.col,
+                "unexpected indentation at top level of `.iney` component file",
+            ));
+        }
+        let span = SpanInfo {
+            line: line.line_no,
+            col: line.col,
+        };
+        let (vis, name, params) = parse_component_header(&line.text, span)?;
+        cursor += 1;
+        let body = parse_optional_children(&lines, &mut cursor, base_indent)?;
+        if body.is_empty() {
+            return Err(DslError::new(
+                span.line,
+                span.col,
+                format!("`component {name}` must have an indented UI body"),
+            ));
+        }
+        defs.push(ComponentDef {
+            vis,
+            name,
+            params,
+            body,
+            span,
+        });
+    }
+    Ok(defs)
+}
+
+fn parse_component_header(raw: &str, span: SpanInfo) -> Result<(String, String, String), DslError> {
+    let mut rest = raw.trim();
+    let vis = if let Some(after_pub) = rest.strip_prefix("pub") {
+        let after_ws = after_pub.trim_start();
+        if after_pub.starts_with('(') {
+            let close = after_pub.find(')').ok_or_else(|| {
+                DslError::new(
+                    span.line,
+                    span.col,
+                    "unclosed visibility specifier `pub(...)`",
+                )
+            })?;
+            let vis_str = format!("pub{}", &after_pub[..=close]);
+            rest = after_pub[close + 1..].trim_start();
+            vis_str
+        } else if after_pub.starts_with(char::is_whitespace) {
+            rest = after_ws;
+            String::from("pub")
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+
+    let after_kw = rest.strip_prefix("component ").ok_or_else(|| {
+        DslError::new(
+            span.line,
+            span.col,
+            format!(
+                "expected `[pub] component Name(...)` in `.iney` component file, found `{}`",
+                raw.trim()
+            ),
+        )
+    })?;
+    let after_kw = after_kw.trim();
+    let paren_idx = after_kw.find('(').ok_or_else(|| {
+        DslError::new(
+            span.line,
+            span.col,
+            "expected parameter list `(...)` after component name",
+        )
+    })?;
+    if !after_kw.ends_with(')') {
+        return Err(DslError::new(
+            span.line,
+            span.col,
+            "expected closing `)` at end of component parameter list",
+        ));
+    }
+    let name = after_kw[..paren_idx].trim();
+    if !is_valid_ident(name) {
+        return Err(DslError::new(
+            span.line,
+            span.col,
+            format!("invalid component name `{name}`"),
+        ));
+    }
+    let params = after_kw[paren_idx + 1..after_kw.len() - 1]
+        .trim()
+        .to_owned();
+    Ok((vis, name.to_owned(), params))
+}
+
 /// Joins multi-line `(...)` / `{...}` / `[...]` headers into logical indented lines and strips comments.
 fn collect_logical_lines(src: &str) -> Result<Vec<LogicalLine>, DslError> {
     let raw_lines: Vec<&str> = src.lines().collect();
@@ -38,7 +152,7 @@ fn collect_logical_lines(src: &str) -> Result<Vec<LogicalLine>, DslError> {
         let raw = raw_lines[i];
         let cleaned = strip_line_comment(raw);
         let trimmed = cleaned.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        if trimmed.is_empty() || (trimmed.starts_with('#') && !trimmed.starts_with("#[")) {
             i += 1;
             continue;
         }
@@ -58,7 +172,8 @@ fn collect_logical_lines(src: &str) -> Result<Vec<LogicalLine>, DslError> {
             }
             let next_clean = strip_line_comment(raw_lines[i]);
             let next_trim = next_clean.trim();
-            if next_trim.is_empty() || next_trim.starts_with('#') {
+            if next_trim.is_empty() || (next_trim.starts_with('#') && !next_trim.starts_with("#["))
+            {
                 continue;
             }
             combined.push(' ');
@@ -268,6 +383,23 @@ fn parse_block(
         if let Some(expr) = text.strip_prefix("@view ") {
             stmts.push(Stmt::ViewExpr {
                 code: expr.trim().to_owned(),
+                span,
+            });
+            continue;
+        }
+
+        if let Some(expr) = text.strip_prefix("@children ") {
+            stmts.push(Stmt::ChildrenExpr {
+                code: expr.trim().to_owned(),
+                span,
+            });
+            continue;
+        }
+
+        if text.starts_with("let ") {
+            let trimmed = text.trim().trim_end_matches(';').to_owned();
+            stmts.push(Stmt::Let {
+                code: trimmed,
                 span,
             });
             continue;
