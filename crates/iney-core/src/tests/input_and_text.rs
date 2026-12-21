@@ -1,0 +1,518 @@
+use std::cell::Cell;
+use std::rc::Rc;
+
+use iney_math::{Color, Point};
+use iney_platform::{Key, Modifiers};
+use iney_reactive::{create_signal, reset_runtime};
+
+use crate::{FocusHandle, HeadlessApp, Role, col, rich_text, row, text, text_input};
+
+#[test]
+fn hover_cursor_inherits_pointer_over_button_text_and_click_beats_outer_drag() {
+    reset_runtime();
+    let dragged = create_signal(false);
+    let closed = create_signal(false);
+    let btn_id = Rc::new(Cell::new(None));
+    let btn_cap = Rc::clone(&btn_id);
+    let txt_id = Rc::new(Cell::new(None));
+    let txt_cap = Rc::clone(&txt_id);
+
+    let mut app = HeadlessApp::new(400, 120, 1.0, Color::BLACK, move |_, _| {
+        row()
+            .w_full()
+            .h(44.0)
+            .px(12.0)
+            .justify_between()
+            .align_center()
+            .on_pointer_down(move |_, _| dragged.set(true))
+            .child(text("Titlebar"))
+            .child(
+                row()
+                    .capture_id(move |id| btn_cap.set(Some(id)))
+                    .w(32.0)
+                    .h(32.0)
+                    .align_center()
+                    .justify_center()
+                    .role(Role::Button)
+                    .on_click(move || closed.set(true))
+                    .child(text("×").capture_id(move |id| txt_cap.set(Some(id)))),
+            )
+    });
+    app.render_frame().expect("render");
+
+    let txt_rect = app.scene().node_rect(txt_id.get().expect("txt"));
+    app.scene_mut().handle_pointer_move(txt_rect.center());
+    assert_eq!(
+        app.scene().cursor_shape(),
+        iney_platform::CursorShape::Pointer,
+        "hovering text inside a button must inherit Pointer cursor"
+    );
+    assert!(
+        app.scene()
+            .node(btn_id.get().expect("btn"))
+            .expect("btn node")
+            .interaction
+            .hovered(),
+        "parent button must stay hovered when pointer is over its text child"
+    );
+
+    app.click(txt_rect.center());
+    assert!(closed.get(), "clicking button text must fire on_click");
+    assert!(
+        !dragged.get(),
+        "outer header on_pointer_down must not hijack button press"
+    );
+}
+
+#[test]
+fn slider_drag_capture_continues_outside_vertical_bounds() {
+    reset_runtime();
+    let val = create_signal(0.0_f32);
+    let track_id = Rc::new(Cell::new(None));
+    let track_cap = Rc::clone(&track_id);
+
+    let mut app = HeadlessApp::new(400, 200, 1.0, Color::BLACK, move |_, _| {
+        col().w_full().h_full().p(20.0).child(
+            row()
+                .capture_id(move |id| track_cap.set(Some(id)))
+                .w(200.0)
+                .h(32.0)
+                .role(Role::Slider)
+                .on_pointer_down(move |pos, rect| {
+                    let r = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+                    val.set((r * 100.0).round());
+                })
+                .on_pointer_move(move |pos, rect| {
+                    let r = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+                    val.set((r * 100.0).round());
+                }),
+        )
+    });
+    app.render_frame().expect("render");
+
+    let rect = app.scene().node_rect(track_id.get().expect("track"));
+    let start = Point::new(rect.left() + rect.width() * 0.2, rect.center().y);
+    app.scene_mut().handle_pointer_move(start);
+    app.scene_mut()
+        .handle_pointer_button(iney_platform::MouseButton::Left, true, start);
+    assert_eq!(val.get(), 20.0);
+
+    // Drag far below the track horizontally to 80%.
+    let dragged_pos = Point::new(rect.left() + rect.width() * 0.8, rect.bottom() + 90.0);
+    app.scene_mut().handle_pointer_move(dragged_pos);
+    assert_eq!(val.get(), 80.0);
+    assert_eq!(
+        app.scene().cursor_shape(),
+        iney_platform::CursorShape::Grabbing
+    );
+
+    app.scene_mut()
+        .handle_pointer_button(iney_platform::MouseButton::Left, false, dragged_pos);
+    // Subsequent move after release must no longer scrub the slider.
+    app.scene_mut()
+        .handle_pointer_move(Point::new(rect.left() + 10.0, rect.bottom() + 90.0));
+    assert_eq!(val.get(), 80.0);
+}
+
+#[test]
+fn text_input_shortcuts_clipboard_ime_guard_and_blur() {
+    reset_runtime();
+    let current = create_signal(String::new());
+    let submits = create_signal(0_u32);
+    let blurs = create_signal(0_u32);
+    let inp_id = Rc::new(Cell::new(None));
+    let inp_cap = Rc::clone(&inp_id);
+
+    let mut app = HeadlessApp::new(500, 200, 1.0, Color::BLACK, move |_, _| {
+        col().w_full().h_full().p(16.0).child(
+            text_input("Type...")
+                .capture_id(move |id| inp_cap.set(Some(id)))
+                .w(300.0)
+                .h(36.0)
+                .px(10.0)
+                .py(8.0)
+                .on_text_change(move |s| current.set(s.to_owned()))
+                .on_submit(move |_| submits.update(|n| *n += 1))
+                .on_blur(move || blurs.update(|n| *n += 1)),
+        )
+    });
+    app.render_frame().expect("render");
+    let rect = app.scene().node_rect(inp_id.get().expect("inp"));
+    app.click(rect.center());
+    app.type_text("Hello world");
+    assert_eq!(current.get(), "Hello world");
+
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Modifiers::default()
+    };
+    // Ctrl+A then Ctrl+C
+    app.press_key(Key::Character('a'), ctrl, None);
+    app.press_key(Key::Character('c'), ctrl, None);
+    assert_eq!(
+        app.scene_mut().take_clipboard_write().as_deref(),
+        Some("Hello world")
+    );
+
+    // Ctrl+X cuts entire selection
+    app.press_key(Key::Character('x'), ctrl, None);
+    assert_eq!(current.get(), "");
+    assert_eq!(
+        app.scene_mut().take_clipboard_write().as_deref(),
+        Some("Hello world")
+    );
+
+    // Ctrl+V pastes back
+    app.scene_mut().handle_key(
+        Key::Character('v'),
+        true,
+        ctrl,
+        None,
+        Some(String::from("Pasted!")),
+    );
+    assert_eq!(current.get(), "Pasted!");
+
+    // Ctrl+Z undo & Ctrl+Y redo
+    app.press_key(Key::Character('z'), ctrl, None);
+    assert_eq!(current.get(), "");
+    app.press_key(Key::Character('y'), ctrl, None);
+    assert_eq!(current.get(), "Pasted!");
+
+    // IME composition blocks Enter-to-submit (MWG ime-safe-enter-submit).
+    app.scene_mut()
+        .handle_ime(iney_platform::ImeEvent::Preedit {
+            text: String::from("nihon"),
+            cursor: None,
+        });
+    app.press_key(Key::Enter, Modifiers::default(), None);
+    assert_eq!(submits.get(), 0, "Enter must not submit during IME preedit");
+
+    app.scene_mut()
+        .handle_ime(iney_platform::ImeEvent::Commit(String::from("日本")));
+    app.press_key(Key::Enter, Modifiers::default(), None);
+    assert_eq!(submits.get(), 1);
+
+    // Clicking outside triggers on_blur.
+    app.click(Point::new(450.0, 180.0));
+    assert_eq!(blurs.get(), 1);
+}
+
+#[test]
+fn rich_text_selection_copy_links_spoilers_and_ui_and_os_drag_drop() {
+    use iney_text::parse_inline_markdown;
+    use std::path::PathBuf;
+
+    reset_runtime();
+    let clicked_url = create_signal(String::new());
+    let dropped_card = create_signal(String::new());
+    let card_clicks = create_signal(0_u32);
+    let file_hover = create_signal(false);
+    let dropped_files = create_signal(Vec::<PathBuf>::new());
+
+    let rich_id = Rc::new(Cell::new(None));
+    let card_id = Rc::new(Cell::new(None));
+    let drop_id = Rc::new(Cell::new(None));
+    let file_zone_id = Rc::new(Cell::new(None));
+    let rich_cap = Rc::clone(&rich_id);
+    let card_cap = Rc::clone(&card_id);
+    let drop_cap = Rc::clone(&drop_id);
+    let file_cap = Rc::clone(&file_zone_id);
+
+    let mut app = HeadlessApp::new(720, 420, 1.0, Color::BLACK, move |_, _| {
+        let parsed =
+            parse_inline_markdown("Visit [iney](https://iney.dev) or reveal ||secret|| now");
+        col()
+            .w_full()
+            .h_full()
+            .p(16.0)
+            .gap(16.0)
+            .child(
+                rich_text(parsed)
+                    .capture_id(move |id| rich_cap.set(Some(id)))
+                    .w(500.0)
+                    .on_link(move |url| clicked_url.set(url.to_owned())),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(16.0)
+                    .child(
+                        col()
+                            .capture_id(move |id| card_cap.set(Some(id)))
+                            .w(180.0)
+                            .h(80.0)
+                            .bg(Color::oklch(0.25, 0.02, 255.0))
+                            .draggable("card", "task-42", "Task #42")
+                            .on_click(move || card_clicks.update(|c| *c += 1))
+                            .child(text("Task #42")),
+                    )
+                    .child(
+                        col()
+                            .capture_id(move |id| drop_cap.set(Some(id)))
+                            .w(220.0)
+                            .h(80.0)
+                            .bg(Color::oklch(0.20, 0.02, 255.0))
+                            .drop_target("card", move |payload, _, _| {
+                                dropped_card.set(payload.data.clone());
+                            })
+                            .child(text("Drop Column")),
+                    ),
+            )
+            .child(
+                col()
+                    .capture_id(move |id| file_cap.set(Some(id)))
+                    .w(420.0)
+                    .h(90.0)
+                    .bg(Color::oklch(0.18, 0.02, 255.0))
+                    .on_file_drag_over(move |over| file_hover.set(over))
+                    .on_file_drop(move |paths, _| dropped_files.set(paths.to_vec()))
+                    .child(text("OS File Drop Zone")),
+            )
+    });
+    app.render_frame().expect("initial frame");
+
+    // 1. RichText: select all via Ctrl+A + Ctrl+C masks unrevealed spoiler, then reveal & copy!
+    let r_rect = app.scene().node_rect(rich_id.get().expect("rich"));
+    app.click(Point::new(r_rect.left() + 4.0, r_rect.center().y));
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Modifiers::default()
+    };
+    app.press_key(Key::Character('a'), ctrl, None);
+    app.press_key(Key::Character('c'), ctrl, None);
+    let copied_masked = app.take_clipboard_write().expect("masked copy");
+    assert!(copied_masked.contains("Visit iney"));
+    assert!(copied_masked.contains("•••"));
+    assert!(!copied_masked.contains("secret"));
+
+    // Click directly on the link word ("iney") to verify link callback fires.
+    let link_pt = Point::new(r_rect.left() + 52.0, r_rect.center().y);
+    app.click(link_pt);
+    assert_eq!(clicked_url.get(), "https://iney.dev");
+
+    // 2. Internal UI Drag & Drop: click fires on_click, drag > 5px drops payload without click!
+    let c_rect = app.scene().node_rect(card_id.get().expect("card"));
+    let d_rect = app.scene().node_rect(drop_id.get().expect("drop"));
+    app.click(c_rect.center());
+    assert_eq!(card_clicks.get(), 1);
+    app.drag(c_rect.center(), d_rect.center());
+    assert_eq!(dropped_card.get(), "task-42");
+    assert_eq!(card_clicks.get(), 1, "dragging must not trigger click");
+
+    // 3. OS File Drop Zone: hover sets state, drop delivers paths and clears hover.
+    let f_rect = app
+        .scene()
+        .node_rect(file_zone_id.get().expect("file zone"));
+    app.file_drag_move(f_rect.center());
+    assert!(file_hover.get());
+    app.render_frame().expect("drop hover frame");
+    app.drop_files(
+        f_rect.center(),
+        &[PathBuf::from("/tmp/hello.rs"), PathBuf::from("/tmp/doc.md")],
+    );
+    assert!(!file_hover.get());
+    assert_eq!(dropped_files.get().len(), 2);
+}
+
+#[test]
+fn dx_focus_handle_dynamic_children_rich_key_events_and_shortcuts() {
+    use iney_platform::{ImeEvent, MouseButton};
+    use iney_reactive::on_cleanup;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    reset_runtime();
+    let editor_focus = FocusHandle::new();
+    let search_focus = FocusHandle::new();
+    let tabs = create_signal(vec![String::from("main.rs"), String::from("lib.rs")]);
+    let cleanups = Arc::new(AtomicUsize::new(0));
+    let cleanups_cb = Arc::clone(&cleanups);
+    let editor_buf = Rc::new(std::cell::RefCell::new(String::new()));
+    let buf_key = Rc::clone(&editor_buf);
+    let buf_paste = Rc::clone(&editor_buf);
+    let buf_ime = Rc::clone(&editor_buf);
+    let shortcuts = Rc::new(Cell::new(0_u32));
+    let sc_cb = Rc::clone(&shortcuts);
+    let middle_clicks = Rc::new(Cell::new(0_u32));
+    let mc_cb = Rc::clone(&middle_clicks);
+    let alt_clicks = Rc::new(Cell::new(0_u32));
+    let ac_cb = Rc::clone(&alt_clicks);
+    let editor_id = Rc::new(Cell::new(None));
+    let editor_id_cap = Rc::clone(&editor_id);
+    let search_id = Rc::new(Cell::new(None));
+    let search_id_cap = Rc::clone(&search_id);
+
+    let mut app = HeadlessApp::new(600, 400, 1.0, Color::BLACK, move |_, _| {
+        col()
+            .w_full()
+            .h_full()
+            .on_shortcut(move |key, mods| {
+                if mods.ctrl && matches!(key, Key::Character('p' | 'P')) {
+                    sc_cb.set(sc_cb.get() + 1);
+                    true
+                } else {
+                    false
+                }
+            })
+            .child(row().w_full().h(32.0).bind_children(
+                move || tabs.get(),
+                move |items| {
+                    let cleanups_inner = Arc::clone(&cleanups_cb);
+                    on_cleanup(move || {
+                        cleanups_inner.fetch_add(1, Ordering::SeqCst);
+                    });
+                    items
+                        .into_iter()
+                        .map(|name| {
+                            let mc = Rc::clone(&mc_cb);
+                            row()
+                                .w(90.0)
+                                .h(28.0)
+                                .on_middle_click(move || mc.set(mc.get() + 1))
+                                .child(text(name))
+                        })
+                        .collect()
+                },
+            ))
+            .child(
+                text_input("Find...")
+                    .capture_id(move |id| search_id_cap.set(Some(id)))
+                    .focus_handle(search_focus)
+                    .w(200.0)
+                    .h(28.0),
+            )
+            .child(
+                col()
+                    .capture_id(move |id| editor_id_cap.set(Some(id)))
+                    .focus_handle(editor_focus)
+                    .w_full()
+                    .h(120.0)
+                    .on_pointer_down_with_mods(move |_, _, mods| {
+                        if mods.alt {
+                            ac_cb.set(ac_cb.get() + 1);
+                        }
+                    })
+                    .on_key_event(move |ev, kctx| match ev.key {
+                        Key::Tab => {
+                            buf_key.borrow_mut().push_str("    ");
+                            true
+                        }
+                        Key::Character('c' | 'C') if ev.modifiers.ctrl => {
+                            kctx.set_clipboard(buf_key.borrow().clone());
+                            true
+                        }
+                        _ => {
+                            if !ev.modifiers.ctrl
+                                && let Some(t) = ev.text
+                            {
+                                buf_key.borrow_mut().push_str(t);
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                    })
+                    .on_paste(move |txt| {
+                        buf_paste.borrow_mut().push_str(txt);
+                        true
+                    })
+                    .on_ime(move |ev| {
+                        if let ImeEvent::Commit(s) = ev {
+                            buf_ime.borrow_mut().push_str(s);
+                        }
+                    })
+                    .child(rich_text(iney_text::RichText::plain("fn main() {}")).non_selectable()),
+            )
+    });
+
+    app.render_frame().expect("frame 1");
+
+    // 1. Global Ctrl+P shortcut fires EVEN WHEN NOTHING IS FOCUSED!
+    assert_eq!(app.scene().focused_node(), None);
+    app.scene_mut().handle_key(
+        Key::Character('p'),
+        true,
+        Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        },
+        None,
+        None,
+    );
+    assert_eq!(shortcuts.get(), 1);
+
+    // 2. FocusHandle focuses TextInput, and Ctrl+P STILL bubbles to on_shortcut!
+    search_focus.focus();
+    app.render_frame().expect("frame 2");
+    assert_eq!(app.scene().focused_node(), search_id.get());
+    app.scene_mut().handle_key(
+        Key::Character('p'),
+        true,
+        Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        },
+        None,
+        None,
+    );
+    assert_eq!(shortcuts.get(), 2);
+
+    // 3. FocusHandle focuses custom editor; is_text_input_focused() is true (IME + Paste enabled!).
+    editor_focus.focus();
+    app.render_frame().expect("frame 3");
+    assert_eq!(app.scene().focused_node(), editor_id.get());
+    assert!(app.scene().is_text_input_focused());
+
+    // Tab is consumed by custom editor (does NOT move focus away!), UTF-8 text, IME, Paste, Ctrl+C work!
+    app.scene_mut()
+        .handle_key(Key::Tab, true, Modifiers::default(), None, None);
+    assert_eq!(app.scene().focused_node(), editor_id.get());
+    app.scene_mut().handle_key(
+        Key::Character('я'),
+        true,
+        Modifiers::default(),
+        Some("я"),
+        None,
+    );
+    assert!(app.scene_mut().handle_paste_text(editor_id.get(), "+clip"));
+    app.scene_mut()
+        .handle_ime(ImeEvent::Commit(String::from("+ime")));
+    app.scene_mut().handle_key(
+        Key::Character('c'),
+        true,
+        Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        },
+        None,
+        None,
+    );
+    assert_eq!(editor_buf.borrow().as_str(), "    я+clip+ime");
+    assert_eq!(
+        app.scene_mut().take_clipboard_write().as_deref(),
+        Some("    я+clip+ime")
+    );
+
+    // 4. Alt+Click on non-selectable RichText inside editor focuses editor & fires on_pointer_down_with_mods!
+    app.scene_mut().set_modifiers(Modifiers {
+        alt: true,
+        ..Modifiers::default()
+    });
+    let ed_rect = app.scene().node_rect(editor_id.get().unwrap());
+    let click_pt = Point::new(ed_rect.left() + 12.0, ed_rect.top() + 8.0);
+    app.scene_mut()
+        .handle_pointer_button(MouseButton::Left, true, click_pt);
+    app.scene_mut()
+        .handle_pointer_button(MouseButton::Left, false, click_pt);
+    assert_eq!(app.scene().focused_node(), editor_id.get());
+    assert_eq!(alt_clicks.get(), 1);
+
+    // 5. Middle-click on dynamically mounted tab works, and updating `tabs` disposes prior scope!
+    app.scene_mut()
+        .handle_pointer_button(MouseButton::Middle, true, Point::new(20.0, 12.0));
+    assert_eq!(middle_clicks.get(), 1);
+    assert_eq!(cleanups.load(Ordering::SeqCst), 0);
+    tabs.set(vec![String::from("lib.rs")]);
+    app.render_frame().expect("frame 4");
+    assert_eq!(cleanups.load(Ordering::SeqCst), 1);
+}

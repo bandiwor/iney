@@ -1,0 +1,402 @@
+use std::cell::Cell;
+use std::rc::Rc;
+
+use iney_math::{Color, Point, Transform2D};
+use iney_platform::CursorShape;
+use iney_reactive::{
+    ReadSignal, Signal, create_effect, create_scope, current_scope, untrack, with_scope,
+};
+use iney_render::Brush;
+use iney_text::{RichText, RichTextPalette};
+
+use super::View;
+use crate::NodeId;
+use crate::scene::{ImageFrame, NodeContent, NodePatch};
+use crate::style::{Length, OverlayKind, Style};
+
+impl View {
+    /// Statically sets whether this node is visible. When `false`, even subsequent
+    /// [`Self::visible_when`] conditions keep this node hidden.
+    pub fn visible(mut self, yes: bool) -> Self {
+        self.visible = yes;
+        self
+    }
+
+    /// Reactively controls visibility of this node.
+    ///
+    /// Calling `visible_when` multiple times on the same `View` (for example, wrapping a child
+    /// that already has `visible = @...` inside a DSL `when` block) composes all predicates with
+    /// logical AND in a single reactive effect so an inner signal update can never unhide a node
+    /// whose outer condition is `false`.
+    pub fn visible_when(mut self, cond: impl Fn() -> bool + 'static) -> Self {
+        self.visible_preds.push(Box::new(cond));
+        self
+    }
+
+    pub fn bind_text(mut self, f: impl Fn() -> String + 'static) -> Self {
+        if let NodeContent::Text(d) = &mut self.content {
+            d.text = f();
+        }
+        self.post_mount.push(Box::new(move |id, patches| {
+            create_effect(move || {
+                patches.push(NodePatch::SetText(id, f()));
+            });
+        }));
+        self
+    }
+
+    pub fn bind_bg(mut self, f: impl Fn() -> Color + 'static) -> Self {
+        self.style.set_bg_color(f());
+        self.post_mount.push(Box::new(move |id, patches| {
+            create_effect(move || {
+                patches.push(NodePatch::SetBg(id, Some(Brush::Solid(f()))));
+            });
+        }));
+        self
+    }
+
+    /// Reactively updates hover background color (tracks Light/Dark/Hue theme switches cleanly).
+    pub fn bind_hover_bg(mut self, f: impl Fn() -> Color + 'static) -> Self {
+        self.rare_mut().hover_bg = Some(Brush::Solid(f()));
+        self.post_mount.push(Box::new(move |id, patches| {
+            create_effect(move || {
+                patches.push(NodePatch::SetHoverBg(id, Some(Brush::Solid(f()))));
+            });
+        }));
+        self
+    }
+
+    /// Reactively updates active/pressed background color (tracks Light/Dark/Hue theme switches).
+    pub fn bind_active_bg(mut self, f: impl Fn() -> Color + 'static) -> Self {
+        self.rare_mut().active_bg = Some(Brush::Solid(f()));
+        self.post_mount.push(Box::new(move |id, patches| {
+            create_effect(move || {
+                patches.push(NodePatch::SetActiveBg(id, Some(Brush::Solid(f()))));
+            });
+        }));
+        self
+    }
+
+    pub fn bind_drop_bg(mut self, f: impl Fn() -> Color + 'static) -> Self {
+        self.rare_mut().drop_bg = Some(Brush::Solid(f()));
+        self.post_mount.push(Box::new(move |id, patches| {
+            create_effect(move || {
+                patches.push(NodePatch::SetDropBg(id, Some(Brush::Solid(f()))));
+            });
+        }));
+        self
+    }
+
+    /// Reactively updates 2D compositor transform (zero-relayout GPU animations).
+    pub fn bind_transform(mut self, f: impl Fn() -> Transform2D + 'static) -> Self {
+        self.style.extras_mut().transform = f();
+        self.post_mount.push(Box::new(move |id, patches| {
+            create_effect(move || {
+                patches.push(NodePatch::SetTransform(id, f()));
+            });
+        }));
+        self
+    }
+
+    /// Reactively updates the backdrop scrim color of a `modal_dialog`.
+    pub fn bind_modal_scrim(mut self, f: impl Fn() -> Color + 'static) -> Self {
+        if matches!(self.style.overlay(), OverlayKind::ModalDialog { .. })
+            && let OverlayKind::ModalDialog { scrim, .. } = &mut self.style.extras_mut().overlay
+        {
+            *scrim = f();
+        }
+        self.post_mount.push(Box::new(move |id, patches| {
+            create_effect(move || {
+                patches.push(NodePatch::SetModalScrim(id, f()));
+            });
+        }));
+        self
+    }
+
+    pub fn bind_text_color(mut self, f: impl Fn() -> Color + 'static) -> Self {
+        let color = f();
+        match &mut self.content {
+            NodeContent::Text(d) => d.style.color = color,
+            NodeContent::RichText(d) => {
+                d.style.color = color;
+                d.palette.text = color;
+            }
+            NodeContent::TextInput(d) => d.style.color = color,
+            _ => {}
+        }
+        self.post_mount.push(Box::new(move |id, patches| {
+            create_effect(move || {
+                patches.push(NodePatch::SetTextColor(id, f()));
+            });
+        }));
+        self
+    }
+
+    pub fn bind_rich_text(mut self, f: impl Fn() -> RichText + 'static) -> Self {
+        if let NodeContent::RichText(d) = &mut self.content {
+            d.rich = f();
+        }
+        self.post_mount.push(Box::new(move |id, patches| {
+            create_effect(move || {
+                patches.push(NodePatch::SetRichText(id, f()));
+            });
+        }));
+        self
+    }
+
+    pub fn bind_rich_palette(mut self, f: impl Fn() -> RichTextPalette + 'static) -> Self {
+        if let NodeContent::RichText(d) = &mut self.content {
+            let p = f();
+            d.palette = p;
+            d.style.color = p.text;
+        }
+        self.post_mount.push(Box::new(move |id, patches| {
+            create_effect(move || {
+                patches.push(NodePatch::SetRichPalette(id, f()));
+            });
+        }));
+        self
+    }
+
+    pub fn bind_selection_color(mut self, f: impl Fn() -> Color + 'static) -> Self {
+        let c = f();
+        match &mut self.content {
+            NodeContent::Text(d) => d.selection_color = c,
+            NodeContent::RichText(d) => d.palette.selection = c,
+            NodeContent::TextInput(d) => d.selection_color = c,
+            _ => {}
+        }
+        self.post_mount.push(Box::new(move |id, patches| {
+            create_effect(move || {
+                patches.push(NodePatch::SetSelectionColor(id, f()));
+            });
+        }));
+        self
+    }
+
+    pub fn bind_border(mut self, width: f32, f: impl Fn() -> Color + 'static) -> Self {
+        self.style.border_width = width;
+        self.style.border_color = f();
+        self.post_mount.push(Box::new(move |id, patches| {
+            create_effect(move || {
+                patches.push(NodePatch::SetBorder(id, f(), width));
+            });
+        }));
+        self
+    }
+
+    pub fn bind_virtual_count(mut self, count_sig: ReadSignal<usize>) -> Self {
+        if let NodeContent::VirtualList(vl) = &mut self.content {
+            vl.state.set_item_count(count_sig.get_untracked(), 600.0);
+        }
+        self.post_mount.push(Box::new(move |id, patches| {
+            create_effect(move || {
+                patches.push(NodePatch::SetVirtualCount(id, count_sig.get()));
+            });
+        }));
+        self
+    }
+
+    pub fn bind_virtual_rebuild<T: Clone + 'static>(mut self, sig: Signal<T>) -> Self {
+        self.post_mount.push(Box::new(move |id, patches| {
+            create_effect(move || {
+                let _ = sig.get();
+                patches.push(NodePatch::RebuildVirtualVisible(id));
+            });
+        }));
+        self
+    }
+
+    /// Re-materializes visible virtual items when `sig` changes while preserving scroll position.
+    pub fn bind_virtual_refresh<T: Clone + 'static>(mut self, sig: Signal<T>) -> Self {
+        self.post_mount.push(Box::new(move |id, patches| {
+            create_effect(move || {
+                let _ = sig.get();
+                patches.push(NodePatch::RefreshVirtualVisible(id));
+            });
+        }));
+        self
+    }
+
+    /// Scrolls a `virtual_list` by the minimum offset needed to keep the target index visible
+    /// whenever `target_sig` updates to `Some(index)`.
+    pub fn bind_virtual_scroll_to(mut self, target_sig: Signal<Option<usize>>) -> Self {
+        self.post_mount.push(Box::new(move |id, patches| {
+            let initialized = Cell::new(false);
+            create_effect(move || {
+                let target = target_sig.get();
+                if initialized.replace(true)
+                    && let Some(idx) = target
+                {
+                    patches.push(NodePatch::ScrollVirtualToIndex(id, idx));
+                }
+            });
+        }));
+        self
+    }
+
+    pub fn bind_scroll_bottom_signal(mut self, distance_sig: Signal<f32>) -> Self {
+        if let NodeContent::VirtualList(vl) = &mut self.content {
+            vl.on_scroll_bottom_distance = Some(Rc::new(move |dist| {
+                distance_sig.set(dist);
+            }));
+        }
+        self
+    }
+
+    pub fn bind_anchor_point(mut self, pt_sig: Signal<Point>) -> Self {
+        self.post_mount.push(Box::new(move |id, patches| {
+            create_effect(move || {
+                patches.push(NodePatch::SetAnchorPoint(id, pt_sig.get()));
+            });
+        }));
+        self
+    }
+
+    pub fn bind_anchor_node(mut self, anchor_sig: Signal<Option<NodeId>>) -> Self {
+        self.post_mount.push(Box::new(move |id, patches| {
+            create_effect(move || {
+                patches.push(NodePatch::SetAnchorNode(id, anchor_sig.get()));
+            });
+        }));
+        self
+    }
+
+    pub fn bind_opacity(mut self, f: impl Fn() -> f32 + 'static) -> Self {
+        self.style.opacity = f();
+        self.post_mount.push(Box::new(move |id, patches| {
+            create_effect(move || {
+                patches.push(NodePatch::SetOpacity(id, f()));
+            });
+        }));
+        self
+    }
+
+    /// Synchronizes programmatic `aria-invalid` state with visual validation (`:user-invalid`).
+    pub fn bind_invalid(mut self, f: impl Fn() -> bool + 'static) -> Self {
+        self.semantics.set_invalid(f());
+        self.post_mount.push(Box::new(move |id, patches| {
+            create_effect(move || {
+                patches.push(NodePatch::SetInvalid(id, f()));
+            });
+        }));
+        self
+    }
+
+    /// Reactively enables/disables interaction and focusability for this node.
+    pub fn bind_disabled(mut self, f: impl Fn() -> bool + 'static) -> Self {
+        self.semantics.set_disabled(f());
+        self.post_mount.push(Box::new(move |id, patches| {
+            create_effect(move || {
+                patches.push(NodePatch::SetDisabled(id, f()));
+            });
+        }));
+        self
+    }
+
+    /// Reactively updates the hover cursor shape for this node (e.g. `Pointer` vs `Wait`).
+    pub fn bind_cursor(mut self, f: impl Fn() -> CursorShape + 'static) -> Self {
+        self.cursor = f();
+        self.post_mount.push(Box::new(move |id, patches| {
+            create_effect(move || {
+                patches.push(NodePatch::SetCursor(id, f()));
+            });
+        }));
+        self
+    }
+
+    pub fn bind_focus_ring(mut self, f: impl Fn() -> Color + 'static) -> Self {
+        self.style.set_focus_ring_color(Some(f()));
+        self.post_mount.push(Box::new(move |id, patches| {
+            create_effect(move || {
+                let col = f();
+                patches.push(NodePatch::SetStyleFn(
+                    id,
+                    Box::new(move |s| s.set_focus_ring_color(Some(col))),
+                ));
+            });
+        }));
+        self
+    }
+
+    /// Reactively computes a value `T` (tracking any signals read by `compute`) and applies it
+    /// to this node's `Style` via `apply` right before layout/paint.
+    pub fn bind_style_from<T: 'static>(
+        mut self,
+        compute: impl Fn() -> T + 'static,
+        apply: impl Fn(T, &mut Style) + 'static,
+    ) -> Self {
+        apply(compute(), &mut self.style);
+        let apply = Rc::new(apply);
+        self.post_mount.push(Box::new(move |id, patches| {
+            let apply = Rc::clone(&apply);
+            create_effect(move || {
+                let value = compute();
+                let apply_inner = Rc::clone(&apply);
+                patches.push(NodePatch::SetStyleFn(
+                    id,
+                    Box::new(move |s| apply_inner(value, s)),
+                ));
+            });
+        }));
+        self
+    }
+
+    pub fn bind_width(self, f: impl Fn() -> Length + 'static) -> Self {
+        self.bind_style_from(f, |w, s| s.width = w)
+    }
+
+    pub fn bind_height(self, f: impl Fn() -> Length + 'static) -> Self {
+        self.bind_style_from(f, |h, s| s.height = h)
+    }
+
+    pub fn bind_image(mut self, frame_sig: Signal<ImageFrame>) -> Self {
+        let initial = frame_sig.get_untracked();
+        if let NodeContent::Image(img) = &mut self.content {
+            img.width = initial.width;
+            img.height = initial.height;
+            img.rgba = initial.rgba;
+            img.dirty = true;
+        }
+        self.post_mount.push(Box::new(move |id, patches| {
+            create_effect(move || {
+                patches.push(NodePatch::SetImage(id, frame_sig.get()));
+            });
+        }));
+        self
+    }
+
+    /// Reactively invalidates a [`super::canvas`] node whenever any reactive signal read inside
+    /// `track` changes — guaranteeing `0.0%` redraw work when idle.
+    pub fn invalidate_canvas_when(mut self, track: impl Fn() + 'static) -> Self {
+        self.post_mount.push(Box::new(move |id, patches| {
+            create_effect(move || {
+                track();
+                patches.push(NodePatch::InvalidateCanvas(id));
+            });
+        }));
+        self
+    }
+
+    /// Reactively replaces this container's children whenever signals read by `deps` change.
+    ///
+    /// `render` executes untracked inside a dedicated child reactive scope so fine-grained bindings
+    /// inside generated children (e.g. theme colors) never force redundant rebuilds, and previous
+    /// children's scopes are cleanly disposed on every update (`0` reactive/arena leaks).
+    pub fn bind_children<T: 'static>(
+        mut self,
+        deps: impl Fn() -> T + 'static,
+        render: impl Fn(T) -> Vec<Self> + 'static,
+    ) -> Self {
+        self.post_mount.push(Box::new(move |id, patches| {
+            let owner_scope = current_scope();
+            create_effect(move || {
+                let value = deps();
+                let (child_scope, views) =
+                    with_scope(owner_scope, || create_scope(|_| untrack(|| render(value))));
+                patches.push(NodePatch::ReplaceChildren(id, child_scope, views));
+            });
+        }));
+        self
+    }
+}
