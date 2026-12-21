@@ -113,6 +113,22 @@ pub fn handle_global_shortcut(ws: &Workspace, ctx: &AppContext, key: Key, mods: 
             ws.bottom_open.update(|v| *v = !*v);
             true
         }
+        Key::Character('`') => {
+            ws.toggle_terminal();
+            true
+        }
+        Key::Character(c @ '1'..='9') if !mods.shift => {
+            let idx = (c as usize) - ('1' as usize);
+            if let Some(id) = ws
+                .tabs
+                .with_untracked(|tabs| tabs.get(idx).map(|tab| tab.id.clone()))
+            {
+                let _ = ws.open_buffer(&id);
+                true
+            } else {
+                false
+            }
+        }
         Key::Character('m' | 'M') => {
             ws.show_minimap.update(|v| *v = !*v);
             true
@@ -152,8 +168,8 @@ pub fn build_command_items(ws: &Workspace, ctx: &AppContext) -> Vec<CommandItem>
     let cat_appearance = t("palette.cat_appearance");
     let open_prefix = t("palette.open_buffer");
 
-    // 1. Dynamic quick-open entries for loaded workspace buffers.
-    let mut ids: Vec<String> = ws.buffers.borrow().keys().cloned().collect();
+    // 1. Dynamic quick-open entries for currently open workspace buffers.
+    let mut ids = ws.open_buffer_ids();
     ids.sort();
     for id in ids {
         let ws_open = ws.clone();
@@ -313,6 +329,14 @@ pub fn build_command_items(ws: &Workspace, ctx: &AppContext) -> Vec<CommandItem>
         cat_view.clone(),
         Some("Ctrl+J"),
         move || ws_bot.bottom_open.update(|v| *v = !*v),
+    ));
+
+    let ws_term = ws.clone();
+    cmds.push(CommandItem::new(
+        t("actions.toggle_terminal"),
+        cat_view.clone(),
+        Some("Ctrl+`"),
+        move || ws_term.toggle_terminal(),
     ));
 
     let ws_mini = ws.clone();

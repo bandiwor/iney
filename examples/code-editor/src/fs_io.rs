@@ -8,7 +8,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use iney::prelude::*;
 
 const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_SEARCH_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_SCAN_DEPTH: usize = 5;
+const MAX_SEARCH_DEPTH: usize = 10;
 const MAX_TREE_ENTRIES: usize = 600;
 const SKIPPED_DIRS: &[&str] = &[
     ".git",
@@ -128,6 +130,61 @@ pub fn normalize_path(path: &Path) -> PathBuf {
 pub fn display_rel_path(root: &Path, path: &Path) -> String {
     path.strip_prefix(root)
         .map_or_else(|_| path.display().to_string(), |p| p.display().to_string())
+}
+
+/// Recursively collects regular non-hidden text-candidate files under `root` for workspace search,
+/// skipping build/VCS folders and files larger than 2 MiB.
+pub fn walk_workspace_files(root: &Path, max_files: usize) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    walk_search_dir(root, 0, max_files, &mut out);
+    out
+}
+
+fn walk_search_dir(dir: &Path, depth: usize, max_files: usize, out: &mut Vec<PathBuf>) {
+    if depth >= MAX_SEARCH_DEPTH || out.len() >= max_files {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if ft.is_dir() {
+            if !SKIPPED_DIRS.contains(&name.as_str()) {
+                dirs.push((name, path));
+            }
+        } else if ft.is_file()
+            && entry
+                .metadata()
+                .is_ok_and(|m| m.len() <= MAX_SEARCH_FILE_BYTES)
+        {
+            files.push((name, path));
+        }
+    }
+    dirs.sort_by_key(|a| a.0.to_lowercase());
+    files.sort_by_key(|a| a.0.to_lowercase());
+
+    for (_, path) in files {
+        if out.len() >= max_files {
+            return;
+        }
+        out.push(normalize_path(&path));
+    }
+    for (_, path) in dirs {
+        if out.len() >= max_files {
+            return;
+        }
+        walk_search_dir(&path, depth + 1, max_files, out);
+    }
 }
 
 /// Scans `root` recursively (skipping build/VCS folders and hidden directories) into a crisp

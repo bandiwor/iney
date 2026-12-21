@@ -1,4 +1,4 @@
-// Bottom IDE panel (Problems / Output / Metrics) composed with reusable `PanelTab` components.
+// Bottom IDE panel (Problems / Output / Terminal / Metrics) composed with reusable `PanelTab` components.
 let theme = use_context::<Theme>()
 let tab = ws.bottom_tab
 let bottom_open = ws.bottom_open
@@ -8,11 +8,13 @@ col(w = 100%, h = 100%, bg = @theme.get().surface)
         row(gap = 2px, align = center)
             PanelTab(label_key = "panel.problems", active = tab, target = BottomTab::Problems)
             PanelTab(label_key = "panel.output", active = tab, target = BottomTab::Output)
+            PanelTab(label_key = "panel.terminal", active = tab, target = BottomTab::Terminal)
             PanelTab(label_key = "panel.metrics", active = tab, target = BottomTab::Metrics)
         tool_button(Close, aria_label = "Close panel", @click = bottom_open.set(false))
     hairline()
     @view problems_body
     @view output_body
+    @view terminal_body
     row(w = 100%, grow = 1, p = 12px, gap = 16px, wrap = true, align = center, visible = @tab.get() == BottomTab::Metrics)
         text(
             @{

@@ -13,8 +13,11 @@
     "outline_tip": "Document Outline",
     "no_folder": "No folder opened",
     "no_folder_hint": "Open a project folder or file to browse it here.",
-    "search_placeholder": "Search across open buffers...",
-    "no_matches": "No matches in open buffers",
+    "search_placeholder": "Search text...",
+    "search_open_buffers": "Open buffers",
+    "search_workspace": "Workspace",
+    "search_select_scope": "Select at least one search scope",
+    "no_matches": "No matches found",
     "no_symbols": "No symbols found in active file"
   },
   "find": {
@@ -36,6 +39,10 @@
   "panel": {
     "problems": "Problems",
     "output": "Output",
+    "terminal": "Terminal",
+    "terminal_new": "New terminal tab",
+    "terminal_clear": "Clear terminal",
+    "terminal_linux_only": "Integrated PTY terminal is currently supported on Linux.",
     "metrics": "Metrics",
     "no_problems": "No problems detected in active buffer."
   },
@@ -64,6 +71,7 @@
     "detach": "Detach Active Tab to Floating Window",
     "toggle_sidebar": "Toggle Left Sidebar",
     "toggle_panel": "Toggle Bottom Panel",
+    "toggle_terminal": "Toggle Integrated Terminal",
     "toggle_minimap": "Toggle Code Minimap",
     "zoom_in": "Zoom In Font",
     "zoom_out": "Zoom Out Font",

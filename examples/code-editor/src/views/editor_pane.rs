@@ -125,9 +125,9 @@ pub fn build_center_stack(theme: Theme, ws: &Workspace, ctx: &AppContext) -> Vie
         ws.bottom_open,
         SplitConfig {
             min_first: 110.0,
-            max_first: 380.0,
+            max_first: 560.0,
             min_second: 180.0,
-            default_first: 168.0,
+            default_first: 210.0,
             handle_size: 1.0,
             size_second: true,
         },

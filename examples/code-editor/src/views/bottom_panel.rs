@@ -11,6 +11,7 @@ pub fn build_bottom_panel(theme: Theme, ws: &Workspace, ctx: &AppContext) -> Vie
 
     let problems_body = build_problems_list(theme, ws, tab, ws.bottom_open);
     let output_body = build_output_list(theme, ws.output_log, tab, ws.bottom_open);
+    let terminal_body = crate::terminal::view::build_terminal_pane(theme, ws);
 
     include_ui!("../../ui/bottom_panel.iney")
 }

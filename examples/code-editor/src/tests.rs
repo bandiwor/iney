@@ -610,3 +610,267 @@ fn ide_tree_ellipsis_no_badge_overlap_search_alignment_and_no_duplicate_actions(
         let _ = app.save_png(format!("{dir}/fix_search_input.png"));
     }
 }
+
+#[test]
+fn ide_ctrl_1_to_9_tabs_explorer_autofocus_enter_only_and_scoped_search() {
+    let proj = TempProject::new("ctrl_tabs_search_tree");
+    let main_rs = proj.dir.join("src/main.rs");
+    let studio_iney = proj.dir.join("ui/studio.iney");
+    let notes_txt = proj.dir.join("notes.txt");
+    fs::write(&notes_txt, "UniqueWorkspaceOnlyToken line 1\n").expect("write notes.txt");
+
+    // 1. Launch with a folder opened and NO open buffers -> Explorer tree auto-focuses!
+    let mut app = build_app(Some(proj.dir.clone()), Vec::new(), true)
+        .into_headless_view(1280, 780, build_ide_workspace)
+        .expect("boot IDE with folder only");
+    app.render_frame().expect("frame 0");
+    let ws = app.use_context::<Workspace>();
+    assert!(ws.active_id.get().is_none());
+
+    let focused_role = app
+        .scene()
+        .focused_node()
+        .and_then(|fid| app.scene().node(fid))
+        .map(|n| n.semantics.role);
+    assert_eq!(
+        focused_role,
+        Some(Role::Tree),
+        "when no buffer is open and Explorer has items, Explorer tree must receive focus automatically"
+    );
+
+    // Navigate with ArrowDown onto `notes.txt` (dirs `src`, `ui` come first, then `notes.txt`):
+    // moving arrows across a file MUST NOT auto-open it until Enter is pressed!
+    app.press_key(Key::ArrowDown, Modifiers::default(), None); // src
+    app.press_key(Key::ArrowDown, Modifiers::default(), None); // ui
+    app.press_key(Key::ArrowDown, Modifiers::default(), None); // notes.txt
+    app.render_frame().expect("after arrow down onto notes.txt");
+    assert!(
+        ws.active_id.get().is_none(),
+        "moving highlight onto a file with arrow keys must NOT open it automatically"
+    );
+    assert!(
+        ws.tree_state
+            .selected
+            .get()
+            .is_some_and(|s| s.ends_with("notes.txt")),
+        "tree selection highlight must sit on notes.txt"
+    );
+
+    // Pressing Enter opens the highlighted file!
+    app.press_key(Key::Enter, Modifiers::default(), None);
+    app.render_frame().expect("after Enter on notes.txt");
+    assert!(
+        ws.active_id
+            .get()
+            .is_some_and(|id| id.ends_with("notes.txt")),
+        "Enter on highlighted tree file must open it"
+    );
+
+    // 2. Open 2 more files and verify Ctrl+1 / Ctrl+2 / Ctrl+3 switch tabs cleanly!
+    let id1 = ws.active_id.get().expect("tab 1 id");
+    let id2 = ws.open_path(&main_rs).expect("open main.rs");
+    let id3 = ws.open_path(&studio_iney).expect("open studio.iney");
+    app.render_frame().expect("3 tabs open");
+    assert_eq!(ws.tabs.get().len(), 3);
+    assert_eq!(ws.active_id.get().as_deref(), Some(id3.as_str()));
+
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Modifiers::default()
+    };
+    app.press_key(Key::Character('1'), ctrl, None);
+    assert_eq!(ws.active_id.get().as_deref(), Some(id1.as_str()));
+    app.press_key(Key::Character('2'), ctrl, None);
+    assert_eq!(ws.active_id.get().as_deref(), Some(id2.as_str()));
+    app.press_key(Key::Character('3'), ctrl, None);
+    assert_eq!(ws.active_id.get().as_deref(), Some(id3.as_str()));
+
+    // 3. Close `studio.iney` (`Ctrl+W`): searching Open Buffers ONLY must NOT match the closed tab!
+    app.press_key(Key::Character('w'), ctrl, None);
+    app.render_frame().expect("after closing studio.iney");
+    assert_eq!(ws.tabs.get().len(), 2);
+
+    ws.search_in_open_buffers.set(true);
+    ws.search_in_project.set(false);
+    let closed_hits = ws.search_workspace("iney ui");
+    assert!(
+        closed_hits.is_empty(),
+        "closed buffer must NEVER match when searching Open Buffers only, got {closed_hits:?}"
+    );
+
+    // Enable Workspace scope -> finds `ui/studio.iney` on disk even though its tab is closed!
+    ws.search_in_open_buffers.set(false);
+    ws.search_in_project.set(true);
+    let ws_hits = ws.search_workspace("iney ui");
+    assert_eq!(ws_hits.len(), 1);
+    assert!(ws_hits[0].buffer_title.ends_with("studio.iney"));
+    assert!(ws_hits[0].path.is_some());
+
+    // Enable BOTH scopes + make an unsaved edit in `main.rs` -> live buffer wins with zero duplicates!
+    ws.search_in_open_buffers.set(true);
+    ws.search_in_project.set(true);
+    let main_buf = ws.buffers.borrow().get(&id2).cloned().expect("main buf");
+    main_buf.editor.insert_text("// UnsavedLiveSearchMarker\n");
+    let live_hits = ws.search_workspace("UnsavedLiveSearchMarker");
+    assert_eq!(live_hits.len(), 1);
+    let dedup_hits = ws.search_workspace("ThemeMetrics");
+    assert_eq!(
+        dedup_hits.len(),
+        1,
+        "open file must not be duplicated between Open Buffers and Workspace disk search"
+    );
+
+    // Switch sidebar to Search and verify clicking the Workspace checkbox toggles it!
+    ws.sidebar_mode.set(SidebarMode::Search);
+    ws.global_search_query.set(String::from("iney ui"));
+    app.render_frame().expect("search sidebar with scopes");
+    if let Ok(dir) = std::env::var("INEY_PREVIEW_DIR") {
+        let _ = fs::create_dir_all(&dir);
+        let _ = app.save_png(format!("{dir}/ide_scoped_search.png"));
+    }
+    let ws_chk_id = app
+        .scene()
+        .iter_nodes()
+        .find(|(_, n)| {
+            n.is_visible()
+                && n.semantics.role == Role::Checkbox
+                && n.semantics.label() == Some("Search workspace files")
+        })
+        .map(|(id, _)| id)
+        .expect("Workspace search checkbox");
+    let ws_chk_rect = app.scene().node_rect(ws_chk_id);
+    app.click(ws_chk_rect.center());
+    app.render_frame()
+        .expect("after unchecking workspace search");
+    assert!(!ws.search_in_project.get());
+
+    // 4. Close remaining open tabs and switch back to Explorer -> focus returns to Explorer tree!
+    ws.sidebar_mode.set(SidebarMode::Explorer);
+    ws.close_tab(&id2);
+    ws.close_tab(&id1);
+    app.render_frame().expect("all tabs closed");
+    assert!(ws.active_id.get().is_none());
+    let refocused_role = app
+        .scene()
+        .focused_node()
+        .and_then(|fid| app.scene().node(fid))
+        .map(|n| n.semantics.role);
+    assert_eq!(refocused_role, Some(Role::Tree));
+}
+
+#[test]
+fn terminal_vt_ansi_parser_sgr_alt_screen_scrollback_and_cpr() {
+    use crate::terminal::vt::{TermPalette, TerminalScreen};
+
+    let mut scr = TerminalScreen::new(40, 5);
+    assert_eq!(scr.cols(), 40);
+    assert_eq!(scr.rows(), 5);
+
+    // 1. ANSI colors, TrueColor, OSC title, and multi-byte UTF-8 split across feed chunks.
+    let _ = scr.feed(b"\x1b]2;iney-shell\x07\x1b[1;32mOK\x1b[0m \x1b[38;2;255;128;0m");
+    let utf8_msg = "Привет".as_bytes();
+    let _ = scr.feed(&utf8_msg[..3]);
+    let _ = scr.feed(&utf8_msg[3..]);
+    assert_eq!(scr.title(), "iney-shell");
+    assert_eq!(scr.visible_plain_text(), "OK Привет");
+
+    // 2. CPR cursor position query returns exact 1-based row/col reply!
+    let reply = scr.feed(b"\x1b[6n");
+    assert_eq!(reply, b"\x1b[1;10R");
+    assert_eq!(scr.cursor(), (0, 9, true));
+
+    // 3. Scrollback records evicted lines and scrolls up/down cleanly.
+    for i in 1..=8 {
+        let _ = scr.feed(format!("\r\nline-{i}").as_bytes());
+    }
+    assert!(scr.visible_plain_text().contains("line-8"));
+    scr.scroll_by(4);
+    assert!(scr.scroll_offset() > 0);
+    assert!(scr.visible_plain_text().contains("line-1"));
+    scr.reset_scroll();
+    assert_eq!(scr.scroll_offset(), 0);
+
+    // 4. Alternate screen (?1049h / ?1049l) isolates full-screen apps (vim/htop) and restores primary!
+    let before_alt = scr.visible_plain_text();
+    let _ = scr.feed(b"\x1b[?1049h\x1b[2J\x1b[HALT SCREEN CONTENT");
+    assert_eq!(scr.visible_plain_text(), "ALT SCREEN CONTENT");
+    let _ = scr.feed(b"\x1b[?1049l");
+    assert_eq!(scr.visible_plain_text(), before_alt);
+
+    // 5. RichText rendering produces styled spans for dark & light themes without panics.
+    let dark_pal = TermPalette::for_theme(&ThemeTokens::dark(false));
+    let light_pal = TermPalette::for_theme(&ThemeTokens::light(false));
+    assert_eq!(scr.render_rich_rows(&dark_pal, true).len(), 5);
+    assert_eq!(scr.render_rich_rows(&light_pal, false).len(), 5);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn terminal_linux_multi_tab_pty_live_shell_io_and_clean_close() {
+    use std::time::{Duration, Instant};
+
+    use crate::workspace::BottomTab;
+
+    let proj = TempProject::new("linux_pty");
+    let mut app = build_app(
+        Some(proj.dir.clone()),
+        vec![proj.dir.join("src/main.rs")],
+        true,
+    )
+    .into_headless_view(1280, 780, build_ide_workspace)
+    .expect("boot IDE for terminal test");
+    app.render_frame().expect("frame 0");
+    let ws = app.use_context::<Workspace>();
+
+    // Open bottom panel directly on Terminal via Ctrl+`!
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Modifiers::default()
+    };
+    app.press_key(Key::Character('`'), ctrl, None);
+    app.render_frame().expect("terminal tab opened");
+    assert!(ws.bottom_open.get());
+    assert_eq!(ws.bottom_tab.get(), BottomTab::Terminal);
+    assert_eq!(ws.terminal.tabs_snapshot().len(), 1);
+
+    // Open a 2nd concurrent terminal tab running `/bin/sh` in the workspace folder!
+    let tab2 = ws
+        .terminal
+        .new_tab_with_shell(Some("/bin/sh"), Some(&proj.dir));
+    app.render_frame().expect("2nd terminal tab opened");
+    assert_eq!(ws.terminal.tabs_snapshot().len(), 2);
+    assert_eq!(ws.terminal.active_id.get(), Some(tab2.id));
+
+    // Send a real command over the PTY and wait for live output to arrive via SignalSender!
+    tab2.write_bytes(b"echo INEY_PTY_LIVE_OK && pwd\n");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut saw_output = false;
+    while Instant::now() < deadline {
+        iney::reactive::drain_cross_thread_updates();
+        if tab2.visible_plain_text().contains("INEY_PTY_LIVE_OK") {
+            saw_output = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        saw_output,
+        "live Linux PTY must execute command and stream output into TerminalScreen; got:\n{}",
+        tab2.visible_plain_text()
+    );
+    app.render_frame()
+        .expect("terminal rendered with live output");
+
+    if let Ok(dir) = std::env::var("INEY_PREVIEW_DIR") {
+        let _ = fs::create_dir_all(&dir);
+        let _ = app.save_png(format!("{dir}/ide_terminal_panel.png"));
+    }
+
+    // Close both tabs cleanly (must terminate & reap child shells without hanging!).
+    let ids: Vec<u64> = ws.terminal.tabs_snapshot().iter().map(|t| t.id).collect();
+    for id in ids {
+        ws.terminal.close_tab(id);
+    }
+    app.render_frame().expect("all terminal tabs closed");
+    assert!(ws.terminal.tabs_snapshot().is_empty());
+}

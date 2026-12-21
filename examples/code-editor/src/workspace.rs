@@ -3,7 +3,7 @@
 //! (shared live across detached OS windows!).
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -12,8 +12,9 @@ use iney::prelude::*;
 use crate::analyzer::analyze_buffer;
 use crate::fs_io::{
     atomic_write_file, display_rel_path, normalize_path, read_text_file, scan_workspace_tree,
-    vector_icon_for_lang,
+    vector_icon_for_lang, walk_workspace_files,
 };
+use crate::terminal::TerminalManager;
 
 pub const DEFAULT_FONT_SIZE: f32 = iney::ui::DEFAULT_EDITOR_FONT_SIZE;
 pub const MIN_FONT_SIZE: f32 = iney::ui::MIN_EDITOR_FONT_SIZE;
@@ -67,11 +68,12 @@ pub enum FileDialogPurpose {
     SaveAs(String),
 }
 
-/// One cross-buffer workspace search match.
+/// One cross-buffer or disk workspace search match.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchHit {
     pub buffer_id: String,
     pub buffer_title: String,
+    pub path: Option<PathBuf>,
     pub line: usize,
     pub col: usize,
     pub byte_offset: usize,
@@ -91,6 +93,7 @@ pub enum SidebarMode {
 pub enum BottomTab {
     Problems,
     Output,
+    Terminal,
     Metrics,
 }
 
@@ -103,17 +106,20 @@ pub struct Workspace {
     pub owner_scope: ScopeId,
     pub root_dir: Signal<Option<PathBuf>>,
     pub buffers: Rc<RefCell<HashMap<String, BufferEntry>>>,
+    pub detached_ids: Rc<RefCell<HashSet<String>>>,
     pub dock: Rc<RefCell<DockTree>>,
     pub tabs: Signal<Vec<TabItem>>,
     pub active_id: Signal<Option<String>>,
     pub tree_roots: Signal<Vec<TreeNode>>,
     pub tree_state: TreeViewState,
+    pub tree_focus: FocusHandle,
     pub sidebar_mode: Signal<SidebarMode>,
     pub sidebar_open: Signal<bool>,
     pub sidebar_width: Signal<f32>,
     pub bottom_open: Signal<bool>,
     pub bottom_tab: Signal<BottomTab>,
     pub bottom_height: Signal<f32>,
+    pub terminal: TerminalManager,
     pub show_minimap: Signal<bool>,
     pub editor_font_size: Signal<f32>,
     pub find_open: Signal<bool>,
@@ -123,6 +129,8 @@ pub struct Workspace {
     pub find_case_sensitive: Signal<bool>,
     pub find_focus: FocusHandle,
     pub global_search_query: Signal<String>,
+    pub search_in_open_buffers: Signal<bool>,
+    pub search_in_project: Signal<bool>,
     pub palette_open: Signal<bool>,
     pub dialog_open: Signal<bool>,
     pub dialog_config: Signal<FileDialogConfig>,
@@ -168,17 +176,20 @@ impl Workspace {
             owner_scope,
             root_dir: create_signal(resolved_root),
             buffers: Rc::new(RefCell::new(HashMap::new())),
+            detached_ids: Rc::new(RefCell::new(HashSet::new())),
             dock: Rc::new(RefCell::new(dock)),
             tabs: create_signal(Vec::new()),
             active_id: create_signal(None),
             tree_roots: create_signal(Vec::new()),
             tree_state: TreeViewState::new(),
+            tree_focus: FocusHandle::new(),
             sidebar_mode: create_signal(SidebarMode::Explorer),
             sidebar_open: create_signal(true),
             sidebar_width: create_signal(256.0),
             bottom_open: create_signal(false),
             bottom_tab: create_signal(BottomTab::Problems),
-            bottom_height: create_signal(175.0),
+            bottom_height: create_signal(210.0),
+            terminal: TerminalManager::new(owner_scope),
             show_minimap: create_signal(true),
             editor_font_size: create_signal(DEFAULT_FONT_SIZE),
             find_open: create_signal(false),
@@ -188,6 +199,8 @@ impl Workspace {
             find_case_sensitive: create_signal(false),
             find_focus: FocusHandle::new(),
             global_search_query: create_signal(String::new()),
+            search_in_open_buffers: create_signal(true),
+            search_in_project: create_signal(true),
             palette_open: create_signal(false),
             dialog_open: create_signal(false),
             dialog_config: create_signal(initial_dialog_cfg),
@@ -256,8 +269,69 @@ impl Workspace {
         let normalized = normalize_path(dir);
         self.root_dir.set(Some(normalized.clone()));
         self.refresh_folder();
+        self.focus_explorer_if_idle();
         self.log(format!("Opened folder {}", normalized.display()));
         Ok(())
+    }
+
+    /// Moves keyboard focus to the Explorer file tree whenever no editor buffer is active so
+    /// users can immediately navigate the project with arrow keys and open files with `Enter`.
+    pub fn focus_explorer_if_idle(&self) {
+        if self.active_id.get_untracked().is_some()
+            || !self.sidebar_open.get_untracked()
+            || self.sidebar_mode.get_untracked() != SidebarMode::Explorer
+            || self.dialog_open.get_untracked()
+            || self.palette_open.get_untracked()
+            || self.tree_roots.with_untracked(Vec::is_empty)
+        {
+            return;
+        }
+        if self.tree_state.selected.get_untracked().is_none()
+            && let Some(first_id) = self
+                .tree_roots
+                .with_untracked(|roots| roots.first().map(|n| n.id.clone()))
+        {
+            self.tree_state.selected.set(Some(first_id));
+        }
+        self.tree_focus.focus();
+    }
+
+    /// Opens or switches the bottom panel directly to the integrated Terminal tab (or hides it
+    /// if already open on Terminal).
+    pub fn toggle_terminal(&self) {
+        if !self.bottom_open.get_untracked() {
+            self.bottom_tab.set(BottomTab::Terminal);
+            self.bottom_open.set(true);
+            self.terminal.focus_active();
+        } else if self.bottom_tab.get_untracked() != BottomTab::Terminal {
+            self.bottom_tab.set(BottomTab::Terminal);
+            self.terminal.focus_active();
+        } else {
+            self.bottom_open.set(false);
+        }
+    }
+
+    /// Returns IDs of all genuinely open buffers (docked tabs plus active detached windows).
+    #[must_use]
+    pub fn open_buffer_ids(&self) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut ids = Vec::new();
+        {
+            let dock = self.dock.borrow();
+            for pane in dock.all_pane_ids() {
+                for tab in dock.tabs_in(pane) {
+                    if seen.insert(tab.id.clone()) {
+                        ids.push(tab.id.clone());
+                    }
+                }
+            }
+        }
+        for id in self.detached_ids.borrow().iter() {
+            if seen.insert(id.clone()) {
+                ids.push(id.clone());
+            }
+        }
+        ids
     }
 
     /// Loads a real file from disk (or focuses its existing buffer if already open).
@@ -441,7 +515,8 @@ impl Workspace {
         id
     }
 
-    /// Closes tab `id` from `DockTree` and switches cleanly to a neighbor tab (or empty canvas).
+    /// Closes tab `id` from `DockTree`, drops non-detached buffer state so closed files no longer
+    /// linger in Open-Buffer search, and focuses the Explorer tree if no tabs remain open.
     pub fn close_tab(&self, id: &str) {
         let next_active = {
             let mut dock = self.dock.borrow_mut();
@@ -451,10 +526,24 @@ impl Workspace {
                 .and_then(|&pane| dock.active_tab_in(pane))
                 .map(|t| t.id.clone())
         };
+        let is_still_open = {
+            let dock = self.dock.borrow();
+            let in_dock = dock
+                .all_pane_ids()
+                .into_iter()
+                .any(|p| dock.tabs_in(p).iter().any(|t| t.id == id));
+            in_dock || self.detached_ids.borrow().contains(id)
+        };
         self.active_id.set(next_active.clone());
-        self.tree_state.selected.set(next_active);
+        self.tree_state.selected.set(next_active.clone());
+        if !is_still_open {
+            self.buffers.borrow_mut().remove(id);
+        }
         self.sync_tabs();
         self.sync_open_files_tree();
+        if next_active.is_none() {
+            self.focus_explorer_if_idle();
+        }
         self.log(format!("Closed tab {id}"));
     }
 
@@ -737,9 +826,13 @@ impl Workspace {
                 .and_then(|&pane| dock.active_tab_in(pane))
                 .map(|t| t.id.clone())
         };
-        self.active_id.set(next_active);
+        self.detached_ids.borrow_mut().insert(id.to_owned());
+        self.active_id.set(next_active.clone());
         self.sync_tabs();
         self.detached_count.update(|c| *c += 1);
+        if next_active.is_none() {
+            self.focus_explorer_if_idle();
+        }
         self.log(format!(
             "Detached `{}` into floating OS window",
             entry.title
@@ -855,31 +948,117 @@ impl Workspace {
         Some(handle)
     }
 
-    /// Searches across ALL loaded open buffers and returns matching lines for the Search sidebar.
+    /// Searches across open buffers and/or all workspace files on disk according to
+    /// `search_in_open_buffers` and `search_in_workspace` (deduplicating open files so unsaved
+    /// edits win and closed tabs never produce phantom hits).
     pub fn search_workspace(&self, query: &str) -> Vec<SearchHit> {
+        const MAX_TOTAL_HITS: usize = 250;
+        const MAX_HITS_PER_FILE: usize = 25;
+
         let q = query.trim();
         if q.is_empty() {
             return Vec::new();
         }
+        let in_open = self.search_in_open_buffers.get_untracked();
+        let in_workspace = self.search_in_project.get_untracked();
+        if !in_open && !in_workspace {
+            return Vec::new();
+        }
+
         let mut hits = Vec::new();
-        let mut ids: Vec<String> = self.buffers.borrow().keys().cloned().collect();
-        ids.sort();
-        for id in ids {
-            if let Some(entry) = self.buffers.borrow().get(&id) {
-                entry.editor.with_doc(|doc| {
-                    for m in doc.find_all(q, false).into_iter().take(25) {
-                        let (line, col) = doc.byte_to_line_col(m.start);
-                        let preview = doc.line_str(line).unwrap_or("").trim().to_owned();
-                        hits.push(SearchHit {
-                            buffer_id: entry.id.clone(),
-                            buffer_title: entry.title.clone(),
-                            line,
-                            col,
-                            byte_offset: m.start,
-                            preview,
-                        });
+        let mut searched_paths: HashSet<PathBuf> = HashSet::new();
+
+        if in_open {
+            let mut open_ids = self.open_buffer_ids();
+            open_ids.sort();
+            for id in open_ids {
+                if hits.len() >= MAX_TOTAL_HITS {
+                    break;
+                }
+                let entry_opt = self.buffers.borrow().get(&id).cloned();
+                if let Some(entry) = entry_opt {
+                    if let Some(ref path) = entry.path {
+                        searched_paths.insert(path.clone());
                     }
-                });
+                    let title = self.display_path(&entry.id);
+                    entry.editor.with_doc(|doc| {
+                        for m in doc.find_all(q, false).into_iter().take(MAX_HITS_PER_FILE) {
+                            if hits.len() >= MAX_TOTAL_HITS {
+                                break;
+                            }
+                            let (line, col) = doc.byte_to_line_col(m.start);
+                            let preview = doc.line_str(line).unwrap_or("").trim().to_owned();
+                            hits.push(SearchHit {
+                                buffer_id: entry.id.clone(),
+                                buffer_title: title.clone(),
+                                path: entry.path.clone(),
+                                line,
+                                col,
+                                byte_offset: m.start,
+                                preview,
+                            });
+                        }
+                    });
+                }
+            }
+        }
+
+        if in_workspace
+            && hits.len() < MAX_TOTAL_HITS
+            && let Some(root) = self.root_dir.get_untracked()
+        {
+            let q_lower = q.to_lowercase();
+            for path in walk_workspace_files(&root, 2000) {
+                if hits.len() >= MAX_TOTAL_HITS {
+                    break;
+                }
+                if searched_paths.contains(&path) {
+                    continue;
+                }
+                let Ok(bytes) = std::fs::read(&path) else {
+                    continue;
+                };
+                let Ok(content) = String::from_utf8(bytes) else {
+                    continue;
+                };
+                let rel_title = display_rel_path(&root, &path);
+                let buf_id = path.to_string_lossy().into_owned();
+                let mut file_hits = 0_usize;
+                let mut line_start_byte = 0_usize;
+                for (line_idx, raw_line) in content.split('\n').enumerate() {
+                    let line_clean = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+                    let line_lower = line_clean.to_lowercase();
+                    let mut search_from = 0_usize;
+                    while search_from < line_lower.len()
+                        && file_hits < MAX_HITS_PER_FILE
+                        && hits.len() < MAX_TOTAL_HITS
+                    {
+                        let Some(rel_pos) = line_lower[search_from..].find(&q_lower) else {
+                            break;
+                        };
+                        let match_lower_byte = search_from + rel_pos;
+                        let col_chars = line_lower[..match_lower_byte].chars().count();
+                        let orig_col_byte = line_clean
+                            .char_indices()
+                            .nth(col_chars)
+                            .map_or(line_clean.len(), |(b, _)| b);
+                        hits.push(SearchHit {
+                            buffer_id: buf_id.clone(),
+                            buffer_title: rel_title.clone(),
+                            path: Some(path.clone()),
+                            line: line_idx,
+                            col: col_chars,
+                            byte_offset: line_start_byte + orig_col_byte,
+                            preview: line_clean.trim().to_owned(),
+                        });
+                        file_hits += 1;
+                        search_from = match_lower_byte + q_lower.len().max(1);
+                    }
+                    line_start_byte += raw_line.len() + 1;
+                    if file_hits >= MAX_HITS_PER_FILE || hits.len() >= MAX_TOTAL_HITS {
+                        break;
+                    }
+                }
             }
         }
         hits

@@ -12,6 +12,7 @@ mod actions;
 mod analyzer;
 mod components;
 mod fs_io;
+mod terminal;
 #[cfg(test)]
 mod tests;
 mod views;
@@ -87,7 +88,7 @@ fn hydrate_preferences(ws: &Workspace, store: &KvStore) {
         ws.sidebar_width.set((w as f32).clamp(180.0, 460.0));
     }
     if let Some(h) = store.get::<f64>("bottom_height") {
-        ws.bottom_height.set((h as f32).clamp(110.0, 380.0));
+        ws.bottom_height.set((h as f32).clamp(110.0, 560.0));
     }
     if let Some(m) = store.get::<bool>("show_minimap") {
         ws.show_minimap.set(m);

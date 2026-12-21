@@ -1,6 +1,7 @@
 //! Left IDE sidebar (Explorer, Workspace Search, Document Outline) using reusable `PanelHeader`.
 
 use iney::prelude::*;
+use iney::text::TextWrap;
 
 use crate::components::PanelHeader;
 use crate::workspace::{SidebarMode, Workspace};
@@ -148,6 +149,18 @@ pub fn build_sidebar(theme: Theme, ws: &Workspace, ctx: &AppContext) -> View {
                 ),
         );
 
+    let ws_focus_watch = ws.clone();
+    create_effect(move || {
+        let active = ws_focus_watch.active_id.get();
+        let cur_mode = ws_focus_watch.sidebar_mode.get();
+        let open = ws_focus_watch.sidebar_open.get();
+        let _root = ws_focus_watch.root_dir.get();
+        let has_tree = !ws_focus_watch.tree_roots.with(Vec::is_empty);
+        if active.is_none() && open && cur_mode == SidebarMode::Explorer && has_tree {
+            ws_focus_watch.focus_explorer_if_idle();
+        }
+    });
+
     let explorer_pane = col()
         .w_full()
         .flex_grow(1.0)
@@ -168,6 +181,7 @@ pub fn build_sidebar(theme: Theme, ws: &Workspace, ctx: &AppContext) -> View {
                 },
                 None,
             )
+            .focus_handle(ws.tree_focus)
             .visible_when(move || {
                 ws_has_items_tree.root_dir.get().is_some()
                     || !ws_has_items_tree.tree_roots.with(Vec::is_empty)
@@ -175,6 +189,26 @@ pub fn build_sidebar(theme: Theme, ws: &Workspace, ctx: &AppContext) -> View {
         );
 
     let search_q = ws.global_search_query;
+    let search_open_bufs = ws.search_in_open_buffers;
+    let search_in_ws = ws.search_in_project;
+    let scope_row = row()
+        .w_full()
+        .gap(10.0)
+        .flex_wrap()
+        .align_center()
+        .child(build_scope_checkbox(
+            theme,
+            "sidebar.search_open_buffers",
+            "Search open buffers",
+            search_open_bufs,
+        ))
+        .child(build_scope_checkbox(
+            theme,
+            "sidebar.search_workspace",
+            "Search workspace files",
+            search_in_ws,
+        ));
+
     let search_pane = col()
         .w_full()
         .flex_grow(1.0)
@@ -187,6 +221,7 @@ pub fn build_sidebar(theme: Theme, ws: &Workspace, ctx: &AppContext) -> View {
             t("sidebar.search_placeholder"),
             search_q,
         ))
+        .child(scope_row)
         .child(
             scroll_y()
                 .w_full()
@@ -198,12 +233,26 @@ pub fn build_sidebar(theme: Theme, ws: &Workspace, ctx: &AppContext) -> View {
                         if mode.get() != SidebarMode::Search {
                             return None;
                         }
-                        Some((search_q.get(), ws_search.tabs_revision.get()))
+                        Some((
+                            search_q.get(),
+                            ws_search.tabs_revision.get(),
+                            search_open_bufs.get(),
+                            search_in_ws.get(),
+                            ws_search.root_dir.get(),
+                        ))
                     },
                     move |state| {
-                        let Some((q, _)) = state else {
+                        let Some((q, _, in_open, in_ws, _)) = state else {
                             return Vec::new();
                         };
+                        if !in_open && !in_ws {
+                            return vec![
+                                text_reactive(move || t("sidebar.search_select_scope"))
+                                    .font_size(12.0)
+                                    .p(6.0)
+                                    .bind_text_color(move || theme.get().text_muted),
+                            ];
+                        }
                         let hits = ws_search.search_workspace(&q);
                         if hits.is_empty() {
                             return vec![
@@ -217,6 +266,7 @@ pub fn build_sidebar(theme: Theme, ws: &Workspace, ctx: &AppContext) -> View {
                             .map(|hit| {
                                 let ws_jump = ws_search.clone();
                                 let bid = hit.buffer_id.clone();
+                                let hit_path = hit.path.clone();
                                 let byte_off = hit.byte_offset;
                                 let loc = format!("L{}:{}", hit.line + 1, hit.col + 1);
                                 let aria = format!("{}:{}", hit.buffer_title, hit.line + 1);
@@ -234,9 +284,14 @@ pub fn build_sidebar(theme: Theme, ws: &Workspace, ctx: &AppContext) -> View {
                                         aria_label = aria,
                                         hover_bg = @theme.get().surface_hover,
                                         @click = {
-                                            if ws_jump.open_buffer(&bid)
-                                                && let Some(buf) = ws_jump.active_buffer()
-                                            {
+                                            let opened = if ws_jump.open_buffer(&bid) {
+                                                true
+                                            } else if let Some(ref p) = hit_path {
+                                                ws_jump.open_path(p).is_ok()
+                                            } else {
+                                                false
+                                            };
+                                            if opened && let Some(buf) = ws_jump.active_buffer() {
                                                 buf.editor.jump_to_byte(byte_off);
                                             }
                                         },
@@ -346,4 +401,71 @@ pub fn build_sidebar(theme: Theme, ws: &Workspace, ctx: &AppContext) -> View {
         .child(explorer_pane)
         .child(search_pane)
         .child(outline_pane)
+}
+
+fn build_scope_checkbox(
+    theme: Theme,
+    label_key: &'static str,
+    aria: &'static str,
+    checked: Signal<bool>,
+) -> View {
+    row()
+        .gap(6.0)
+        .px(4.0)
+        .py(3.0)
+        .rounded(5.0)
+        .align_center()
+        .cursor(CursorShape::Pointer)
+        .role(Role::Checkbox)
+        .aria_label(aria)
+        .bind_hover_bg(move || theme.get().surface_hover)
+        .bind_focus_ring(move || theme.get().focus_ring)
+        .on_click(move || checked.update(|v| *v = !*v))
+        .on_key(move |key, _| {
+            if matches!(key, Key::Space | Key::Enter) {
+                checked.update(|v| *v = !*v);
+                true
+            } else {
+                false
+            }
+        })
+        .child(
+            row()
+                .w(14.0)
+                .h(14.0)
+                .rounded(4.0)
+                .align_center()
+                .justify_center()
+                .bind_bg(move || {
+                    let t = theme.get();
+                    if checked.get() {
+                        t.accent
+                    } else {
+                        Color::TRANSPARENT
+                    }
+                })
+                .bind_border(1.0, move || {
+                    let t = theme.get();
+                    if checked.get() { t.accent } else { t.border }
+                })
+                .child(icon_colored(Icon::Check, 9.5, move || {
+                    let t = theme.get();
+                    if checked.get() {
+                        t.accent_fg
+                    } else {
+                        Color::TRANSPARENT
+                    }
+                })),
+        )
+        .child(
+            text_reactive(move || t(label_key))
+                .font_size(11.5)
+                .font_weight(500)
+                .text_wrap(TextWrap::NoWrap)
+                .trim_text_box()
+                .bind_text_color(move || {
+                    let t = theme.get();
+                    if checked.get() { t.text } else { t.text_muted }
+                }),
+        )
 }
