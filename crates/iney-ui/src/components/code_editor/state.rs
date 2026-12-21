@@ -67,10 +67,18 @@ impl Default for CodeEditorConfig {
 #[derive(Clone)]
 pub struct CodeEditorState {
     doc: Rc<RefCell<CodeDocument>>,
-    /// Bumps on any text, cursor, selection, search, or diagnostic change (drives line/minimap redraw).
+    /// Bumps on any text, cursor, selection, search, or diagnostic change.
     pub version: Signal<u64>,
     /// Bumps strictly when buffer text mutates (ideal trigger for background/live diagnostics).
     pub content_version: Signal<u64>,
+    /// Bumps on cursor/selection mutations (drives lightweight overlay canvas; zero row rebuilds).
+    pub(super) cursor_version: Signal<u64>,
+    /// Bumps ONLY when all visible virtual-list line rows must be rebuilt (theme/zoom/multi-line/etc.).
+    pub(super) full_lines_version: Signal<u64>,
+    /// Bumps with specific line indices when a localized edit touches only a few lines (`RefreshVirtualIndices`).
+    pub(super) dirty_line_indices: Signal<(u64, Vec<usize>)>,
+    /// Bumps when search matches or active match index change (drives minimap cache & row highlights).
+    pub(super) search_version: Signal<u64>,
     pub language: Signal<SyntaxLanguage>,
     pub line_count: Signal<usize>,
     /// 1-based `(line, col_chars)` of the primary cursor for direct status-bar display.
@@ -109,12 +117,17 @@ impl CodeEditorState {
     /// Creates a new editor buffer initialized with `initial` text and syntax `language`.
     #[must_use]
     pub fn new(initial: impl Into<String>, language: SyntaxLanguage) -> Self {
-        let doc = CodeDocument::new(initial);
+        let mut doc = CodeDocument::new(initial);
+        let _ = doc.take_dirty_lines();
         let lines = doc.line_count();
         Self {
             doc: Rc::new(RefCell::new(doc)),
             version: create_signal(1_u64),
             content_version: create_signal(1_u64),
+            cursor_version: create_signal(1_u64),
+            full_lines_version: create_signal(1_u64),
+            dirty_line_indices: create_signal((0_u64, Vec::new())),
+            search_version: create_signal(0_u64),
             language: create_signal(language),
             line_count: create_signal(lines),
             cursor_line_col: create_signal((1, 1)),
@@ -164,7 +177,8 @@ impl CodeEditorState {
 
     /// Replaces the entire buffer contents and resets undo/dirty state (e.g. when loading a file).
     pub fn set_text(&self, text: impl Into<String>, language: SyntaxLanguage) {
-        let new_doc = CodeDocument::new(text);
+        let mut new_doc = CodeDocument::new(text);
+        let _ = new_doc.take_dirty_lines();
         let lines = new_doc.line_count();
         *self.doc.borrow_mut() = new_doc;
         batch(|| {
@@ -178,10 +192,13 @@ impl CodeEditorState {
             self.diagnostics_version.update(|v| *v = v.wrapping_add(1));
             self.search_matches.set(Vec::new());
             self.active_match.set(0);
+            self.search_version.update(|v| *v = v.wrapping_add(1));
             self.scroll_x.set(0.0);
             self.scroll_to_line.set(Some(0));
             self.scroll_to_offset.set(Some(0.0));
             self.content_version.update(|v| *v = v.wrapping_add(1));
+            self.cursor_version.update(|v| *v = v.wrapping_add(1));
+            self.full_lines_version.update(|v| *v = v.wrapping_add(1));
             self.version.update(|v| *v = v.wrapping_add(1));
         });
         let q = self.search_query.get_untracked();
@@ -192,7 +209,9 @@ impl CodeEditorState {
 
     /// Marks the buffer clean after saving to disk.
     pub fn mark_saved(&self) {
-        self.dirty.set(false);
+        if self.dirty.get_untracked() {
+            self.dirty.set(false);
+        }
     }
 
     /// Increases the buffer's font size by one zoom step (clamped to `9.0..=32.0`).
@@ -219,7 +238,15 @@ impl CodeEditorState {
     }
 
     /// Replaces inline diagnostics on this buffer and updates error/warning counters reactively.
+    /// No-ops cleanly when diagnostics are unchanged (avoids redundant line rebuilds while typing).
     pub fn set_diagnostics(&self, diagnostics: Vec<Diagnostic>) {
+        let unchanged = {
+            let doc = self.doc.borrow();
+            doc.diagnostics() == diagnostics.as_slice()
+        };
+        if unchanged {
+            return;
+        }
         let mut errs = 0_usize;
         let mut warns = 0_usize;
         for d in &diagnostics {
@@ -234,6 +261,7 @@ impl CodeEditorState {
             self.error_count.set(errs);
             self.warning_count.set(warns);
             self.diagnostics_version.update(|v| *v = v.wrapping_add(1));
+            self.full_lines_version.update(|v| *v = v.wrapping_add(1));
             self.version.update(|v| *v = v.wrapping_add(1));
         });
     }
@@ -283,25 +311,49 @@ impl CodeEditorState {
 
     /// Advances to the next search match and scrolls it into view.
     pub fn next_match(&self) {
-        let len = self.search_matches.with_untracked(Vec::len);
+        let (len, old_range, new_idx, new_range) = self.search_matches.with_untracked(|matches| {
+            let len = matches.len();
+            if len == 0 {
+                return (0, None, 0, None);
+            }
+            let cur = self.active_match.get_untracked().min(len - 1);
+            let next = (cur + 1) % len;
+            (
+                len,
+                matches.get(cur).cloned(),
+                next,
+                matches.get(next).cloned(),
+            )
+        });
         if len == 0 {
             return;
         }
-        let cur = self.active_match.get_untracked().min(len - 1);
-        let next = (cur + 1) % len;
-        self.active_match.set(next);
+        self.active_match.set(new_idx);
+        self.refresh_match_lines(old_range, new_range);
         self.select_active_match(true);
     }
 
     /// Moves to the previous search match and scrolls it into view.
     pub fn prev_match(&self) {
-        let len = self.search_matches.with_untracked(Vec::len);
+        let (len, old_range, new_idx, new_range) = self.search_matches.with_untracked(|matches| {
+            let len = matches.len();
+            if len == 0 {
+                return (0, None, 0, None);
+            }
+            let cur = self.active_match.get_untracked().min(len - 1);
+            let prev = if cur == 0 { len - 1 } else { cur - 1 };
+            (
+                len,
+                matches.get(cur).cloned(),
+                prev,
+                matches.get(prev).cloned(),
+            )
+        });
         if len == 0 {
             return;
         }
-        let cur = self.active_match.get_untracked().min(len - 1);
-        let prev = if cur == 0 { len - 1 } else { cur - 1 };
-        self.active_match.set(prev);
+        self.active_match.set(new_idx);
+        self.refresh_match_lines(old_range, new_range);
         self.select_active_match(true);
     }
 
@@ -613,15 +665,46 @@ impl CodeEditorState {
         }
     }
 
+    fn refresh_match_lines(
+        &self,
+        old_range: Option<Range<usize>>,
+        new_range: Option<Range<usize>>,
+    ) {
+        let mut lines = Vec::with_capacity(4);
+        let doc = self.doc.borrow();
+        for r in old_range.into_iter().chain(new_range) {
+            let l0 = doc.byte_to_line_col(r.start).0;
+            let l1 = doc.byte_to_line_col(r.end).0;
+            for line in l0..=l1 {
+                if !lines.contains(&line) {
+                    lines.push(line);
+                }
+            }
+        }
+        drop(doc);
+        if !lines.is_empty() {
+            self.dirty_line_indices.update(|(g, slots)| {
+                *g = g.wrapping_add(1);
+                *slots = lines;
+            });
+        }
+    }
+
     fn recompute_search(&self) {
         let query = self.search_query.get_untracked();
         let cs = self.search_case_sensitive.get_untracked();
         let matches = self.doc.borrow().find_all(&query, cs);
+        let unchanged = self.search_matches.with_untracked(|old| *old == matches);
+        if unchanged {
+            return;
+        }
         let len = matches.len();
         batch(|| {
             self.search_matches.set(matches);
             self.active_match
                 .update(|idx| *idx = if len == 0 { 0 } else { (*idx).min(len - 1) });
+            self.search_version.update(|v| *v = v.wrapping_add(1));
+            self.full_lines_version.update(|v| *v = v.wrapping_add(1));
             self.version.update(|v| *v = v.wrapping_add(1));
         });
     }
@@ -649,35 +732,71 @@ impl CodeEditorState {
             let doc = self.doc.borrow();
             (doc.primary_line_col_chars(), doc.cursors().len())
         };
+        let next_lc = (line + 1, col + 1);
         batch(|| {
-            self.cursor_line_col.set((line + 1, col + 1));
-            self.cursor_count.set(count);
+            if self.cursor_line_col.get_untracked() != next_lc {
+                self.cursor_line_col.set(next_lc);
+            }
+            if self.cursor_count.get_untracked() != count {
+                self.cursor_count.set(count);
+            }
             if scroll_into_view {
                 self.scroll_to_line.set(Some(line));
             }
+            self.cursor_version.update(|v| *v = v.wrapping_add(1));
             self.version.update(|v| *v = v.wrapping_add(1));
         });
     }
 
     fn after_content_mutation(&self, scroll_into_view: bool) {
-        let (lines, (line, col), count) = {
-            let doc = self.doc.borrow();
+        let prev_lines = self.line_count.get_untracked();
+        let (lines, (line, col), count, dirty_range) = {
+            let mut doc = self.doc.borrow_mut();
+            let dirty_range = doc.take_dirty_lines();
             (
                 doc.line_count(),
                 doc.primary_line_col_chars(),
                 doc.cursors().len(),
+                dirty_range,
             )
         };
         let has_query = self.search_query.with_untracked(|q| !q.is_empty());
+        let localized_lines: Option<Vec<usize>> = if lines == prev_lines
+            && let Some(r) = dirty_range
+            && !r.is_empty()
+            && r.len() <= 8
+        {
+            Some(r.collect())
+        } else {
+            None
+        };
+        let next_lc = (line + 1, col + 1);
         batch(|| {
-            self.line_count.set(lines);
-            self.cursor_line_col.set((line + 1, col + 1));
-            self.cursor_count.set(count);
-            self.dirty.set(true);
+            if lines != prev_lines {
+                self.line_count.set(lines);
+            }
+            if self.cursor_line_col.get_untracked() != next_lc {
+                self.cursor_line_col.set(next_lc);
+            }
+            if self.cursor_count.get_untracked() != count {
+                self.cursor_count.set(count);
+            }
+            if !self.dirty.get_untracked() {
+                self.dirty.set(true);
+            }
             if scroll_into_view {
                 self.scroll_to_line.set(Some(line));
             }
             self.content_version.update(|v| *v = v.wrapping_add(1));
+            self.cursor_version.update(|v| *v = v.wrapping_add(1));
+            if let Some(indices) = localized_lines {
+                self.dirty_line_indices.update(|(g, slots)| {
+                    *g = g.wrapping_add(1);
+                    *slots = indices;
+                });
+            } else {
+                self.full_lines_version.update(|v| *v = v.wrapping_add(1));
+            }
             self.version.update(|v| *v = v.wrapping_add(1));
         });
         if has_query {

@@ -9,13 +9,18 @@ pub fn build_bottom_panel(theme: Theme, ws: &Workspace, ctx: &AppContext) -> Vie
     let tab = ws.bottom_tab;
     let telemetry = ctx.telemetry();
 
-    let problems_body = build_problems_list(theme, ws, tab);
-    let output_body = build_output_list(theme, ws.output_log, tab);
+    let problems_body = build_problems_list(theme, ws, tab, ws.bottom_open);
+    let output_body = build_output_list(theme, ws.output_log, tab, ws.bottom_open);
 
     include_ui!("../../ui/bottom_panel.iney")
 }
 
-fn build_problems_list(theme: Theme, ws: &Workspace, tab: Signal<BottomTab>) -> View {
+fn build_problems_list(
+    theme: Theme,
+    ws: &Workspace,
+    tab: Signal<BottomTab>,
+    bottom_open: Signal<bool>,
+) -> View {
     let ws_prob = ws.clone();
     scroll_y()
         .w_full()
@@ -25,8 +30,16 @@ fn build_problems_list(theme: Theme, ws: &Workspace, tab: Signal<BottomTab>) -> 
         .gap(4.0)
         .visible_when(move || tab.get() == BottomTab::Problems)
         .bind_children(
-            move || (ws_prob.active_id.get(), ws_prob.tabs_revision.get()),
-            move |(active, _)| {
+            move || {
+                if !bottom_open.get() || tab.get() != BottomTab::Problems {
+                    return None;
+                }
+                Some((ws_prob.active_id.get(), ws_prob.tabs_revision.get()))
+            },
+            move |state| {
+                let Some((active, _)) = state else {
+                    return Vec::new();
+                };
                 let Some(buf) = active.and_then(|id| ws_prob.buffers.borrow().get(&id).cloned())
                 else {
                     return vec![
@@ -99,7 +112,12 @@ fn build_problems_list(theme: Theme, ws: &Workspace, tab: Signal<BottomTab>) -> 
         )
 }
 
-fn build_output_list(theme: Theme, log_sig: Signal<Vec<String>>, tab: Signal<BottomTab>) -> View {
+fn build_output_list(
+    theme: Theme,
+    log_sig: Signal<Vec<String>>,
+    tab: Signal<BottomTab>,
+    bottom_open: Signal<bool>,
+) -> View {
     scroll_y()
         .w_full()
         .flex_grow(1.0)
@@ -108,8 +126,16 @@ fn build_output_list(theme: Theme, log_sig: Signal<Vec<String>>, tab: Signal<Bot
         .gap(4.0)
         .visible_when(move || tab.get() == BottomTab::Output)
         .bind_children(
-            move || log_sig.get(),
-            move |lines| {
+            move || {
+                if !bottom_open.get() || tab.get() != BottomTab::Output {
+                    return None;
+                }
+                Some(log_sig.get())
+            },
+            move |state| {
+                let Some(lines) = state else {
+                    return Vec::new();
+                };
                 lines
                     .into_iter()
                     .rev()

@@ -417,3 +417,110 @@ fn code_editor_minimap_full_drag_tiny_height_zoom_and_long_line_horizontal_scrol
         "far-right line suffix must be visibly rendered after horizontal scroll to End"
     );
 }
+
+#[test]
+fn code_editor_cursor_moves_and_drag_skip_row_rebuilds_and_typing_rebuilds_only_edited_line() {
+    use std::collections::HashMap;
+
+    use iney_core::scene::NodeContent;
+    use iney_core::{HeadlessApp, NodeId, col};
+    use iney_math::{Color, Point};
+    use iney_platform::{Key, Modifiers, MouseButton};
+    use iney_reactive::reset_runtime;
+    use iney_text::SyntaxLanguage;
+
+    reset_runtime();
+    let theme = Theme::new(ThemeTokens::dark(false));
+    let src: String = (0..120)
+        .map(|i| format!("pub fn line_item_{i}(val: usize) -> usize {{ val + {i} }}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let state = CodeEditorState::new(src, SyntaxLanguage::Rust);
+    let st_v = state.clone();
+    let cfg = CodeEditorConfig::default();
+
+    let mut app = HeadlessApp::new(820, 420, 1.0, Color::from_hex(0x000D_1117), move |_, _| {
+        col()
+            .w_full()
+            .h_full()
+            .child(code_editor(theme, &st_v, cfg))
+    });
+    app.render_frame().expect("frame 0");
+    state.focus.focus();
+    app.render_frame().expect("frame focus");
+
+    let snapshot_slots = |app: &HeadlessApp| -> HashMap<usize, NodeId> {
+        app.scene()
+            .iter_nodes()
+            .find_map(|(_, n)| {
+                if let NodeContent::VirtualList(vl) = &n.content {
+                    Some(vl.visible_slots.clone())
+                } else {
+                    None
+                }
+            })
+            .expect("code editor virtual list")
+    };
+
+    let slots_before = snapshot_slots(&app);
+    assert!(slots_before.len() >= 15);
+
+    // 1. Cursor movement (arrows + shift-select) and mouse-drag selection must trigger ZERO row rebuilds!
+    app.press_key(Key::ArrowDown, Modifiers::default(), None);
+    app.press_key(Key::ArrowRight, Modifiers::default(), None);
+    app.press_key(
+        Key::ArrowDown,
+        Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        },
+        None,
+    );
+    app.render_frame().expect("after cursor keys");
+    assert_eq!(
+        snapshot_slots(&app),
+        slots_before,
+        "cursor movement & shift selection must NOT rebuild any VirtualList row"
+    );
+
+    let line_h = cfg.line_height;
+    let char_w = cfg.font_size * 0.602;
+    let code_x0 = 54.0 + 1.0 + 12.0;
+    let p0 = Point::new(code_x0 + 4.0 * char_w, line_h * 1.5);
+    let p1 = Point::new(code_x0 + 18.0 * char_w, line_h * 3.5);
+    app.scene_mut()
+        .handle_pointer_button(MouseButton::Left, true, p0);
+    app.scene_mut().handle_pointer_move(p1);
+    app.scene_mut()
+        .handle_pointer_button(MouseButton::Left, false, p1);
+    app.render_frame().expect("after drag select");
+    assert_eq!(
+        snapshot_slots(&app),
+        slots_before,
+        "mouse-drag selection must NOT rebuild any VirtualList row"
+    );
+    assert!(state.selected_text().contains("line_item_2"));
+
+    if let Ok(dir) = std::env::var("INEY_PREVIEW_DIR") {
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = app.save_png(format!("{dir}/editor_multiline_selection.png"));
+    }
+
+    // 2. Single-line typing on line 1 must rebuild ONLY line 1's VirtualList slot!
+    let click_l1 = Point::new(code_x0 + 2.0 * char_w, line_h * 1.5);
+    app.click(click_l1);
+    app.render_frame().expect("click line 1");
+    let before_type = snapshot_slots(&app);
+    app.press_key(Key::Character('z'), Modifiers::default(), Some("z"));
+    app.render_frame().expect("after type");
+    let after_type = snapshot_slots(&app);
+    let changed_lines: Vec<usize> = before_type
+        .iter()
+        .filter_map(|(&idx, &old_id)| (after_type.get(&idx) != Some(&old_id)).then_some(idx))
+        .collect();
+    assert_eq!(
+        changed_lines,
+        vec![1],
+        "single-line typing must selectively refresh ONLY line 1, got changed={changed_lines:?}"
+    );
+}

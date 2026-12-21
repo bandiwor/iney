@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use iney::prelude::*;
 
-use crate::analyzer::{OutlineSymbol, analyze_buffer, extract_symbols};
+use crate::analyzer::analyze_buffer;
 use crate::fs_io::{
     atomic_write_file, display_rel_path, normalize_path, read_text_file, scan_workspace_tree,
     vector_icon_for_lang,
@@ -28,7 +28,6 @@ pub struct BufferEntry {
     pub path: Option<PathBuf>,
     pub language: SyntaxLanguage,
     pub editor: CodeEditorState,
-    pub symbols: Signal<Vec<OutlineSymbol>>,
 }
 
 impl std::fmt::Debug for BufferEntry {
@@ -308,7 +307,6 @@ impl Workspace {
         with_scope(self.owner_scope, || {
             let lang = SyntaxLanguage::from_path(title);
             let editor = CodeEditorState::new(content, lang);
-            let symbols = create_signal(extract_symbols(content, lang));
             editor.set_diagnostics(analyze_buffer(content, lang));
 
             let entry = BufferEntry {
@@ -317,7 +315,6 @@ impl Workspace {
                 path,
                 language: lang,
                 editor: editor.clone(),
-                symbols,
             };
             self.buffers
                 .borrow_mut()
@@ -325,18 +322,24 @@ impl Workspace {
 
             let ws_rev = self.clone();
             let ed_watch = editor.clone();
-            let syms_watch = symbols;
             let first_run = std::cell::Cell::new(true);
             create_effect(move || {
                 let _ = ed_watch.content_version.get();
                 if first_run.replace(false) {
                     return;
                 }
-                let snapshot = ed_watch.text();
                 let cur_lang = ed_watch.language.get_untracked();
-                ed_watch.set_diagnostics(analyze_buffer(&snapshot, cur_lang));
-                syms_watch.set(extract_symbols(&snapshot, cur_lang));
-                ws_rev.sync_tabs();
+                // Borrow document text directly in-place (zero full-file String clone per keystroke!)
+                // and skip outline symbol extraction unless the Outline sidebar is actually visible.
+                let (diags, diags_changed) = ed_watch.with_doc(|doc| {
+                    let next_diags = analyze_buffer(doc.text(), cur_lang);
+                    let changed = doc.diagnostics() != next_diags.as_slice();
+                    (next_diags, changed)
+                });
+                if diags_changed {
+                    ed_watch.set_diagnostics(diags);
+                    ws_rev.sync_tabs();
+                }
             });
 
             let ws_dirty = self.clone();
@@ -489,7 +492,6 @@ impl Workspace {
         old_entry
             .editor
             .set_diagnostics(analyze_buffer(&content, new_lang));
-        old_entry.symbols.set(extract_symbols(&content, new_lang));
 
         let updated = BufferEntry {
             id: new_id.clone(),
@@ -497,7 +499,6 @@ impl Workspace {
             path: Some(normalized.clone()),
             language: new_lang,
             editor: old_entry.editor,
-            symbols: old_entry.symbols,
         };
 
         {

@@ -184,8 +184,16 @@ pub fn build_sidebar(theme: Theme, ws: &Workspace, ctx: &AppContext) -> View {
                 .min_h(0.0)
                 .gap(4.0)
                 .bind_children(
-                    move || (search_q.get(), ws_search.tabs_revision.get()),
-                    move |(q, _)| {
+                    move || {
+                        if mode.get() != SidebarMode::Search {
+                            return None;
+                        }
+                        Some((search_q.get(), ws_search.tabs_revision.get()))
+                    },
+                    move |state| {
+                        let Some((q, _)) = state else {
+                            return Vec::new();
+                        };
                         let hits = ws_search.search_workspace(&q);
                         if hits.is_empty() {
                             return vec![
@@ -234,6 +242,7 @@ pub fn build_sidebar(theme: Theme, ws: &Workspace, ctx: &AppContext) -> View {
                 ),
         );
 
+    let ws_outline_key = ws_outline.clone();
     let outline_pane = scroll_y()
         .w_full()
         .flex_grow(1.0)
@@ -242,8 +251,27 @@ pub fn build_sidebar(theme: Theme, ws: &Workspace, ctx: &AppContext) -> View {
         .gap(4.0)
         .visible_when(move || mode.get() == SidebarMode::Outline)
         .bind_children(
-            move || (ws_outline.active_id.get(), ws_outline.tabs_revision.get()),
-            move |(active, _)| {
+            move || {
+                if mode.get() != SidebarMode::Outline {
+                    return None;
+                }
+                let active = ws_outline_key.active_id.get();
+                let content_ver = active
+                    .as_deref()
+                    .and_then(|id| {
+                        ws_outline_key
+                            .buffers
+                            .borrow()
+                            .get(id)
+                            .map(|b| b.editor.content_version.get())
+                    })
+                    .unwrap_or(0);
+                Some((active, content_ver, ws_outline_key.tabs_revision.get()))
+            },
+            move |state| {
+                let Some((active, _, _)) = state else {
+                    return Vec::new();
+                };
                 let Some(buf) = active.and_then(|id| ws_outline.buffers.borrow().get(&id).cloned())
                 else {
                     return vec![
@@ -253,7 +281,9 @@ pub fn build_sidebar(theme: Theme, ws: &Workspace, ctx: &AppContext) -> View {
                             .bind_text_color(move || theme.get().text_muted),
                     ];
                 };
-                let syms = buf.symbols.get_untracked();
+                let syms = buf.editor.with_doc(|doc| {
+                    crate::analyzer::extract_symbols(doc.text(), buf.language)
+                });
                 if syms.is_empty() {
                     return vec![
                         text_reactive(move || t("sidebar.no_symbols"))

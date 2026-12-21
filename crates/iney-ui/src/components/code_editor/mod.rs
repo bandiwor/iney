@@ -1,27 +1,27 @@
 //! Virtualized, multi-cursor IDE code editor component (`code_editor`) built directly atop
 //! `iney-core` (`virtual_list`, `rich_text`, `canvas`) and `iney-text::CodeDocument`.
 //!
-//! Features:
-//! - `O(visible)` virtualized line rendering supporting 100k+ line buffers with `0.0%` idle CPU;
-//! - Syntax highlighting (`Rust`, `.iney` DSL, `JSON`, `TOML`) synced to the active OKLCH [`Theme`];
-//! - Multi-cursor editing (`Alt+Click`, `Ctrl+D` add next match), `Shift+Click` range select,
-//!   double-click word select, atomic Undo/Redo (`Ctrl+Z`/`Ctrl+Y`), auto-indent `Enter`,
-//!   `Tab`/`Shift+Tab` indent/outdent, `Ctrl+/` toggle line comment, clipboard (`Ctrl+C`/`X`/`V`),
-//!   and native IME composition;
-//! - Inline search match highlighting, active match navigation, and diagnostic underlines + gutter dots;
-//! - Interactive GPU-accelerated `Canvas` minimap with dirty-invalidation and click/drag scrubbing.
+//! Architecture & performance:
+//! - `O(visible)` virtualized line rows with zero per-line reactive subscriptions;
+//! - Decoupled GPU `Canvas` underlay (active-line tint, continuous multi-line selection bars,
+//!   single vertical gutter hairline) and `Canvas` caret overlay (multi-cursor carets on top of
+//!   glyphs) — moving cursors or dragging selections triggers **zero** `VirtualList` row rebuilds
+//!   and **zero** Parley text re-shapes;
+//! - Single-line typing selectively refreshes ONLY the edited row via `RefreshVirtualIndices`;
+//! - Cached `OKLCH` [`SyntaxPalette`] and cached `Canvas` minimap (`0` re-lexing while scrolling).
 
 mod minimap;
 mod state;
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::OnceLock;
 
 use iney_core::{
-    Align, Justify, PointerDownEvent, Role, View, col, rich_text, row, scoped_view, stack, text,
+    Align, Justify, PointerDownEvent, Role, View, canvas, rich_text, row, scoped_view, stack, text,
     virtual_list,
 };
-use iney_math::{Color, Point, Rect, Transform2D};
+use iney_math::{Corners, Edges, Point, Rect, Transform2D};
 use iney_platform::{ColorScheme, CursorShape, ImeEvent};
 use iney_reactive::{create_effect, create_signal};
 use iney_text::{
@@ -36,16 +36,25 @@ pub use state::{
 
 use crate::theme::Theme;
 
-/// Computes the theme-synchronized `OKLCH` [`SyntaxPalette`] matching `theme`.
+/// Computes (and caches) the theme-synchronized `OKLCH` [`SyntaxPalette`] matching `theme`.
 #[must_use]
 pub fn syntax_palette_for_theme(theme: Theme) -> SyntaxPalette {
+    static DARK: OnceLock<SyntaxPalette> = OnceLock::new();
+    static LIGHT: OnceLock<SyntaxPalette> = OnceLock::new();
+    static HC_DARK: OnceLock<SyntaxPalette> = OnceLock::new();
+    static HC_LIGHT: OnceLock<SyntaxPalette> = OnceLock::new();
+
     let t = theme.get_untracked();
     if t.high_contrast {
-        SyntaxPalette::high_contrast(t.scheme == ColorScheme::Dark)
+        if t.scheme == ColorScheme::Dark {
+            *HC_DARK.get_or_init(|| SyntaxPalette::high_contrast(true))
+        } else {
+            *HC_LIGHT.get_or_init(|| SyntaxPalette::high_contrast(false))
+        }
     } else if t.scheme == ColorScheme::Dark {
-        SyntaxPalette::dark()
+        *DARK.get_or_init(SyntaxPalette::dark)
     } else {
-        SyntaxPalette::light()
+        *LIGHT.get_or_init(SyntaxPalette::light)
     }
 }
 
@@ -74,87 +83,35 @@ struct LineMetrics {
     show_line_numbers: bool,
 }
 
+#[inline]
+fn line_char_col(line: &str, byte_offset_in_line: usize) -> usize {
+    let mut b = byte_offset_in_line.min(line.len());
+    while b > 0 && !line.is_char_boundary(b) {
+        b -= 1;
+    }
+    if line.is_ascii() {
+        b
+    } else {
+        line[..b].chars().count()
+    }
+}
+
 fn build_line_row(
     theme: Theme,
     st_item: &CodeEditorState,
     line_idx: usize,
     m: LineMetrics,
 ) -> View {
+    let t = theme.get_untracked();
     let palette = syntax_palette_for_theme(theme);
     let lang = st_item.language.get_untracked();
-    let active_match_range = st_item.search_matches.with_untracked(|matches| {
-        let idx = st_item.active_match.get_untracked();
-        matches.get(idx).cloned()
-    });
-    let all_matches = st_item.search_matches.get_untracked();
 
-    let (
-        line_text,
-        line_start,
-        line_end,
-        is_primary_line,
-        has_any_selection,
-        sel_char_spans,
-        caret_cols,
-        diags_local,
-        worst_diag,
-    ) = st_item.with_doc(|doc| {
+    let (line_text, line_start, line_end, diags_local, worst_diag) = st_item.with_doc(|doc| {
         let range = doc.line_range(line_idx).unwrap_or(0..0);
         let txt = doc.text().get(range.clone()).unwrap_or("").to_owned();
-        let line_chars = txt.chars().count();
-        let primary_line = doc.primary_line_col().0;
-        let any_sel = doc.cursors().iter().any(|c| !c.is_collapsed());
-        let mut sel_cols: Vec<(usize, usize)> = Vec::new();
-        let mut carets = Vec::new();
-        for c in doc.cursors() {
-            let head_line = doc.byte_to_line_col(c.head).0;
-            if head_line == line_idx {
-                let col_b = c.head.saturating_sub(range.start).min(txt.len());
-                let mut cb = col_b;
-                while cb > 0 && !txt.is_char_boundary(cb) {
-                    cb -= 1;
-                }
-                carets.push(txt[..cb].chars().count());
-            }
-            if !c.is_collapsed() {
-                let sel_start = c.start();
-                let sel_end = c.end();
-                let crosses_newline = sel_start <= range.end && sel_end > range.end;
-                let lo = sel_start.max(range.start);
-                let hi = sel_end.min(range.end);
-                if lo < hi || crosses_newline {
-                    let start_col = if lo <= range.start {
-                        0
-                    } else {
-                        let mut b = (lo - range.start).min(txt.len());
-                        while b > 0 && !txt.is_char_boundary(b) {
-                            b -= 1;
-                        }
-                        txt[..b].chars().count()
-                    };
-                    let mut end_col = if hi >= range.end {
-                        line_chars
-                    } else {
-                        let mut b = (hi - range.start).min(txt.len());
-                        while b > 0 && !txt.is_char_boundary(b) {
-                            b -= 1;
-                        }
-                        txt[..b].chars().count()
-                    };
-                    // Extend by 1 char width when the selection includes this line's trailing `\n`
-                    // (ensures empty selected lines and multi-line tails look continuous!).
-                    if crosses_newline {
-                        end_col = end_col.max(start_col) + 1;
-                    }
-                    if end_col > start_col {
-                        sel_cols.push((start_col, end_col));
-                    }
-                }
-            }
-        }
         let mut diags = Vec::new();
         let mut worst: Option<DiagnosticSeverity> = None;
-        for d in doc.diagnostics_for_line(line_idx) {
+        doc.for_each_diagnostic_on_line(line_idx, |d| {
             let lo = d.range.start.max(range.start).min(range.end);
             let hi = d.range.end.max(lo).min(range.end);
             diags.push(((lo - range.start)..(hi - range.start), d.severity));
@@ -167,42 +124,39 @@ fn build_line_row(
                 }
                 _ => d.severity,
             });
-        }
-        (
-            txt,
-            range.start,
-            range.end,
-            primary_line == line_idx,
-            any_sel,
-            sel_cols,
-            carets,
-            diags,
-            worst,
-        )
+        });
+        (txt, range.start, range.end, diags, worst)
     });
 
+    // Borrow search matches in O(log M) via `partition_point` — zero Vec cloning per line!
     let mut search_local = Vec::new();
-    for hit in &all_matches {
-        if hit.end > line_start && hit.start < line_end {
+    let active_local = st_item.search_matches.with_untracked(|matches| {
+        if matches.is_empty() {
+            return None;
+        }
+        let active_idx = st_item.active_match.get_untracked();
+        let first = matches.partition_point(|hit| hit.end <= line_start);
+        for hit in &matches[first..] {
+            if hit.start >= line_end {
+                break;
+            }
             let lo = hit.start.max(line_start) - line_start;
             let hi = hit.end.min(line_end) - line_start;
             if lo < hi {
                 search_local.push(lo..hi);
             }
         }
-    }
-    let active_local = active_match_range.and_then(|hit| {
-        if hit.end > line_start && hit.start < line_end {
-            let lo = hit.start.max(line_start) - line_start;
-            let hi = hit.end.min(line_end) - line_start;
-            (lo < hi).then_some(lo..hi)
-        } else {
-            None
-        }
+        matches.get(active_idx).and_then(|hit| {
+            if hit.end > line_start && hit.start < line_end {
+                let lo = hit.start.max(line_start) - line_start;
+                let hi = hit.end.min(line_end) - line_start;
+                (lo < hi).then_some(lo..hi)
+            } else {
+                None
+            }
+        })
     });
 
-    // Render syntax + search + diagnostic underlines; selection highlights are painted as
-    // full-height flush bars underneath the glyphs so multi-line selection has zero seams.
     let rich = line_to_rich_text(
         &line_text,
         lang,
@@ -218,32 +172,13 @@ fn build_line_row(
         ..RichTextPalette::default()
     };
 
-    let mut code_cell = stack()
-        .flex_grow(1.0)
-        .min_w(0.0)
-        .h(m.line_h)
-        .px(m.code_pad_x)
-        .align(Align::Start)
-        .justify(Justify::Center)
-        .cursor(CursorShape::Text)
-        .clip();
-
     let scroll_x = st_item.scroll_x.get_untracked().max(0.0);
-
-    // Continuous full-height selection rectangles behind syntax-highlighted text.
-    for (start_col, end_col) in sel_char_spans {
-        let sel_x = (start_col as f32) * m.char_w - scroll_x;
-        let sel_w = ((end_col - start_col) as f32 * m.char_w).max(m.char_w);
-        code_cell = code_cell.child(
-            row()
-                .w(sel_w)
-                .h(m.line_h)
-                .rounded(2.0)
-                .transform(Transform2D::translate(sel_x, 0.0))
-                .bg(palette.selection_bg),
-        );
-    }
-
+    let left_pad = if m.show_line_numbers {
+        // Reserve 1px for the shared vertical gutter hairline drawn once in `underlay_canvas`.
+        m.code_pad_x + 1.0
+    } else {
+        m.code_pad_x
+    };
     let mut rich_view = rich_text(rich)
         .non_selectable()
         .rich_palette(rich_pal)
@@ -255,33 +190,19 @@ fn build_line_row(
     if scroll_x > 0.25 {
         rich_view = rich_view.transform(Transform2D::translate(-scroll_x, 0.0));
     }
-    code_cell = code_cell.child(rich_view);
 
-    // Paint crisp multi-cursor vertical carets directly on active lines!
-    for col_chars in caret_cols {
-        let caret_x = (col_chars as f32) * m.char_w - scroll_x;
-        code_cell = code_cell.child(
-            row()
-                .w(2.0)
-                .h((m.line_h - 3.0).max(12.0))
-                .rounded(1.0)
-                .transform(Transform2D::translate(caret_x, 0.0))
-                .bind_bg(move || theme.get().accent),
-        );
-    }
+    let code_cell = stack()
+        .flex_grow(1.0)
+        .min_w(0.0)
+        .h(m.line_h)
+        .padding(Edges::new(0.0, m.code_pad_x, 0.0, left_pad))
+        .align(Align::Start)
+        .justify(Justify::Center)
+        .cursor(CursorShape::Text)
+        .clip()
+        .child(rich_view);
 
-    let mut line_row = row().w_full().h(m.line_h).align_center().bind_bg(move || {
-        let t = theme.get();
-        if is_primary_line && !has_any_selection {
-            t.surface.with_alpha(if t.scheme == ColorScheme::Dark {
-                0.55
-            } else {
-                0.65
-            })
-        } else {
-            Color::TRANSPARENT
-        }
-    });
+    let mut line_row = row().w_full().h(m.line_h).align_center();
 
     if m.show_line_numbers {
         let diag_dot = match worst_diag {
@@ -310,21 +231,9 @@ fn build_line_row(
                 .text_align(TextAlign::End)
                 .text_wrap(TextWrap::NoWrap)
                 .trim_text_box()
-                .bind_text_color(move || {
-                    let t = theme.get();
-                    if is_primary_line {
-                        t.text
-                    } else {
-                        t.text_muted.with_alpha(0.58)
-                    }
-                }),
+                .text_color(t.text_muted.with_alpha(0.62)),
         );
-        line_row = line_row.child(gutter).child(
-            row()
-                .w(1.0)
-                .h(m.line_h)
-                .bind_bg(move || theme.get().border_subtle.with_alpha(0.65)),
-        );
+        line_row = line_row.child(gutter);
     }
 
     line_row.child(code_cell)
@@ -379,24 +288,26 @@ fn code_editor_inner(theme: Theme, state: &CodeEditorState, config: CodeEditorCo
     };
 
     // Re-tint visible syntax-highlighted lines immediately when Theme switches Dark/Light/HighContrast.
-    let version_theme = state.version;
+    let full_ver_theme = state.full_lines_version;
     let theme_init = Cell::new(false);
     create_effect(move || {
         let _ = theme.get();
         if theme_init.replace(true) {
-            version_theme.update(|v| *v = v.wrapping_add(1));
+            full_ver_theme.update(|v| *v = v.wrapping_add(1));
         }
     });
 
     // Update virtual list item height & re-materialize visible rows when editor font size zooms.
-    let version_zoom = state.version;
+    let full_ver_zoom = state.full_lines_version;
     let zoom_init = Cell::new(false);
     create_effect(move || {
         let fsz = font_size_sig.get();
         let next_lh = metrics_for_font(fsz, config).line_h;
-        line_h_sig.set(next_lh);
+        if (line_h_sig.get_untracked() - next_lh).abs() > 0.05 {
+            line_h_sig.set(next_lh);
+        }
         if zoom_init.replace(true) {
-            version_zoom.update(|v| *v = v.wrapping_add(1));
+            full_ver_zoom.update(|v| *v = v.wrapping_add(1));
         }
     });
 
@@ -425,12 +336,18 @@ fn code_editor_inner(theme: Theme, state: &CodeEditorState, config: CodeEditorCo
         };
         if (next_sx - cur_sx).abs() > 0.5 {
             st_horiz.scroll_x.set(next_sx);
-            st_horiz.version.update(|v| *v = v.wrapping_add(1));
+            st_horiz
+                .full_lines_version
+                .update(|v| *v = v.wrapping_add(1));
         }
     });
 
     let initial_lines = state.line_count.get_untracked();
     let st_item = state.clone();
+    let st_underlay_draw = state.clone();
+    let st_underlay_track = state.clone();
+    let st_caret_draw = state.clone();
+    let st_caret_track = state.clone();
     let st_key = state.clone();
     let st_paste = state.clone();
     let st_ime = state.clone();
@@ -439,6 +356,136 @@ fn code_editor_inner(theme: Theme, state: &CodeEditorState, config: CodeEditorCo
     let st_down = state.clone();
     let st_move = state.clone();
 
+    // Layer 1 (Underlay): active-line band, continuous multi-line selection highlights,
+    // and ONE shared 1px vertical gutter hairline (painted underneath glyphs; zero row rebuilds!).
+    let underlay_canvas = canvas(move |ctx| {
+        let sz = ctx.size();
+        if sz.width < 2.0 || sz.height < 2.0 {
+            return;
+        }
+        let t = theme.get_untracked();
+        let palette = syntax_palette_for_theme(theme);
+        let m = metrics_for_font(font_size_sig.get_untracked(), config);
+        let scroll_y = st_underlay_draw.scroll_y.get_untracked().max(0.0);
+        let scroll_x = st_underlay_draw.scroll_x.get_untracked().max(0.0);
+        let gutter_total = if m.show_line_numbers {
+            m.gutter_w + 1.0
+        } else {
+            0.0
+        };
+        let code_origin_x = gutter_total + m.code_pad_x;
+
+        st_underlay_draw.with_doc(|doc| {
+            let total_lines = doc.line_count();
+            if total_lines == 0 {
+                return;
+            }
+            let first_vis = ((scroll_y / m.line_h).floor() as usize).min(total_lines - 1);
+            let last_vis =
+                (((scroll_y + sz.height) / m.line_h).ceil() as usize).min(total_lines - 1);
+            let any_sel = doc.cursors().iter().any(|c| !c.is_collapsed());
+
+            // Continuous full-height selection rectangles across visible lines,
+            // or a subtle active-line tint band when all cursors are collapsed.
+            if any_sel {
+                for c in doc.cursors() {
+                    if c.is_collapsed() {
+                        continue;
+                    }
+                    let sel_start = c.start();
+                    let sel_end = c.end();
+                    let l0 = doc.byte_to_line_col(sel_start).0.max(first_vis);
+                    let l1 = doc.byte_to_line_col(sel_end).0.min(last_vis);
+                    for line_idx in l0..=l1 {
+                        let Some(range) = doc.line_range(line_idx) else {
+                            continue;
+                        };
+                        let txt = doc.text().get(range.clone()).unwrap_or("");
+                        let crosses_newline = sel_start <= range.end && sel_end > range.end;
+                        let lo = sel_start.max(range.start);
+                        let hi = sel_end.min(range.end);
+                        if lo >= hi && !crosses_newline {
+                            continue;
+                        }
+                        let start_col = if lo <= range.start {
+                            0
+                        } else {
+                            line_char_col(txt, lo - range.start)
+                        };
+                        let mut end_col = if hi >= range.end {
+                            if txt.is_ascii() {
+                                txt.len()
+                            } else {
+                                txt.chars().count()
+                            }
+                        } else {
+                            line_char_col(txt, hi - range.start)
+                        };
+                        if crosses_newline {
+                            end_col = end_col.max(start_col) + 1;
+                        }
+                        if end_col > start_col {
+                            let raw_x0 = code_origin_x + (start_col as f32) * m.char_w - scroll_x;
+                            let raw_w = ((end_col - start_col) as f32 * m.char_w).max(m.char_w);
+                            let x0 = raw_x0.max(gutter_total);
+                            let x1 = (raw_x0 + raw_w).min(sz.width);
+                            if x1 > x0 {
+                                let y = (line_idx as f32) * m.line_h - scroll_y;
+                                ctx.fill_solid_rect(
+                                    Rect::new(x0, y, x1 - x0, m.line_h),
+                                    Corners::all(2.0),
+                                    palette.selection_bg,
+                                );
+                            }
+                        }
+                    }
+                }
+            } else {
+                let primary_line = doc.primary_line_col().0;
+                if primary_line >= first_vis && primary_line <= last_vis {
+                    let y = (primary_line as f32) * m.line_h - scroll_y;
+                    let band_col = t.surface.with_alpha(if t.scheme == ColorScheme::Dark {
+                        0.55
+                    } else {
+                        0.65
+                    });
+                    ctx.fill_solid_rect(
+                        Rect::new(0.0, y, sz.width, m.line_h),
+                        Corners::ZERO,
+                        band_col,
+                    );
+                    if m.show_line_numbers {
+                        ctx.fill_solid_rect(
+                            Rect::new(0.0, y + 2.0, 2.0, (m.line_h - 4.0).max(4.0)),
+                            Corners::all(1.0),
+                            t.accent.with_alpha(0.85),
+                        );
+                    }
+                }
+            }
+        });
+
+        // Shared 1px vertical gutter hairline spanning the viewport height.
+        if m.show_line_numbers {
+            ctx.fill_solid_rect(
+                Rect::new(m.gutter_w, 0.0, 1.0, sz.height),
+                Corners::ZERO,
+                t.border_subtle.with_alpha(0.65),
+            );
+        }
+    })
+    .w_full()
+    .h_full()
+    .inert(true)
+    .invalidate_canvas_when(move || {
+        let _ = st_underlay_track.cursor_version.get();
+        let _ = st_underlay_track.scroll_y.get();
+        let _ = st_underlay_track.scroll_x.get();
+        let _ = line_h_sig.get();
+        let _ = theme.get();
+    });
+
+    // Layer 2 (Middle): O(visible) virtualized syntax-highlighted line rows.
     let lines_view = virtual_list(initial_lines, init_metrics.line_h, false, move |line_idx| {
         let m = metrics_for_font(font_size_sig.get_untracked(), config);
         build_line_row(theme, &st_item, line_idx, m)
@@ -449,17 +496,79 @@ fn code_editor_inner(theme: Theme, state: &CodeEditorState, config: CodeEditorCo
     .gap(0.0)
     .bind_virtual_count(state.line_count.read_only())
     .bind_virtual_item_height(line_h_sig)
-    .bind_virtual_refresh(state.version)
+    .bind_virtual_refresh(state.full_lines_version)
+    .bind_virtual_refresh_indices(state.dirty_line_indices)
     .bind_virtual_scroll_to(state.scroll_to_line)
     .bind_virtual_scroll_offset(state.scroll_to_offset)
-    .on_scroll_state(move |_, y| st_scroll.scroll_y.set(y))
+    .on_scroll_state(move |_, y| {
+        if (st_scroll.scroll_y.get_untracked() - y).abs() > 0.05 {
+            st_scroll.scroll_y.set(y);
+        }
+    })
     .on_layout_size(move |sz| {
-        if sz.height > 1.0 {
+        if sz.height > 1.0 && (st_layout.viewport_height.get_untracked() - sz.height).abs() > 0.5 {
             st_layout.viewport_height.set(sz.height);
         }
-        if sz.width > 1.0 {
+        if sz.width > 1.0 && (st_layout.viewport_width.get_untracked() - sz.width).abs() > 0.5 {
             st_layout.viewport_width.set(sz.width);
         }
+    });
+
+    // Layer 3 (Top overlay, inert): crisp 2px multi-cursor vertical carets drawn above text glyphs.
+    let caret_canvas = canvas(move |ctx| {
+        let sz = ctx.size();
+        if sz.width < 2.0 || sz.height < 2.0 {
+            return;
+        }
+        let t = theme.get_untracked();
+        let m = metrics_for_font(font_size_sig.get_untracked(), config);
+        let scroll_y = st_caret_draw.scroll_y.get_untracked().max(0.0);
+        let scroll_x = st_caret_draw.scroll_x.get_untracked().max(0.0);
+        let gutter_total = if m.show_line_numbers {
+            m.gutter_w + 1.0
+        } else {
+            0.0
+        };
+        let code_origin_x = gutter_total + m.code_pad_x;
+        let caret_h = (m.line_h - 3.0).max(12.0);
+        let caret_y_pad = (m.line_h - caret_h) * 0.5;
+
+        st_caret_draw.with_doc(|doc| {
+            let total_lines = doc.line_count();
+            if total_lines == 0 {
+                return;
+            }
+            let first_vis = ((scroll_y / m.line_h).floor() as usize).min(total_lines - 1);
+            let last_vis =
+                (((scroll_y + sz.height) / m.line_h).ceil() as usize).min(total_lines - 1);
+            for c in doc.cursors() {
+                let (head_line, col_b) = doc.byte_to_line_col(c.head);
+                if head_line < first_vis || head_line > last_vis {
+                    continue;
+                }
+                let txt = doc.line_str(head_line).unwrap_or("");
+                let col_chars = line_char_col(txt, col_b);
+                let caret_x = code_origin_x + (col_chars as f32) * m.char_w - scroll_x;
+                if caret_x >= gutter_total - 1.0 && caret_x <= sz.width {
+                    let y = (head_line as f32) * m.line_h - scroll_y + caret_y_pad;
+                    ctx.fill_solid_rect(
+                        Rect::new(caret_x, y, 2.0, caret_h),
+                        Corners::all(1.0),
+                        t.accent,
+                    );
+                }
+            }
+        });
+    })
+    .w_full()
+    .h_full()
+    .inert(true)
+    .invalidate_canvas_when(move || {
+        let _ = st_caret_track.cursor_version.get();
+        let _ = st_caret_track.scroll_y.get();
+        let _ = st_caret_track.scroll_x.get();
+        let _ = line_h_sig.get();
+        let _ = theme.get();
     });
 
     // Coordinate -> (line_idx, byte_offset, in_gutter) helper shared between pointer-down & drag.
@@ -489,9 +598,9 @@ fn code_editor_inner(theme: Theme, state: &CodeEditorState, config: CodeEditorCo
     let drag_mode_down = Rc::clone(&drag_mode);
     let drag_mode_move = drag_mode;
 
-    // Stable viewport wrapper owns pointer-down & drag-move capture so refreshing VirtualList rows
+    // Stable viewport stack owns pointer-down & drag-move capture so refreshing VirtualList rows
     // never drops drag capture — enabling seamless multi-line, word, and gutter-line drag selection!
-    let editor_viewport = col()
+    let editor_viewport = stack()
         .flex_grow(1.0)
         .min_w(0.0)
         .h_full()
@@ -615,7 +724,9 @@ fn code_editor_inner(theme: Theme, state: &CodeEditorState, config: CodeEditorCo
                 st_move.scroll_to_line.set(Some(target_line));
             }
         })
-        .child(lines_view);
+        .child(underlay_canvas)
+        .child(lines_view)
+        .child(caret_canvas);
 
     let minimap_view = minimap::build_minimap(theme, state, show_minimap_sig, line_h_sig);
 

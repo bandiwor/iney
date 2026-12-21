@@ -164,8 +164,16 @@ pub fn command_palette_dynamic_localized(
             .gap(4.0)
             .bind_scroll_child_into_view(scroll_target)
             .bind_children(
-                move || (commands.get(), query.get()),
-                move |(cmds, q)| {
+                move || {
+                    if !open.get() {
+                        return None;
+                    }
+                    Some((commands.get(), query.get()))
+                },
+                move |state| {
+                    let Some((cmds, q)) = state else {
+                        return Vec::new();
+                    };
                     let matches = filter_command_indices(&cmds, &q);
                     if matches.is_empty() {
                         return vec![
