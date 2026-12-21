@@ -4,6 +4,7 @@
 pub component ActivityBtn(
     kind: Icon,
     label: &'static str,
+    tooltip_key: &'static str,
     mode: Signal<SidebarMode>,
     open: Signal<bool>,
     target: SidebarMode,
@@ -18,6 +19,8 @@ pub component ActivityBtn(
         cursor = pointer,
         role = button,
         aria_label = label,
+        tooltip = @t(tooltip_key),
+        tooltip_placement = right,
         focus_ring = @theme.get().focus_ring,
         @hover(h) = hovered.set(h),
         @click = {
@@ -147,31 +150,68 @@ pub component PanelHeader(
 pub component QuickOpenPill(ws: Workspace)
     let theme = use_context::<Theme>()
     let ws_click = ws.clone()
+    let ws_lbl = ws.clone()
+    let ws_active = ws
     row(
-        w = 310px,
-        h = 26px,
-        px = 9px,
+        w = 372px,
+        h = 29px,
+        px = 11px,
         gap = 8px,
-        rounded = 7px,
+        rounded = 8px,
         align = center,
         justify = between,
         cursor = pointer,
         role = button,
         aria_label = "Open Command Palette",
-        bg = @theme.get().bg,
+        tooltip = @t("actions.command_palette"),
+        tooltip_shortcut = "Ctrl+P",
+        tooltip_placement = bottom,
+        bg = @{
+            let t = theme.get();
+            if t.scheme == ColorScheme::Dark {
+                t.surface_elevated.with_alpha(0.76)
+            } else {
+                t.bg
+            }
+        },
         hover_bg = @theme.get().surface_hover,
         active_bg = @theme.get().surface_active,
-        border = @(1px, theme.get().border_subtle),
+        border = @(1px, theme.get().border.with_alpha(0.75)),
         focus_ring = @theme.get().focus_ring,
         @click = ws_click.palette_open.set(true),
     )
-        row(grow = 1, min_w = 0px, gap = 7px, align = center)
-            icon(Search, size = 13px, muted = true)
+        row(grow = 1, min_w = 0px, gap = 7px, align = center, clip = true)
+            icon(Search, size = 13.5px, muted = true)
             text(
-                @ws.active_id.get().unwrap_or_else(|| t("app.quick_open")),
-                font_size = 12px,
+                @ws_lbl.quick_open_label(),
+                font_size = 12.5px,
+                font_weight = 500,
+                text_wrap = nowrap,
+                trim_text_box = true,
+                color = @{
+                    let t = theme.get();
+                    if ws_active.active_id.get().is_some() {
+                        t.text
+                    } else {
+                        t.text_muted
+                    }
+                },
+            )
+        row(
+            px = 6px,
+            py = 2px,
+            rounded = 5px,
+            align = center,
+            justify = center,
+            bg = @theme.get().surface,
+            border = @(1px, theme.get().border_subtle),
+        )
+            text(
+                "Ctrl+P",
+                font_size = 10.5px,
+                font_weight = 600,
+                font_family = "monospace",
                 text_wrap = nowrap,
                 trim_text_box = true,
                 color = @theme.get().text_muted,
             )
-        kbd("Ctrl+P")

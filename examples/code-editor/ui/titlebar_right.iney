@@ -13,18 +13,27 @@ row(gap = 2px, align = center)
     tool_button_toggle(
         SidebarLeft,
         aria_label = "Toggle sidebar (Ctrl+B)",
+        tooltip = @t("actions.toggle_sidebar"),
+        tooltip_shortcut = "Ctrl+B",
+        tooltip_placement = bottom,
         active = @side_open.get(),
         @click = side_open.update(|v| *v = !*v),
     )
     tool_button_toggle(
         PanelBottom,
         aria_label = "Toggle bottom panel (Ctrl+J)",
+        tooltip = @t("actions.toggle_panel"),
+        tooltip_shortcut = "Ctrl+J",
+        tooltip_placement = bottom,
         active = @bot_open.get(),
         @click = bot_open.update(|v| *v = !*v),
     )
     tool_button_toggle(
         Minimap,
         aria_label = "Toggle minimap (Ctrl+M)",
+        tooltip = @t("actions.toggle_minimap"),
+        tooltip_shortcut = "Ctrl+M",
+        tooltip_placement = bottom,
         active = @mini_open.get(),
         @click = mini_open.update(|v| *v = !*v),
     )
@@ -37,6 +46,8 @@ row(gap = 2px, align = center)
         cursor = pointer,
         role = button,
         aria_label = "Cycle theme",
+        tooltip = @t("actions.toggle_theme"),
+        tooltip_placement = bottom,
         bg = @Color::TRANSPARENT,
         hover_bg = @theme.get().surface_hover,
         active_bg = @theme.get().surface_active,
@@ -69,6 +80,8 @@ row(gap = 2px, align = center)
         cursor = pointer,
         role = button,
         aria_label = "Switch interface language",
+        tooltip = @t("actions.toggle_locale"),
+        tooltip_placement = bottom,
         bg = @Color::TRANSPARENT,
         hover_bg = @theme.get().surface_hover,
         active_bg = @theme.get().surface_active,

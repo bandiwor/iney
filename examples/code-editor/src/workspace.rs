@@ -98,7 +98,11 @@ pub enum BottomTab {
 /// Central reactive IDE workspace state shared across primary and detached windows.
 #[derive(Clone)]
 pub struct Workspace {
-    pub root_dir: Signal<PathBuf>,
+    /// Root reactive scope captured at workspace creation so dynamically opened buffers
+    /// (triggered from transient `VirtualList` rows or `dynamic_view` scopes) are never
+    /// prematurely disposed when a tree row or empty state unmounts.
+    pub owner_scope: ScopeId,
+    pub root_dir: Signal<Option<PathBuf>>,
     pub buffers: Rc<RefCell<HashMap<String, BufferEntry>>>,
     pub dock: Rc<RefCell<DockTree>>,
     pub tabs: Signal<Vec<TabItem>>,
@@ -142,27 +146,28 @@ impl std::fmt::Debug for Workspace {
 }
 
 impl Workspace {
-    /// Initializes a workspace rooted at `initial_dir` (or current working directory) and opens
-    /// any real disk files passed in `initial_files`.
+    /// Initializes a workspace. When launched without CLI arguments, starts cleanly with no
+    /// project opened in the Explorer (`root_dir == None`); passing a directory or file paths
+    /// populates the Explorer and opens those files immediately.
     pub fn new(initial_dir: Option<PathBuf>, initial_files: Vec<PathBuf>) -> Self {
-        let resolved_root = initial_dir
-            .or_else(|| {
-                initial_files
-                    .first()
-                    .and_then(|p| p.parent())
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .map(Path::to_path_buf)
-            })
+        let owner_scope = current_scope();
+        let resolved_root = initial_dir.map(|d| normalize_path(&d));
+        let picker_start = resolved_root
+            .clone()
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("."));
-        let resolved_root = normalize_path(&resolved_root);
 
         let dock = DockTree::new();
-        let initial_dialog_cfg = FileDialogConfig::new(FileSelectionMode::MultipleFiles)
-            .initial_dir(resolved_root.clone());
+        let initial_dialog_cfg =
+            FileDialogConfig::new(FileSelectionMode::MultipleFiles).initial_dir(picker_start);
+        let ready_msg = match &resolved_root {
+            Some(dir) => format!("[ready] Iney Studio workspace: {}", dir.display()),
+            None => String::from("[ready] Iney Studio ready (no folder opened)"),
+        };
 
         let ws = Self {
-            root_dir: create_signal(resolved_root.clone()),
+            owner_scope,
+            root_dir: create_signal(resolved_root),
             buffers: Rc::new(RefCell::new(HashMap::new())),
             dock: Rc::new(RefCell::new(dock)),
             tabs: create_signal(Vec::new()),
@@ -171,7 +176,7 @@ impl Workspace {
             tree_state: TreeViewState::new(),
             sidebar_mode: create_signal(SidebarMode::Explorer),
             sidebar_open: create_signal(true),
-            sidebar_width: create_signal(248.0),
+            sidebar_width: create_signal(256.0),
             bottom_open: create_signal(false),
             bottom_tab: create_signal(BottomTab::Problems),
             bottom_height: create_signal(175.0),
@@ -188,10 +193,7 @@ impl Workspace {
             dialog_open: create_signal(false),
             dialog_config: create_signal(initial_dialog_cfg),
             dialog_purpose: Rc::new(RefCell::new(FileDialogPurpose::OpenFiles)),
-            output_log: create_signal(vec![format!(
-                "[ready] Iney Studio workspace: {}",
-                resolved_root.display()
-            )]),
+            output_log: create_signal(vec![ready_msg]),
             next_scratch_num: create_signal(1),
             detached_count: create_signal(0),
             tabs_revision: create_signal(1),
@@ -207,12 +209,44 @@ impl Workspace {
         ws
     }
 
-    /// Scans `self.root_dir` on disk and refreshes the Explorer tree while preserving expansion.
+    /// Scans `self.root_dir` on disk (or lists open loose files when no folder is open) and
+    /// refreshes the Explorer tree while preserving expansion.
     pub fn refresh_folder(&self) {
-        let dir = self.root_dir.get_untracked();
-        let (root_id, roots) = scan_workspace_tree(&dir);
-        self.tree_roots.set(roots);
-        self.tree_state.set_expanded(&root_id, true);
+        if let Some(dir) = self.root_dir.get_untracked() {
+            let (root_id, roots) = scan_workspace_tree(&dir);
+            self.tree_roots.set(roots);
+            self.tree_state.set_expanded(&root_id, true);
+        } else {
+            self.sync_open_files_tree();
+        }
+    }
+
+    /// Populates the Explorer tree with open loose files when no workspace folder is open.
+    fn sync_open_files_tree(&self) {
+        if self.root_dir.get_untracked().is_some() {
+            return;
+        }
+        let dock_tabs: Vec<DockTab> = {
+            let dock = self.dock.borrow();
+            dock.all_pane_ids()
+                .first()
+                .map(|&pane| dock.tabs_in(pane).to_vec())
+                .unwrap_or_default()
+        };
+        let buffers = self.buffers.borrow();
+        let nodes: Vec<TreeNode> = dock_tabs
+            .into_iter()
+            .filter_map(|dt| {
+                let buf = buffers.get(&dt.id)?;
+                let mut node = TreeNode::leaf(buf.id.clone(), buf.title.clone())
+                    .vector_icon(vector_icon_for_lang(buf.language));
+                if buf.language != SyntaxLanguage::Plain {
+                    node = node.badge(buf.language.label());
+                }
+                Some(node)
+            })
+            .collect();
+        self.tree_roots.set(nodes);
     }
 
     /// Switches the workspace Explorer folder to `dir`.
@@ -221,7 +255,7 @@ impl Workspace {
             return Err(format!("not a folder: {}", dir.display()));
         }
         let normalized = normalize_path(dir);
-        self.root_dir.set(normalized.clone());
+        self.root_dir.set(Some(normalized.clone()));
         self.refresh_folder();
         self.log(format!("Opened folder {}", normalized.display()));
         Ok(())
@@ -262,7 +296,8 @@ impl Workspace {
         Ok(false)
     }
 
-    /// Registers a buffer and wires reactive effects for live diagnostics, outline, and tab badges.
+    /// Registers a buffer and wires reactive effects inside `self.owner_scope` so signals
+    /// survive `VirtualList` row recycling and `dynamic_view` transitions cleanly.
     pub fn register_buffer(
         &self,
         id: &str,
@@ -270,49 +305,51 @@ impl Workspace {
         path: Option<PathBuf>,
         content: &str,
     ) -> BufferEntry {
-        let lang = SyntaxLanguage::from_path(title);
-        let editor = CodeEditorState::new(content, lang);
-        let symbols = create_signal(extract_symbols(content, lang));
-        editor.set_diagnostics(analyze_buffer(content, lang));
+        with_scope(self.owner_scope, || {
+            let lang = SyntaxLanguage::from_path(title);
+            let editor = CodeEditorState::new(content, lang);
+            let symbols = create_signal(extract_symbols(content, lang));
+            editor.set_diagnostics(analyze_buffer(content, lang));
 
-        let entry = BufferEntry {
-            id: id.to_owned(),
-            title: title.to_owned(),
-            path,
-            language: lang,
-            editor: editor.clone(),
-            symbols,
-        };
-        self.buffers
-            .borrow_mut()
-            .insert(id.to_owned(), entry.clone());
+            let entry = BufferEntry {
+                id: id.to_owned(),
+                title: title.to_owned(),
+                path,
+                language: lang,
+                editor: editor.clone(),
+                symbols,
+            };
+            self.buffers
+                .borrow_mut()
+                .insert(id.to_owned(), entry.clone());
 
-        let ws_rev = self.clone();
-        let ed_watch = editor.clone();
-        let syms_watch = symbols;
-        let first_run = std::cell::Cell::new(true);
-        create_effect(move || {
-            let _ = ed_watch.content_version.get();
-            if first_run.replace(false) {
-                return;
-            }
-            let snapshot = ed_watch.text();
-            let cur_lang = ed_watch.language.get_untracked();
-            ed_watch.set_diagnostics(analyze_buffer(&snapshot, cur_lang));
-            syms_watch.set(extract_symbols(&snapshot, cur_lang));
-            ws_rev.sync_tabs();
-        });
+            let ws_rev = self.clone();
+            let ed_watch = editor.clone();
+            let syms_watch = symbols;
+            let first_run = std::cell::Cell::new(true);
+            create_effect(move || {
+                let _ = ed_watch.content_version.get();
+                if first_run.replace(false) {
+                    return;
+                }
+                let snapshot = ed_watch.text();
+                let cur_lang = ed_watch.language.get_untracked();
+                ed_watch.set_diagnostics(analyze_buffer(&snapshot, cur_lang));
+                syms_watch.set(extract_symbols(&snapshot, cur_lang));
+                ws_rev.sync_tabs();
+            });
 
-        let ws_dirty = self.clone();
-        let dirty_first = std::cell::Cell::new(true);
-        create_effect(move || {
-            let _ = editor.dirty.get();
-            if !dirty_first.replace(false) {
-                ws_dirty.sync_tabs();
-            }
-        });
+            let ws_dirty = self.clone();
+            let dirty_first = std::cell::Cell::new(true);
+            create_effect(move || {
+                let _ = editor.dirty.get();
+                if !dirty_first.replace(false) {
+                    ws_dirty.sync_tabs();
+                }
+            });
 
-        entry
+            entry
+        })
     }
 
     /// Returns the currently active [`BufferEntry`], if any.
@@ -321,13 +358,46 @@ impl Workspace {
         self.buffers.borrow().get(&id).cloned()
     }
 
+    /// Returns a concise, cleanly formatted title for the titlebar Quick Open bar.
+    pub fn quick_open_label(&self) -> String {
+        let active = self.active_id.get();
+        let root = self.root_dir.get();
+        let folder_name = root
+            .as_deref()
+            .and_then(|r| r.file_name())
+            .and_then(|n| n.to_str());
+        if let Some(id) = active
+            && let Some(entry) = self.buffers.borrow().get(&id)
+        {
+            return match folder_name {
+                Some(proj) => format!("{}  ·  {proj}", entry.title),
+                None => entry.title.clone(),
+            };
+        }
+        match folder_name {
+            Some(proj) => format!("{proj}  ·  {}", t("app.quick_open")),
+            None => t("app.quick_open"),
+        }
+    }
+
     /// Returns a human-readable relative path label for `buffer_id`.
     pub fn display_path(&self, buffer_id: &str) -> String {
         let root = self.root_dir.get_untracked();
-        if let Some(entry) = self.buffers.borrow().get(buffer_id)
-            && let Some(path) = &entry.path
-        {
-            return display_rel_path(&root, path);
+        if let Some(entry) = self.buffers.borrow().get(buffer_id) {
+            if let Some(path) = &entry.path {
+                if let Some(ref root_dir) = root {
+                    return display_rel_path(root_dir, path);
+                }
+                if let Some(parent_name) = path
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                {
+                    return format!("{parent_name}/{}", entry.title);
+                }
+                return entry.title.clone();
+            }
+            return entry.title.clone();
         }
         buffer_id.to_owned()
     }
@@ -346,6 +416,7 @@ impl Workspace {
         self.active_id.set(Some(entry.id.clone()));
         self.tree_state.selected.set(Some(entry.id.clone()));
         self.sync_tabs();
+        self.sync_open_files_tree();
         entry.editor.focus.focus();
         self.log(format!("Opened {}", self.display_path(&entry.id)));
         true
@@ -363,7 +434,7 @@ impl Workspace {
         id
     }
 
-    /// Closes tab `id` from `DockTree` and switches cleanly to a neighbor tab (or welcome screen).
+    /// Closes tab `id` from `DockTree` and switches cleanly to a neighbor tab (or empty canvas).
     pub fn close_tab(&self, id: &str) {
         let next_active = {
             let mut dock = self.dock.borrow_mut();
@@ -376,6 +447,7 @@ impl Workspace {
         self.active_id.set(next_active.clone());
         self.tree_state.selected.set(next_active);
         self.sync_tabs();
+        self.sync_open_files_tree();
         self.log(format!("Closed tab {id}"));
     }
 
@@ -448,8 +520,12 @@ impl Workspace {
             self.tree_state.selected.set(Some(new_id));
         }
 
-        if normalized.starts_with(self.root_dir.get_untracked()) {
-            self.refresh_folder();
+        if let Some(root) = self.root_dir.get_untracked() {
+            if normalized.starts_with(&root) {
+                self.refresh_folder();
+            }
+        } else {
+            self.sync_open_files_tree();
         }
         self.sync_tabs();
         self.log(format!("Saved {}", normalized.display()));
@@ -493,7 +569,7 @@ impl Workspace {
 
     /// Opens the native Folder Picker modal to switch the workspace root directory.
     pub fn open_folder_picker(&self) {
-        let dir = self.root_dir.get_untracked();
+        let dir = self.active_dir_or_root();
         *self.dialog_purpose.borrow_mut() = FileDialogPurpose::OpenFolder;
         self.dialog_config.set(
             FileDialogConfig::new(FileSelectionMode::SingleFolder)
@@ -521,7 +597,9 @@ impl Workspace {
             .and_then(|b| b.path)
             .and_then(|p| p.parent().map(Path::to_path_buf))
             .filter(|d| d.is_dir())
-            .unwrap_or_else(|| self.root_dir.get_untracked())
+            .or_else(|| self.root_dir.get_untracked())
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."))
     }
 
     /// Handles the result emitted by the mounted `file_dialog` modal.

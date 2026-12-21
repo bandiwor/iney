@@ -309,3 +309,126 @@ fn ide_narrow_find_bar_long_line_selection_search_outline_and_theme_switch() {
     test_app.render_frame().expect("light frame");
     assert_ne!(dark_pixels, test_app.renderer().pixels_rgba8());
 }
+
+#[test]
+fn ide_tree_click_open_file_then_toggle_folder_never_panics_disposed_signal() {
+    let proj = TempProject::new("tree_scope_crash");
+    let mut app = build_app(Some(proj.dir.clone()), Vec::new(), true)
+        .into_headless_view(1280, 780, build_ide_workspace)
+        .expect("boot Iney Studio with folder only");
+    app.render_frame().expect("initial folder frame");
+
+    let ws = app.use_context::<Workspace>();
+    assert!(ws.active_buffer().is_none());
+
+    // Helper: locate visible TreeItem row containing exact text `label`.
+    let find_tree_label_center = |app: &iney::testing::TestApp, label: &str| -> Point {
+        let txt_id = app
+            .scene()
+            .iter_nodes()
+            .find(|(_, n)| {
+                n.is_visible()
+                    && matches!(&n.content, iney::core::scene::NodeContent::Text(t) if t.text == label)
+            })
+            .map_or_else(
+                || panic!("expected visible tree label `{label}`"),
+                |(id, _)| id,
+            );
+        app.scene().node_rect(txt_id).center()
+    };
+
+    // 1. Click anywhere on the `src` folder row -> expands `src` (no need to aim at chevron!).
+    let src_pt = find_tree_label_center(&app, "src");
+    app.click(src_pt);
+    app.render_frame().expect("expand src");
+    assert!(app.has_text("main.rs"), "clicking `src` row must expand it");
+
+    // 2. Click `main.rs` row inside VirtualList -> opens buffer (previously allocated signals in row_scope!).
+    let main_pt = find_tree_label_center(&app, "main.rs");
+    app.click(main_pt);
+    app.render_frame().expect("open main.rs");
+    assert_eq!(ws.active_buffer().expect("main.rs active").title, "main.rs");
+
+    // 3. Expand `ui` folder -> triggers VirtualList RebuildVirtualVisible & disposes prior row scopes!
+    //    Reading/editing the open buffer MUST NOT panic with "attempted to read a disposed Signal"!
+    let ui_pt = find_tree_label_center(&app, "ui");
+    app.click(ui_pt);
+    app.render_frame().expect("expand ui after opening main.rs");
+    assert!(app.has_text("studio.iney"));
+
+    // Collapse `src` too and type into the open `main.rs` buffer across multiple frames!
+    let src_pt2 = find_tree_label_center(&app, "src");
+    app.click(src_pt2);
+    app.render_frame().expect("collapse src while main.rs open");
+
+    let buf = ws.active_buffer().expect("main.rs still open");
+    buf.editor.insert_text("// survived row_scope disposal!\n");
+    app.render_frame().expect("frame after edit");
+    assert!(buf.editor.dirty.get());
+    assert!(buf.editor.text().contains("survived row_scope disposal"));
+
+    // Also open `studio.iney` by clicking its row in the tree!
+    let iney_pt = find_tree_label_center(&app, "studio.iney");
+    app.click(iney_pt);
+    app.render_frame().expect("open studio.iney");
+    assert_eq!(
+        ws.active_buffer().expect("studio.iney active").title,
+        "studio.iney"
+    );
+}
+
+#[test]
+fn ide_default_empty_explorer_clean_canvas_and_visual_previews() {
+    let proj = TempProject::new("empty_default");
+    let main_rs = proj.dir.join("src/main.rs");
+
+    // 1. Launching with no CLI args opens NO project in Explorer and shows NO marketing splash!
+    let mut app = build_app(None, Vec::new(), true)
+        .into_headless_view(1280, 780, build_ide_workspace)
+        .expect("boot default empty Iney Studio");
+    app.render_frame().expect("empty default frame");
+
+    let ws = app.use_context::<Workspace>();
+    assert!(
+        ws.root_dir.get().is_none(),
+        "default launch must not auto-open any project folder"
+    );
+    assert!(ws.tree_roots.with(Vec::is_empty));
+    assert!(app.has_text("No folder opened"));
+    assert!(!app.has_text("Open a file or folder from disk"));
+
+    if let Ok(dir) = std::env::var("INEY_PREVIEW_DIR") {
+        let _ = fs::create_dir_all(&dir);
+        let _ = app.save_png(format!("{dir}/studio_empty.png"));
+    }
+
+    // 2. Opening a real file immediately makes it appear in Explorer AND reveals level breadcrumbs!
+    ws.open_path(&main_rs).expect("open standalone main.rs");
+    app.render_frame().expect("after standalone open");
+    assert!(!ws.tree_roots.with(Vec::is_empty));
+    assert!(app.has_text("main.rs"));
+
+    // Keyboard Tab onto a toolbar button opens a styled hover/focus tooltip immediately!
+    let explorer_btn = app
+        .scene()
+        .iter_nodes()
+        .find(|(_, n)| n.is_visible() && n.semantics.label() == Some("Explorer"))
+        .map(|(id, _)| id)
+        .expect("Explorer activity button");
+    app.scene_mut().set_focus(Some(explorer_btn), true);
+    app.render_frame().expect("dark tooltip frame");
+    assert!(
+        app.scene()
+            .iter_nodes()
+            .any(|(_, n)| n.is_visible() && n.semantics.role == Role::Tooltip),
+        "keyboard focus on Activity Bar button must display styled tooltip"
+    );
+
+    if let Ok(dir) = std::env::var("INEY_PREVIEW_DIR") {
+        let _ = app.save_png(format!("{dir}/studio_dark_tooltip.png"));
+        let theme = app.theme().expect("theme");
+        theme.set(ThemeTokens::light(false));
+        app.render_frame().expect("light tooltip frame");
+        let _ = app.save_png(format!("{dir}/studio_light_tooltip.png"));
+    }
+}

@@ -2,14 +2,17 @@
   "app": {
     "title": "Iney Studio",
     "subtitle": "Нативная Rust IDE",
-    "quick_open": "Поиск файлов и команд...",
-    "welcome_title": "Iney Studio",
-    "welcome_hint": "Откройте файл или папку с диска, перетащите файлы сюда или нажмите Ctrl+O."
+    "quick_open": "Поиск файлов и команд..."
   },
   "sidebar": {
     "explorer": "ПРОВОДНИК",
     "search": "ПОИСК",
     "outline": "СТРУКТУРА",
+    "explorer_tip": "Проводник файлов",
+    "search_tip": "Поиск по буферам",
+    "outline_tip": "Структура файла",
+    "no_folder": "Проект не открыт",
+    "no_folder_hint": "Откройте папку проекта или файл — они появятся здесь.",
     "search_placeholder": "Поиск по открытым буферам...",
     "no_matches": "Совпадений в открытых буферах нет",
     "no_symbols": "Символы в активном файле не найдены"
@@ -18,9 +21,17 @@
     "find_placeholder": "Найти в файле...",
     "replace_placeholder": "Заменить на...",
     "case_sensitive": "Aa",
+    "match_case_tip": "Учитывать регистр",
+    "prev_match_tip": "Предыдущее совпадение",
+    "next_match_tip": "Следующее совпадение",
+    "toggle_replace_tip": "Показать замену",
+    "close_tip": "Закрыть",
     "replace": "Заменить",
     "replace_all": "Все",
     "no_results": "0 совпадений"
+  },
+  "status": {
+    "problems_tip": "Открыть панель проблем"
   },
   "panel": {
     "problems": "Проблемы",

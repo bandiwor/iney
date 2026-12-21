@@ -24,6 +24,9 @@ col(w = 100%, role = footer, bg = @theme.get().surface)
                 cursor = pointer,
                 role = button,
                 aria_label = "Toggle problems panel",
+                tooltip = @t("status.problems_tip"),
+                tooltip_shortcut = "Ctrl+J",
+                tooltip_placement = top,
                 hover_bg = @theme.get().surface_hover,
                 @click = {
                     ws_diag_click.bottom_tab.set(BottomTab::Problems);
@@ -86,6 +89,9 @@ col(w = 100%, role = footer, bg = @theme.get().surface)
                 cursor = pointer,
                 role = button,
                 aria_label = "Reset editor font size (Ctrl+0)",
+                tooltip = @t("actions.zoom_reset"),
+                tooltip_shortcut = "Ctrl+0",
+                tooltip_placement = top,
                 hover_bg = @theme.get().surface_hover,
                 @click = ws_zoom.zoom_reset(),
             )

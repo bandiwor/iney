@@ -2,14 +2,17 @@
   "app": {
     "title": "Iney Studio",
     "subtitle": "Native Rust IDE",
-    "quick_open": "Search files & commands...",
-    "welcome_title": "Iney Studio",
-    "welcome_hint": "Open a file or folder from disk, drop files here, or press Ctrl+O."
+    "quick_open": "Search files & commands..."
   },
   "sidebar": {
     "explorer": "EXPLORER",
     "search": "SEARCH",
     "outline": "OUTLINE",
+    "explorer_tip": "File Explorer",
+    "search_tip": "Workspace Search",
+    "outline_tip": "Document Outline",
+    "no_folder": "No folder opened",
+    "no_folder_hint": "Open a project folder or file to browse it here.",
     "search_placeholder": "Search across open buffers...",
     "no_matches": "No matches in open buffers",
     "no_symbols": "No symbols found in active file"
@@ -18,9 +21,17 @@
     "find_placeholder": "Find in file...",
     "replace_placeholder": "Replace with...",
     "case_sensitive": "Aa",
+    "match_case_tip": "Match case",
+    "prev_match_tip": "Previous match",
+    "next_match_tip": "Next match",
+    "toggle_replace_tip": "Toggle replace",
+    "close_tip": "Close",
     "replace": "Replace",
     "replace_all": "All",
     "no_results": "0 results"
+  },
+  "status": {
+    "problems_tip": "Toggle problems panel"
   },
   "panel": {
     "problems": "Problems",

@@ -15,6 +15,11 @@ pub fn build_sidebar(theme: Theme, ws: &Workspace, ctx: &AppContext) -> View {
     let ws_search = ws.clone();
     let ws_outline = ws.clone();
 
+    let ws_empty_folder = ws.clone();
+    let ws_empty_file = ws.clone();
+    let ws_has_items = ws.clone();
+    let ws_has_items_tree = ws.clone();
+
     let header = PanelHeader::builder()
         .title(move || match mode.get() {
             SidebarMode::Explorer => t("sidebar.explorer"),
@@ -22,46 +27,142 @@ pub fn build_sidebar(theme: Theme, ws: &Workspace, ctx: &AppContext) -> View {
             SidebarMode::Outline => t("sidebar.outline"),
         })
         .child(
-            tool_button(theme, Icon::Plus, "New file (Ctrl+N)", move || {
-                let _ = ws_new.create_new_file();
-            })
-            .visible_when(move || mode.get() == SidebarMode::Explorer),
-        )
-        .child(
-            tool_button(theme, Icon::FolderOpen, "Open file (Ctrl+O)", move || {
-                ws_open_file.open_file_picker();
-            })
-            .visible_when(move || mode.get() == SidebarMode::Explorer),
-        )
-        .child(
-            tool_button(
+            with_tooltip_reactive(
                 theme,
-                Icon::Folder,
-                "Open folder (Ctrl+Shift+O)",
-                move || ws_open_dir.open_folder_picker(),
+                tool_button(theme, Icon::Plus, "New file (Ctrl+N)", move || {
+                    let _ = ws_new.create_new_file();
+                }),
+                || t("actions.new_file"),
+                TooltipConfig::new().bottom().shortcut("Ctrl+N"),
+            )
+            .visible_when(move || mode.get() == SidebarMode::Explorer),
+        )
+        .child(
+            with_tooltip_reactive(
+                theme,
+                tool_button(theme, Icon::FolderOpen, "Open file (Ctrl+O)", move || {
+                    ws_open_file.open_file_picker();
+                }),
+                || t("actions.open_file"),
+                TooltipConfig::new().bottom().shortcut("Ctrl+O"),
+            )
+            .visible_when(move || mode.get() == SidebarMode::Explorer),
+        )
+        .child(
+            with_tooltip_reactive(
+                theme,
+                tool_button(
+                    theme,
+                    Icon::Folder,
+                    "Open folder (Ctrl+Shift+O)",
+                    move || ws_open_dir.open_folder_picker(),
+                ),
+                || t("actions.open_folder"),
+                TooltipConfig::new().bottom().shortcut("Ctrl+Shift+O"),
             )
             .visible_when(move || mode.get() == SidebarMode::Explorer),
         )
         .render();
+
+    let empty_explorer = col()
+        .w_full()
+        .flex_grow(1.0)
+        .p(16.0)
+        .gap(10.0)
+        .align(Align::Start)
+        .visible_when(move || {
+            ws_has_items.root_dir.get().is_none() && ws_has_items.tree_roots.with(Vec::is_empty)
+        })
+        .child(
+            text_reactive(|| t("sidebar.no_folder"))
+                .font_size(12.5)
+                .font_weight(600)
+                .bind_text_color(move || theme.get().text),
+        )
+        .child(
+            text_reactive(|| t("sidebar.no_folder_hint"))
+                .font_size(12.0)
+                .bind_text_color(move || theme.get().text_muted),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(8.0)
+                .padding(Edges::new(4.0, 0.0, 0.0, 0.0))
+                .child(
+                    row()
+                        .w_full()
+                        .px(12.0)
+                        .py(8.0)
+                        .rounded(8.0)
+                        .align_center()
+                        .justify_center()
+                        .cursor(CursorShape::Pointer)
+                        .role(Role::Button)
+                        .aria_label("Open folder")
+                        .bind_bg(move || theme.get().accent)
+                        .bind_hover_bg(move || theme.get().accent_hover)
+                        .bind_focus_ring(move || theme.get().focus_ring)
+                        .on_click(move || ws_empty_folder.open_folder_picker())
+                        .child(
+                            text_reactive(|| t("actions.open_folder"))
+                                .font_size(12.5)
+                                .font_weight(600)
+                                .trim_text_box()
+                                .bind_text_color(move || theme.get().accent_fg),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .px(12.0)
+                        .py(8.0)
+                        .rounded(8.0)
+                        .align_center()
+                        .justify_center()
+                        .cursor(CursorShape::Pointer)
+                        .role(Role::Button)
+                        .aria_label("Open file")
+                        .bind_bg(move || theme.get().surface_elevated)
+                        .bind_hover_bg(move || theme.get().surface_hover)
+                        .bind_border(1.0, move || theme.get().border_subtle)
+                        .bind_focus_ring(move || theme.get().focus_ring)
+                        .on_click(move || ws_empty_file.open_file_picker())
+                        .child(
+                            text_reactive(|| t("actions.open_file"))
+                                .font_size(12.5)
+                                .font_weight(600)
+                                .trim_text_box()
+                                .bind_text_color(move || theme.get().text),
+                        ),
+                ),
+        );
 
     let explorer_pane = col()
         .w_full()
         .flex_grow(1.0)
         .min_h(0.0)
         .visible_when(move || mode.get() == SidebarMode::Explorer)
-        .child(tree_view_flat(
-            theme,
-            ws.tree_roots,
-            ws.tree_state.clone(),
-            move |id| {
-                if let Err(err) = ws_tree.open_tree_item(id)
-                    && let Some(toasts) = ctx_tree.toasts()
-                {
-                    toasts.danger(format!("{}: {err}", t("toast.open_failed")));
-                }
-            },
-            None,
-        ));
+        .child(empty_explorer)
+        .child(
+            tree_view_flat(
+                theme,
+                ws.tree_roots,
+                ws.tree_state.clone(),
+                move |id| {
+                    if let Err(err) = ws_tree.open_tree_item(id)
+                        && let Some(toasts) = ctx_tree.toasts()
+                    {
+                        toasts.danger(format!("{}: {err}", t("toast.open_failed")));
+                    }
+                },
+                None,
+            )
+            .visible_when(move || {
+                ws_has_items_tree.root_dir.get().is_some()
+                    || !ws_has_items_tree.tree_roots.with(Vec::is_empty)
+            }),
+        );
 
     let search_q = ws.global_search_query;
     let search_pane = col()

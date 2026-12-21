@@ -32,31 +32,24 @@ pub fn build_center_stack(theme: Theme, ws: &Workspace, ctx: &AppContext) -> Vie
     );
 
     let ws_bc = ws.clone();
+    let ws_bc_vis = ws.clone();
     let breadcrumb_bar = col()
         .w_full()
+        .visible_when(move || ws_bc_vis.active_id.get().is_some())
         .bind_bg(move || theme.get().bg)
         .child(
             row()
                 .w_full()
-                .h(27.0)
+                .h(30.0)
                 .px(12.0)
+                .gap(10.0)
                 .align_center()
                 .justify_between()
                 .bind_children(
                     move || (ws_bc.active_id.get(), ws_bc.root_dir.get()),
-                    move |(active, root)| {
+                    move |(active, _root)| {
                         let Some(id) = active else {
-                            let name = root
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("workspace")
-                                .to_owned();
-                            return vec![
-                                text(name)
-                                    .font_size(11.5)
-                                    .trim_text_box()
-                                    .bind_text_color(move || theme.get().text_muted),
-                            ];
+                            return Vec::new();
                         };
                         let rel = ws_bc.display_path(&id);
                         let parts: Vec<(String, Rc<dyn Fn()>)> = rel
@@ -69,7 +62,16 @@ pub fn build_center_stack(theme: Theme, ws: &Workspace, ctx: &AppContext) -> Vie
                             .borrow()
                             .get(&id)
                             .map_or(SyntaxLanguage::Plain, |b| b.language);
-                        vec![breadcrumb(theme, parts), badge(theme, lang.label(), true)]
+                        vec![
+                            row()
+                                .flex_grow(1.0)
+                                .min_w(0.0)
+                                .h_full()
+                                .align_center()
+                                .clip()
+                                .child(breadcrumb(theme, parts)),
+                            badge(theme, lang.label(), true),
+                        ]
                     },
                 ),
         )

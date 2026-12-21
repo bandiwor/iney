@@ -48,6 +48,8 @@ col(w = 100%, visible = @find_open.get(), bg = @theme.get().surface)
                 cursor = pointer,
                 role = button,
                 aria_label = "Toggle match case",
+                tooltip = @t("find.match_case_tip"),
+                tooltip_placement = bottom,
                 bg = @if case_s.get() { theme.get().accent.with_alpha(0.20) } else { Color::TRANSPARENT },
                 hover_bg = @theme.get().surface_hover,
                 @click = case_s.update(|c| *c = !*c),
@@ -85,6 +87,8 @@ col(w = 100%, visible = @find_open.get(), bg = @theme.get().surface)
             tool_button(
                 ArrowUp,
                 aria_label = "Previous match",
+                tooltip = @t("find.prev_match_tip"),
+                tooltip_placement = bottom,
                 @click = {
                     if let Some(buf) = ws_prev.active_buffer() {
                         buf.editor.prev_match();
@@ -94,6 +98,8 @@ col(w = 100%, visible = @find_open.get(), bg = @theme.get().surface)
             tool_button(
                 ArrowDown,
                 aria_label = "Next match",
+                tooltip = @t("find.next_match_tip"),
+                tooltip_placement = bottom,
                 @click = {
                     if let Some(buf) = ws_next.active_buffer() {
                         buf.editor.next_match();
@@ -103,10 +109,19 @@ col(w = 100%, visible = @find_open.get(), bg = @theme.get().surface)
             tool_button_toggle(
                 Replace,
                 aria_label = "Toggle replace",
+                tooltip = @t("find.toggle_replace_tip"),
+                tooltip_placement = bottom,
                 active = @replace_open.get(),
                 @click = replace_open.update(|v| *v = !*v),
             )
-            tool_button(Close, aria_label = "Close find bar", @click = ws_close.close_find())
+            tool_button(
+                Close,
+                aria_label = "Close find bar",
+                tooltip = @t("find.close_tip"),
+                tooltip_shortcut = "Esc",
+                tooltip_placement = bottom,
+                @click = ws_close.close_find(),
+            )
         row(w = 100%, gap = 6px, align = center, visible = @replace_open.get())
             text_input(
                 "Replace with...",
