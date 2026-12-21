@@ -437,8 +437,8 @@ pub fn parse_inline_markdown_with_limits(src: &str, limits: &MarkdownLimits) -> 
             }
             if url.len() > "http://a".len() && limits.is_url_allowed(url) {
                 let mut span = RichSpan::new(0..0);
-                span.link = Some(url.to_owned());
-                span.weight = Some(500);
+                span.set_link(Some(url.to_owned()));
+                span.set_weight(Some(500));
                 out.push_span(url, span);
                 i += url.len();
                 continue;

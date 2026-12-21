@@ -143,16 +143,16 @@ impl SyntaxPalette {
     }
 }
 
+const RUST_KEYWORDS: &[&str] = &[
+    "Self", "as", "async", "await", "break", "const", "continue", "crate", "else", "enum",
+    "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move",
+    "mut", "pub", "ref", "return", "self", "static", "struct", "super", "trait", "true", "type",
+    "unsafe", "use", "where", "while",
+];
+
 /// Zero-dependency lexical syntax highlighter for a single line of **Rust** source code.
 #[must_use]
 pub fn highlight_rust_line(line: &str, base_offset: usize) -> Vec<HighlightSpan> {
-    const KEYWORDS: &[&str] = &[
-        "as", "async", "await", "break", "const", "continue", "crate", "else", "enum", "extern",
-        "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut",
-        "pub", "ref", "return", "self", "Self", "static", "struct", "super", "trait", "true",
-        "type", "unsafe", "use", "where", "while",
-    ];
-
     let bytes = line.as_bytes();
     let mut spans = Vec::new();
     let mut i = 0;
@@ -233,7 +233,7 @@ pub fn highlight_rust_line(line: &str, base_offset: usize) -> Vec<HighlightSpan>
                     range: (base_offset + start)..(base_offset + i),
                     kind: SyntaxKind::Macro,
                 });
-            } else if KEYWORDS.contains(&word) {
+            } else if RUST_KEYWORDS.binary_search(&word).is_ok() {
                 spans.push(HighlightSpan {
                     range: (base_offset + start)..(base_offset + i),
                     kind: SyntaxKind::Keyword,
@@ -476,6 +476,99 @@ pub fn highlight_line(lang: SyntaxLanguage, line: &str, base_offset: usize) -> V
     }
 }
 
+/// Zero-allocation fast classifier returning the [`SyntaxKind`] of the first highlighted token
+/// on `line` (ideal for GPU minimap bar coloring without full-line span allocations).
+#[must_use]
+pub fn first_token_kind(lang: SyntaxLanguage, line: &str) -> Option<SyntaxKind> {
+    let trimmed = line.trim_start();
+    let &b0 = trimmed.as_bytes().first()?;
+    match lang {
+        SyntaxLanguage::Plain => None,
+        SyntaxLanguage::Rust => {
+            if trimmed.starts_with("//") || trimmed.starts_with("/*") {
+                return Some(SyntaxKind::Comment);
+            }
+            if b0 == b'#' && matches!(trimmed.as_bytes().get(1), Some(b'[' | b'!')) {
+                return Some(SyntaxKind::Attribute);
+            }
+            if b0 == b'"' {
+                return Some(SyntaxKind::String);
+            }
+            if b0.is_ascii_digit() {
+                return Some(SyntaxKind::Number);
+            }
+            if b0.is_ascii_alphabetic() || b0 == b'_' {
+                let end = trimmed
+                    .bytes()
+                    .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                    .count();
+                let word = &trimmed[..end];
+                if trimmed.as_bytes().get(end) == Some(&b'!') {
+                    return Some(SyntaxKind::Macro);
+                }
+                if RUST_KEYWORDS.binary_search(&word).is_ok() {
+                    return Some(SyntaxKind::Keyword);
+                }
+                if word.as_bytes()[0].is_ascii_uppercase() {
+                    return Some(SyntaxKind::Type);
+                }
+            }
+            None
+        }
+        SyntaxLanguage::Iney => {
+            if trimmed.starts_with("//") {
+                return Some(SyntaxKind::Comment);
+            }
+            if b0 == b'@' {
+                return Some(SyntaxKind::Keyword);
+            }
+            if b0 == b'"' {
+                return Some(SyntaxKind::String);
+            }
+            if trimmed.contains(':') && !trimmed.starts_with("text ") {
+                Some(SyntaxKind::Property)
+            } else {
+                Some(SyntaxKind::Tag)
+            }
+        }
+        SyntaxLanguage::Json => {
+            if b0 == b'"' {
+                if let Some(after) = trimmed[1..].find('"')
+                    && trimmed[after + 2..].trim_start().starts_with(':')
+                {
+                    return Some(SyntaxKind::Property);
+                }
+                return Some(SyntaxKind::String);
+            }
+            if b0.is_ascii_digit() || b0 == b'-' {
+                return Some(SyntaxKind::Number);
+            }
+            if trimmed.starts_with("true")
+                || trimmed.starts_with("false")
+                || trimmed.starts_with("null")
+            {
+                return Some(SyntaxKind::Keyword);
+            }
+            None
+        }
+        SyntaxLanguage::Toml => {
+            if b0 == b'#' {
+                return Some(SyntaxKind::Comment);
+            }
+            if b0 == b'[' {
+                return Some(SyntaxKind::Type);
+            }
+            if b0 == b'"' || b0 == b'\'' {
+                return Some(SyntaxKind::String);
+            }
+            if b0.is_ascii_alphabetic() || b0 == b'_' {
+                return Some(SyntaxKind::Property);
+            }
+            None
+        }
+    }
+}
+
 /// Converts one source line plus syntax tokens, selection ranges, search hits, and inline
 /// diagnostics (all in line-local byte offsets) into a ready-to-render [`RichText`].
 #[allow(clippy::too_many_arguments)]
@@ -500,11 +593,11 @@ pub fn line_to_rich_text(
         let end = clamp_boundary(line, span.range.end);
         if start < end {
             let mut rs = RichSpan::new(start..end);
-            rs.color = Some(palette.color_for(span.kind));
+            rs.set_color(Some(palette.color_for(span.kind)));
             if span.kind == SyntaxKind::Comment {
-                rs.italic = true;
+                rs.set_italic(true);
             } else if matches!(span.kind, SyntaxKind::Keyword | SyntaxKind::Tag) {
-                rs.weight = Some(600);
+                rs.set_weight(Some(600));
             }
             rich.spans.push(rs);
         }
@@ -518,11 +611,11 @@ pub fn line_to_rich_text(
                 .as_ref()
                 .is_some_and(|a| a.start == hit.start && a.end == hit.end);
             let mut rs = RichSpan::new(start..end);
-            rs.bg_color = Some(if is_active {
+            rs.set_bg_color(Some(if is_active {
                 palette.active_match_bg
             } else {
                 palette.search_match_bg
-            });
+            }));
             rich.spans.push(rs);
         }
     }
@@ -532,7 +625,7 @@ pub fn line_to_rich_text(
         let end = clamp_boundary(line, sel.end);
         if start < end {
             let mut rs = RichSpan::new(start..end);
-            rs.bg_color = Some(palette.selection_bg);
+            rs.set_bg_color(Some(palette.selection_bg));
             rich.spans.push(rs);
         }
     }
@@ -542,11 +635,11 @@ pub fn line_to_rich_text(
         let end = clamp_boundary(line, range.end).max(next_char_boundary(line, start).min(len));
         if start < end {
             let mut rs = RichSpan::new(start..end);
-            rs.underline_color = Some(match severity {
+            rs.set_underline_color(Some(match severity {
                 DiagnosticSeverity::Error => palette.error_underline,
                 DiagnosticSeverity::Warning => palette.warning_underline,
                 DiagnosticSeverity::Info | DiagnosticSeverity::Hint => palette.info_underline,
-            });
+            }));
             rich.spans.push(rs);
         }
     }

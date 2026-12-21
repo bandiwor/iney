@@ -45,41 +45,221 @@ impl Default for RichTextPalette {
     }
 }
 
-/// Visual & semantic attributes attached to a UTF-8 byte range inside a [`RichText`] paragraph.
+const SPAN_ITALIC: u8 = 1 << 0;
+const SPAN_MONOSPACE: u8 = 1 << 1;
+const SPAN_CODE_PILL: u8 = 1 << 2;
+const SPAN_UNDERLINE: u8 = 1 << 3;
+const SPAN_STRIKETHROUGH: u8 = 1 << 4;
+const SPAN_HAS_COLOR: u8 = 1 << 5;
+
+#[derive(Debug, Clone, Default, PartialEq)]
+struct RichSpanExtras {
+    bg_color: Option<Color>,
+    underline_color: Option<Color>,
+    font_size: Option<f32>,
+    link: Option<String>,
+    spoiler_id: Option<u32>,
+}
+
+/// Compact 48-byte visual & semantic attributes attached to a UTF-8 byte range inside a
+/// [`RichText`] paragraph (down from 128 B; rare decorations live out-of-line so syntax tokens
+/// allocate zero extra heap blocks).
 #[derive(Debug, Clone, PartialEq)]
 pub struct RichSpan {
     pub range: Range<usize>,
-    pub weight: Option<u16>,
-    pub italic: bool,
-    pub monospace: bool,
-    pub code_pill: bool,
-    pub underline: bool,
-    pub strikethrough: bool,
-    pub color: Option<Color>,
-    pub bg_color: Option<Color>,
-    pub underline_color: Option<Color>,
-    pub font_size: Option<f32>,
-    pub link: Option<String>,
-    pub spoiler_id: Option<u32>,
+    color: Color,
+    extras: Option<Box<RichSpanExtras>>,
+    weight: u16,
+    flags: u8,
 }
+
+const _: () = {
+    assert!(size_of::<RichSpan>() == 48);
+};
 
 impl RichSpan {
     pub const fn new(range: Range<usize>) -> Self {
         Self {
             range,
-            weight: None,
-            italic: false,
-            monospace: false,
-            code_pill: false,
-            underline: false,
-            strikethrough: false,
-            color: None,
-            bg_color: None,
-            underline_color: None,
-            font_size: None,
-            link: None,
-            spoiler_id: None,
+            color: Color::TRANSPARENT,
+            extras: None,
+            weight: 0,
+            flags: 0,
         }
+    }
+
+    #[inline]
+    pub const fn weight(&self) -> Option<u16> {
+        if self.weight == 0 {
+            None
+        } else {
+            Some(self.weight)
+        }
+    }
+
+    #[inline]
+    pub fn set_weight(&mut self, weight: Option<u16>) {
+        self.weight = weight.unwrap_or(0);
+    }
+
+    #[inline]
+    pub const fn color(&self) -> Option<Color> {
+        if (self.flags & SPAN_HAS_COLOR) != 0 {
+            Some(self.color)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn set_color(&mut self, color: Option<Color>) {
+        if let Some(c) = color {
+            self.color = c;
+            self.flags |= SPAN_HAS_COLOR;
+        } else {
+            self.color = Color::TRANSPARENT;
+            self.flags &= !SPAN_HAS_COLOR;
+        }
+    }
+
+    #[inline]
+    fn set_flag(&mut self, bit: u8, v: bool) {
+        if v {
+            self.flags |= bit;
+        } else {
+            self.flags &= !bit;
+        }
+    }
+
+    #[inline]
+    pub const fn italic(&self) -> bool {
+        (self.flags & SPAN_ITALIC) != 0
+    }
+
+    #[inline]
+    pub fn set_italic(&mut self, v: bool) {
+        self.set_flag(SPAN_ITALIC, v);
+    }
+
+    #[inline]
+    pub const fn monospace(&self) -> bool {
+        (self.flags & SPAN_MONOSPACE) != 0
+    }
+
+    #[inline]
+    pub fn set_monospace(&mut self, v: bool) {
+        self.set_flag(SPAN_MONOSPACE, v);
+    }
+
+    #[inline]
+    pub const fn code_pill(&self) -> bool {
+        (self.flags & SPAN_CODE_PILL) != 0
+    }
+
+    #[inline]
+    pub fn set_code_pill(&mut self, v: bool) {
+        self.set_flag(SPAN_CODE_PILL, v);
+    }
+
+    #[inline]
+    pub const fn underline(&self) -> bool {
+        (self.flags & SPAN_UNDERLINE) != 0
+    }
+
+    #[inline]
+    pub fn set_underline(&mut self, v: bool) {
+        self.set_flag(SPAN_UNDERLINE, v);
+    }
+
+    #[inline]
+    pub const fn strikethrough(&self) -> bool {
+        (self.flags & SPAN_STRIKETHROUGH) != 0
+    }
+
+    #[inline]
+    pub fn set_strikethrough(&mut self, v: bool) {
+        self.set_flag(SPAN_STRIKETHROUGH, v);
+    }
+
+    #[inline]
+    pub fn bg_color(&self) -> Option<Color> {
+        self.extras.as_deref().and_then(|e| e.bg_color)
+    }
+
+    #[inline]
+    pub fn set_bg_color(&mut self, color: Option<Color>) {
+        if let Some(c) = color {
+            self.extras.get_or_insert_with(Box::default).bg_color = Some(c);
+        } else if let Some(e) = self.extras.as_deref_mut() {
+            e.bg_color = None;
+        }
+    }
+
+    #[inline]
+    pub fn underline_color(&self) -> Option<Color> {
+        self.extras.as_deref().and_then(|e| e.underline_color)
+    }
+
+    #[inline]
+    pub fn set_underline_color(&mut self, color: Option<Color>) {
+        if let Some(c) = color {
+            self.extras.get_or_insert_with(Box::default).underline_color = Some(c);
+        } else if let Some(e) = self.extras.as_deref_mut() {
+            e.underline_color = None;
+        }
+    }
+
+    #[inline]
+    pub fn font_size(&self) -> Option<f32> {
+        self.extras.as_deref().and_then(|e| e.font_size)
+    }
+
+    #[inline]
+    pub fn set_font_size(&mut self, size: Option<f32>) {
+        if let Some(sz) = size {
+            self.extras.get_or_insert_with(Box::default).font_size = Some(sz);
+        } else if let Some(e) = self.extras.as_deref_mut() {
+            e.font_size = None;
+        }
+    }
+
+    #[inline]
+    pub fn link(&self) -> Option<&str> {
+        self.extras.as_deref().and_then(|e| e.link.as_deref())
+    }
+
+    #[inline]
+    pub fn set_link(&mut self, url: Option<String>) {
+        if let Some(u) = url {
+            self.extras.get_or_insert_with(Box::default).link = Some(u);
+        } else if let Some(e) = self.extras.as_deref_mut() {
+            e.link = None;
+        }
+    }
+
+    #[inline]
+    pub fn spoiler_id(&self) -> Option<u32> {
+        self.extras.as_deref().and_then(|e| e.spoiler_id)
+    }
+
+    #[inline]
+    pub fn set_spoiler_id(&mut self, id: Option<u32>) {
+        if let Some(sid) = id {
+            self.extras.get_or_insert_with(Box::default).spoiler_id = Some(sid);
+        } else if let Some(e) = self.extras.as_deref_mut() {
+            e.spoiler_id = None;
+        }
+    }
+
+    #[inline]
+    fn has_decorations(&self) -> bool {
+        (self.flags & (SPAN_CODE_PILL | SPAN_UNDERLINE | SPAN_STRIKETHROUGH)) != 0
+            || self.extras.as_deref().is_some_and(|e| {
+                e.bg_color.is_some()
+                    || e.underline_color.is_some()
+                    || e.link.is_some()
+                    || e.spoiler_id.is_some()
+            })
     }
 }
 
@@ -134,40 +314,40 @@ impl RichText {
 
     pub fn push_bold(&mut self, s: &str) -> &mut Self {
         let mut span = RichSpan::new(0..0);
-        span.weight = Some(700);
+        span.set_weight(Some(700));
         self.push_span(s, span)
     }
 
     pub fn push_italic(&mut self, s: &str) -> &mut Self {
         let mut span = RichSpan::new(0..0);
-        span.italic = true;
+        span.set_italic(true);
         self.push_span(s, span)
     }
 
     pub fn push_code(&mut self, s: &str) -> &mut Self {
         let mut span = RichSpan::new(0..0);
-        span.monospace = true;
-        span.code_pill = true;
+        span.set_monospace(true);
+        span.set_code_pill(true);
         self.push_span(s, span)
     }
 
     pub fn push_strike(&mut self, s: &str) -> &mut Self {
         let mut span = RichSpan::new(0..0);
-        span.strikethrough = true;
+        span.set_strikethrough(true);
         self.push_span(s, span)
     }
 
     pub fn push_link(&mut self, label: &str, url: impl Into<String>) -> &mut Self {
         let mut span = RichSpan::new(0..0);
-        span.link = Some(url.into());
-        span.weight = Some(500);
+        span.set_link(Some(url.into()));
+        span.set_weight(Some(500));
         self.push_span(label, span)
     }
 
     pub fn push_spoiler(&mut self, secret: &str) -> &mut Self {
         let id = self.alloc_spoiler_id();
         let mut span = RichSpan::new(0..0);
-        span.spoiler_id = Some(id);
+        span.set_spoiler_id(Some(id));
         self.push_span(secret, span)
     }
 
@@ -177,11 +357,17 @@ impl RichText {
         id
     }
 
+    /// Returns `true` when any span carries an interactive hyperlink (fast O(1) null check per syntax token).
+    #[inline]
+    pub fn has_links(&self) -> bool {
+        self.spans.iter().any(|s| s.link().is_some())
+    }
+
     /// Returns the URL of the link span covering `byte_idx`, if any.
     pub fn link_at_byte(&self, byte_idx: usize) -> Option<&str> {
         self.spans.iter().rev().find_map(|s| {
             if byte_idx >= s.range.start && byte_idx < s.range.end {
-                s.link.as_deref()
+                s.link()
             } else {
                 None
             }
@@ -192,7 +378,7 @@ impl RichText {
     pub fn spoiler_at_byte(&self, byte_idx: usize) -> Option<u32> {
         self.spans.iter().rev().find_map(|s| {
             if byte_idx >= s.range.start && byte_idx < s.range.end {
-                s.spoiler_id
+                s.spoiler_id()
             } else {
                 None
             }
@@ -210,7 +396,7 @@ impl RichText {
         let mut cur = lo;
         while cur < hi {
             if let Some(sp) = self.spans.iter().find(|s| {
-                s.spoiler_id
+                s.spoiler_id()
                     .is_some_and(|id| !revealed_spoilers.contains(&id))
                     && cur >= s.range.start
                     && cur < s.range.end
@@ -222,7 +408,7 @@ impl RichText {
                     .spans
                     .iter()
                     .filter(|s| {
-                        s.spoiler_id
+                        s.spoiler_id()
                             .is_some_and(|id| !revealed_spoilers.contains(&id))
                             && s.range.start > cur
                             && s.range.start < hi
@@ -333,32 +519,32 @@ impl TextEngine {
                 continue;
             }
             let r = span.range.clone();
-            if let Some(w) = span.weight {
+            if let Some(w) = span.weight() {
                 builder.push(
                     StyleProperty::FontWeight(FontWeight::new(f32::from(w))),
                     r.clone(),
                 );
             }
-            if span.italic {
+            if span.italic() {
                 builder.push(StyleProperty::FontStyle(FontStyle::Italic), r.clone());
             }
-            if span.monospace {
+            if span.monospace() {
                 builder.push(
                     StyleProperty::FontFamily(FontFamily::Source(Cow::Borrowed(mono_family))),
                     r.clone(),
                 );
                 builder.push(
-                    StyleProperty::FontSize(span.font_size.unwrap_or(base_style.size * 0.90)),
+                    StyleProperty::FontSize(span.font_size().unwrap_or(base_style.size * 0.90)),
                     r.clone(),
                 );
-            } else if let Some(sz) = span.font_size {
+            } else if let Some(sz) = span.font_size() {
                 builder.push(StyleProperty::FontSize(sz), r.clone());
             }
-            let span_color = if let Some(c) = span.color {
+            let span_color = if let Some(c) = span.color() {
                 Some(c)
-            } else if span.link.is_some() {
+            } else if span.link().is_some() {
                 Some(palette.link)
-            } else if span.code_pill {
+            } else if span.code_pill() {
                 Some(palette.code_fg)
             } else {
                 None
@@ -417,42 +603,46 @@ impl TextEngine {
         palette: &RichTextPalette,
         display_list: &mut DisplayList,
     ) {
-        // Pre-classify active decoration categories in a single O(spans) scan so the
-        // glyph pass and decoration passes do zero redundant work when categories are absent.
+        // Fast-path check: 99% of syntax-highlighted code lines carry ONLY foreground colors/weights
+        // with zero pills, backgrounds, underlines, links, or spoilers -> zero heap allocations!
+        let has_any_deco = rich.spans.iter().any(RichSpan::has_decorations);
+
         let mut code_pill_indices: Vec<usize> = Vec::new();
         let mut bg_indices: Vec<usize> = Vec::new();
         let mut deco_indices: Vec<usize> = Vec::new();
         let mut unrevealed_spoilers: Vec<Range<usize>> = Vec::new();
         let mut hovered_link_ranges: Vec<Range<usize>> = Vec::new();
 
-        for (idx, span) in rich.spans.iter().enumerate() {
-            if span.range.start >= span.range.end {
-                continue;
-            }
-            if span.code_pill {
-                code_pill_indices.push(idx);
-            }
-            if span.bg_color.is_some() {
-                bg_indices.push(idx);
-            }
-            let is_unrevealed_spoiler = span
-                .spoiler_id
-                .is_some_and(|id| !revealed_spoilers.contains(&id));
-            if is_unrevealed_spoiler {
-                unrevealed_spoilers.push(span.range.clone());
-                deco_indices.push(idx);
-            } else {
-                if span.underline
-                    || span.underline_color.is_some()
-                    || span.link.is_some()
-                    || span.strikethrough
-                {
-                    deco_indices.push(idx);
+        if has_any_deco {
+            for (idx, span) in rich.spans.iter().enumerate() {
+                if span.range.start >= span.range.end || !span.has_decorations() {
+                    continue;
                 }
-                if let Some(hl) = hovered_link
-                    && span.link.as_deref() == Some(hl)
-                {
-                    hovered_link_ranges.push(span.range.clone());
+                if span.code_pill() {
+                    code_pill_indices.push(idx);
+                }
+                if span.bg_color().is_some() {
+                    bg_indices.push(idx);
+                }
+                let is_unrevealed_spoiler = span
+                    .spoiler_id()
+                    .is_some_and(|id| !revealed_spoilers.contains(&id));
+                if is_unrevealed_spoiler {
+                    unrevealed_spoilers.push(span.range.clone());
+                    deco_indices.push(idx);
+                } else {
+                    if span.underline()
+                        || span.underline_color().is_some()
+                        || span.link().is_some()
+                        || span.strikethrough()
+                    {
+                        deco_indices.push(idx);
+                    }
+                    if let Some(hl) = hovered_link
+                        && span.link() == Some(hl)
+                    {
+                        hovered_link_ranges.push(span.range.clone());
+                    }
                 }
             }
         }
@@ -484,7 +674,7 @@ impl TextEngine {
         if !bg_indices.is_empty() {
             sort_span_indices_if_needed(&mut bg_indices, &rich.spans);
             for_each_span_rect(shaped, rich, &bg_indices, fallback_line_h, |span_idx, r| {
-                if let Some(bg) = rich.spans[span_idx].bg_color {
+                if let Some(bg) = rich.spans[span_idx].bg_color() {
                     display_list.push_solid_quad(
                         Rect::new(origin.x + r.x(), origin.y + r.y(), r.width(), r.height()),
                         Corners::all(2.5),
@@ -636,7 +826,7 @@ impl TextEngine {
                 |span_idx, r| {
                     let span = &rich.spans[span_idx];
                     let is_unrevealed_spoiler = span
-                        .spoiler_id
+                        .spoiler_id()
                         .is_some_and(|id| !revealed_spoilers.contains(&id));
                     if is_unrevealed_spoiler {
                         let pill = Rect::new(
@@ -677,21 +867,21 @@ impl TextEngine {
                         }
                         return;
                     }
-                    let is_hovered_link =
-                        span.link.as_deref().is_some() && span.link.as_deref() == hovered_link;
-                    if span.underline || span.underline_color.is_some() || span.link.is_some() {
-                        let color = if let Some(uc) = span.underline_color {
+                    let is_hovered_link = span.link().is_some() && span.link() == hovered_link;
+                    if span.underline() || span.underline_color().is_some() || span.link().is_some()
+                    {
+                        let color = if let Some(uc) = span.underline_color() {
                             uc
-                        } else if span.link.is_some() {
+                        } else if span.link().is_some() {
                             if is_hovered_link {
                                 palette.link_hover
                             } else {
                                 palette.link.with_alpha(0.55)
                             }
                         } else {
-                            span.color.unwrap_or(palette.text)
+                            span.color().unwrap_or(palette.text)
                         };
-                        let thickness = if span.underline_color.is_some() {
+                        let thickness = if span.underline_color().is_some() {
                             1.75
                         } else if is_hovered_link {
                             1.5
@@ -711,8 +901,8 @@ impl TextEngine {
                             0.0,
                         );
                     }
-                    if span.strikethrough {
-                        let color = span.color.unwrap_or(palette.text).with_alpha(0.8);
+                    if span.strikethrough() {
+                        let color = span.color().unwrap_or(palette.text).with_alpha(0.8);
                         display_list.push_solid_quad(
                             Rect::new(
                                 origin.x + r.x(),

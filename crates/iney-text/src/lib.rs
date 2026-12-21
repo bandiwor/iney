@@ -16,8 +16,8 @@ use iney_math::Color;
 
 pub use document::{
     CodeDocument, Cursor, Diagnostic, DiagnosticSeverity, HighlightSpan, MoveDir, SyntaxKind,
-    SyntaxLanguage, SyntaxPalette, highlight_iney_line, highlight_json_line, highlight_line,
-    highlight_rust_line, highlight_toml_line, line_to_rich_text,
+    SyntaxLanguage, SyntaxPalette, first_token_kind, highlight_iney_line, highlight_json_line,
+    highlight_line, highlight_rust_line, highlight_toml_line, line_to_rich_text,
 };
 pub use editor::TextEditor;
 pub use engine::TextEngine;

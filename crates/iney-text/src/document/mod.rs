@@ -10,14 +10,14 @@ mod navigation;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 
 use crate::{ShapedText, TextAlign, TextEngine, TextStyle, TextWrap};
 
 pub use highlight::{
-    SyntaxPalette, highlight_iney_line, highlight_json_line, highlight_line, highlight_rust_line,
-    highlight_toml_line, line_to_rich_text,
+    SyntaxPalette, first_token_kind, highlight_iney_line, highlight_json_line, highlight_line,
+    highlight_rust_line, highlight_toml_line, line_to_rich_text,
 };
 
 /// Cursor navigation direction for [`CodeDocument::move_cursors`].
@@ -175,10 +175,21 @@ pub struct Diagnostic {
     pub message: String,
 }
 
+/// Single contiguous byte replacement in pre-edit (`T0`) document coordinates.
 #[derive(Debug, Clone)]
-struct UndoSnapshot {
-    text: String,
-    cursors: Vec<Cursor>,
+pub(super) struct TextEdit {
+    pub(super) start: usize,
+    pub(super) removed: String,
+    pub(super) inserted: String,
+}
+
+/// Compact delta-compressed undo/redo entry (stores only changed bytes instead of cloning the
+/// entire file on every keystroke — 100x-10,000x smaller memory footprint).
+#[derive(Debug, Clone)]
+pub(super) struct UndoEntry {
+    pub(super) edits: Vec<TextEdit>,
+    pub(super) before_cursors: Vec<Cursor>,
+    pub(super) after_cursors: Vec<Cursor>,
 }
 
 const MAX_UNDO_DEPTH: usize = 256;
@@ -190,8 +201,8 @@ pub struct CodeDocument {
     /// Cumulative UTF-8 byte start of every line (`line_starts[0] == 0`, len >= 1).
     line_starts: Vec<usize>,
     cursors: Vec<Cursor>,
-    undo_stack: Vec<UndoSnapshot>,
-    redo_stack: Vec<UndoSnapshot>,
+    undo_stack: VecDeque<UndoEntry>,
+    redo_stack: VecDeque<UndoEntry>,
     version: u64,
     dirty_lines: Option<Range<usize>>,
     diagnostics: Vec<Diagnostic>,
@@ -227,8 +238,8 @@ impl CodeDocument {
             text,
             line_starts,
             cursors: vec![Cursor::caret(0)],
-            undo_stack: Vec::new(),
-            redo_stack: Vec::new(),
+            undo_stack: VecDeque::new(),
+            redo_stack: VecDeque::new(),
             version: 1,
             dirty_lines: Some(0..line_count),
             diagnostics: Vec::new(),
@@ -392,22 +403,37 @@ impl CodeDocument {
         &self.diagnostics
     }
 
+    /// Visits every diagnostic overlapping `line` without heap allocations (O(1) when empty).
+    #[inline]
+    pub fn for_each_diagnostic_on_line<'a>(
+        &'a self,
+        line: usize,
+        mut f: impl FnMut(&'a Diagnostic),
+    ) {
+        if self.diagnostics.is_empty() {
+            return;
+        }
+        let Some(range) = self.line_range(line) else {
+            return;
+        };
+        for d in &self.diagnostics {
+            let overlaps = if d.range.start == d.range.end {
+                d.range.start >= range.start && d.range.start <= range.end
+            } else {
+                d.range.start <= range.end && d.range.end > range.start
+            };
+            if overlaps {
+                f(d);
+            }
+        }
+    }
+
     /// Returns all diagnostics overlapping `line`.
     #[must_use]
     pub fn diagnostics_for_line(&self, line: usize) -> Vec<&Diagnostic> {
-        let Some(range) = self.line_range(line) else {
-            return Vec::new();
-        };
-        self.diagnostics
-            .iter()
-            .filter(|d| {
-                if d.range.start == d.range.end {
-                    d.range.start >= range.start && d.range.start <= range.end
-                } else {
-                    d.range.start <= range.end && d.range.end > range.start
-                }
-            })
-            .collect()
+        let mut out = Vec::new();
+        self.for_each_diagnostic_on_line(line, |d| out.push(d));
+        out
     }
 
     /// Returns and clears the dirty line range accumulated since the last incremental pass.
@@ -470,29 +496,101 @@ impl CodeDocument {
         lines
     }
 
-    fn push_undo(&mut self) {
+    pub(super) fn push_undo_entry(
+        &mut self,
+        edits: Vec<TextEdit>,
+        before_cursors: Vec<Cursor>,
+        after_cursors: Vec<Cursor>,
+    ) {
+        if edits.is_empty() {
+            return;
+        }
         self.redo_stack.clear();
         if self.undo_stack.len() >= MAX_UNDO_DEPTH {
-            self.undo_stack.remove(0);
+            self.undo_stack.pop_front();
         }
-        self.undo_stack.push(UndoSnapshot {
-            text: self.text.clone(),
-            cursors: self.cursors.clone(),
+        self.undo_stack.push_back(UndoEntry {
+            edits,
+            before_cursors,
+            after_cursors,
         });
     }
 
-    fn after_text_mutation(&mut self, dirty_from_line: usize) {
-        self.line_starts = compute_line_starts(&self.text);
+    /// Updates `line_starts`, `dirty_lines`, `line_cache`, `cursors`, and `version` incrementally
+    /// after `self.text` was mutated by `edits` (`is_undo == false`: applied `removed -> inserted`;
+    /// `is_undo == true`: applied `inserted -> removed`).
+    pub(super) fn finish_edits(&mut self, edits: &[TextEdit], first_line: usize, is_undo: bool) {
+        let newlines_changed = edits.iter().any(|e| {
+            e.removed.as_bytes().contains(&b'\n') || e.inserted.as_bytes().contains(&b'\n')
+        });
+
+        if !newlines_changed && edits.len() == 1 {
+            let e = &edits[0];
+            let delta = if is_undo {
+                (e.removed.len() as isize) - (e.inserted.len() as isize)
+            } else {
+                (e.inserted.len() as isize) - (e.removed.len() as isize)
+            };
+            if delta != 0 && first_line + 1 < self.line_starts.len() {
+                for s in &mut self.line_starts[first_line + 1..] {
+                    *s = (*s as isize + delta) as usize;
+                }
+            }
+        } else {
+            self.recompute_line_starts_from(first_line);
+        }
+
         self.normalize_cursors();
         self.version = self.version.wrapping_add(1);
         let total = self.line_starts.len();
-        let start = dirty_from_line.min(total);
+        let start = first_line.min(total);
+
+        let end = if newlines_changed {
+            self.line_cache.retain(|&idx, _| idx < start);
+            total
+        } else if edits.len() == 1 {
+            self.line_cache.remove(&start);
+            (start + 1).min(total)
+        } else {
+            // Compute inclusive last touched line in post-edit coordinates.
+            let last_end_byte = if is_undo {
+                edits
+                    .last()
+                    .map_or(0, |e| e.start.saturating_add(e.removed.len()))
+            } else {
+                let mut cum = 0_isize;
+                let mut end_b = 0_usize;
+                for e in edits {
+                    let s_now = ((e.start as isize) + cum).max(0) as usize;
+                    end_b = s_now.saturating_add(e.inserted.len());
+                    cum += (e.inserted.len() as isize) - (e.removed.len() as isize);
+                }
+                end_b
+            };
+            let last_line = self.byte_to_line_col(last_end_byte).0;
+            let excl_end = (last_line + 1).min(total);
+            self.line_cache
+                .retain(|&idx, _| idx < start || idx >= excl_end);
+            excl_end
+        };
+
         self.dirty_lines = Some(match self.dirty_lines.take() {
-            Some(prev) => prev.start.min(start)..total,
-            None => start..total,
+            Some(prev) => prev.start.min(start)..prev.end.max(end).min(total),
+            None => start..end,
         });
-        // Invalidate shaped cache only from the first mutated line onwards!
-        self.line_cache.retain(|&idx, _| idx < start);
+    }
+
+    fn recompute_line_starts_from(&mut self, from_line: usize) {
+        let keep = (from_line + 1).min(self.line_starts.len()).max(1);
+        self.line_starts.truncate(keep);
+        let base = self.line_starts[keep - 1];
+        if base < self.text.len() {
+            for (rel, b) in self.text.as_bytes()[base..].iter().enumerate() {
+                if *b == b'\n' {
+                    self.line_starts.push(base + rel + 1);
+                }
+            }
+        }
     }
 
     fn normalize_cursors(&mut self) {

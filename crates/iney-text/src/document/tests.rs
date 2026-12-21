@@ -153,8 +153,8 @@ fn ide_navigation_ctrl_d_indent_comment_and_find_replace() {
         Some(&search_range),
         &[(7..11, DiagnosticSeverity::Warning)],
     );
-    assert!(rich.spans.iter().any(|s| s.bg_color.is_some()));
-    assert!(rich.spans.iter().any(|s| s.underline_color.is_some()));
+    assert!(rich.spans.iter().any(|s| s.bg_color().is_some()));
+    assert!(rich.spans.iter().any(|s| s.underline_color().is_some()));
 }
 
 #[test]
@@ -195,4 +195,97 @@ fn edge_cases_backspace_line_merge_ctrl_d_wrap_unicode_find_and_toml_hex() {
         .find(|s| s.kind == SyntaxKind::Comment)
         .expect("comment span");
     assert_eq!(&toml_line[cmt_span.range.clone()], "# brand");
+}
+
+#[test]
+fn compact_rich_span_delta_undo_redo_all_ops_ascii_utf8_search_and_first_token_kind() {
+    assert_eq!(std::mem::size_of::<crate::RichSpan>(), 48);
+
+    // 1. Delta-compressed Undo/Redo must round-trip bit-for-bit across EVERY editing operation
+    // on a UTF-8 buffer containing Cyrillic and em-dashes.
+    let initial =
+        "/// Заголовок — test\nfn demo() {\n    let alpha = 1;\n    let alpha_two = alpha;\n}\n";
+    let mut doc = CodeDocument::new(initial);
+    let mut history = vec![initial.to_owned()];
+
+    // Single-cursor insert
+    doc.set_cursor(doc.line_col_to_byte(2, 4));
+    doc.insert_all("/*ok*/ ");
+    history.push(doc.text().to_owned());
+
+    // Auto-indent newline
+    doc.set_cursor(doc.line_range(1).unwrap().end);
+    doc.insert_newline_auto_indent();
+    history.push(doc.text().to_owned());
+
+    // Multi-line indent + outdent
+    doc.set_selection(doc.line_col_to_byte(2, 0), doc.line_col_to_byte(4, 10));
+    doc.indent_lines(4);
+    history.push(doc.text().to_owned());
+    doc.outdent_lines(4);
+    history.push(doc.text().to_owned());
+
+    // Toggle line comment on/off
+    doc.toggle_line_comment("//");
+    history.push(doc.text().to_owned());
+    doc.toggle_line_comment("//");
+    history.push(doc.text().to_owned());
+
+    // Duplicate lines
+    doc.set_cursor(doc.line_col_to_byte(3, 2));
+    doc.duplicate_lines();
+    history.push(doc.text().to_owned());
+
+    // Replace all (ASCII case-insensitive on UTF-8 buffer with Cyrillic & em-dash!)
+    let hits = doc.find_all("ALPHA", false);
+    assert!(hits.len() >= 3);
+    assert!(doc.replace_all("ALPHA", "beta", false) >= 3);
+    history.push(doc.text().to_owned());
+
+    // Backspace & delete
+    doc.set_cursor(doc.line_col_to_byte(3, 6));
+    doc.backspace_all();
+    history.push(doc.text().to_owned());
+    doc.delete_all();
+    history.push(doc.text().to_owned());
+
+    // Undo ALL steps back to exact initial text, verifying every intermediate snapshot!
+    for expected in history.iter().rev().skip(1) {
+        assert!(doc.undo());
+        assert_eq!(doc.text(), expected.as_str());
+    }
+    assert!(!doc.undo());
+
+    // Redo ALL steps back to final text, verifying every snapshot again!
+    for expected in history.iter().skip(1) {
+        assert!(doc.redo());
+        assert_eq!(doc.text(), expected.as_str());
+    }
+    assert!(!doc.redo());
+
+    // 2. Zero-alloc `first_token_kind` matches leading tokens across all supported languages.
+    assert_eq!(
+        first_token_kind(SyntaxLanguage::Rust, "  // comment"),
+        Some(SyntaxKind::Comment)
+    );
+    assert_eq!(
+        first_token_kind(SyntaxLanguage::Rust, "  pub fn main() {}"),
+        Some(SyntaxKind::Keyword)
+    );
+    assert_eq!(
+        first_token_kind(SyntaxLanguage::Rust, "  println!(\"hi\");"),
+        Some(SyntaxKind::Macro)
+    );
+    assert_eq!(
+        first_token_kind(SyntaxLanguage::Iney, "  gap: 8px"),
+        Some(SyntaxKind::Property)
+    );
+    assert_eq!(
+        first_token_kind(SyntaxLanguage::Json, "  \"key\": 1"),
+        Some(SyntaxKind::Property)
+    );
+    assert_eq!(
+        first_token_kind(SyntaxLanguage::Toml, "[package]"),
+        Some(SyntaxKind::Type)
+    );
 }

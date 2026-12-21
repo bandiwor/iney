@@ -1,10 +1,10 @@
-//! Atomic multi-cursor text editing, indentation, comments, search/replace, and Undo/Redo
-//! for [`CodeDocument`].
+//! Atomic multi-cursor text editing, indentation, comments, search/replace, and delta-compressed
+//! Undo/Redo for [`CodeDocument`].
 
 use std::ops::Range;
 
 use super::{
-    CodeDocument, Cursor, UndoSnapshot, clamp_boundary, next_char_boundary, prev_char_boundary,
+    CodeDocument, Cursor, TextEdit, clamp_boundary, next_char_boundary, prev_char_boundary,
 };
 
 impl CodeDocument {
@@ -21,12 +21,12 @@ impl CodeDocument {
     /// Inserts a newline at every cursor while preserving each line's leading indentation
     /// (adding an extra 4-space indent after `{`, `[`, or `(`).
     pub fn insert_newline_auto_indent(&mut self) {
-        self.push_undo();
         self.normalize_cursors();
+        let before_cursors = self.cursors.clone();
         let first_edit_byte = self.cursors.first().map_or(0, |c| c.start());
         let first_line = self.byte_to_line_col(first_edit_byte).0;
 
-        let mut insertions: Vec<(usize, usize, String)> = Vec::with_capacity(self.cursors.len());
+        let mut edits: Vec<TextEdit> = Vec::with_capacity(self.cursors.len());
         for c in &self.cursors {
             let start = c.start();
             let end = c.end();
@@ -48,15 +48,19 @@ impl CodeDocument {
             } else {
                 ""
             };
-            insertions.push((start, end, format!("\n{indent}{extra}")));
+            edits.push(TextEdit {
+                start,
+                removed: self.text[start..end].to_owned(),
+                inserted: format!("\n{indent}{extra}"),
+            });
         }
 
-        let mut deltas: Vec<(usize, usize, isize)> = Vec::with_capacity(insertions.len());
-        for (start, end, ins) in insertions.iter().rev() {
-            self.text.replace_range(*start..*end, ins);
-            let removed = end - start;
-            let delta = (ins.len() as isize) - (removed as isize);
-            deltas.push((*start, ins.len(), delta));
+        let mut deltas: Vec<(usize, usize, isize)> = Vec::with_capacity(edits.len());
+        for e in edits.iter().rev() {
+            self.text
+                .replace_range(e.start..(e.start + e.removed.len()), &e.inserted);
+            let delta = (e.inserted.len() as isize) - (e.removed.len() as isize);
+            deltas.push((e.start, e.inserted.len(), delta));
         }
         deltas.reverse();
 
@@ -66,7 +70,9 @@ impl CodeDocument {
             *cursor = Cursor::caret(new_pos);
             cumulative += delta;
         }
-        self.after_text_mutation(first_line);
+        self.finish_edits(&edits, first_line, false);
+        let after_cursors = self.cursors.clone();
+        self.push_undo_entry(edits, before_cursors, after_cursors);
     }
 
     /// Indents every line touched by any active cursor by `spaces` spaces (or inserts spaces
@@ -81,20 +87,29 @@ impl CodeDocument {
         if lines.is_empty() {
             return;
         }
-        self.push_undo();
+        let before_cursors = self.cursors.clone();
         let first_line = lines[0];
+        let mut edits: Vec<TextEdit> = Vec::with_capacity(lines.len());
         let mut shifts: Vec<(usize, usize)> = Vec::with_capacity(lines.len());
-        for &line in lines.iter().rev() {
+        for &line in &lines {
             let start = self.line_starts[line];
-            self.text.insert_str(start, &indent);
+            edits.push(TextEdit {
+                start,
+                removed: String::new(),
+                inserted: indent.clone(),
+            });
             shifts.push((start, indent.len()));
         }
-        shifts.reverse();
+        for e in edits.iter().rev() {
+            self.text.insert_str(e.start, &e.inserted);
+        }
         for c in &mut self.cursors {
             c.anchor += shift_offset_for_insertions(c.anchor, &shifts);
             c.head += shift_offset_for_insertions(c.head, &shifts);
         }
-        self.after_text_mutation(first_line);
+        self.finish_edits(&edits, first_line, false);
+        let after_cursors = self.cursors.clone();
+        self.push_undo_entry(edits, before_cursors, after_cursors);
     }
 
     /// Removes up to `spaces` leading spaces (or one leading `\t`) from every touched line.
@@ -122,16 +137,27 @@ impl CodeDocument {
         if removals.is_empty() {
             return;
         }
-        self.push_undo();
+        let before_cursors = self.cursors.clone();
         let first_line = lines[0];
-        for &(start, len) in removals.iter().rev() {
-            self.text.replace_range(start..(start + len), "");
+        let mut edits: Vec<TextEdit> = Vec::with_capacity(removals.len());
+        for &(start, len) in &removals {
+            edits.push(TextEdit {
+                start,
+                removed: self.text[start..(start + len)].to_owned(),
+                inserted: String::new(),
+            });
+        }
+        for e in edits.iter().rev() {
+            self.text
+                .replace_range(e.start..(e.start + e.removed.len()), "");
         }
         for c in &mut self.cursors {
             c.anchor = shift_offset_for_removals(c.anchor, &removals);
             c.head = shift_offset_for_removals(c.head, &removals);
         }
-        self.after_text_mutation(first_line);
+        self.finish_edits(&edits, first_line, false);
+        let after_cursors = self.cursors.clone();
+        self.push_undo_entry(edits, before_cursors, after_cursors);
     }
 
     /// Toggles `prefix` (e.g. `"//"` or `"#"`) line comments across all lines touched by cursors.
@@ -148,7 +174,8 @@ impl CodeDocument {
             trimmed.is_empty() || trimmed.starts_with(prefix)
         });
         let first_line = lines[0];
-        self.push_undo();
+        let before_cursors = self.cursors.clone();
+        let mut edits: Vec<TextEdit> = Vec::with_capacity(lines.len());
 
         if all_commented {
             let mut removals = Vec::new();
@@ -158,11 +185,22 @@ impl CodeDocument {
                 let rest = &s[ws..];
                 if let Some(after) = rest.strip_prefix(prefix) {
                     let extra_space = usize::from(after.starts_with(' '));
-                    removals.push((self.line_starts[line] + ws, prefix.len() + extra_space));
+                    let start = self.line_starts[line] + ws;
+                    let len = prefix.len() + extra_space;
+                    removals.push((start, len));
+                    edits.push(TextEdit {
+                        start,
+                        removed: self.text[start..(start + len)].to_owned(),
+                        inserted: String::new(),
+                    });
                 }
             }
-            for &(start, len) in removals.iter().rev() {
-                self.text.replace_range(start..(start + len), "");
+            if edits.is_empty() {
+                return;
+            }
+            for e in edits.iter().rev() {
+                self.text
+                    .replace_range(e.start..(e.start + e.removed.len()), "");
             }
             for c in &mut self.cursors {
                 c.anchor = shift_offset_for_removals(c.anchor, &removals);
@@ -174,17 +212,25 @@ impl CodeDocument {
             for &line in &lines {
                 let s = self.line_str(line).unwrap_or("");
                 let ws = s.len() - s.trim_start().len();
-                insertions.push((self.line_starts[line] + ws, insert_token.len()));
+                let start = self.line_starts[line] + ws;
+                insertions.push((start, insert_token.len()));
+                edits.push(TextEdit {
+                    start,
+                    removed: String::new(),
+                    inserted: insert_token.clone(),
+                });
             }
-            for &(start, _) in insertions.iter().rev() {
-                self.text.insert_str(start, &insert_token);
+            for e in edits.iter().rev() {
+                self.text.insert_str(e.start, &e.inserted);
             }
             for c in &mut self.cursors {
                 c.anchor += shift_offset_for_insertions(c.anchor, &insertions);
                 c.head += shift_offset_for_insertions(c.head, &insertions);
             }
         }
-        self.after_text_mutation(first_line);
+        self.finish_edits(&edits, first_line, false);
+        let after_cursors = self.cursors.clone();
+        self.push_undo_entry(edits, before_cursors, after_cursors);
     }
 
     /// Duplicates every line touched by active cursors directly underneath itself atomically.
@@ -194,25 +240,33 @@ impl CodeDocument {
             return;
         }
         let first_line = lines[0];
-        self.push_undo();
-        let mut insertions = Vec::new();
+        let before_cursors = self.cursors.clone();
+        let mut edits = Vec::with_capacity(lines.len());
+        let mut shifts = Vec::with_capacity(lines.len());
         for &line in &lines {
             if let Some(range) = self.line_range(line) {
                 let copy = format!("\n{}", &self.text[range.clone()]);
-                insertions.push((range.end, copy));
+                shifts.push((range.end, copy.len()));
+                edits.push(TextEdit {
+                    start: range.end,
+                    removed: String::new(),
+                    inserted: copy,
+                });
             }
         }
-        let mut shifts = Vec::with_capacity(insertions.len());
-        for (pos, copy) in insertions.iter().rev() {
-            self.text.insert_str(*pos, copy);
-            shifts.push((*pos, copy.len()));
+        if edits.is_empty() {
+            return;
         }
-        shifts.reverse();
+        for e in edits.iter().rev() {
+            self.text.insert_str(e.start, &e.inserted);
+        }
         for c in &mut self.cursors {
             c.anchor += shift_offset_for_insertions(c.anchor, &shifts);
             c.head += shift_offset_for_insertions(c.head, &shifts);
         }
-        self.after_text_mutation(first_line);
+        self.finish_edits(&edits, first_line, false);
+        let after_cursors = self.cursors.clone();
+        self.push_undo_entry(edits, before_cursors, after_cursors);
     }
 
     /// Finds all non-overlapping byte ranges matching `query` in the document.
@@ -229,6 +283,29 @@ impl CodeDocument {
                 let end = start + query.len();
                 matches.push(start..end);
                 offset = end;
+            }
+        } else if query.is_ascii() {
+            // Zero-allocation ASCII case-insensitive byte scan. Valid for ANY UTF-8 haystack
+            // because UTF-8 guarantees multi-byte sequences never contain ASCII bytes (`0x00..0x7F`).
+            let hay = self.text.as_bytes();
+            let needle = query.as_bytes();
+            let nlen = needle.len();
+            if nlen <= hay.len() {
+                let first_lo = needle[0].to_ascii_lowercase();
+                let first_hi = needle[0].to_ascii_uppercase();
+                let mut i = 0;
+                let limit = hay.len() - nlen;
+                while i <= limit {
+                    let b = hay[i];
+                    if (b == first_lo || b == first_hi)
+                        && hay[i + 1..i + nlen].eq_ignore_ascii_case(&needle[1..])
+                    {
+                        matches.push(i..i + nlen);
+                        i += nlen;
+                    } else {
+                        i += 1;
+                    }
+                }
             }
         } else {
             let q_chars: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
@@ -281,11 +358,22 @@ impl CodeDocument {
         let start = self.clamp_char_boundary(range.start);
         let end = self.clamp_char_boundary(range.end).max(start);
         let first_line = self.byte_to_line_col(start).0;
-        self.push_undo();
+        let before_cursors = self.cursors.clone();
+        let edit = TextEdit {
+            start,
+            removed: self.text[start..end].to_owned(),
+            inserted: replacement.to_owned(),
+        };
+        if edit.removed.is_empty() && edit.inserted.is_empty() {
+            return;
+        }
         self.text.replace_range(start..end, replacement);
         self.cursors.clear();
         self.cursors.push(Cursor::caret(start + replacement.len()));
-        self.after_text_mutation(first_line);
+        let edits = vec![edit];
+        self.finish_edits(&edits, first_line, false);
+        let after_cursors = self.cursors.clone();
+        self.push_undo_entry(edits, before_cursors, after_cursors);
     }
 
     /// Replaces all occurrences of `query` with `replacement` in one atomic undo entry.
@@ -297,53 +385,79 @@ impl CodeDocument {
         }
         let count = matches.len();
         let first_line = self.byte_to_line_col(matches[0].start).0;
-        self.push_undo();
-        for r in matches.iter().rev() {
-            self.text.replace_range(r.clone(), replacement);
+        let before_cursors = self.cursors.clone();
+        let mut edits = Vec::with_capacity(count);
+        for r in &matches {
+            edits.push(TextEdit {
+                start: r.start,
+                removed: self.text[r.clone()].to_owned(),
+                inserted: replacement.to_owned(),
+            });
+        }
+        for e in edits.iter().rev() {
+            self.text
+                .replace_range(e.start..(e.start + e.removed.len()), &e.inserted);
         }
         let end_pos = matches[0].start + replacement.len();
         self.cursors.clear();
         self.cursors
             .push(Cursor::caret(end_pos.min(self.text.len())));
-        self.after_text_mutation(first_line);
+        self.finish_edits(&edits, first_line, false);
+        let after_cursors = self.cursors.clone();
+        self.push_undo_entry(edits, before_cursors, after_cursors);
         count
     }
 
     /// Inserts `inserted` simultaneously at EVERY active cursor (replacing selections),
-    /// recording a single atomic undo entry.
+    /// recording a single atomic delta undo entry.
     pub fn insert_all(&mut self, inserted: &str) {
-        self.push_undo();
         self.normalize_cursors();
-
+        let before_cursors = self.cursors.clone();
         let first_edit_byte = self.cursors.first().map_or(0, |c| c.start());
         let first_line = self.byte_to_line_col(first_edit_byte).0;
 
-        // Apply edits back-to-front so earlier byte offsets stay valid while mutating `self.text`.
-        let mut deltas: Vec<(usize, usize, isize)> = Vec::with_capacity(self.cursors.len());
-        for c in self.cursors.iter().rev() {
+        let mut edits: Vec<TextEdit> = Vec::with_capacity(self.cursors.len());
+        let mut deltas: Vec<(usize, isize)> = Vec::with_capacity(self.cursors.len());
+        for c in &self.cursors {
             let start = c.start();
             let end = c.end();
-            self.text.replace_range(start..end, inserted);
-            let removed = end - start;
-            let delta = (inserted.len() as isize) - (removed as isize);
-            deltas.push((start, removed, delta));
+            let removed_len = end - start;
+            if removed_len > 0 || !inserted.is_empty() {
+                edits.push(TextEdit {
+                    start,
+                    removed: self.text[start..end].to_owned(),
+                    inserted: inserted.to_owned(),
+                });
+            }
+            let delta = (inserted.len() as isize) - (removed_len as isize);
+            deltas.push((start, delta));
         }
-        deltas.reverse();
+        if edits.is_empty() {
+            return;
+        }
+
+        // Apply edits back-to-front so earlier byte offsets stay valid while mutating `self.text`.
+        for e in edits.iter().rev() {
+            self.text
+                .replace_range(e.start..(e.start + e.removed.len()), &e.inserted);
+        }
 
         // Update every cursor position cumulatively left-to-right.
         let mut cumulative: isize = 0;
-        for (cursor, (orig_start, _removed, delta)) in self.cursors.iter_mut().zip(deltas) {
+        for (cursor, (orig_start, delta)) in self.cursors.iter_mut().zip(deltas) {
             let new_pos = ((orig_start as isize) + cumulative + (inserted.len() as isize)) as usize;
             *cursor = Cursor::caret(new_pos);
             cumulative += delta;
         }
-        self.after_text_mutation(first_line);
+        self.finish_edits(&edits, first_line, false);
+        let after_cursors = self.cursors.clone();
+        self.push_undo_entry(edits, before_cursors, after_cursors);
     }
 
     /// Deletes the active selection or the previous UTF-8 character at EVERY cursor atomically.
     pub fn backspace_all(&mut self) {
-        self.push_undo();
         self.normalize_cursors();
+        let before_cursors = self.cursors.clone();
 
         let mut ranges: Vec<Range<usize>> = Vec::with_capacity(self.cursors.len());
         for c in &self.cursors {
@@ -363,10 +477,22 @@ impl CodeDocument {
         let first_byte = merged.first().map_or(0, |r| r.start);
         let first_line = self.byte_to_line_col(first_byte).0;
 
-        for r in merged.iter().rev() {
+        let mut edits: Vec<TextEdit> = Vec::with_capacity(merged.len());
+        for r in &merged {
             if r.start < r.end {
-                self.text.replace_range(r.clone(), "");
+                edits.push(TextEdit {
+                    start: r.start,
+                    removed: self.text[r.clone()].to_owned(),
+                    inserted: String::new(),
+                });
             }
+        }
+        if edits.is_empty() {
+            return;
+        }
+        for e in edits.iter().rev() {
+            self.text
+                .replace_range(e.start..(e.start + e.removed.len()), "");
         }
 
         let mut new_cursors = Vec::with_capacity(merged.len());
@@ -377,13 +503,15 @@ impl CodeDocument {
             removed_so_far += r.end - r.start;
         }
         self.cursors = new_cursors;
-        self.after_text_mutation(first_line);
+        self.finish_edits(&edits, first_line, false);
+        let after_cursors = self.cursors.clone();
+        self.push_undo_entry(edits, before_cursors, after_cursors);
     }
 
     /// Deletes the active selection or the next UTF-8 character at EVERY cursor atomically.
     pub fn delete_all(&mut self) {
-        self.push_undo();
         self.normalize_cursors();
+        let before_cursors = self.cursors.clone();
         let first_byte = self.cursors.first().map_or(0, |c| c.start());
         let first_line = self.byte_to_line_col(first_byte).0;
 
@@ -399,10 +527,22 @@ impl CodeDocument {
             }
         }
         let merged = merge_ranges(ranges);
-        for r in merged.iter().rev() {
+        let mut edits: Vec<TextEdit> = Vec::with_capacity(merged.len());
+        for r in &merged {
             if r.start < r.end {
-                self.text.replace_range(r.clone(), "");
+                edits.push(TextEdit {
+                    start: r.start,
+                    removed: self.text[r.clone()].to_owned(),
+                    inserted: String::new(),
+                });
             }
+        }
+        if edits.is_empty() {
+            return;
+        }
+        for e in edits.iter().rev() {
+            self.text
+                .replace_range(e.start..(e.start + e.removed.len()), "");
         }
 
         let mut new_cursors = Vec::with_capacity(merged.len());
@@ -413,36 +553,48 @@ impl CodeDocument {
             removed_so_far += r.end - r.start;
         }
         self.cursors = new_cursors;
-        self.after_text_mutation(first_line);
+        self.finish_edits(&edits, first_line, false);
+        let after_cursors = self.cursors.clone();
+        self.push_undo_entry(edits, before_cursors, after_cursors);
     }
 
-    /// Reverts the last multi-cursor edit atomically.
+    /// Reverts the last multi-cursor edit atomically using compact forward delta replay.
     pub fn undo(&mut self) -> bool {
-        let Some(prev) = self.undo_stack.pop() else {
+        let Some(entry) = self.undo_stack.pop_back() else {
             return false;
         };
-        self.redo_stack.push(UndoSnapshot {
-            text: self.text.clone(),
-            cursors: self.cursors.clone(),
-        });
-        self.text = prev.text;
-        self.cursors = prev.cursors;
-        self.after_text_mutation(0);
+        let first_line = entry
+            .edits
+            .first()
+            .map_or(0, |e| self.byte_to_line_col(e.start).0);
+        // Applying recorded edits in forward ascending order restores `T1 -> T0` exactly:
+        // after step `i-1`, prefix `0..edits[i].start` is back to `T0`, so edit `i` sits at `edits[i].start`.
+        for e in &entry.edits {
+            self.text
+                .replace_range(e.start..(e.start + e.inserted.len()), &e.removed);
+        }
+        self.cursors.clone_from(&entry.before_cursors);
+        self.finish_edits(&entry.edits, first_line, true);
+        self.redo_stack.push_back(entry);
         true
     }
 
-    /// Reapplies the last undone multi-cursor edit atomically.
+    /// Reapplies the last undone multi-cursor edit atomically using reverse delta replay.
     pub fn redo(&mut self) -> bool {
-        let Some(next) = self.redo_stack.pop() else {
+        let Some(entry) = self.redo_stack.pop_back() else {
             return false;
         };
-        self.undo_stack.push(UndoSnapshot {
-            text: self.text.clone(),
-            cursors: self.cursors.clone(),
-        });
-        self.text = next.text;
-        self.cursors = next.cursors;
-        self.after_text_mutation(0);
+        let first_line = entry
+            .edits
+            .first()
+            .map_or(0, |e| self.byte_to_line_col(e.start).0);
+        for e in entry.edits.iter().rev() {
+            self.text
+                .replace_range(e.start..(e.start + e.removed.len()), &e.inserted);
+        }
+        self.cursors.clone_from(&entry.after_cursors);
+        self.finish_edits(&entry.edits, first_line, false);
+        self.undo_stack.push_back(entry);
         true
     }
 }
