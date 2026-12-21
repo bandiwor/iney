@@ -8,6 +8,7 @@ let ws_warn = ws.clone()
 let ws_diag_click = ws.clone()
 let ws_cursor = ws.clone()
 let ws_zoom = ws.clone()
+let auto_close_sig = ws.auto_close_pairs
 let font_sig = ws.editor_font_size
 let ws_lang = ws
 
@@ -81,6 +82,29 @@ col(w = 100%, role = footer, bg = @theme.get().surface)
                 trim_text_box = true,
                 color = @theme.get().text,
             )
+            row(
+                px = 5px,
+                h = 20px,
+                rounded = 4px,
+                align = center,
+                cursor = pointer,
+                role = button,
+                aria_label = "Toggle auto-close brackets and quotes",
+                tooltip = @t("actions.toggle_auto_close"),
+                tooltip_placement = top,
+                hover_bg = @theme.get().surface_hover,
+                @click = auto_close_sig.update(|v| *v = !*v),
+            )
+                text(
+                    "\"\"()",
+                    font_size = 11px,
+                    font_family = "monospace",
+                    trim_text_box = true,
+                    color = @{
+                        let t = theme.get();
+                        if auto_close_sig.get() { t.accent } else { t.text_muted.with_alpha(0.55) }
+                    },
+                )
             row(
                 px = 5px,
                 h = 20px,

@@ -121,6 +121,7 @@ pub struct Workspace {
     pub bottom_height: Signal<f32>,
     pub terminal: TerminalManager,
     pub show_minimap: Signal<bool>,
+    pub auto_close_pairs: Signal<bool>,
     pub editor_font_size: Signal<f32>,
     pub find_open: Signal<bool>,
     pub replace_open: Signal<bool>,
@@ -191,6 +192,7 @@ impl Workspace {
             bottom_height: create_signal(210.0),
             terminal: TerminalManager::new(owner_scope),
             show_minimap: create_signal(true),
+            auto_close_pairs: create_signal(true),
             editor_font_size: create_signal(DEFAULT_FONT_SIZE),
             find_open: create_signal(false),
             replace_open: create_signal(false),
@@ -841,6 +843,7 @@ impl Workspace {
         let title = format!("{} — Iney Studio (Detached)", entry.title);
         let ed = entry.editor.clone();
         let minimap_sig = self.show_minimap;
+        let auto_close_sig = self.auto_close_pairs;
         let font_sig = self.editor_font_size;
         let lang_label = entry.language.label();
         let display_sub = self.display_path(&entry.id);
@@ -851,6 +854,7 @@ impl Workspace {
             let cfg = CodeEditorConfig {
                 minimap_visible: Some(minimap_sig),
                 font_size_signal: Some(font_sig),
+                auto_close_signal: Some(auto_close_sig),
                 ..CodeEditorConfig::default()
             };
             let child_ctx_sc = child_ctx.clone();

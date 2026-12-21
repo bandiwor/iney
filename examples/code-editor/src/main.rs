@@ -93,6 +93,9 @@ fn hydrate_preferences(ws: &Workspace, store: &KvStore) {
     if let Some(m) = store.get::<bool>("show_minimap") {
         ws.show_minimap.set(m);
     }
+    if let Some(ac) = store.get::<bool>("auto_close_pairs") {
+        ws.auto_close_pairs.set(ac);
+    }
     if let Some(fsz) = store.get::<f64>("editor_font_size") {
         ws.editor_font_size
             .set((fsz as f32).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE));
@@ -103,6 +106,7 @@ fn persist_preferences(ws: &Workspace, store: KvStore) {
     let sw = ws.sidebar_width;
     let bh = ws.bottom_height;
     let mm = ws.show_minimap;
+    let ac = ws.auto_close_pairs;
     let fsz = ws.editor_font_size;
 
     let first_sw = std::cell::Cell::new(true);
@@ -127,6 +131,14 @@ fn persist_preferences(ws: &Workspace, store: KvStore) {
         let v = mm.get();
         if !first_mm.replace(false) {
             store_mm.set_deferred("show_minimap", &v);
+        }
+    });
+    let first_ac = std::cell::Cell::new(true);
+    let store_ac = store.clone();
+    create_effect(move || {
+        let v = ac.get();
+        if !first_ac.replace(false) {
+            store_ac.set_deferred("auto_close_pairs", &v);
         }
     });
     let first_fsz = std::cell::Cell::new(true);

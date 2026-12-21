@@ -95,6 +95,7 @@ pub fn build_center_stack(theme: Theme, ws: &Workspace, ctx: &AppContext) -> Vie
             let cfg = CodeEditorConfig {
                 minimap_visible: Some(ws_editor.show_minimap),
                 font_size_signal: Some(ws_editor.editor_font_size),
+                auto_close_signal: Some(ws_editor.auto_close_pairs),
                 ..CodeEditorConfig::default()
             };
             code_editor(theme, &buf.editor, cfg)

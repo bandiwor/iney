@@ -342,9 +342,17 @@ pub fn build_command_items(ws: &Workspace, ctx: &AppContext) -> Vec<CommandItem>
     let ws_mini = ws.clone();
     cmds.push(CommandItem::new(
         t("actions.toggle_minimap"),
-        cat_view,
+        cat_view.clone(),
         Some("Ctrl+M"),
         move || ws_mini.show_minimap.update(|v| *v = !*v),
+    ));
+
+    let ws_ac = ws.clone();
+    cmds.push(CommandItem::new(
+        t("actions.toggle_auto_close"),
+        cat_view,
+        None,
+        move || ws_ac.auto_close_pairs.update(|v| *v = !*v),
     ));
 
     let ctx_theme = ctx.clone();

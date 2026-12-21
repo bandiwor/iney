@@ -73,6 +73,7 @@
     "toggle_panel": "Toggle Bottom Panel",
     "toggle_terminal": "Toggle Integrated Terminal",
     "toggle_minimap": "Toggle Code Minimap",
+    "toggle_auto_close": "Toggle Auto-Close Brackets & Quotes",
     "zoom_in": "Zoom In Font",
     "zoom_out": "Zoom Out Font",
     "zoom_reset": "Reset Font Size",
