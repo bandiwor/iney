@@ -21,8 +21,9 @@ pub use buttons::{
     tool_button, tool_button_toggle,
 };
 pub use code_editor::{
-    CodeEditorConfig, CodeEditorState, DEFAULT_EDITOR_FONT_SIZE, EDITOR_FONT_ZOOM_STEP,
-    MAX_EDITOR_FONT_SIZE, MIN_EDITOR_FONT_SIZE, code_editor, syntax_palette_for_theme,
+    AutoClosePairsPlugin, CodeEditorConfig, CodeEditorPlugin, CodeEditorState,
+    DEFAULT_EDITOR_FONT_SIZE, EDITOR_FONT_ZOOM_STEP, MAX_EDITOR_FONT_SIZE, MIN_EDITOR_FONT_SIZE,
+    PluginAction, code_editor, syntax_palette_for_theme,
 };
 pub use data_table::{ColumnSort, DataTableState, TableColumn, data_table, data_table_async};
 pub use dnd::file_drop_zone;

@@ -9,6 +9,8 @@ use iney_platform::Key;
 use iney_reactive::{Signal, batch, create_signal};
 use iney_text::{CodeDocument, Diagnostic, DiagnosticSeverity, MoveDir, SyntaxLanguage};
 
+use super::plugin::{AutoClosePairsPlugin, CodeEditorPlugin, PluginAction};
+
 pub const DEFAULT_EDITOR_FONT_SIZE: f32 = 13.5;
 pub const MIN_EDITOR_FONT_SIZE: f32 = 6.0;
 pub const MAX_EDITOR_FONT_SIZE: f32 = 64.0;
@@ -42,6 +44,10 @@ pub struct CodeEditorConfig {
     pub minimap_visible: Option<Signal<bool>>,
     /// Optional shared workspace signal controlling editor font size (`Ctrl+-`, `Ctrl+=`, `Ctrl+0`).
     pub font_size_signal: Option<Signal<f32>>,
+    /// Enables the built-in [`AutoClosePairsPlugin`] (brackets & string quotes, smart Enter, paired Backspace).
+    pub auto_close_pairs: bool,
+    /// Optional shared workspace signal toggling [`AutoClosePairsPlugin`] live across all tabs/windows.
+    pub auto_close_signal: Option<Signal<bool>>,
     pub read_only: bool,
 }
 
@@ -55,6 +61,8 @@ impl Default for CodeEditorConfig {
             show_minimap: true,
             minimap_visible: None,
             font_size_signal: None,
+            auto_close_pairs: true,
+            auto_close_signal: None,
             read_only: false,
         }
     }
@@ -67,6 +75,7 @@ impl Default for CodeEditorConfig {
 #[derive(Clone)]
 pub struct CodeEditorState {
     doc: Rc<RefCell<CodeDocument>>,
+    plugins: Rc<RefCell<Vec<Rc<dyn CodeEditorPlugin>>>>,
     /// Bumps on any text, cursor, selection, search, or diagnostic change.
     pub version: Signal<u64>,
     /// Bumps strictly when buffer text mutates (ideal trigger for background/live diagnostics).
@@ -122,6 +131,7 @@ impl CodeEditorState {
         let lines = doc.line_count();
         Self {
             doc: Rc::new(RefCell::new(doc)),
+            plugins: Rc::new(RefCell::new(Vec::new())),
             version: create_signal(1_u64),
             content_version: create_signal(1_u64),
             cursor_version: create_signal(1_u64),
@@ -158,7 +168,31 @@ impl CodeEditorState {
         f(&borrowed)
     }
 
-    pub(super) fn with_doc_mut<R>(&self, f: impl FnOnce(&mut CodeDocument) -> R) -> R {
+    /// Attaches a custom [`CodeEditorPlugin`] to this editor buffer (replacing any existing plugin
+    /// with the same [`CodeEditorPlugin::id`]).
+    pub fn add_plugin(&self, plugin: impl CodeEditorPlugin + 'static) {
+        let plugin: Rc<dyn CodeEditorPlugin> = Rc::new(plugin);
+        let id = plugin.id();
+        let mut list = self.plugins.borrow_mut();
+        list.retain(|p| p.id() != id);
+        list.push(plugin);
+    }
+
+    /// Removes a previously attached [`CodeEditorPlugin`] by its [`CodeEditorPlugin::id`].
+    pub fn remove_plugin(&self, id: &str) -> bool {
+        let mut list = self.plugins.borrow_mut();
+        let before = list.len();
+        list.retain(|p| p.id() != id);
+        list.len() != before
+    }
+
+    /// Returns `true` if a custom [`CodeEditorPlugin`] with `id` is currently attached.
+    #[must_use]
+    pub fn has_plugin(&self, id: &str) -> bool {
+        self.plugins.borrow().iter().any(|p| p.id() == id)
+    }
+
+    pub(crate) fn with_doc_mut<R>(&self, f: impl FnOnce(&mut CodeDocument) -> R) -> R {
         let mut borrowed = self.doc.borrow_mut();
         f(&mut borrowed)
     }
@@ -625,8 +659,16 @@ impl CodeEditorState {
                 true
             }
             Key::Enter if !mods.ctrl && !mods.alt && !cfg.read_only => {
-                self.doc.borrow_mut().insert_newline_auto_indent();
-                self.after_content_mutation(true);
+                match self.run_plugins(cfg, |plugin, doc, lang| {
+                    plugin.on_enter(doc, lang, cfg.tab_spaces)
+                }) {
+                    PluginAction::MutatedText => self.after_content_mutation(true),
+                    PluginAction::MovedCursor => self.sync_cursor_only(true),
+                    PluginAction::Pass => {
+                        self.doc.borrow_mut().insert_newline_auto_indent();
+                        self.after_content_mutation(true);
+                    }
+                }
                 true
             }
             Key::Backspace if !mods.alt && !cfg.read_only => {
@@ -634,14 +676,26 @@ impl CodeEditorState {
                     let mut doc = self.doc.borrow_mut();
                     doc.move_cursors(MoveDir::WordLeft, true);
                     doc.backspace_all();
-                } else if self.language.get_untracked().uses_smart_indent_backspace()
-                    && cfg.tab_spaces > 1
-                {
-                    self.doc.borrow_mut().backspace_indent_aware(cfg.tab_spaces);
+                    drop(doc);
+                    self.after_content_mutation(true);
                 } else {
-                    self.doc.borrow_mut().backspace_all();
+                    match self.run_plugins(cfg, |plugin, doc, lang| {
+                        plugin.on_backspace(doc, lang, cfg.tab_spaces)
+                    }) {
+                        PluginAction::MutatedText => self.after_content_mutation(true),
+                        PluginAction::MovedCursor => self.sync_cursor_only(true),
+                        PluginAction::Pass => {
+                            if self.language.get_untracked().uses_smart_indent_backspace()
+                                && cfg.tab_spaces > 1
+                            {
+                                self.doc.borrow_mut().backspace_indent_aware(cfg.tab_spaces);
+                            } else {
+                                self.doc.borrow_mut().backspace_all();
+                            }
+                            self.after_content_mutation(true);
+                        }
+                    }
                 }
-                self.after_content_mutation(true);
                 true
             }
             Key::Delete if !mods.alt && !cfg.read_only => {
@@ -665,6 +719,23 @@ impl CodeEditorState {
                     && !t.is_empty()
                     && !t.chars().all(char::is_control)
                 {
+                    let mut chars = t.chars();
+                    let single_ch = chars.next().filter(|_| chars.next().is_none());
+                    if let Some(ch) = single_ch {
+                        match self.run_plugins(cfg, |plugin, doc, lang| {
+                            plugin.on_char_input(doc, lang, ch, cfg.tab_spaces)
+                        }) {
+                            PluginAction::MutatedText => {
+                                self.after_content_mutation(true);
+                                return true;
+                            }
+                            PluginAction::MovedCursor => {
+                                self.sync_cursor_only(true);
+                                return true;
+                            }
+                            PluginAction::Pass => {}
+                        }
+                    }
                     self.insert_text(t);
                     true
                 } else {
@@ -672,6 +743,33 @@ impl CodeEditorState {
                 }
             }
         }
+    }
+
+    fn run_plugins(
+        &self,
+        cfg: CodeEditorConfig,
+        mut call: impl FnMut(&dyn CodeEditorPlugin, &mut CodeDocument, SyntaxLanguage) -> PluginAction,
+    ) -> PluginAction {
+        let lang = self.language.get_untracked();
+        let custom: Vec<Rc<dyn CodeEditorPlugin>> = self.plugins.borrow().clone();
+        let mut doc = self.doc.borrow_mut();
+        for plugin in &custom {
+            let act = call(plugin.as_ref(), &mut doc, lang);
+            if act != PluginAction::Pass {
+                return act;
+            }
+        }
+        let auto_close_on = cfg
+            .auto_close_signal
+            .map_or(cfg.auto_close_pairs, Signal::get_untracked);
+        if auto_close_on && !custom.iter().any(|p| p.id() == "auto-close-pairs") {
+            let builtin = AutoClosePairsPlugin::new();
+            let act = call(&builtin, &mut doc, lang);
+            if act != PluginAction::Pass {
+                return act;
+            }
+        }
+        PluginAction::Pass
     }
 
     fn refresh_match_lines(

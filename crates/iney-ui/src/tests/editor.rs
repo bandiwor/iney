@@ -648,3 +648,145 @@ fn code_editor_minimap_syncs_short_file_fast_wheel_ctrl_scroll_zoom_and_wide_ran
     app.render_frame().expect("min zoom 6px");
     assert!((font_sig.get() - 6.0).abs() < 0.1);
 }
+
+#[test]
+fn code_editor_auto_close_brackets_quotes_plugin_and_custom_plugin_api() {
+    use iney_core::{KeyContext, KeyEvent};
+    use iney_platform::{Key, Modifiers};
+    use iney_reactive::{create_signal, reset_runtime};
+    use iney_text::{CodeDocument, Cursor, SyntaxLanguage};
+
+    struct ArrowShortcutPlugin;
+    impl CodeEditorPlugin for ArrowShortcutPlugin {
+        fn id(&self) -> &'static str {
+            "arrow-test"
+        }
+
+        fn on_char_input(
+            &self,
+            doc: &mut CodeDocument,
+            _lang: SyntaxLanguage,
+            ch: char,
+            _tab_spaces: usize,
+        ) -> PluginAction {
+            if ch == '>' && doc.text().ends_with('-') {
+                doc.insert_all("> ");
+                return PluginAction::MutatedText;
+            }
+            PluginAction::Pass
+        }
+    }
+
+    reset_runtime();
+    let auto_sig = create_signal(true);
+    let cfg = CodeEditorConfig {
+        auto_close_signal: Some(auto_sig),
+        ..CodeEditorConfig::default()
+    };
+    let send_char = |st: &CodeEditorState, ch: char| {
+        let mut buf = [0_u8; 4];
+        let txt = ch.encode_utf8(&mut buf);
+        let ev = KeyEvent {
+            key: Key::Character(ch),
+            modifiers: Modifiers::default(),
+            text: Some(txt),
+            clipboard_in: None,
+        };
+        let mut kctx = KeyContext::default();
+        assert!(st.handle_key_event(&ev, &mut kctx, cfg));
+    };
+    let send_key = |st: &CodeEditorState, key: Key| {
+        let ev = KeyEvent {
+            key,
+            modifiers: Modifiers::default(),
+            text: None,
+            clipboard_in: None,
+        };
+        let mut kctx = KeyContext::default();
+        assert!(st.handle_key_event(&ev, &mut kctx, cfg));
+    };
+
+    // 1. Rust: auto-close `()`, `{}`, `""`, overtype closing `)` & `"`, smart Enter `{|}`,
+    //    paired Backspace `(|)`, and NEVER auto-close `'` so `'a` lifetimes stay clean!
+    let rs = CodeEditorState::new("fn main", SyntaxLanguage::Rust);
+    rs.jump_to_byte(7);
+    send_char(&rs, '(');
+    assert_eq!(rs.text(), "fn main()");
+    assert_eq!(rs.cursor_line_col.get(), (1, 9));
+    // Overtype closing `)` skips past it cleanly instead of duplicating `))`.
+    send_char(&rs, ')');
+    assert_eq!(rs.text(), "fn main()");
+    assert_eq!(rs.cursor_line_col.get(), (1, 10));
+
+    rs.insert_text(" ");
+    send_char(&rs, '{');
+    assert_eq!(rs.text(), "fn main() {}");
+    // Smart Enter between `{|}` expands cleanly into 3 indented lines!
+    send_key(&rs, Key::Enter);
+    assert_eq!(rs.text(), "fn main() {\n    \n}");
+    assert_eq!(rs.cursor_line_col.get(), (2, 5));
+
+    // Double quotes auto-close + skip-over + paired Backspace!
+    send_char(&rs, '"');
+    assert_eq!(rs.text(), "fn main() {\n    \"\"\n}");
+    send_key(&rs, Key::Backspace);
+    assert_eq!(rs.text(), "fn main() {\n    \n}");
+    assert!(rs.undo());
+    assert_eq!(rs.text(), "fn main() {\n    \"\"\n}");
+    send_char(&rs, 'h');
+    send_char(&rs, 'i');
+    send_char(&rs, '"');
+    assert_eq!(rs.text(), "fn main() {\n    \"hi\"\n}");
+
+    // Rust lifetime `'a` must NOT auto-insert a stray closing single quote!
+    let lt = CodeEditorState::new("fn f<", SyntaxLanguage::Rust);
+    lt.jump_to_byte(5);
+    send_char(&lt, '\'');
+    send_char(&lt, 'a');
+    assert_eq!(lt.text(), "fn f<'a");
+
+    // 2. C (.c/.h): BOTH `"` strings and `'` char literals auto-close cleanly!
+    let c_st = CodeEditorState::new("char ch = ", SyntaxLanguage::C);
+    c_st.jump_to_byte(10);
+    send_char(&c_st, '\'');
+    assert_eq!(c_st.text(), "char ch = ''");
+    send_char(&c_st, '0');
+    send_char(&c_st, '\'');
+    assert_eq!(c_st.text(), "char ch = '0'");
+
+    // 3. Multi-cursor selection wrapping: typing `"` then `(` wraps BOTH selections atomically!
+    let wrap = CodeEditorState::new("alpha\nbeta", SyntaxLanguage::Rust);
+    wrap.with_doc_mut(|doc| {
+        doc.set_selection(0, 5);
+        doc.add_cursor(Cursor::new(6, 10));
+    });
+    send_char(&wrap, '"');
+    assert_eq!(wrap.text(), "\"alpha\"\n\"beta\"");
+    send_char(&wrap, '(');
+    assert_eq!(wrap.text(), "\"(alpha)\"\n\"(beta)\"");
+    assert!(wrap.undo());
+    assert_eq!(wrap.text(), "\"alpha\"\n\"beta\"");
+
+    // 4. Unbalanced closing bracket is NOT skipped (`foo(bar(x|)` + `)` inserts missing `)`!).
+    let unbal = CodeEditorState::new("foo(bar(x)", SyntaxLanguage::Rust);
+    unbal.jump_to_byte(9); // right before `)`
+    send_char(&unbal, ')');
+    assert_eq!(unbal.text(), "foo(bar(x))");
+
+    // 5. Reactive toggle disables built-in AutoClosePairsPlugin live!
+    auto_sig.set(false);
+    let off = CodeEditorState::new("", SyntaxLanguage::Rust);
+    send_char(&off, '(');
+    send_char(&off, '"');
+    assert_eq!(off.text(), "(\"");
+
+    // 6. Custom CodeEditorPlugin can be attached and removed dynamically!
+    let custom = CodeEditorState::new("-", SyntaxLanguage::Rust);
+    custom.jump_to_byte(1);
+    custom.add_plugin(ArrowShortcutPlugin);
+    assert!(custom.has_plugin("arrow-test"));
+    send_char(&custom, '>');
+    assert_eq!(custom.text(), "-> ");
+    assert!(custom.remove_plugin("arrow-test"));
+    assert!(!custom.has_plugin("arrow-test"));
+}

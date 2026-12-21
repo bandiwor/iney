@@ -11,6 +11,7 @@
 //! - Cached `OKLCH` [`SyntaxPalette`] and cached `Canvas` minimap (`0` re-lexing while scrolling).
 
 mod minimap;
+mod plugin;
 mod state;
 
 use std::cell::Cell;
@@ -29,6 +30,7 @@ use iney_text::{
     line_to_rich_text,
 };
 
+pub use plugin::{AutoClosePairsPlugin, CodeEditorPlugin, PluginAction};
 pub use state::{
     CodeEditorConfig, CodeEditorState, DEFAULT_EDITOR_FONT_SIZE, EDITOR_FONT_ZOOM_STEP,
     MAX_EDITOR_FONT_SIZE, MIN_EDITOR_FONT_SIZE, gutter_width_for_font, line_height_for_font,
