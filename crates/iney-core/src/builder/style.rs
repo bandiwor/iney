@@ -425,4 +425,10 @@ impl View {
         self.semantics.set_disabled(yes);
         self
     }
+
+    /// Marks this view inert (pointer hit-test passthrough and excluded from focus/accessibility).
+    pub fn inert(mut self, yes: bool) -> Self {
+        self.semantics.set_inert(yes);
+        self
+    }
 }

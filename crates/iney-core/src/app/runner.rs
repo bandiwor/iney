@@ -258,7 +258,6 @@ pub(crate) fn run_desktop_loop<H: DesktopHost, S>(
                     if let Some(win) = windows.iter_mut().find(|w| w.id == window) {
                         win.scene.handle_pointer_leave();
                         host.set_cursor(window, win.scene.cursor_shape());
-                        win.dirty = true;
                     }
                 }
                 PlatformEvent::CloseRequested { window } => {

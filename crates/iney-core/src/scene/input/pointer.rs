@@ -58,84 +58,105 @@ impl Scene {
         }
 
         let next = self.hit_test(pos);
-        let next_chain = self.ancestor_chain(next);
-
-        if next_chain != self.hovered_chain {
-            let old_chain = std::mem::replace(&mut self.hovered_chain, next_chain);
-            let mut leave_cbs = Vec::new();
-            for &old_id in &old_chain {
-                if !self.hovered_chain.contains(&old_id)
-                    && let Some(n) = self.node_mut(old_id)
-                {
-                    n.interaction.set_hovered(false);
-                    if let NodeContent::RichText(data) = &mut n.content
-                        && data.hovered_link.take().is_some()
+        if next != self.hovered_chain.first().copied() {
+            let next_chain = self.ancestor_chain(next);
+            if next_chain != self.hovered_chain {
+                let old_chain = std::mem::replace(&mut self.hovered_chain, next_chain);
+                let mut visual_change = false;
+                let mut leave_cbs = Vec::new();
+                for &old_id in &old_chain {
+                    if !self.hovered_chain.contains(&old_id)
+                        && let Some(n) = self.node_mut(old_id)
                     {
-                        n.dirty.insert(DirtyFlags::PAINT);
-                    }
-                    if let Some(cb) = n.rare.as_deref().and_then(|r| r.on_hover.clone()) {
-                        leave_cbs.push((old_id, cb));
-                    }
-                }
-            }
-            let entered: Vec<NodeId> = self
-                .hovered_chain
-                .iter()
-                .copied()
-                .filter(|id| !old_chain.contains(id))
-                .collect();
-            let mut enter_cbs = Vec::new();
-            for new_id in entered {
-                if let Some(n) = self.node_mut(new_id) {
-                    n.interaction.set_hovered(true);
-                    if let Some(cb) = n.rare.as_deref().and_then(|r| r.on_hover.clone()) {
-                        enter_cbs.push((new_id, cb));
+                        n.interaction.set_hovered(false);
+                        if n.rare.as_deref().is_some_and(|r| r.hover_bg.is_some()) {
+                            n.dirty.insert(DirtyFlags::PAINT);
+                            visual_change = true;
+                        }
+                        if let NodeContent::RichText(data) = &mut n.content
+                            && data.hovered_link.take().is_some()
+                        {
+                            n.dirty.insert(DirtyFlags::PAINT);
+                            visual_change = true;
+                        }
+                        if let Some(cb) = n.rare.as_deref().and_then(|r| r.on_hover.clone()) {
+                            leave_cbs.push((old_id, cb));
+                        }
                     }
                 }
+                let entered: Vec<NodeId> = self
+                    .hovered_chain
+                    .iter()
+                    .copied()
+                    .filter(|id| !old_chain.contains(id))
+                    .collect();
+                let mut enter_cbs = Vec::new();
+                for new_id in entered {
+                    if let Some(n) = self.node_mut(new_id) {
+                        n.interaction.set_hovered(true);
+                        if n.rare.as_deref().is_some_and(|r| r.hover_bg.is_some()) {
+                            n.dirty.insert(DirtyFlags::PAINT);
+                            visual_change = true;
+                        }
+                        if let Some(cb) = n.rare.as_deref().and_then(|r| r.on_hover.clone()) {
+                            enter_cbs.push((new_id, cb));
+                        }
+                    }
+                }
+                for (id, cb) in leave_cbs {
+                    self.run_in_node_scope(id, || cb(false));
+                }
+                for (id, cb) in enter_cbs {
+                    self.run_in_node_scope(id, || cb(true));
+                }
+                self.cursor_shape = self.resolve_cursor_for_chain(&self.hovered_chain);
+                if visual_change {
+                    self.needs_redraw = true;
+                }
             }
-            for (id, cb) in leave_cbs {
-                self.run_in_node_scope(id, || cb(false));
-            }
-            for (id, cb) in enter_cbs {
-                self.run_in_node_scope(id, || cb(true));
-            }
-            self.cursor_shape = self.resolve_cursor_for_chain(&self.hovered_chain);
-            self.needs_redraw = true;
         }
 
-        // Update hovered link & cursor dynamically while moving within a RichText paragraph.
+        // Update hovered link & cursor dynamically ONLY when moving within a RichText containing links.
         if let Some(hit_id) = next {
-            let rect = self.rect_unchecked(hit_id);
-            let local_hit_pos = self.world_to_local(hit_id, pos);
-            let link_changed = if let Some(n) = self.node_mut(hit_id)
-                && let NodeContent::RichText(data) = &mut n.content
-            {
-                let next_link = data.cached.as_ref().and_then(|shaped| {
-                    let local = Point::new(
-                        local_hit_pos.x - (rect.left() + n.style.padding.left),
-                        local_hit_pos.y - (rect.top() + n.style.padding.top),
-                    );
-                    let idx = shaped.hit_byte_index(
-                        &data.rich.text,
-                        local,
-                        data.style.size * data.style.line_height,
-                    );
-                    data.rich.link_at_byte(idx).map(str::to_owned)
-                });
-                if data.hovered_link == next_link {
-                    false
+            let needs_link_check = self.node(hit_id).is_some_and(|n| {
+                if let NodeContent::RichText(data) = &n.content {
+                    data.hovered_link.is_some() || data.rich.has_links()
                 } else {
-                    data.hovered_link = next_link;
-                    n.dirty.insert(DirtyFlags::PAINT);
-                    true
+                    false
                 }
-            } else {
-                false
-            };
-            let resolved = self.resolve_cursor_for_chain(&self.hovered_chain);
-            if link_changed || resolved != self.cursor_shape {
-                self.cursor_shape = resolved;
-                self.needs_redraw = true;
+            });
+            if needs_link_check {
+                let rect = self.rect_unchecked(hit_id);
+                let local_hit_pos = self.world_to_local(hit_id, pos);
+                let link_changed = if let Some(n) = self.node_mut(hit_id)
+                    && let NodeContent::RichText(data) = &mut n.content
+                {
+                    let next_link = data.cached.as_ref().and_then(|shaped| {
+                        let local = Point::new(
+                            local_hit_pos.x - (rect.left() + n.style.padding.left),
+                            local_hit_pos.y - (rect.top() + n.style.padding.top),
+                        );
+                        let idx = shaped.hit_byte_index(
+                            &data.rich.text,
+                            local,
+                            data.style.size * data.style.line_height,
+                        );
+                        data.rich.link_at_byte(idx).map(str::to_owned)
+                    });
+                    if data.hovered_link == next_link {
+                        false
+                    } else {
+                        data.hovered_link = next_link;
+                        n.dirty.insert(DirtyFlags::PAINT);
+                        true
+                    }
+                } else {
+                    false
+                };
+                if link_changed {
+                    self.cursor_shape = self.resolve_cursor_for_chain(&self.hovered_chain);
+                    self.needs_redraw = true;
+                }
             }
         }
     }
@@ -147,14 +168,20 @@ impl Scene {
             return;
         }
         let old_chain = std::mem::take(&mut self.hovered_chain);
+        let mut visual_change = false;
         let mut leave_cbs = Vec::new();
         for old_id in old_chain {
             if let Some(n) = self.node_mut(old_id) {
                 n.interaction.set_hovered(false);
+                if n.rare.as_deref().is_some_and(|r| r.hover_bg.is_some()) {
+                    n.dirty.insert(DirtyFlags::PAINT);
+                    visual_change = true;
+                }
                 if let NodeContent::RichText(data) = &mut n.content
                     && data.hovered_link.take().is_some()
                 {
                     n.dirty.insert(DirtyFlags::PAINT);
+                    visual_change = true;
                 }
                 if let Some(cb) = n.rare.as_deref().and_then(|r| r.on_hover.clone()) {
                     leave_cbs.push((old_id, cb));
@@ -167,7 +194,9 @@ impl Scene {
         if self.drag_capture_node.is_none() && self.active_ui_drag.is_none() {
             self.cursor_shape = CursorShape::Default;
         }
-        self.needs_redraw = true;
+        if visual_change {
+            self.needs_redraw = true;
+        }
     }
 
     fn handle_drag_capture_move(&mut self, cap_id: NodeId, pos: Point) -> bool {

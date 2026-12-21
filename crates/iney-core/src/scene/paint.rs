@@ -341,13 +341,17 @@ impl Scene {
 
             if let Some(brush) = override_bg {
                 match brush {
-                    Brush::Solid(c) => list.push_solid_quad(
-                        rect,
-                        style.corners,
-                        *c,
-                        effective_border_color,
-                        effective_border_w,
-                    ),
+                    Brush::Solid(c) => {
+                        if c.a > 0.001 || effective_border_w > 0.01 {
+                            list.push_solid_quad(
+                                rect,
+                                style.corners,
+                                *c,
+                                effective_border_color,
+                                effective_border_w,
+                            );
+                        }
+                    }
                     Brush::LinearGradient(g) => list.push_quad(Quad {
                         bounds: rect,
                         corners: style.corners,
@@ -365,7 +369,7 @@ impl Scene {
                         border_color: effective_border_color,
                         border_width: effective_border_w,
                     });
-                } else {
+                } else if style.bg_color.a > 0.001 || effective_border_w > 0.01 {
                     list.push_solid_quad(
                         rect,
                         style.corners,

@@ -640,3 +640,82 @@ fn repeatable_zoom_keys_on_wheel_focus_hover_chaining_and_centered_anchors() {
     app.press_key(Key::Tab, Modifiers::default(), None);
     assert!(kb_focused.get());
 }
+
+#[test]
+fn static_hover_skips_spurious_redraws_and_selective_virtual_refresh_rebuilds_only_dirty_slots() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use crate::virtual_list;
+
+    reset_runtime();
+    let dirty_indices = create_signal((0_u64, Vec::<usize>::new()));
+    let scroll_to = create_signal(None::<usize>);
+    let builds = Rc::new(Cell::new(0_usize));
+    let builds_cb = Rc::clone(&builds);
+
+    let mut app = HeadlessApp::new(320, 240, 1.0, Color::BLACK, move |_, _| {
+        col()
+            .w_full()
+            .h_full()
+            .child(
+                row()
+                    .w_full()
+                    .h(32.0)
+                    .hover_bg(Color::from_srgb(0.2, 0.3, 0.4, 1.0))
+                    .child(text("Hoverable")),
+            )
+            .child(
+                virtual_list(50, 20.0, false, move |idx| {
+                    builds_cb.set(builds_cb.get() + 1);
+                    row().w_full().h(20.0).child(text(format!("row {idx}")))
+                })
+                .w_full()
+                .flex_grow(1.0)
+                .gap(0.0)
+                .bind_virtual_refresh_indices(dirty_indices)
+                .bind_virtual_scroll_to(scroll_to),
+            )
+    });
+    app.render_frame().expect("initial frame");
+    let _ = app.scene_mut().take_needs_redraw();
+
+    // 1. Sweeping across static virtual rows (no `hover_bg`, no `on_hover`, no links)
+    // must trigger ZERO spurious redraws!
+    for i in 0..8 {
+        app.scene_mut()
+            .handle_pointer_move(Point::new(80.0, 42.0 + (i as f32) * 20.0));
+        assert!(
+            !app.scene_mut().take_needs_redraw(),
+            "moving across static row {i} must not trigger a spurious GPU frame"
+        );
+    }
+    app.scene_mut().handle_pointer_leave();
+    assert!(
+        !app.scene_mut().take_needs_redraw(),
+        "leaving window from static nodes must not trigger a spurious GPU frame"
+    );
+
+    // 2. Entering and leaving a `hover_bg` node MUST trigger a redraw!
+    app.scene_mut().handle_pointer_move(Point::new(40.0, 16.0));
+    assert!(app.scene_mut().take_needs_redraw());
+    app.scene_mut().handle_pointer_leave();
+    assert!(app.scene_mut().take_needs_redraw());
+
+    // 3. `bind_virtual_refresh_indices` rebuilds ONLY the dirty slot(s) and keeps all others mounted.
+    let builds_before = builds.get();
+    dirty_indices.set((1, vec![2]));
+    app.render_frame().expect("after selective refresh");
+    assert_eq!(
+        builds.get() - builds_before,
+        1,
+        "selective virtual refresh for 1 index must build exactly 1 row"
+    );
+
+    // 4. `ScrollVirtualToIndex` for an already-visible index is a no-op (zero layout rebuilds).
+    scroll_to.set(Some(2));
+    app.scene_mut().apply_patches();
+    let builds_after_noop_scroll = builds.get();
+    app.render_frame().expect("after noop scroll");
+    assert_eq!(builds.get(), builds_after_noop_scroll);
+}

@@ -210,9 +210,27 @@ impl View {
     /// Re-materializes visible virtual items when `sig` changes while preserving scroll position.
     pub fn bind_virtual_refresh<T: Clone + 'static>(mut self, sig: Signal<T>) -> Self {
         self.post_mount.push(Box::new(move |id, patches| {
+            let initialized = Cell::new(false);
             create_effect(move || {
                 let _ = sig.get();
-                patches.push(NodePatch::RefreshVirtualVisible(id));
+                if initialized.replace(true) {
+                    patches.push(NodePatch::RefreshVirtualVisible(id));
+                }
+            });
+        }));
+        self
+    }
+
+    /// Selectively re-materializes ONLY the specific visible virtual-list slots named in `sig`
+    /// (`(generation, indices)`), leaving all untouched visible rows mounted and shaped.
+    pub fn bind_virtual_refresh_indices(mut self, sig: Signal<(u64, Vec<usize>)>) -> Self {
+        self.post_mount.push(Box::new(move |id, patches| {
+            let initialized = Cell::new(false);
+            create_effect(move || {
+                let (_, indices) = sig.get();
+                if initialized.replace(true) && !indices.is_empty() {
+                    patches.push(NodePatch::RefreshVirtualIndices(id, indices));
+                }
             });
         }));
         self

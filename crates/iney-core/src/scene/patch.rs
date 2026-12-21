@@ -41,6 +41,7 @@ pub enum NodePatch {
     SetAnchorNode(NodeId, Option<NodeId>),
     RebuildVirtualVisible(NodeId),
     RefreshVirtualVisible(NodeId),
+    RefreshVirtualIndices(NodeId, Vec<usize>),
     SetImage(NodeId, ImageFrame),
     InvalidateCanvas(NodeId),
     SetInvalid(NodeId, bool),
@@ -123,6 +124,11 @@ impl std::fmt::Debug for NodePatch {
             Self::RefreshVirtualVisible(id) => {
                 f.debug_tuple("RefreshVirtualVisible").field(id).finish()
             }
+            Self::RefreshVirtualIndices(id, indices) => f
+                .debug_tuple("RefreshVirtualIndices")
+                .field(id)
+                .field(&indices.len())
+                .finish(),
             Self::SetImage(id, frame) => f
                 .debug_struct("SetImage")
                 .field("id", id)
@@ -419,18 +425,27 @@ impl Scene {
                 let mut dist_cb = None;
                 let mut dist_val = 0.0_f32;
                 let mut scroll_y_val = 0.0_f32;
+                let mut moved = false;
                 if let Some(n) = self.node_mut(id) {
                     if let NodeContent::VirtualList(vl) = &mut n.content {
+                        let prev_anchor = vl.state.anchor_index;
+                        let prev_offset = vl.state.anchor_offset;
                         vl.state.scroll_to_index(index, vh);
-                        scroll_y_val = vl.state.estimated_scroll_y();
-                        scroll_cb = n.rare.as_deref().and_then(|r| r.on_scroll_state.clone());
-                        if vl.on_scroll_bottom_distance.is_some() {
-                            dist_val = vl.state.distance_from_bottom(vh);
-                            dist_cb.clone_from(&vl.on_scroll_bottom_distance);
+                        moved = vl.state.anchor_index != prev_anchor
+                            || (vl.state.anchor_offset - prev_offset).abs() > 0.01;
+                        if moved {
+                            scroll_y_val = vl.state.estimated_scroll_y();
+                            scroll_cb = n.rare.as_deref().and_then(|r| r.on_scroll_state.clone());
+                            if vl.on_scroll_bottom_distance.is_some() {
+                                dist_val = vl.state.distance_from_bottom(vh);
+                                dist_cb.clone_from(&vl.on_scroll_bottom_distance);
+                            }
                         }
                     }
-                    n.dirty = DirtyFlags::ALL;
-                    self.layout_dirty = true;
+                    if moved {
+                        n.dirty = DirtyFlags::ALL;
+                        self.layout_dirty = true;
+                    }
                 }
                 if let Some(cb) = dist_cb {
                     self.run_in_node_scope(id, || cb(dist_val));
@@ -446,18 +461,27 @@ impl Scene {
                 let mut dist_cb = None;
                 let mut dist_val = 0.0_f32;
                 let mut scroll_y_val = 0.0_f32;
+                let mut moved = false;
                 if let Some(n) = self.node_mut(id) {
                     if let NodeContent::VirtualList(vl) = &mut n.content {
+                        let prev_anchor = vl.state.anchor_index;
+                        let prev_offset = vl.state.anchor_offset;
                         vl.state.scroll_to_offset(offset_y, vh);
-                        scroll_y_val = vl.state.estimated_scroll_y();
-                        scroll_cb = n.rare.as_deref().and_then(|r| r.on_scroll_state.clone());
-                        if vl.on_scroll_bottom_distance.is_some() {
-                            dist_val = vl.state.distance_from_bottom(vh);
-                            dist_cb.clone_from(&vl.on_scroll_bottom_distance);
+                        moved = vl.state.anchor_index != prev_anchor
+                            || (vl.state.anchor_offset - prev_offset).abs() > 0.01;
+                        if moved {
+                            scroll_y_val = vl.state.estimated_scroll_y();
+                            scroll_cb = n.rare.as_deref().and_then(|r| r.on_scroll_state.clone());
+                            if vl.on_scroll_bottom_distance.is_some() {
+                                dist_val = vl.state.distance_from_bottom(vh);
+                                dist_cb.clone_from(&vl.on_scroll_bottom_distance);
+                            }
                         }
                     }
-                    n.dirty = DirtyFlags::ALL;
-                    self.layout_dirty = true;
+                    if moved {
+                        n.dirty = DirtyFlags::ALL;
+                        self.layout_dirty = true;
+                    }
                 }
                 if let Some(cb) = dist_cb {
                     self.run_in_node_scope(id, || cb(dist_val));
@@ -467,10 +491,14 @@ impl Scene {
                 }
             }
             NodePatch::SetVirtualEstimatedHeight(id, item_h) => {
+                let mut scroll_cb = None;
+                let mut scroll_y_val = 0.0_f32;
                 let old_slots: Vec<NodeId> = if let Some(n) = self.node_mut(id)
                     && let NodeContent::VirtualList(vl) = &mut n.content
                 {
                     vl.state.set_estimated_height(item_h);
+                    scroll_y_val = vl.state.estimated_scroll_y();
+                    scroll_cb = n.rare.as_deref().and_then(|r| r.on_scroll_state.clone());
                     vl.visible_slots.drain().map(|(_, cid)| cid).collect()
                 } else {
                     Vec::new()
@@ -481,6 +509,9 @@ impl Scene {
                 if let Some(n) = self.node_mut(id) {
                     n.dirty = DirtyFlags::ALL;
                     self.layout_dirty = true;
+                }
+                if let Some(cb) = scroll_cb {
+                    self.run_in_node_scope(id, || cb(ScrollDirection::Idle, scroll_y_val));
                 }
             }
             NodePatch::ScrollChildIntoView(id, child_idx) => {
@@ -502,14 +533,21 @@ impl Scene {
                 }
             }
             NodePatch::SetStyleFn(id, f) => {
-                let (mutated, hidden_now) = if let Some(n) = self.node_mut(id) {
+                let (mutated, hidden_now, is_overlay) = if let Some(n) = self.node_mut(id) {
                     let was_displayed = n.is_displayed();
                     f(&mut n.style);
                     n.dirty = DirtyFlags::ALL;
-                    (true, was_displayed && !n.is_displayed())
+                    (
+                        true,
+                        was_displayed && !n.is_displayed(),
+                        !matches!(n.style.overlay(), OverlayKind::None),
+                    )
                 } else {
-                    (false, false)
+                    (false, false, false)
                 };
+                if is_overlay && !self.overlay_nodes.contains(&id) {
+                    self.overlay_nodes.push(id);
+                }
                 if mutated {
                     self.layout_dirty = true;
                 }
@@ -576,6 +614,27 @@ impl Scene {
                 if let Some(n) = self.node_mut(id) {
                     n.dirty = DirtyFlags::ALL;
                     self.layout_dirty = true;
+                }
+            }
+            NodePatch::RefreshVirtualIndices(id, indices) => {
+                let removed: Vec<NodeId> = if let Some(n) = self.node_mut(id)
+                    && let NodeContent::VirtualList(vl) = &mut n.content
+                {
+                    indices
+                        .into_iter()
+                        .filter_map(|idx| vl.visible_slots.remove(&idx))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                if !removed.is_empty() {
+                    for cid in removed {
+                        self.remove_subtree_detached(cid);
+                    }
+                    if let Some(n) = self.node_mut(id) {
+                        n.dirty = DirtyFlags::ALL;
+                        self.layout_dirty = true;
+                    }
                 }
             }
             NodePatch::SetImage(id, frame) => {

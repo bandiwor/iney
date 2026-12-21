@@ -185,6 +185,7 @@ pub struct Scene {
     cursor_shape: CursorShape,
     dirty_node_count: u32,
     image_nodes: Vec<NodeId>,
+    overlay_nodes: Vec<NodeId>,
     announcements: Vec<LiveAnnouncement>,
     needs_redraw: bool,
     layout_dirty: bool,
@@ -234,6 +235,7 @@ impl Scene {
             cursor_shape: CursorShape::Default,
             dirty_node_count: 0,
             image_nodes: Vec::new(),
+            overlay_nodes: Vec::new(),
             announcements: Vec::new(),
             needs_redraw: true,
             layout_dirty: true,
@@ -492,6 +494,7 @@ impl Scene {
     pub fn alloc_node(&mut self, style: Style, content: NodeContent) -> NodeId {
         self.needs_redraw = true;
         let is_image = matches!(content, NodeContent::Image(_) | NodeContent::Canvas(_));
+        let is_overlay = !matches!(style.overlay(), crate::style::OverlayKind::None);
         let id = if let Some(index) = self.free_list.pop() {
             let slot = &mut self.nodes[index as usize];
             let generation = slot.generation;
@@ -533,6 +536,9 @@ impl Scene {
         };
         if is_image {
             self.image_nodes.push(id);
+        }
+        if is_overlay {
+            self.overlay_nodes.push(id);
         }
         id
     }
@@ -614,6 +620,7 @@ impl Scene {
         self.rects[id.index as usize] = Rect::ZERO;
         self.free_list.push(id.index);
         self.image_nodes.retain(|&n| n != id);
+        self.overlay_nodes.retain(|&n| n != id);
         self.hovered_chain.retain(|&n| n != id);
         self.pressed_chain.retain(|&n| n != id);
         self.focus_return_stack.retain(|&n| n != id);

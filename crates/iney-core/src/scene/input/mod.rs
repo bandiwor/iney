@@ -16,8 +16,18 @@ use crate::style::{Overflow, OverlayKind};
 use crate::{NodeId, Role};
 
 impl Scene {
+    #[inline]
+    fn has_any_displayed_overlay(&self) -> bool {
+        self.overlay_nodes
+            .iter()
+            .any(|&id| self.node(id).is_some_and(super::SceneNode::is_displayed))
+    }
+
     /// Returns the topmost open modal dialog (if any) — when present, the base tree is `inert`.
     pub fn active_modal(&self) -> Option<NodeId> {
+        if !self.has_any_displayed_overlay() {
+            return None;
+        }
         let root = self.root?;
         let mut found = None;
         self.find_overlays(root, &mut |id, overlay| {
@@ -30,6 +40,9 @@ impl Scene {
 
     /// Returns all currently visible top-layer overlays in paint order.
     pub(super) fn visible_overlays(&self) -> Vec<NodeId> {
+        if !self.has_any_displayed_overlay() {
+            return Vec::new();
+        }
         let Some(root) = self.root else {
             return Vec::new();
         };
@@ -105,16 +118,18 @@ impl Scene {
 
     /// Hit-tests `point` respecting top-layer overlays, modal `inert` trapping, and `hit_slop`.
     pub fn hit_test(&self, point: Point) -> Option<NodeId> {
-        let overlays = self.visible_overlays();
-        for &ov in overlays.iter().rev() {
-            if let Some(hit) = self.hit_test_subtree(ov, point) {
-                return Some(hit);
-            }
-            if let Some(n) = self.node(ov)
-                && matches!(n.style.overlay(), OverlayKind::ModalDialog { .. })
-            {
-                // Underlying tree is inert behind modal scrim!
-                return None;
+        if self.has_any_displayed_overlay() {
+            let overlays = self.visible_overlays();
+            for &ov in overlays.iter().rev() {
+                if let Some(hit) = self.hit_test_subtree(ov, point) {
+                    return Some(hit);
+                }
+                if let Some(n) = self.node(ov)
+                    && matches!(n.style.overlay(), OverlayKind::ModalDialog { .. })
+                {
+                    // Underlying tree is inert behind modal scrim!
+                    return None;
+                }
             }
         }
         let root = self.root?;
