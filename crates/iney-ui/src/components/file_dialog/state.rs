@@ -28,6 +28,9 @@ pub struct FileDialogState {
     pub list_revision: Signal<u64>,
     pub selected: Signal<Vec<PathBuf>>,
     pub focused_index: Signal<Option<usize>>,
+    pub scroll_to_index: Signal<Option<usize>>,
+    pub keyboard_nav_active: Signal<bool>,
+    pub list_focus: FocusHandle,
     pub active_filter_idx: Signal<usize>,
     pub search_query: Signal<String>,
     pub search_open: Signal<bool>,
@@ -99,6 +102,9 @@ impl FileDialogState {
             list_revision: create_signal(0_u64),
             selected: create_signal(Vec::new()),
             focused_index: create_signal(None),
+            scroll_to_index: create_signal(None),
+            keyboard_nav_active: create_signal(false),
+            list_focus: FocusHandle::new(),
             active_filter_idx: create_signal(init_filter),
             search_query: create_signal(String::new()),
             search_open: create_signal(false),
@@ -141,6 +147,8 @@ impl FileDialogState {
             self.current_dir.set(dir);
             self.selected.set(Vec::new());
             self.focused_index.set(None);
+            self.scroll_to_index.set(None);
+            self.keyboard_nav_active.set(false);
             self.active_filter_idx.set(init_filter);
             self.search_query.set(String::new());
             self.search_open.set(false);
@@ -309,6 +317,8 @@ impl FileDialogState {
             self.search_query.set(String::new());
             self.search_open.set(false);
             self.new_folder_open.set(false);
+            self.scroll_to_index.set(None);
+            self.keyboard_nav_active.set(false);
             self.current_dir.set(target_dir);
         });
         if async_scan {
@@ -514,6 +524,7 @@ impl FileDialogState {
             .filtered_entries
             .with_untracked(|v| v.get(index).cloned())?;
         self.focused_index.set(Some(index));
+        self.keyboard_nav_active.set(false);
 
         let now = Instant::now();
         let is_double = {
@@ -576,6 +587,132 @@ impl FileDialogState {
 
     pub fn clear_selection(&self) {
         self.selected.set(Vec::new());
+    }
+
+    /// Moves the keyboard focus cursor by `delta` rows, auto-scrolling the virtual list.
+    pub fn move_focus_by(&self, delta: isize) -> bool {
+        let count = self.filtered_count.get_untracked();
+        if count == 0 {
+            return false;
+        }
+        let was_active = self.keyboard_nav_active.get_untracked();
+        let next = if was_active {
+            let cur = self.focused_index.get_untracked().unwrap_or(0);
+            if delta >= 0 {
+                cur.saturating_add(delta.unsigned_abs()).min(count - 1)
+            } else {
+                cur.saturating_sub(delta.unsigned_abs())
+            }
+        } else if delta < 0 {
+            count - 1
+        } else if delta == 1 {
+            0
+        } else {
+            (delta.unsigned_abs().saturating_sub(1)).min(count - 1)
+        };
+        batch(|| {
+            self.focused_index.set(Some(next));
+            self.keyboard_nav_active.set(true);
+            self.scroll_to_index.set(Some(next));
+        });
+        self.list_focus.focus();
+        true
+    }
+
+    /// Jumps the keyboard focus cursor directly to `index` (clamped), auto-scrolling into view.
+    pub fn move_focus_to(&self, index: usize) -> bool {
+        let count = self.filtered_count.get_untracked();
+        if count == 0 {
+            return false;
+        }
+        let next = index.min(count - 1);
+        batch(|| {
+            self.focused_index.set(Some(next));
+            self.keyboard_nav_active.set(true);
+            self.scroll_to_index.set(Some(next));
+        });
+        self.list_focus.focus();
+        true
+    }
+
+    /// Toggles selection of the currently keyboard-focused item (`Space`).
+    pub fn toggle_focused_selection(&self) -> bool {
+        let count = self.filtered_count.get_untracked();
+        if count == 0 {
+            return false;
+        }
+        let idx = self
+            .focused_index
+            .get_untracked()
+            .unwrap_or(0)
+            .min(count - 1);
+        let Some(entry) = self
+            .filtered_entries
+            .with_untracked(|v| v.get(idx).cloned())
+        else {
+            return false;
+        };
+        batch(|| {
+            self.focused_index.set(Some(idx));
+            self.keyboard_nav_active.set(true);
+            self.scroll_to_index.set(Some(idx));
+        });
+        self.list_focus.focus();
+        if !self.is_selectable(&entry) {
+            return true;
+        }
+        let mode = self.config.get_untracked().mode;
+        if mode == FileSelectionMode::SaveFile {
+            if !entry.is_dir {
+                let already = self
+                    .selected
+                    .with_untracked(|sel| sel.iter().any(|p| p == &entry.path));
+                if already {
+                    self.selected.set(Vec::new());
+                } else {
+                    self.save_filename.set(entry.name.clone());
+                    self.selected.set(vec![entry.path]);
+                }
+            }
+            return true;
+        }
+        if mode.allows_multiple() {
+            self.toggle_path_selection(&entry);
+        } else {
+            let already = self
+                .selected
+                .with_untracked(|sel| sel.iter().any(|p| p == &entry.path));
+            if already {
+                self.selected.set(Vec::new());
+            } else {
+                self.selected.set(vec![entry.path]);
+            }
+        }
+        true
+    }
+
+    /// Confirms the active selection, or opens/enters the keyboard-focused row when navigating with
+    /// arrows, or falls back to confirming the current directory when nothing is focused/selected.
+    pub fn activate_or_confirm_async(&self) -> Option<FileDialogResult> {
+        if !self.selected.with_untracked(Vec::is_empty) {
+            return self.try_confirm();
+        }
+        if self.keyboard_nav_active.get_untracked()
+            && let Some(idx) = self.focused_index.get_untracked()
+            && let Some(entry) = self
+                .filtered_entries
+                .with_untracked(|v| v.get(idx).cloned())
+        {
+            if entry.is_dir {
+                self.navigate_to_async(entry.path);
+                return None;
+            }
+            if self.is_selectable(&entry) {
+                self.toggle_path_selection(&entry);
+                return self.try_confirm();
+            }
+        }
+        self.try_confirm()
     }
 
     pub fn remove_selected(&self, path: &Path) {

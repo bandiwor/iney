@@ -158,7 +158,7 @@ fn desktop_controls_split_virtual_data_table_tree_view_markdown_and_dnd() {
         "expected Name col width ~200, got {name_w}"
     );
 
-    // 5. Tree view keyboard navigation & collapse.
+    // 5. Tree view keyboard navigation moves highlight without auto-opening; Enter activates files.
     let tree_id = app
         .scene()
         .iter_nodes()
@@ -167,9 +167,12 @@ fn desktop_controls_split_virtual_data_table_tree_view_markdown_and_dnd() {
         .expect("tree node");
     app.scene_mut().set_focus(Some(tree_id), true);
     app.press_key(Key::ArrowDown, Modifiers::default(), None);
+    assert_eq!(tree_state_check.selected.get().as_deref(), Some("core"));
+    assert_eq!(selected_tree.get(), "");
+    app.press_key(Key::Enter, Modifiers::default(), None);
     assert_eq!(selected_tree.get(), "core");
     app.press_key(Key::ArrowLeft, Modifiers::default(), None);
-    assert_eq!(selected_tree.get(), "crates");
+    assert_eq!(tree_state_check.selected.get().as_deref(), Some("crates"));
     app.press_key(Key::ArrowLeft, Modifiers::default(), None);
     assert!(!tree_state_check.expanded.get().contains("crates"));
 
@@ -405,6 +408,7 @@ fn phase2_ui_bound_forms_decimal_slider_table_tree_keyboard_and_async_sort() {
         ],
     )]);
     let tree_state = TreeViewState::with_expanded(["root"]);
+    let tree_state_check = tree_state.clone();
     let selected_tree = create_signal(String::new());
 
     let mut app2 = HeadlessApp::new(900, 520, 1.0, Color::BLACK, move |_, _| {
@@ -488,16 +492,29 @@ fn phase2_ui_bound_forms_decimal_slider_table_tree_keyboard_and_async_sort() {
         "clicking anywhere on an expanded folder row must collapse it"
     );
 
-    // Click again -> expands "root", then ArrowDown immediately advances to "child-a"!
+    // Click again -> expands "root", then ArrowDown moves tree highlight to "child-a" WITHOUT
+    // firing on_select until Enter is pressed!
     let tree_row_rect2 = find_first_tree_row(&app2);
     app2.click(tree_row_rect2.center());
     app2.render_frame().expect("after tree row expand click");
     app2.press_key(Key::ArrowDown, Modifiers::default(), None);
     app2.render_frame().expect("after tree ArrowDown");
     assert_eq!(
+        tree_state_check.selected.get().as_deref(),
+        Some("child-a"),
+        "ArrowDown immediately after clicking a tree row must advance highlighted selection"
+    );
+    assert_eq!(
+        selected_tree.get(),
+        "root",
+        "ArrowDown must NOT auto-open/activate a file before Enter is pressed"
+    );
+    app2.press_key(Key::Enter, Modifiers::default(), None);
+    app2.render_frame().expect("after tree Enter");
+    assert_eq!(
         selected_tree.get(),
         "child-a",
-        "ArrowDown immediately after clicking a tree row must advance selection"
+        "Enter on highlighted tree file must activate/open it"
     );
 
     // 4. R1-Perf-2: async sort on 5,000 rows offloads to worker thread and rejects stale sorts.

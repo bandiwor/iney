@@ -823,3 +823,61 @@ fn file_dialog_modern_ide_shortcuts_collapsible_search_hidden_toggle_and_empty_d
     assert!(!open.get_untracked());
     assert_eq!(*captured.borrow(), Some(FileDialogResult::Cancelled));
 }
+
+#[test]
+fn file_dialog_arrow_navigation_and_space_toggle_selection() {
+    use iney_platform::{Key, Modifiers};
+
+    let tree = TempTree::new("arrow-space-nav");
+    reset_runtime();
+    reset_animations();
+
+    let captured: Rc<RefCell<Option<FileDialogResult>>> = Rc::new(RefCell::new(None));
+    let captured_cb = Rc::clone(&captured);
+    let dir = tree.path().to_path_buf();
+    let open = create_signal(true);
+    let cfg = create_signal(
+        FileDialogConfig::new(FileSelectionMode::MultipleFiles)
+            .initial_dir(dir.clone())
+            .filter(FileFilter::all()),
+    );
+
+    let mut app = HeadlessApp::new(980, 620, 1.0, ThemeTokens::dark(false).bg, move |_, _| {
+        let theme = Theme::new(ThemeTokens::dark(false));
+        let cb = Rc::clone(&captured_cb);
+        col()
+            .w_full()
+            .h_full()
+            .bind_bg(move || theme.get().bg)
+            .child(file_dialog(theme, cfg, open, move |res| {
+                *cb.borrow_mut() = Some(res);
+            }))
+    });
+    app.render_frame().expect("initial frame");
+
+    // Sorted order (dirs first, then files alphabetically):
+    // 0: assets_dir, 1: crates_src, 2: Cargo.toml, 3: logo.png, 4: README.md, ...
+    // ArrowDown 3 times -> focuses index 2 ("Cargo.toml"):
+    // 1st ArrowDown activates index 0, 2nd -> 1, 3rd -> 2!
+    app.press_key(Key::ArrowDown, Modifiers::default(), None);
+    app.press_key(Key::ArrowDown, Modifiers::default(), None);
+    app.press_key(Key::ArrowDown, Modifiers::default(), None);
+    app.press_key(Key::Space, Modifiers::default(), None); // toggle Cargo.toml ON
+    app.press_key(Key::ArrowDown, Modifiers::default(), None); // index 3 (logo.png)
+    app.press_key(Key::Space, Modifiers::default(), None); // toggle logo.png ON
+    app.press_key(Key::Space, Modifiers::default(), None); // toggle logo.png OFF
+    app.press_key(Key::ArrowDown, Modifiers::default(), None); // index 4 (README.md)
+    app.press_key(Key::Space, Modifiers::default(), None); // toggle README.md ON
+    app.render_frame().expect("after arrow + space selection");
+
+    app.press_key(Key::Enter, Modifiers::default(), None);
+    app.render_frame().expect("after Enter confirm");
+    assert!(!open.get_untracked());
+    assert_eq!(
+        *captured.borrow(),
+        Some(FileDialogResult::Selected(vec![
+            dir.join("Cargo.toml"),
+            dir.join("README.md"),
+        ]))
+    );
+}

@@ -167,12 +167,22 @@ pub fn file_dialog(
                     st_sc.toggle_hidden();
                     true
                 }
+                Key::ArrowDown if !mods.ctrl && !mods.alt => st_sc.move_focus_by(1),
+                Key::ArrowUp if !mods.ctrl && !mods.alt => st_sc.move_focus_by(-1),
+                Key::PageDown if !mods.ctrl && !mods.alt => st_sc.move_focus_by(8),
+                Key::PageUp if !mods.ctrl && !mods.alt => st_sc.move_focus_by(-8),
+                Key::Home if !mods.ctrl && !mods.alt => st_sc.move_focus_to(0),
+                Key::End if !mods.ctrl && !mods.alt => {
+                    let count = st_sc.filtered_count.get_untracked();
+                    count > 0 && st_sc.move_focus_to(count - 1)
+                }
+                Key::Space if !mods.ctrl && !mods.alt => st_sc.toggle_focused_selection(),
                 Key::Enter if !mods.ctrl && !mods.alt => {
-                    if let Some(res) = st_sc.try_confirm() {
+                    if let Some(res) = st_sc.activate_or_confirm_async() {
                         emit_sc(res);
                         true
                     } else {
-                        false
+                        st_sc.keyboard_nav_active.get_untracked()
                     }
                 }
                 Key::Backspace if !mods.ctrl && !mods.alt => {

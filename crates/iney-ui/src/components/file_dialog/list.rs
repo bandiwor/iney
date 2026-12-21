@@ -10,7 +10,7 @@ use iney_math::{Color, Edges};
 use iney_platform::{ColorScheme, CursorShape, Key};
 use iney_text::TextWrap;
 
-use super::model::{FileDialogResult, FileEntry, FileSelectionMode, FileSortKey, SortOrder};
+use super::model::{FileDialogResult, FileEntry, FileSortKey, SortOrder};
 use super::state::FileDialogState;
 use crate::icons::{Icon, icon_colored, icon_reactive};
 use crate::theme::Theme;
@@ -211,6 +211,8 @@ fn build_file_list_pane(
     let count_sig = state.filtered_count;
     let rev_sig = state.list_revision;
     let st_rows = state.clone();
+    let st_pane_key = state.clone();
+    let emit_pane = Rc::clone(&on_confirm);
 
     let vlist = virtual_list(count_sig.get_untracked(), 32.0, false, move |idx| {
         build_entry_row(theme, &st_rows, idx, Rc::clone(&on_confirm))
@@ -221,7 +223,8 @@ fn build_file_list_pane(
     .gap(1.0)
     .visible_when(move || count_sig.get() > 0)
     .bind_virtual_count(count_sig.read_only())
-    .bind_virtual_rebuild(rev_sig);
+    .bind_virtual_rebuild(rev_sig)
+    .bind_virtual_scroll_to(state.scroll_to_index);
 
     let loading_sig = state.is_loading;
     let empty_state = row()
@@ -249,8 +252,37 @@ fn build_file_list_pane(
         .h_full()
         .rounded(10.0)
         .clip()
+        .focus_handle(state.list_focus)
         .bind_bg(move || theme.get().bg)
         .bind_border(1.0, move || theme.get().border_subtle)
+        .on_key(move |key, mods| {
+            if mods.ctrl || mods.alt {
+                return false;
+            }
+            match key {
+                Key::ArrowDown => st_pane_key.move_focus_by(1),
+                Key::ArrowUp => st_pane_key.move_focus_by(-1),
+                Key::PageDown => st_pane_key.move_focus_by(8),
+                Key::PageUp => st_pane_key.move_focus_by(-8),
+                Key::Home => st_pane_key.move_focus_to(0),
+                Key::End => {
+                    let count = st_pane_key.filtered_count.get_untracked();
+                    count > 0 && st_pane_key.move_focus_to(count - 1)
+                }
+                Key::Space => st_pane_key.toggle_focused_selection(),
+                Key::Enter => {
+                    if let Some(res) = st_pane_key.activate_or_confirm_async() {
+                        emit_pane(res);
+                    }
+                    true
+                }
+                Key::Backspace => {
+                    st_pane_key.go_up_async();
+                    true
+                }
+                _ => false,
+            }
+        })
         .child(sort_header)
         .child(
             row()
@@ -397,6 +429,8 @@ fn build_entry_row(
     };
 
     let sel_sig = state.selected;
+    let focused_sig = state.focused_index;
+    let kb_nav_sig = state.keyboard_nav_active;
     let st_click = state.clone();
     let st_key = state.clone();
     let cb_click = Rc::clone(&on_confirm);
@@ -428,12 +462,30 @@ fn build_entry_row(
         .bind_active_bg(move || theme.get().surface_active)
         .bind_bg(move || {
             let t = theme.get();
-            if sel_sig.get().iter().any(|p| p == &path_bg) {
+            let is_sel = sel_sig.get().iter().any(|p| p == &path_bg);
+            let is_kb_focused = kb_nav_sig.get() && focused_sig.get() == Some(index);
+            if is_sel && is_kb_focused {
+                t.accent.with_alpha(if t.scheme == ColorScheme::Dark {
+                    0.22
+                } else {
+                    0.18
+                })
+            } else if is_sel {
                 t.accent.with_alpha(if t.scheme == ColorScheme::Dark {
                     0.14
                 } else {
                     0.11
                 })
+            } else if is_kb_focused {
+                t.surface_hover
+            } else {
+                Color::TRANSPARENT
+            }
+        })
+        .bind_border(1.0, move || {
+            let t = theme.get();
+            if kb_nav_sig.get() && focused_sig.get() == Some(index) {
+                t.accent.with_alpha(0.75)
             } else {
                 Color::TRANSPARENT
             }
@@ -444,49 +496,36 @@ fn build_entry_row(
                 cb_click(res);
             }
         })
-        .on_key(move |key, _| match key {
-            Key::Backspace => {
-                st_key.go_up_async();
-                true
+        .on_key(move |key, mods| {
+            if mods.ctrl || mods.alt {
+                return false;
             }
-            Key::Space => {
-                if let Some(ent) = st_key
-                    .filtered_entries
-                    .with_untracked(|v| v.get(index).cloned())
-                {
-                    st_key.toggle_path_selection(&ent);
+            match key {
+                Key::ArrowDown => st_key.move_focus_by(1),
+                Key::ArrowUp => st_key.move_focus_by(-1),
+                Key::PageDown => st_key.move_focus_by(8),
+                Key::PageUp => st_key.move_focus_by(-8),
+                Key::Home => st_key.move_focus_to(0),
+                Key::End => {
+                    let count = st_key.filtered_count.get_untracked();
+                    count > 0 && st_key.move_focus_to(count - 1)
                 }
-                true
-            }
-            Key::Enter => {
-                if !st_key.selected.with_untracked(Vec::is_empty) {
-                    if let Some(res) = st_key.try_confirm() {
+                Key::Backspace => {
+                    st_key.go_up_async();
+                    true
+                }
+                Key::Space => {
+                    st_key.focused_index.set(Some(index));
+                    st_key.toggle_focused_selection()
+                }
+                Key::Enter => {
+                    if let Some(res) = st_key.activate_or_confirm_async() {
                         cb_key(res);
                     }
-                    return true;
+                    true
                 }
-                if let Some(ent) = st_key
-                    .filtered_entries
-                    .with_untracked(|v| v.get(index).cloned())
-                {
-                    if ent.is_dir {
-                        st_key.navigate_to_async(ent.path);
-                    } else {
-                        let cur_mode = st_key.config.get_untracked().mode;
-                        let already_selected = st_key
-                            .selected
-                            .with_untracked(|s| s.iter().any(|p| p == &ent.path));
-                        if cur_mode == FileSelectionMode::SaveFile || !already_selected {
-                            st_key.toggle_path_selection(&ent);
-                        }
-                        if let Some(res) = st_key.try_confirm() {
-                            cb_key(res);
-                        }
-                    }
-                }
-                true
+                _ => false,
             }
-            _ => false,
         });
 
     // Multi-select checkbox column using crisp vector Check icon.

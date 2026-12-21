@@ -60,6 +60,7 @@ pub enum Icon {
     ErrorCircle,
     WarningTriangle,
     InfoCircle,
+    Terminal,
 }
 
 /// Renders a crisp pure-vector icon tinted with the active theme's primary `text` ink.
@@ -632,6 +633,14 @@ fn paint_icon(ctx: &mut CanvasContext<'_>, kind: Icon, color: Color) {
             dot.add_circle(pt(8.0, 5.3).x, pt(8.0, 5.3).y, 0.85 * s);
             ctx.fill_path(&dot, color);
             ctx.draw_line(pt(8.0, 7.5), pt(8.0, 10.9), stroke.width, color);
+        }
+        Icon::Terminal => {
+            path.add_rounded_rect(rect(2.0, 2.8, 12.0, 10.4), 2.0 * s);
+            ctx.stroke_path(&path, color, stroke);
+            let mut prompt = VectorPath::new();
+            prompt.add_polyline(&[pt(4.8, 6.2), pt(7.2, 8.1), pt(4.8, 10.0)]);
+            ctx.stroke_path(&prompt, color, thin);
+            ctx.draw_line(pt(8.4, 10.1), pt(11.3, 10.1), thin.width, color);
         }
     }
 }

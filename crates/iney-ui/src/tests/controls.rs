@@ -882,5 +882,38 @@ fn tooltips_wcag_hover_focus_escape_single_active_and_breadcrumb_alignment() {
     app.press_key(Key::Tab, Modifiers::default(), None);
     app.render_frame().expect("tab focus");
     assert_eq!(visible_tooltips(&app).len(), 1);
+
+    // 8. Light theme tooltip must use bright light elevated surface + dark readable ink (not dark charcoal!).
+    theme.set(ThemeTokens::light(false));
+    app.render_frame().expect("light theme tooltip");
+    let light_tip = visible_tooltips(&app)[0];
+    let tip_bg = app
+        .scene()
+        .node(light_tip)
+        .expect("light tooltip node")
+        .style
+        .bg_color;
+    assert!(
+        tip_bg.r > 0.85 && tip_bg.g > 0.85 && tip_bg.b > 0.85,
+        "light theme tooltip background must be bright light surface, got {tip_bg:?}"
+    );
+    let tip_text_color = app
+        .scene()
+        .iter_nodes()
+        .find_map(|(_, n)| {
+            if n.is_visible()
+                && let iney_core::scene::NodeContent::Text(t) = &n.content
+                && t.text == "Save file"
+            {
+                Some(t.style.color)
+            } else {
+                None
+            }
+        })
+        .expect("tooltip label text node");
+    assert!(
+        tip_text_color.r < 0.30 && tip_text_color.g < 0.30 && tip_text_color.b < 0.30,
+        "light theme tooltip text must be high-contrast dark ink, got {tip_text_color:?}"
+    );
     let _ = AnchorPlacement::Top;
 }

@@ -462,7 +462,6 @@ fn build_tree_view(
                     let next = &rows[next_idx];
                     st_key.selected.set(Some(next.id.clone()));
                     scroll_target.set(Some(next_idx));
-                    cb_key(&next.id);
                     true
                 }
                 Key::ArrowUp => {
@@ -470,7 +469,6 @@ fn build_tree_view(
                     let prev = &rows[prev_idx];
                     st_key.selected.set(Some(prev.id.clone()));
                     scroll_target.set(Some(prev_idx));
-                    cb_key(&prev.id);
                     true
                 }
                 Key::PageDown => {
@@ -478,7 +476,6 @@ fn build_tree_view(
                     let next = &rows[next_idx];
                     st_key.selected.set(Some(next.id.clone()));
                     scroll_target.set(Some(next_idx));
-                    cb_key(&next.id);
                     true
                 }
                 Key::PageUp => {
@@ -486,7 +483,6 @@ fn build_tree_view(
                     let prev = &rows[prev_idx];
                     st_key.selected.set(Some(prev.id.clone()));
                     scroll_target.set(Some(prev_idx));
-                    cb_key(&prev.id);
                     true
                 }
                 Key::ArrowRight => {
@@ -497,7 +493,6 @@ fn build_tree_view(
                         let child = &rows[child_idx];
                         st_key.selected.set(Some(child.id.clone()));
                         scroll_target.set(Some(child_idx));
-                        cb_key(&child.id);
                     }
                     true
                 }
@@ -510,11 +505,10 @@ fn build_tree_view(
                         if let Some(pidx) = parent_idx {
                             scroll_target.set(Some(pidx));
                         }
-                        cb_key(pid);
                     }
                     true
                 }
-                Key::Enter | Key::Space => {
+                Key::Enter => {
                     if cur.has_children {
                         st_key.toggle(&cur.id);
                     } else {
@@ -522,11 +516,16 @@ fn build_tree_view(
                     }
                     true
                 }
+                Key::Space => {
+                    if cur.has_children {
+                        st_key.toggle(&cur.id);
+                    }
+                    true
+                }
                 Key::Home => {
                     let first = &rows[0];
                     st_key.selected.set(Some(first.id.clone()));
                     scroll_target.set(Some(0));
-                    cb_key(&first.id);
                     true
                 }
                 Key::End => {
@@ -534,7 +533,6 @@ fn build_tree_view(
                     let tail = &rows[tail_idx];
                     st_key.selected.set(Some(tail.id.clone()));
                     scroll_target.set(Some(tail_idx));
-                    cb_key(&tail.id);
                     true
                 }
                 _ => false,

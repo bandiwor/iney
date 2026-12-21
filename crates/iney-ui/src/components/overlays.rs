@@ -6,10 +6,10 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use iney_core::{
-    AnchorPlacement, Justify, NodeId, Role, SpringConfig, View, col, modal_dialog, popover, row,
-    scroll_y, text, text_reactive, use_entry_spring,
+    AnchorPlacement, Justify, NodeId, Role, ShadowStyle, SpringConfig, View, col, modal_dialog,
+    popover, row, scroll_y, text, text_reactive, use_entry_spring,
 };
-use iney_math::{Color, Edges, Transform2D};
+use iney_math::{Color, Edges, Point, Transform2D};
 use iney_platform::ColorScheme;
 use iney_reactive::{Signal, create_effect, create_signal};
 use iney_runtime::{CancelHandle, sleep, spawn_local};
@@ -457,12 +457,12 @@ fn tooltip_palette(t: &ThemeTokens) -> (Color, Color, Color, Color, Color, Color
     }
     if t.scheme == ColorScheme::Light {
         (
-            Color::oklch(0.20, 0.014, 255.0),
-            Color::oklch(0.32, 0.016, 255.0),
-            Color::oklch(0.97, 0.004, 255.0),
-            Color::WHITE.with_alpha(0.12),
-            Color::WHITE.with_alpha(0.20),
-            Color::oklch(0.84, 0.008, 255.0),
+            t.surface_elevated,
+            t.border,
+            t.text,
+            t.surface,
+            t.border_subtle,
+            t.text_muted,
         )
     } else {
         (
@@ -721,17 +721,32 @@ fn build_tooltip_view(
         .align_center()
         .rounded(7.0)
         .role(Role::Tooltip)
-        .shadow(16.0, 6.0, Color::BLACK.with_alpha(0.34))
         .bind_bg(move || tooltip_palette(&theme.get()).0)
         .bind_style_from(
             move || {
                 let t = theme.get();
                 let (_, border, ..) = tooltip_palette(&t);
-                (if t.high_contrast { 1.5 } else { 1.0 }, border)
+                let shadow = if t.scheme == ColorScheme::Light {
+                    ShadowStyle {
+                        color: Color::BLACK.with_alpha(0.14),
+                        blur_radius: 14.0,
+                        spread: 0.0,
+                        offset: Point::new(0.0, 4.0),
+                    }
+                } else {
+                    ShadowStyle {
+                        color: Color::BLACK.with_alpha(0.36),
+                        blur_radius: 16.0,
+                        spread: 0.0,
+                        offset: Point::new(0.0, 6.0),
+                    }
+                };
+                (if t.high_contrast { 1.5 } else { 1.0 }, border, shadow)
             },
-            |(w, c), s| {
+            |(w, c, shadow), s| {
                 s.border_width = w;
                 s.border_color = c;
+                s.set_shadow(Some(shadow));
             },
         )
         .child(label_view);

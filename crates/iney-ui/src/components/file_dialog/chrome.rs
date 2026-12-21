@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use iney_core::{DisplayMode, Role, View, row, text_input, text_reactive};
 use iney_math::Color;
-use iney_platform::{ColorScheme, CursorShape};
+use iney_platform::{ColorScheme, CursorShape, Key};
 use iney_text::TextWrap;
 
 use super::model::FileDialogResult;
@@ -62,6 +62,7 @@ pub(super) fn build_top_bar(
     let st_ref = state.clone();
     let st_search_open = state.clone();
     let st_search_close = state.clone();
+    let st_search_key = state.clone();
     let st_search_submit = state.clone();
     let st_hid = state.clone();
     let st_new = state.clone();
@@ -217,6 +218,16 @@ pub(super) fn build_top_bar(
                 .bind_text(move || search_q.get())
                 .bind_text_color(move || theme.get().text)
                 .bind_focus_ring(move || theme.get().focus_ring)
+                .on_key(move |key, mods| {
+                    if mods.ctrl || mods.alt {
+                        return false;
+                    }
+                    match key {
+                        Key::ArrowDown => st_search_key.move_focus_by(1),
+                        Key::ArrowUp => st_search_key.move_focus_by(-1),
+                        _ => false,
+                    }
+                })
                 .on_text_change(move |txt| search_q.set(txt.to_owned()))
                 .on_submit(move |_| {
                     if !st_search_submit.selected.with_untracked(Vec::is_empty) {
