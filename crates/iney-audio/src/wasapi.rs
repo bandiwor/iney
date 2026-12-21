@@ -665,8 +665,12 @@ mod imp {
             }
         };
 
-        let channels = usize::from(spec.channels.max(1));
-        let rate = u64::from(spec.sample_rate.max(1));
+        let channels = usize::from(if spec.channels == 0 { 2 } else { spec.channels });
+        let rate = u64::from(if spec.sample_rate == 0 {
+            48_000
+        } else {
+            spec.sample_rate
+        });
         let mut frames_processed = 0_u64;
         let handles = [audio_event.handle, stop_event.handle];
 
@@ -803,10 +807,10 @@ mod imp {
                 if pos_hr >= 0 {
                     audio_clock_to_ns(pos, freq)
                 } else {
-                    frames_processed.saturating_mul(1_000_000_000) / rate
+                    audio_clock_to_ns(frames_processed, rate)
                 }
             } else {
-                frames_processed.saturating_mul(1_000_000_000) / rate
+                audio_clock_to_ns(frames_processed, rate)
             };
             clock_ns.store(ns, Ordering::Relaxed);
         }
@@ -894,8 +898,14 @@ mod imp {
             self.stop_flag = Arc::new(AtomicBool::new(false));
             let stop_event = Arc::new(WinEvent::new(true)?);
 
-            let ring_samples =
-                (spec.sample_rate as usize * usize::from(spec.channels.max(1)) / 4).max(4096);
+            let eff_channels = usize::from(if spec.channels == 0 { 2 } else { spec.channels });
+            let eff_rate = usize::try_from(if spec.sample_rate == 0 {
+                48_000
+            } else {
+                spec.sample_rate
+            })
+            .unwrap_or(48_000);
+            let ring_samples = (eff_rate.saturating_mul(eff_channels) / 4).max(4096);
             let (tx, rx) = spsc_ring(ring_samples);
             let (playback_rx, capture_tx) = match direction {
                 StreamDirection::Output => {

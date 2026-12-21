@@ -12,11 +12,17 @@ mod backend;
 mod clipboard;
 #[cfg(target_os = "windows")]
 mod ime;
+#[cfg(target_os = "windows")]
+mod input;
 pub mod keys;
 #[cfg(target_os = "windows")]
 mod prefs;
 #[cfg(target_os = "windows")]
 pub(crate) mod sys;
+#[cfg(target_os = "windows")]
+mod window_ops;
+#[cfg(target_os = "windows")]
+mod wndproc;
 
 #[cfg(target_os = "windows")]
 pub use backend::Win32Platform;

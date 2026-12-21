@@ -1,0 +1,198 @@
+use super::*;
+
+#[test]
+fn multi_cursor_editing_undo_redo_and_incremental_shaping() {
+    let mut doc = CodeDocument::new("let alpha = 1;\nlet beta = 2;\nlet gamma = 3;");
+    assert_eq!(doc.line_count(), 3);
+    assert_eq!(doc.line_str(1), Some("let beta = 2;"));
+    assert_eq!(doc.byte_to_line_col(doc.line_col_to_byte(2, 4)), (2, 4));
+
+    // Place 3 simultaneous cursors right after `let ` on all 3 lines!
+    doc.set_cursor(4);
+    doc.add_cursor_at_line_col(1, 4);
+    doc.add_cursor_at_line_col(2, 4);
+    assert_eq!(doc.cursors().len(), 3);
+
+    doc.insert_all("mut ");
+    assert_eq!(
+        doc.text(),
+        "let mut alpha = 1;\nlet mut beta = 2;\nlet mut gamma = 3;"
+    );
+
+    // Atomic backspace across all 3 cursors removes the space after `mut`.
+    doc.backspace_all();
+    assert_eq!(
+        doc.text(),
+        "let mutalpha = 1;\nlet mutbeta = 2;\nlet mutgamma = 3;"
+    );
+
+    // Atomic undo restores both edits cleanly!
+    assert!(doc.undo());
+    assert_eq!(
+        doc.text(),
+        "let mut alpha = 1;\nlet mut beta = 2;\nlet mut gamma = 3;"
+    );
+    assert!(doc.undo());
+    assert_eq!(doc.text(), "let alpha = 1;\nlet beta = 2;\nlet gamma = 3;");
+    assert!(doc.redo());
+    assert_eq!(
+        doc.text(),
+        "let mut alpha = 1;\nlet mut beta = 2;\nlet mut gamma = 3;"
+    );
+
+    // Incremental shaping shapes visible lines once, then reuses cache on unchanged lines!
+    let mut engine = TextEngine::new();
+    let style = TextStyle::default();
+    assert_eq!(
+        doc.shape_visible_lines(&mut engine, &style, Some(400.0), 1.0, 0..3),
+        3
+    );
+    assert_eq!(
+        doc.shape_visible_lines(&mut engine, &style, Some(400.0), 1.0, 0..3),
+        0
+    );
+
+    // Mutating ONLY line 2 keeps lines 0 & 1 cached and re-shapes ONLY line 2!
+    let _ = doc.take_dirty_lines();
+    doc.set_cursor(doc.line_col_to_byte(2, 0));
+    doc.insert_all("// ");
+    assert_eq!(doc.take_dirty_lines(), Some(2..3));
+    assert_eq!(
+        doc.shape_visible_lines(&mut engine, &style, Some(400.0), 1.0, 0..3),
+        1
+    );
+
+    // Zooming / changing DPI scale invalidates the shaped line cache cleanly.
+    assert_eq!(
+        doc.shape_visible_lines(&mut engine, &style, Some(400.0), 2.0, 0..3),
+        3
+    );
+}
+
+#[test]
+fn syntax_highlighting_and_diagnostics_work_for_rust_and_iney() {
+    let rust_spans = highlight_rust_line("pub fn draw(n: u32) { println!(\"hi\"); // ok", 0);
+    assert!(rust_spans.iter().any(|s| s.kind == SyntaxKind::Keyword));
+    assert!(rust_spans.iter().any(|s| s.kind == SyntaxKind::Macro));
+    assert!(rust_spans.iter().any(|s| s.kind == SyntaxKind::String));
+    assert!(rust_spans.iter().any(|s| s.kind == SyntaxKind::Comment));
+
+    let iney_tag = highlight_iney_line("  button \"Save\"", 0);
+    assert!(iney_tag.iter().any(|s| s.kind == SyntaxKind::Tag));
+    assert!(iney_tag.iter().any(|s| s.kind == SyntaxKind::String));
+
+    let iney_prop = highlight_iney_line("    p: 16px", 0);
+    assert!(iney_prop.iter().any(|s| s.kind == SyntaxKind::Property));
+    assert!(iney_prop.iter().any(|s| s.kind == SyntaxKind::Number));
+
+    let mut doc = CodeDocument::new("col\n  unknown_prop: 12\n");
+    doc.set_diagnostics(vec![Diagnostic {
+        range: 6..18,
+        severity: DiagnosticSeverity::Error,
+        message: String::from("unknown property"),
+    }]);
+    assert_eq!(doc.diagnostics_for_line(0).len(), 0);
+    assert_eq!(doc.diagnostics_for_line(1).len(), 1);
+}
+
+#[test]
+fn ide_navigation_ctrl_d_indent_comment_and_find_replace() {
+    let mut doc = CodeDocument::new("fn main() {\n    let foo = 1;\n    let bar = foo + foo;\n}");
+    // Jump to `foo` on line 1 (`col = 8`), select word & add next 2 occurrences with Ctrl+D!
+    let foo_pos = doc.line_col_to_byte(1, 8);
+    doc.set_cursor(foo_pos);
+    assert!(doc.add_cursor_next_occurrence()); // selects first `foo`
+    assert_eq!(doc.selected_text(), "foo");
+    assert!(doc.add_cursor_next_occurrence()); // adds second `foo`
+    assert!(doc.add_cursor_next_occurrence()); // adds third `foo`
+    assert_eq!(doc.cursors().len(), 3);
+
+    doc.insert_all("value");
+    assert!(doc.text().contains("let value = 1;"));
+    assert!(doc.text().contains("let bar = value + value;"));
+
+    // Toggle line comment on line 1 & undo cleanly.
+    doc.set_cursor(doc.line_col_to_byte(1, 4));
+    doc.toggle_line_comment("//");
+    assert_eq!(doc.line_str(1), Some("    // let value = 1;"));
+    doc.toggle_line_comment("//");
+    assert_eq!(doc.line_str(1), Some("    let value = 1;"));
+
+    // Case-insensitive search & replace_all.
+    let hits = doc.find_all("VALUE", false);
+    assert_eq!(hits.len(), 3);
+    assert_eq!(doc.replace_all("value", "num", true), 3);
+    assert!(doc.text().contains("let bar = num + num;"));
+
+    // Auto-indent after `{`
+    let brace_end = doc.line_range(0).unwrap().end;
+    doc.set_cursor(brace_end);
+    doc.insert_newline_auto_indent();
+    assert_eq!(doc.line_str(1), Some("    "));
+
+    // JSON & TOML highlighters + line_to_rich_text
+    let json_spans = highlight_json_line("  \"theme\": \"dark\", \"size\": 14", 0);
+    assert!(json_spans.iter().any(|s| s.kind == SyntaxKind::Property));
+    assert!(json_spans.iter().any(|s| s.kind == SyntaxKind::String));
+    assert!(json_spans.iter().any(|s| s.kind == SyntaxKind::Number));
+
+    let toml_spans = highlight_toml_line("edition = \"2024\" # latest", 0);
+    assert!(toml_spans.iter().any(|s| s.kind == SyntaxKind::Property));
+    assert!(toml_spans.iter().any(|s| s.kind == SyntaxKind::String));
+    assert!(toml_spans.iter().any(|s| s.kind == SyntaxKind::Comment));
+
+    let palette = SyntaxPalette::dark();
+    let sel_range = 0..3;
+    let search_range = 7..11;
+    let rich = line_to_rich_text(
+        "pub fn test() {}",
+        SyntaxLanguage::Rust,
+        &palette,
+        std::slice::from_ref(&sel_range),
+        std::slice::from_ref(&search_range),
+        Some(&search_range),
+        &[(7..11, DiagnosticSeverity::Warning)],
+    );
+    assert!(rich.spans.iter().any(|s| s.bg_color.is_some()));
+    assert!(rich.spans.iter().any(|s| s.underline_color.is_some()));
+}
+
+#[test]
+fn edge_cases_backspace_line_merge_ctrl_d_wrap_unicode_find_and_toml_hex() {
+    // 1. Backspacing across a newline at column 0 marks the preceding merged line dirty.
+    let mut doc = CodeDocument::new("aaa\nbbb\nccc");
+    let _ = doc.take_dirty_lines();
+    doc.set_cursor(doc.line_col_to_byte(2, 0));
+    doc.backspace_all();
+    assert_eq!(doc.text(), "aaa\nbbbccc");
+    assert_eq!(doc.take_dirty_lines(), Some(1..2));
+
+    // 2. Ctrl+D starting on the last occurrence wraps around and still selects middle occurrences.
+    let mut wrap_doc = CodeDocument::new("foo bar foo baz foo");
+    wrap_doc.set_cursor(16);
+    assert!(wrap_doc.add_cursor_next_occurrence()); // 16..19
+    assert!(wrap_doc.add_cursor_next_occurrence()); // wraps to 0..3
+    assert!(wrap_doc.add_cursor_next_occurrence()); // skips 0..3, selects 8..11
+    assert!(!wrap_doc.add_cursor_next_occurrence()); // all 3 already selected
+    assert_eq!(wrap_doc.cursors().len(), 3);
+
+    // 3. Case-insensitive search does not return a truncated match across multi-char lowercase `İ`.
+    let uni_doc = CodeDocument::new("a\u{0130} ai");
+    let hits = uni_doc.find_all("ai", false);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(&uni_doc.text()[hits[0].clone()], "ai");
+
+    // 4. TOML highlighter ignores `#` inside string literals while highlighting trailing comments.
+    let toml_line = "accent = \"#ff00aa\" # brand";
+    let spans = highlight_toml_line(toml_line, 0);
+    let str_span = spans
+        .iter()
+        .find(|s| s.kind == SyntaxKind::String)
+        .expect("string span");
+    assert_eq!(&toml_line[str_span.range.clone()], "\"#ff00aa\"");
+    let cmt_span = spans
+        .iter()
+        .find(|s| s.kind == SyntaxKind::Comment)
+        .expect("comment span");
+    assert_eq!(&toml_line[cmt_span.range.clone()], "# brand");
+}
