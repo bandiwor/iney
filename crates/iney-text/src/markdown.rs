@@ -1,6 +1,9 @@
 //! Zero-dependency Markdown parser lowering `CommonMark` + Telegram-style `||spoilers||`
 //! into structured [`MdBlock`] items and styled [`RichText`] paragraphs.
 
+use std::fmt;
+use std::num::NonZeroU32;
+
 use crate::rich::{RichSpan, RichText};
 
 /// Default allowlist of URL schemes permitted in clickable Markdown links.
@@ -91,6 +94,44 @@ fn split_url_scheme(url: &str) -> Option<(&str, &str)> {
     Some((scheme, &url[colon + 1..]))
 }
 
+/// Compact 0-based-capable ordered list marker (`0..=u32::MAX - 1`) with a built-in niche so
+/// `Option<ListNumber>` is 4 bytes (shrinking [`MdBlock`] from 80 B to 64 B / 1 cache line).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ListNumber(NonZeroU32);
+
+impl ListNumber {
+    /// Wraps an ordered list marker (`0..=u32::MAX - 1`), storing `n + 1` to reserve `0` as niche.
+    #[inline]
+    pub const fn new(n: u32) -> Option<Self> {
+        match n.checked_add(1) {
+            Some(v) => match NonZeroU32::new(v) {
+                Some(nz) => Some(Self(nz)),
+                None => None,
+            },
+            None => None,
+        }
+    }
+
+    /// Returns the original ordered list number (including `0`).
+    #[inline]
+    pub const fn get(self) -> u32 {
+        self.0.get() - 1
+    }
+}
+
+impl fmt::Display for ListNumber {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.get())
+    }
+}
+
+impl PartialEq<u32> for ListNumber {
+    #[inline]
+    fn eq(&self, other: &u32) -> bool {
+        self.get() == *other
+    }
+}
+
 /// Block-level Markdown AST element.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MdBlock {
@@ -105,11 +146,16 @@ pub enum MdBlock {
         code: String,
     },
     ListItem {
-        ordered: Option<usize>,
+        ordered: Option<ListNumber>,
         content: RichText,
     },
     HorizontalRule,
 }
+
+const _: () = {
+    assert!(size_of::<Option<ListNumber>>() == 4);
+    assert!(size_of::<MdBlock>() == 64);
+};
 
 /// Parses Markdown source into a sequence of structured [`MdBlock`] nodes using default safety
 /// budgets ([`MarkdownLimits::default`]).
@@ -258,7 +304,7 @@ fn parse_markdown_inner(
         // Ordered list item (1. ...)
         if let Some((num, rest)) = parse_ordered_item(trimmed) {
             blocks.push(MdBlock::ListItem {
-                ordered: Some(num),
+                ordered: ListNumber::new(num),
                 content: parse_inline_markdown_with_limits(rest, limits),
             });
             *emitted_blocks += 1;
@@ -474,12 +520,12 @@ fn parse_heading(line: &str) -> Option<(u8, &str)> {
     Some((hashes as u8, rest.trim()))
 }
 
-fn parse_ordered_item(line: &str) -> Option<(usize, &str)> {
+fn parse_ordered_item(line: &str) -> Option<(u32, &str)> {
     let digits = line.bytes().take_while(u8::is_ascii_digit).count();
     if digits == 0 || digits > 6 {
         return None;
     }
     let rest = line[digits..].strip_prefix(". ")?;
-    let num = line[..digits].parse::<usize>().ok()?;
+    let num = line[..digits].parse::<u32>().ok()?;
     Some((num, rest))
 }

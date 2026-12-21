@@ -194,6 +194,51 @@ pub(super) struct UndoEntry {
 
 const MAX_UNDO_DEPTH: usize = 256;
 
+/// Compact 16-byte optional dirty line range (`start >= end` encodes `None`; saves 8 B vs `Option<Range<usize>>`).
+#[derive(Debug, Clone, Copy, Default)]
+struct DirtyLines {
+    start: usize,
+    end: usize,
+}
+
+impl DirtyLines {
+    const NONE: Self = Self { start: 0, end: 0 };
+
+    #[inline]
+    const fn range(start: usize, end: usize) -> Self {
+        if start < end {
+            Self { start, end }
+        } else {
+            Self::NONE
+        }
+    }
+
+    #[inline]
+    fn take(&mut self) -> Option<Range<usize>> {
+        let prev = *self;
+        *self = Self::NONE;
+        (prev.start < prev.end).then_some(prev.start..prev.end)
+    }
+
+    #[inline]
+    fn merge(&mut self, start: usize, end: usize, total: usize) {
+        if start >= end {
+            return;
+        }
+        if self.start < self.end {
+            self.start = self.start.min(start);
+            self.end = self.end.max(end).min(total);
+        } else {
+            self.start = start;
+            self.end = end.min(total);
+        }
+    }
+}
+
+const _: () = {
+    assert!(size_of::<DirtyLines>() == 16);
+};
+
 /// Multi-line IDE document supporting multi-cursor editing, incremental line shaping,
 /// syntax highlight spans, and inline diagnostics.
 pub struct CodeDocument {
@@ -204,7 +249,7 @@ pub struct CodeDocument {
     undo_stack: VecDeque<UndoEntry>,
     redo_stack: VecDeque<UndoEntry>,
     version: u64,
-    dirty_lines: Option<Range<usize>>,
+    dirty_lines: DirtyLines,
     diagnostics: Vec<Diagnostic>,
     /// Incremental per-line shaped text cache `(line_index -> (line_hash, width_q, ShapedText))`.
     line_cache: HashMap<usize, (u64, i32, ShapedText)>,
@@ -241,7 +286,7 @@ impl CodeDocument {
             undo_stack: VecDeque::new(),
             redo_stack: VecDeque::new(),
             version: 1,
-            dirty_lines: Some(0..line_count),
+            dirty_lines: DirtyLines::range(0, line_count),
             diagnostics: Vec::new(),
             line_cache: HashMap::new(),
         }
@@ -574,10 +619,7 @@ impl CodeDocument {
             excl_end
         };
 
-        self.dirty_lines = Some(match self.dirty_lines.take() {
-            Some(prev) => prev.start.min(start)..prev.end.max(end).min(total),
-            None => start..end,
-        });
+        self.dirty_lines.merge(start, end, total);
     }
 
     fn recompute_line_starts_from(&mut self, from_line: usize) {

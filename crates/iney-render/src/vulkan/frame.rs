@@ -270,7 +270,7 @@ impl VulkanRenderer {
         let res = unsafe {
             (self.fns.get_query_pool_results)(
                 self.device,
-                pool,
+                pool.get(),
                 0,
                 2,
                 size_of::<[u64; 2]>(),

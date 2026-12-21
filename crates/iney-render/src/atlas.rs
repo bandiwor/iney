@@ -1,8 +1,16 @@
 //! Dynamic shelf-packed texture atlas (R8 glyphs, RGBA8 images/emoji/vectors) with dirty tracking.
 
+use std::num::NonZeroU32;
+
 use iney_math::Rect;
 
 use crate::PixelFormat;
+
+type DirtyRect = (u32, u32, NonZeroU32, NonZeroU32);
+
+const _: () = {
+    assert!(size_of::<Option<DirtyRect>>() == 16);
+};
 
 #[derive(Debug, Clone, Copy)]
 struct Shelf {
@@ -32,7 +40,7 @@ pub struct ShelfAtlas {
     shelves: Vec<Shelf>,
     dirty: bool,
     full_dirty: bool,
-    dirty_rect: Option<(u32, u32, u32, u32)>,
+    dirty_rect: Option<DirtyRect>,
     generation: u64,
 }
 
@@ -42,6 +50,9 @@ impl ShelfAtlas {
             PixelFormat::R8 | PixelFormat::Nv12 => 1,
             PixelFormat::Rgba8 => 4,
         };
+        let dirty_rect = NonZeroU32::new(width)
+            .zip(NonZeroU32::new(height))
+            .map(|(w, h)| (0, 0, w, h));
         Self {
             width,
             height,
@@ -50,7 +61,7 @@ impl ShelfAtlas {
             shelves: Vec::new(),
             dirty: true,
             full_dirty: true,
-            dirty_rect: Some((0, 0, width, height)),
+            dirty_rect,
             generation: 1,
         }
     }
@@ -90,7 +101,7 @@ impl ShelfAtlas {
         if self.full_dirty {
             Some((0, 0, self.width, self.height))
         } else {
-            self.dirty_rect
+            self.dirty_rect.map(|(x, y, w, h)| (x, y, w.get(), h.get()))
         }
     }
 
@@ -106,7 +117,7 @@ impl ShelfAtlas {
         if full {
             Some((0, 0, self.width, self.height))
         } else {
-            rect
+            rect.map(|(x, y, w, h)| (x, y, w.get(), h.get()))
         }
     }
 
@@ -125,16 +136,20 @@ impl ShelfAtlas {
         if x1 <= x0 || y1 <= y0 {
             return;
         }
-        self.dirty_rect = Some(match self.dirty_rect {
+        self.dirty_rect = match self.dirty_rect {
             Some((ox, oy, ow, oh)) => {
                 let nx0 = ox.min(x0);
                 let ny0 = oy.min(y0);
-                let nx1 = ox.saturating_add(ow).max(x1);
-                let ny1 = oy.saturating_add(oh).max(y1);
-                (nx0, ny0, nx1 - nx0, ny1 - ny0)
+                let nx1 = ox.saturating_add(ow.get()).max(x1);
+                let ny1 = oy.saturating_add(oh.get()).max(y1);
+                NonZeroU32::new(nx1 - nx0)
+                    .zip(NonZeroU32::new(ny1 - ny0))
+                    .map(|(nw, nh)| (nx0, ny0, nw, nh))
             }
-            None => (x0, y0, x1 - x0, y1 - y0),
-        });
+            None => NonZeroU32::new(x1 - x0)
+                .zip(NonZeroU32::new(y1 - y0))
+                .map(|(nw, nh)| (x0, y0, nw, nh)),
+        };
     }
 
     /// Clears the atlas and bumps its generation counter (used when glyph cache fills up).
@@ -143,7 +158,9 @@ impl ShelfAtlas {
         self.shelves.clear();
         self.dirty = true;
         self.full_dirty = true;
-        self.dirty_rect = Some((0, 0, self.width, self.height));
+        self.dirty_rect = NonZeroU32::new(self.width)
+            .zip(NonZeroU32::new(self.height))
+            .map(|(w, h)| (0, 0, w, h));
         self.generation += 1;
     }
 

@@ -399,8 +399,13 @@ impl RenderBackend for VulkanRenderer {
             if let Some(pool) = ts_pool {
                 // SAFETY: resetting and writing start timestamp on valid query pool.
                 unsafe {
-                    (fns.cmd_reset_query_pool)(cmd, pool, 0, 2);
-                    (fns.cmd_write_timestamp)(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, pool, 0);
+                    (fns.cmd_reset_query_pool)(cmd, pool.get(), 0, 2);
+                    (fns.cmd_write_timestamp)(
+                        cmd,
+                        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                        pool.get(),
+                        0,
+                    );
                 }
             }
 
@@ -485,7 +490,7 @@ impl RenderBackend for VulkanRenderer {
             let mut first_pass = true;
 
             for &(batch_start, batch_count, blur_radius) in &self.batches {
-                if let Some(radius) = blur_radius {
+                if let Some(radius) = blur_radius.get() {
                     // If a BackdropBlur appears before any prior draw pass, clear the target first
                     // so the blur samples `clear_color` instead of undefined or stale frame memory.
                     if first_pass {
@@ -590,7 +595,7 @@ impl RenderBackend for VulkanRenderer {
                             size_of::<SdfPushConstants>() as u32,
                             (&raw const pc).cast(),
                         );
-                        (fns.cmd_draw)(cmd, 6, batch_count as u32, 0, batch_start as u32);
+                        (fns.cmd_draw)(cmd, 6, batch_count, 0, batch_start);
                     }
                     draw_calls += 1;
                 }
@@ -605,7 +610,12 @@ impl RenderBackend for VulkanRenderer {
             if let Some(pool) = ts_pool {
                 // SAFETY: writing end timestamp on valid query pool.
                 unsafe {
-                    (fns.cmd_write_timestamp)(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, 1);
+                    (fns.cmd_write_timestamp)(
+                        cmd,
+                        VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                        pool.get(),
+                        1,
+                    );
                 }
             }
         })?;
@@ -663,7 +673,7 @@ impl Drop for VulkanRenderer {
             (self.fns.destroy_sampler)(self.device, self.glyph_sampler, ptr::null());
             (self.fns.destroy_sampler)(self.device, self.sampler, ptr::null());
             if let Some(pool) = self.timestamp_pool {
-                (self.fns.destroy_query_pool)(self.device, pool, ptr::null());
+                (self.fns.destroy_query_pool)(self.device, pool.get(), ptr::null());
             }
             (self.fns.destroy_fence)(self.device, self.fence, ptr::null());
             (self.fns.destroy_command_pool)(self.device, self.cmd_pool, ptr::null());

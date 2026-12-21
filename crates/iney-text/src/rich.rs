@@ -2,9 +2,10 @@
 //! interactive spoilers) shaped by `parley` and painted with SDF pills & selection highlights.
 
 use std::borrow::Cow;
+use std::num::NonZeroU32;
 use std::ops::Range;
 
-use iney_math::{Color, Corners, Point, Rect, Size};
+use iney_math::{Color, Corners, OptColor, OptF32, Point, Rect, Size};
 use iney_render::{DisplayList, TexturedQuad};
 use parley::{
     Alignment, AlignmentOptions, FontFamily, FontStyle, FontWeight, LineHeight,
@@ -54,12 +55,16 @@ const SPAN_HAS_COLOR: u8 = 1 << 5;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 struct RichSpanExtras {
-    bg_color: Option<Color>,
-    underline_color: Option<Color>,
-    font_size: Option<f32>,
+    bg_color: OptColor,
+    underline_color: OptColor,
+    font_size: OptF32,
+    spoiler_id: Option<NonZeroU32>,
     link: Option<String>,
-    spoiler_id: Option<u32>,
 }
+
+const _: () = {
+    assert!(size_of::<RichSpanExtras>() == 64);
+};
 
 /// Compact 48-byte visual & semantic attributes attached to a UTF-8 byte range inside a
 /// [`RichText`] paragraph (down from 128 B; rare decorations live out-of-line so syntax tokens
@@ -183,43 +188,43 @@ impl RichSpan {
 
     #[inline]
     pub fn bg_color(&self) -> Option<Color> {
-        self.extras.as_deref().and_then(|e| e.bg_color)
+        self.extras.as_deref().and_then(|e| e.bg_color.get())
     }
 
     #[inline]
     pub fn set_bg_color(&mut self, color: Option<Color>) {
         if let Some(c) = color {
-            self.extras.get_or_insert_with(Box::default).bg_color = Some(c);
+            self.extras.get_or_insert_with(Box::default).bg_color = OptColor::some(c);
         } else if let Some(e) = self.extras.as_deref_mut() {
-            e.bg_color = None;
+            e.bg_color = OptColor::NONE;
         }
     }
 
     #[inline]
     pub fn underline_color(&self) -> Option<Color> {
-        self.extras.as_deref().and_then(|e| e.underline_color)
+        self.extras.as_deref().and_then(|e| e.underline_color.get())
     }
 
     #[inline]
     pub fn set_underline_color(&mut self, color: Option<Color>) {
         if let Some(c) = color {
-            self.extras.get_or_insert_with(Box::default).underline_color = Some(c);
+            self.extras.get_or_insert_with(Box::default).underline_color = OptColor::some(c);
         } else if let Some(e) = self.extras.as_deref_mut() {
-            e.underline_color = None;
+            e.underline_color = OptColor::NONE;
         }
     }
 
     #[inline]
     pub fn font_size(&self) -> Option<f32> {
-        self.extras.as_deref().and_then(|e| e.font_size)
+        self.extras.as_deref().and_then(|e| e.font_size.get())
     }
 
     #[inline]
     pub fn set_font_size(&mut self, size: Option<f32>) {
         if let Some(sz) = size {
-            self.extras.get_or_insert_with(Box::default).font_size = Some(sz);
+            self.extras.get_or_insert_with(Box::default).font_size = OptF32::some(sz);
         } else if let Some(e) = self.extras.as_deref_mut() {
-            e.font_size = None;
+            e.font_size = OptF32::NONE;
         }
     }
 
@@ -239,12 +244,14 @@ impl RichSpan {
 
     #[inline]
     pub fn spoiler_id(&self) -> Option<u32> {
-        self.extras.as_deref().and_then(|e| e.spoiler_id)
+        self.extras
+            .as_deref()
+            .and_then(|e| e.spoiler_id.map(NonZeroU32::get))
     }
 
     #[inline]
     pub fn set_spoiler_id(&mut self, id: Option<u32>) {
-        if let Some(sid) = id {
+        if let Some(sid) = id.and_then(NonZeroU32::new) {
             self.extras.get_or_insert_with(Box::default).spoiler_id = Some(sid);
         } else if let Some(e) = self.extras.as_deref_mut() {
             e.spoiler_id = None;

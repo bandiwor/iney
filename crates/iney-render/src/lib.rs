@@ -66,17 +66,17 @@ impl ExternalSurfaceId {
     }
 }
 
-/// Index into `DisplayList::gradients` (reused per frame with zero allocations).
+/// Non-zero 1-based index into `DisplayList::gradients` (`Option<GradientId>` is 4 bytes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct GradientId(pub u32);
+pub struct GradientId(pub NonZeroU32);
 
 /// Non-zero 1-based index into `DisplayList::borders` (`Option<BorderId>` is 4 bytes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BorderId(pub NonZeroU32);
 
-/// Index into `DisplayList::shadows`.
+/// Non-zero 1-based index into `DisplayList::shadows` (`Option<ShadowId>` is 4 bytes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ShadowId(pub u32);
+pub struct ShadowId(pub NonZeroU32);
 
 /// Non-zero 1-based index into `DisplayList::corners` (`Option<CornersId>` is 4 bytes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -197,9 +197,9 @@ pub struct BackdropBlur {
 /// Official Khronos SPIR-V binary magic number (`0x0723_0203`).
 pub const SPIRV_MAGIC: u32 = 0x0723_0203;
 
-/// Compact 4-byte handle into [`DisplayList::custom_shaders`].
+/// Compact 4-byte non-zero 1-based handle into [`DisplayList::custom_shaders`] (`Option<ShaderPassId>` is 4 bytes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ShaderPassId(pub u32);
+pub struct ShaderPassId(pub NonZeroU32);
 
 /// Validated user-defined SPIR-V shader / render-to-texture pass recorded in a [`DisplayList`].
 #[derive(Debug, Clone, PartialEq)]
@@ -314,7 +314,10 @@ const _: () = {
     assert!(size_of::<Option<ExternalSurfaceId>>() == 4);
     assert!(size_of::<Option<BorderId>>() == 4);
     assert!(size_of::<Option<CornersId>>() == 4);
+    assert!(size_of::<Option<GradientId>>() == 4);
+    assert!(size_of::<Option<ShadowId>>() == 4);
     assert!(size_of::<ShaderPassId>() == 4);
+    assert!(size_of::<Option<ShaderPassId>>() == 4);
     assert!(size_of::<Brush>() == 24);
     assert!(size_of::<Option<Brush>>() == 24);
     assert!(size_of::<RenderCmd>() <= 64);
@@ -348,8 +351,10 @@ impl DisplayList {
     /// Records a validated custom SPIR-V shader pass into the command stream.
     pub fn push_custom_shader(&mut self, pass: CustomShaderPass) -> io::Result<ShaderPassId> {
         validate_spirv_words(&pass.spirv_words)?;
-        let id = ShaderPassId(self.custom_shaders.len() as u32);
         self.custom_shaders.push(pass);
+        let id = ShaderPassId(
+            NonZeroU32::new(self.custom_shaders.len() as u32).expect("non-zero shader pass id"),
+        );
         self.commands.push(RenderCmd::CustomShader(id));
         Ok(id)
     }
@@ -379,7 +384,9 @@ impl DisplayList {
         self.commands.reserve(other.commands.len());
         for &cmd in &other.commands {
             let remapped = match cmd {
-                RenderCmd::Shadow(ShadowId(i)) => RenderCmd::Shadow(ShadowId(i + shadow_off)),
+                RenderCmd::Shadow(ShadowId(i)) => RenderCmd::Shadow(ShadowId(
+                    NonZeroU32::new(i.get() + shadow_off).expect("non-zero shadow id"),
+                )),
                 RenderCmd::Quad {
                     bounds,
                     corners,
@@ -390,9 +397,9 @@ impl DisplayList {
                     corners,
                     fill: match fill {
                         QuadFill::Solid(c) => QuadFill::Solid(c),
-                        QuadFill::Gradient(GradientId(i)) => {
-                            QuadFill::Gradient(GradientId(i + grad_off))
-                        }
+                        QuadFill::Gradient(GradientId(i)) => QuadFill::Gradient(GradientId(
+                            NonZeroU32::new(i.get() + grad_off).expect("non-zero gradient id"),
+                        )),
                     },
                     border: border.map(|BorderId(i)| {
                         BorderId(NonZeroU32::new(i.get() + border_off).expect("non-zero border id"))
@@ -417,9 +424,9 @@ impl DisplayList {
                     }),
                     is_alpha_mask,
                 },
-                RenderCmd::CustomShader(ShaderPassId(i)) => {
-                    RenderCmd::CustomShader(ShaderPassId(i + shader_off))
-                }
+                RenderCmd::CustomShader(ShaderPassId(i)) => RenderCmd::CustomShader(ShaderPassId(
+                    NonZeroU32::new(i.get() + shader_off).expect("non-zero shader id"),
+                )),
                 other_cmd => other_cmd,
             };
             self.commands.push(remapped);
@@ -476,8 +483,8 @@ impl DisplayList {
 
     #[inline]
     pub fn push_shadow(&mut self, shadow: BoxShadow) {
-        let id = ShadowId(self.shadows.len() as u32);
         self.shadows.push(shadow);
+        let id = ShadowId(NonZeroU32::new(self.shadows.len() as u32).expect("non-zero shadow id"));
         self.commands.push(RenderCmd::Shadow(id));
     }
 
@@ -486,8 +493,10 @@ impl DisplayList {
         let fill = match quad.fill {
             Brush::Solid(c) => QuadFill::Solid(c),
             Brush::LinearGradient(g) => {
-                let id = GradientId(self.gradients.len() as u32);
                 self.gradients.push(*g);
+                let id = GradientId(
+                    NonZeroU32::new(self.gradients.len() as u32).expect("non-zero gradient id"),
+                );
                 QuadFill::Gradient(id)
             }
         };
@@ -536,8 +545,9 @@ impl DisplayList {
 
     #[inline]
     pub fn push_gradient_quad(&mut self, bounds: Rect, corners: Corners, gradient: LinearGradient) {
-        let id = GradientId(self.gradients.len() as u32);
         self.gradients.push(gradient);
+        let id =
+            GradientId(NonZeroU32::new(self.gradients.len() as u32).expect("non-zero gradient id"));
         self.commands.push(RenderCmd::Quad {
             bounds,
             corners,
@@ -567,7 +577,7 @@ impl DisplayList {
 
     #[inline]
     pub fn gradient(&self, id: GradientId) -> Option<LinearGradient> {
-        self.gradients.get(id.0 as usize).copied()
+        self.gradients.get((id.0.get() - 1) as usize).copied()
     }
 
     #[inline]
@@ -577,7 +587,7 @@ impl DisplayList {
 
     #[inline]
     pub fn shadow(&self, id: ShadowId) -> Option<BoxShadow> {
-        self.shadows.get(id.0 as usize).copied()
+        self.shadows.get((id.0.get() - 1) as usize).copied()
     }
 
     #[inline]

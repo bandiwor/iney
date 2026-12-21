@@ -99,9 +99,9 @@ fn markdown_parser_and_rich_text_paint_spoilers_links_code_and_selection() {
     assert!(matches!(
         blocks[5],
         MdBlock::ListItem {
-            ordered: Some(1),
+            ordered: Some(n),
             ..
-        }
+        } if n.get() == 1
     ));
     assert!(matches!(blocks[6], MdBlock::HorizontalRule));
 }
@@ -337,4 +337,22 @@ fn rgba_atlas_growth_monotonic_generation_and_aligned_selection_rects() {
     assert_eq!(rects.len(), 2);
     assert!(rects[0].width() > 4.0);
     assert!(rects[1].x() > 10.0 && rects[1].width() > 4.0);
+}
+
+#[test]
+fn markdown_list_number_niche_preserves_zero_and_formatting() {
+    let blocks = parse_markdown("0. zero item\n42. answer\n- bullet");
+    assert_eq!(blocks.len(), 3);
+    assert!(matches!(
+        &blocks[0],
+        MdBlock::ListItem { ordered: Some(n), .. } if n.get() == 0 && format!("{n}.") == "0."
+    ));
+    assert!(matches!(
+        &blocks[1],
+        MdBlock::ListItem { ordered: Some(n), .. } if n.get() == 42 && format!("{n}.") == "42."
+    ));
+    assert!(matches!(
+        &blocks[2],
+        MdBlock::ListItem { ordered: None, .. }
+    ));
 }

@@ -19,10 +19,11 @@ mod win32_swapchain;
 
 use std::collections::HashMap;
 use std::io;
+use std::num::NonZeroU64;
 #[cfg(target_os = "linux")]
 use std::os::fd::{OwnedFd, RawFd};
 
-use iney_math::{Corners, Rect, Transform2D};
+use iney_math::{Corners, OptF32, Rect, Transform2D};
 
 use sys::*;
 
@@ -142,7 +143,8 @@ pub struct VulkanRenderer {
     cmd_pool: VkCommandPool,
     cmd_buf: VkCommandBuffer,
     fence: VkFence,
-    timestamp_pool: Option<VkQueryPool>,
+    /// Non-zero Vulkan query pool handle (`VK_NULL_HANDLE == 0`; 8 B instead of 16 B).
+    timestamp_pool: Option<NonZeroU64>,
     timestamp_period_ns: f64,
     timestamp_valid_mask: u64,
 
@@ -194,7 +196,7 @@ pub struct VulkanRenderer {
     clip_stack: Vec<(Rect, Corners)>,
     transform_stack: Vec<Transform2D>,
     opacity_stack: Vec<f32>,
-    batches: Vec<(usize, usize, Option<f32>)>,
+    batches: Vec<(u32, u32, OptF32)>,
     staged_uploads_scratch: Vec<(bool, u64, u32, u32, u32, u32)>,
     pending_uploads: Vec<PendingAtlasUpload>,
     #[cfg(test)]

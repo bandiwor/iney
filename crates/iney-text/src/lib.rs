@@ -23,7 +23,7 @@ pub use editor::TextEditor;
 pub use engine::TextEngine;
 pub(crate) use engine::{GlyphKey, hash_coords};
 pub use markdown::{
-    DEFAULT_ALLOWED_URL_SCHEMES, MarkdownLimits, MdBlock, is_safe_markdown_url,
+    DEFAULT_ALLOWED_URL_SCHEMES, ListNumber, MarkdownLimits, MdBlock, is_safe_markdown_url,
     parse_inline_markdown, parse_inline_markdown_with_limits, parse_markdown,
     parse_markdown_with_limits,
 };

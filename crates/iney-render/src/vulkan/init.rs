@@ -360,7 +360,11 @@ impl VulkanRenderer {
             let res = unsafe {
                 (fns.create_query_pool)(device, &raw const qp_ci, ptr::null(), &raw mut pool)
             };
-            (res == VK_SUCCESS).then_some(pool)
+            if res == VK_SUCCESS {
+                std::num::NonZeroU64::new(pool)
+            } else {
+                None
+            }
         } else {
             None
         };

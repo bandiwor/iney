@@ -1,7 +1,7 @@
 //! `DisplayList` -> GPU instanced SDF/Kawase batch encoder with viewport/clip culling
 //! and zero per-frame heap allocations.
 
-use iney_math::{Corners, Edges, Rect, Transform2D};
+use iney_math::{Corners, Edges, OptF32, Rect, Transform2D};
 
 use super::{GpuInstance, VulkanRenderer};
 use crate::{DisplayList, QuadFill, RenderCmd};
@@ -20,9 +20,9 @@ impl VulkanRenderer {
         self.transform_stack.push(Transform2D::IDENTITY);
         self.opacity_stack.push(1.0_f32);
 
-        // Each batch is `(start_instance, count, Option<blur_radius_before_this_batch>)`.
-        let mut batch_start = 0_usize;
-        let mut pending_blur: Option<f32> = None;
+        // Each batch is `(start_instance, count, OptF32 blur_radius_before_this_batch)`.
+        let mut batch_start = 0_u32;
+        let mut pending_blur = OptF32::NONE;
         // Consecutive non-overlapping backdrop blurs with the same radius share one Kawase pass.
         let mut blur_group: Option<(f32, Vec<Rect>)> = None;
 
@@ -249,12 +249,18 @@ impl VulkanRenderer {
                         rects.push(b);
                     } else {
                         // Flush instances before the blur pass so the Kawase shader samples them.
-                        let count = self.staged_instances.len() - batch_start;
+                        let staged_len = u32::try_from(self.staged_instances.len())
+                            .expect("staged GPU instance count fits in u32");
+                        let count = staged_len - batch_start;
                         if count > 0 || pending_blur.is_some() {
-                            self.batches.push((batch_start, count, pending_blur.take()));
-                            batch_start = self.staged_instances.len();
+                            self.batches.push((
+                                batch_start,
+                                count,
+                                std::mem::replace(&mut pending_blur, OptF32::NONE),
+                            ));
+                            batch_start = staged_len;
                         }
-                        pending_blur = Some(radius);
+                        pending_blur = OptF32::some(radius);
                         blur_group = Some((radius, vec![b]));
                     }
 
@@ -285,7 +291,9 @@ impl VulkanRenderer {
             }
         }
 
-        let tail = self.staged_instances.len() - batch_start;
+        let staged_len = u32::try_from(self.staged_instances.len())
+            .expect("staged GPU instance count fits in u32");
+        let tail = staged_len - batch_start;
         if tail > 0 || pending_blur.is_some() || self.batches.is_empty() {
             self.batches.push((batch_start, tail, pending_blur));
         }
