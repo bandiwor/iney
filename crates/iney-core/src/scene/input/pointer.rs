@@ -140,6 +140,36 @@ impl Scene {
         }
     }
 
+    /// Clears hover state, rich-text hovered links, and idle cursor when the pointer leaves the
+    /// window without disturbing active pointer capture or drag-and-drop gestures.
+    pub fn handle_pointer_leave(&mut self) {
+        if self.hovered_chain.is_empty() {
+            return;
+        }
+        let old_chain = std::mem::take(&mut self.hovered_chain);
+        let mut leave_cbs = Vec::new();
+        for old_id in old_chain {
+            if let Some(n) = self.node_mut(old_id) {
+                n.interaction.set_hovered(false);
+                if let NodeContent::RichText(data) = &mut n.content
+                    && data.hovered_link.take().is_some()
+                {
+                    n.dirty.insert(DirtyFlags::PAINT);
+                }
+                if let Some(cb) = n.rare.as_deref().and_then(|r| r.on_hover.clone()) {
+                    leave_cbs.push((old_id, cb));
+                }
+            }
+        }
+        for (id, cb) in leave_cbs {
+            self.run_in_node_scope(id, || cb(false));
+        }
+        if self.drag_capture_node.is_none() && self.active_ui_drag.is_none() {
+            self.cursor_shape = CursorShape::Default;
+        }
+        self.needs_redraw = true;
+    }
+
     fn handle_drag_capture_move(&mut self, cap_id: NodeId, pos: Point) -> bool {
         let cap_rect = self.rect_unchecked(cap_id);
         let drag = self.node(cap_id).and_then(|n| {

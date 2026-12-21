@@ -32,6 +32,9 @@ pub enum NodePatch {
     SetVirtualCount(NodeId, usize),
     ScrollVirtualToBottom(NodeId),
     ScrollVirtualToIndex(NodeId, usize),
+    ScrollVirtualToOffset(NodeId, f32),
+    SetVirtualEstimatedHeight(NodeId, f32),
+    ScrollChildIntoView(NodeId, usize),
     ClearTextInput(NodeId),
     SetStyleFn(NodeId, Box<dyn FnOnce(&mut Style)>),
     SetAnchorPoint(NodeId, Point),
@@ -88,6 +91,21 @@ impl std::fmt::Debug for NodePatch {
             }
             Self::ScrollVirtualToIndex(id, idx) => f
                 .debug_tuple("ScrollVirtualToIndex")
+                .field(id)
+                .field(idx)
+                .finish(),
+            Self::ScrollVirtualToOffset(id, y) => f
+                .debug_tuple("ScrollVirtualToOffset")
+                .field(id)
+                .field(y)
+                .finish(),
+            Self::SetVirtualEstimatedHeight(id, h) => f
+                .debug_tuple("SetVirtualEstimatedHeight")
+                .field(id)
+                .field(h)
+                .finish(),
+            Self::ScrollChildIntoView(id, idx) => f
+                .debug_tuple("ScrollChildIntoView")
                 .field(id)
                 .field(idx)
                 .finish(),
@@ -419,6 +437,57 @@ impl Scene {
                 }
                 if let Some(cb) = scroll_cb {
                     self.run_in_node_scope(id, || cb(ScrollDirection::Idle, scroll_y_val));
+                }
+            }
+            NodePatch::ScrollVirtualToOffset(id, offset_y) => {
+                let rect_h = self.node_rect(id).height();
+                let vh = if rect_h > 1.0 { rect_h } else { 400.0 };
+                let mut scroll_cb = None;
+                let mut dist_cb = None;
+                let mut dist_val = 0.0_f32;
+                let mut scroll_y_val = 0.0_f32;
+                if let Some(n) = self.node_mut(id) {
+                    if let NodeContent::VirtualList(vl) = &mut n.content {
+                        vl.state.scroll_to_offset(offset_y, vh);
+                        scroll_y_val = vl.state.estimated_scroll_y();
+                        scroll_cb = n.rare.as_deref().and_then(|r| r.on_scroll_state.clone());
+                        if vl.on_scroll_bottom_distance.is_some() {
+                            dist_val = vl.state.distance_from_bottom(vh);
+                            dist_cb.clone_from(&vl.on_scroll_bottom_distance);
+                        }
+                    }
+                    n.dirty = DirtyFlags::ALL;
+                    self.layout_dirty = true;
+                }
+                if let Some(cb) = dist_cb {
+                    self.run_in_node_scope(id, || cb(dist_val));
+                }
+                if let Some(cb) = scroll_cb {
+                    self.run_in_node_scope(id, || cb(ScrollDirection::Idle, scroll_y_val));
+                }
+            }
+            NodePatch::SetVirtualEstimatedHeight(id, item_h) => {
+                let old_slots: Vec<NodeId> = if let Some(n) = self.node_mut(id)
+                    && let NodeContent::VirtualList(vl) = &mut n.content
+                {
+                    vl.state.set_estimated_height(item_h);
+                    vl.visible_slots.drain().map(|(_, cid)| cid).collect()
+                } else {
+                    Vec::new()
+                };
+                for cid in old_slots {
+                    self.remove_subtree_detached(cid);
+                }
+                if let Some(n) = self.node_mut(id) {
+                    n.dirty = DirtyFlags::ALL;
+                    self.layout_dirty = true;
+                }
+            }
+            NodePatch::ScrollChildIntoView(id, child_idx) => {
+                if let Some(n) = self.node_mut(id) {
+                    n.scroll_mut().pending_scroll_child = Some(child_idx);
+                    n.dirty = DirtyFlags::ALL;
+                    self.layout_dirty = true;
                 }
             }
             NodePatch::ClearTextInput(id) => {

@@ -25,8 +25,13 @@ pub const VK_DOWN: u32 = 0x28;
 pub const VK_DELETE: u32 = 0x2E;
 pub const VK_LWIN: u32 = 0x5B;
 pub const VK_RWIN: u32 = 0x5C;
+pub const VK_NUMPAD0: u32 = 0x60;
+pub const VK_ADD: u32 = 0x6B;
+pub const VK_SUBTRACT: u32 = 0x6D;
 pub const VK_F1: u32 = 0x70;
 pub const VK_F24: u32 = 0x87;
+pub const VK_OEM_PLUS: u32 = 0xBB;
+pub const VK_OEM_MINUS: u32 = 0xBD;
 
 // Win32 WMSZ_* resize edge constants (for WM_SYSCOMMAND + SC_SIZE)
 pub const WMSZ_LEFT: usize = 1;
@@ -131,6 +136,18 @@ pub fn vk_to_key(vk: u32, modifiers: Modifiers) -> Option<Key> {
         0x41..=0x5A if modifiers.ctrl || modifiers.alt || modifiers.super_key => {
             let lower = (vk as u8).to_ascii_lowercase() as char;
             Some(Key::Character(lower))
+        }
+        VK_OEM_PLUS if modifiers.ctrl || modifiers.alt || modifiers.super_key => {
+            Some(Key::Character('='))
+        }
+        VK_OEM_MINUS | VK_SUBTRACT if modifiers.ctrl || modifiers.alt || modifiers.super_key => {
+            Some(Key::Character('-'))
+        }
+        VK_ADD if modifiers.ctrl || modifiers.alt || modifiers.super_key => {
+            Some(Key::Character('+'))
+        }
+        VK_NUMPAD0 if modifiers.ctrl || modifiers.alt || modifiers.super_key => {
+            Some(Key::Character('0'))
         }
         _ => None,
     }

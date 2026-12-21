@@ -100,6 +100,82 @@ impl VirtualListState {
         self.measured_heights.insert(index, height.max(8.0));
     }
 
+    /// Updates the estimated item height (e.g. when code editor font size zooms), clearing
+    /// stale measured heights while keeping the current top-visible `anchor_index`.
+    pub fn set_estimated_height(&mut self, height: f32) {
+        let next = height.max(8.0);
+        if (self.estimated_height - next).abs() > 0.05 {
+            self.estimated_height = next;
+            self.measured_heights.clear();
+            let stride = self.estimated_height + self.item_gap;
+            self.anchor_offset = self.anchor_offset.clamp(0.0, (stride - 0.01).max(0.0));
+        }
+    }
+
+    /// Scrolls directly to an absolute pixel offset `offset_y` from the top of the list (clamped
+    /// to `[0.0, max_scroll]`), enabling smooth pixel-accurate scrollbar and minimap scrubbing.
+    pub fn scroll_to_offset(&mut self, offset_y: f32, viewport_height: f32) {
+        if self.item_count == 0 {
+            self.anchor_index = 0;
+            self.anchor_offset = 0.0;
+            self.pinned_to_bottom = false;
+            return;
+        }
+        let vh = viewport_height.max(1.0);
+        let default_stride = (self.estimated_height + self.item_gap).max(1.0);
+        let mut total_h = (self.item_count as f32) * default_stride - self.item_gap;
+        for &measured_h in self.measured_heights.values() {
+            total_h += measured_h - self.estimated_height;
+        }
+        let max_scroll = (total_h - vh).max(0.0);
+        let clamped = if offset_y.is_finite() {
+            offset_y.clamp(0.0, max_scroll)
+        } else {
+            0.0
+        };
+
+        if clamped <= 0.0 {
+            self.anchor_index = 0;
+            self.anchor_offset = 0.0;
+            self.pinned_to_bottom = false;
+            return;
+        }
+        if max_scroll > 0.0 && clamped >= max_scroll - 0.5 {
+            self.sync_anchor_from_bottom(vh);
+            self.pinned_to_bottom = self.reverse_anchor;
+            return;
+        }
+
+        if self.measured_heights.is_empty()
+            || self
+                .measured_heights
+                .values()
+                .all(|&h| (h - self.estimated_height).abs() <= 0.5)
+        {
+            let idx = ((clamped / default_stride).floor() as usize).min(self.item_count - 1);
+            let rem = (clamped - (idx as f32) * default_stride)
+                .clamp(0.0, (default_stride - 0.01).max(0.0));
+            self.anchor_index = idx;
+            self.anchor_offset = rem;
+            self.pinned_to_bottom = false;
+        } else {
+            let mut y = 0.0_f32;
+            let mut idx = 0_usize;
+            while idx + 1 < self.item_count {
+                let stride = self.item_stride(idx);
+                if y + stride > clamped {
+                    break;
+                }
+                y += stride;
+                idx += 1;
+            }
+            let stride = self.item_stride(idx);
+            self.anchor_index = idx;
+            self.anchor_offset = (clamped - y).clamp(0.0, (stride - 0.01).max(0.0));
+            self.pinned_to_bottom = false;
+        }
+    }
+
     /// Pins the list cleanly to the newest/bottom item.
     pub fn scroll_to_bottom(&mut self, viewport_height: f32) {
         self.pinned_to_bottom = true;

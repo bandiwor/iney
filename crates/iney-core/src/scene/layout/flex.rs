@@ -14,6 +14,7 @@ impl Scene {
         &mut self,
         children: &[NodeId],
         is_row: bool,
+        main_definite: bool,
         cross_definite: bool,
         min_cross_inner: f32,
         gap: f32,
@@ -188,6 +189,7 @@ impl Scene {
                 let share = remaining * (grow / total_grow);
                 let child_constraints = if is_row {
                     let w = (share - margin.horizontal_sum()).max(0.0).min(c_max_w);
+                    let w_min = if main_definite { w } else { 0.0 };
                     let h_min =
                         if align == Align::Stretch && cross_definite && cross_limit.is_finite() {
                             (cross_limit - margin.vertical_sum()).max(0.0)
@@ -195,11 +197,12 @@ impl Scene {
                             0.0
                         };
                     BoxConstraints {
-                        min: Size::new(w, h_min),
+                        min: Size::new(w_min, h_min),
                         max: Size::new(w, (cross_limit - margin.vertical_sum()).max(0.0)),
                     }
                 } else {
                     let h = (share - margin.vertical_sum()).max(0.0).min(c_max_h);
+                    let h_min = if main_definite { h } else { 0.0 };
                     let w_min =
                         if align == Align::Stretch && cross_definite && cross_limit.is_finite() {
                             (cross_limit - margin.horizontal_sum()).max(0.0)
@@ -207,7 +210,7 @@ impl Scene {
                             0.0
                         };
                     BoxConstraints {
-                        min: Size::new(w_min, h),
+                        min: Size::new(w_min, h_min),
                         max: Size::new((cross_limit - margin.horizontal_sum()).max(0.0), h),
                     }
                 };

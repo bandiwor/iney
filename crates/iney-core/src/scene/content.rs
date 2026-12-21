@@ -230,6 +230,8 @@ pub struct ScrollState {
     pub offset: Vec2,
     pub content_size: Size,
     pub last_dir: ScrollDirection,
+    /// Optional 0-based visible flow child index to scroll minimally into view on next positioning.
+    pub pending_scroll_child: Option<usize>,
 }
 
 /// Cold per-node callbacks, interactive state backgrounds, and scroll state (`Option<Box<NodeRare>>` = 8 B).

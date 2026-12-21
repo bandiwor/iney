@@ -515,4 +515,32 @@ fn dx_focus_handle_dynamic_children_rich_key_events_and_shortcuts() {
     tabs.set(vec![String::from("lib.rs")]);
     app.render_frame().expect("frame 4");
     assert_eq!(cleanups.load(Ordering::SeqCst), 1);
+
+    // 6. PointerLeft clears stuck hover state and invokes `on_hover(false)` (Report #09).
+    let hovered = Rc::new(Cell::new(false));
+    let hov_cb = Rc::clone(&hovered);
+    let mut leave_app = HeadlessApp::new(240, 120, 1.0, Color::BLACK, move |_, _| {
+        col().w_full().h_full().child(
+            row()
+                .w(120.0)
+                .h(40.0)
+                .cursor(iney_platform::CursorShape::Pointer)
+                .on_hover(move |h| hov_cb.set(h)),
+        )
+    });
+    leave_app.render_frame().expect("hover frame");
+    leave_app
+        .scene_mut()
+        .handle_pointer_move(Point::new(40.0, 20.0));
+    assert!(hovered.get());
+    assert_eq!(
+        leave_app.scene().cursor_shape(),
+        iney_platform::CursorShape::Pointer
+    );
+    leave_app.scene_mut().handle_pointer_leave();
+    assert!(!hovered.get());
+    assert_eq!(
+        leave_app.scene().cursor_shape(),
+        iney_platform::CursorShape::Default
+    );
 }

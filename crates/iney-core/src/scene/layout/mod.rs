@@ -229,6 +229,11 @@ impl Scene {
                         self.layout_flex(
                             &children,
                             true,
+                            w_definite
+                                && !matches!(
+                                    style.overflow,
+                                    Overflow::ScrollX | Overflow::ScrollBoth
+                                ),
                             h_definite
                                 && !matches!(
                                     style.overflow,
@@ -246,6 +251,8 @@ impl Scene {
                 DisplayMode::FlexColumn => self.layout_flex(
                     &children,
                     false,
+                    h_definite
+                        && !matches!(style.overflow, Overflow::ScrollY | Overflow::ScrollBoth),
                     w_definite
                         && !matches!(style.overflow, Overflow::ScrollX | Overflow::ScrollBoth),
                     (min_w - pad_x).max(0.0),
@@ -518,19 +525,19 @@ impl Scene {
             })
             .collect();
 
-        match style.display {
+        let place_children = |scene: &mut Self, content_origin: Point| match style.display {
             DisplayMode::FlexRow if style.flex_wrap() => {
-                self.position_flex_row_wrap(&flow_children, &style, content_origin, inner_w);
+                scene.position_flex_row_wrap(&flow_children, &style, content_origin, inner_w);
             }
             DisplayMode::FlexRow | DisplayMode::FlexColumn => {
-                self.position_flex(&flow_children, &style, content_origin, inner_w, inner_h);
+                scene.position_flex(&flow_children, &style, content_origin, inner_w, inner_h);
             }
             DisplayMode::Grid => {
-                self.position_grid(&flow_children, &style, content_origin, inner_w);
+                scene.position_grid(&flow_children, &style, content_origin, inner_w);
             }
             DisplayMode::Stack => {
-                for cid in flow_children {
-                    let csize = self.rect_unchecked(cid).size;
+                for &cid in &flow_children {
+                    let csize = scene.rect_unchecked(cid).size;
                     let cx = match style.align {
                         Align::Start | Align::Stretch => 0.0,
                         Align::Center => (inner_w - csize.width).max(0.0) * 0.5,
@@ -541,7 +548,7 @@ impl Scene {
                         Justify::Center => (inner_h - csize.height).max(0.0) * 0.5,
                         Justify::End => (inner_h - csize.height).max(0.0),
                     };
-                    self.position_node(
+                    scene.position_node(
                         cid,
                         Point::new(content_origin.x + cx, content_origin.y + cy),
                         csize,
@@ -549,6 +556,44 @@ impl Scene {
                 }
             }
             DisplayMode::None => {}
+        };
+
+        place_children(self, content_origin);
+
+        // Apply any pending `ScrollChildIntoView` minimally once exact child rects are known.
+        let pending_child = self.node_mut(id).and_then(|n| {
+            n.rare
+                .as_deref_mut()
+                .and_then(|r| r.scroll.as_mut())
+                .and_then(|sc| sc.pending_scroll_child.take())
+        });
+        if let Some(child_idx) = pending_child
+            && matches!(style.overflow, Overflow::ScrollY | Overflow::ScrollBoth)
+            && let Some(&target_cid) = flow_children.get(child_idx)
+        {
+            let target_rect = self.rect_unchecked(target_cid);
+            let view_top = origin.y + style.padding.top;
+            let view_bottom = origin.y + size.height - style.padding.bottom;
+            let mut next_offset_y = scroll_offset.y;
+            if target_rect.top() < view_top {
+                next_offset_y -= view_top - target_rect.top();
+            } else if target_rect.bottom() > view_bottom {
+                next_offset_y += target_rect.bottom() - view_bottom;
+            }
+            let max_y = self.node(id).map_or(0.0, |n| {
+                (n.scroll_content_size().height - size.height).max(0.0)
+            });
+            next_offset_y = next_offset_y.clamp(0.0, max_y);
+            if (next_offset_y - scroll_offset.y).abs() > 0.25 {
+                if let Some(n) = self.node_mut(id) {
+                    n.scroll_mut().offset.y = next_offset_y;
+                }
+                let updated_origin = Point::new(
+                    origin.x + style.padding.left - scroll_offset.x,
+                    origin.y + style.padding.top - next_offset_y,
+                );
+                place_children(self, updated_origin);
+            }
         }
     }
 }

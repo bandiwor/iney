@@ -263,7 +263,14 @@ impl View {
     pub fn focus_handle(mut self, handle: FocusHandle) -> Self {
         self.semantics.set_focusable(true);
         self.post_mount.push(Box::new(move |id, patches| {
-            let last_seq = Cell::new(handle.req.get_untracked().0);
+            let (init_seq, init_want) = handle.req.get_untracked();
+            // Honor a pending pre-mount `.focus()` call (e.g. `dynamic_view` tab switch or modal
+            // open) immediately upon mount, while ignoring untouched (`seq == 0`) or blurred handles.
+            let last_seq = Cell::new(if init_seq > 0 && init_want {
+                0
+            } else {
+                init_seq
+            });
             create_effect(move || {
                 let (seq, want_focus) = handle.req.get();
                 if seq != last_seq.replace(seq) {

@@ -455,9 +455,9 @@ impl<T: Send + 'static, F: Future<Output = T> + Send + 'static> Future for Cance
         let this = unsafe { self.get_unchecked_mut() };
         if this.cancelled.load(Ordering::Acquire) {
             this.future = None;
-            this.finished.store(true, Ordering::Release);
             this.clear_task_waker();
             this.join.complete(Err(TaskCancelled));
+            this.finished.store(true, Ordering::Release);
             return Poll::Ready(());
         }
         if let Some(slot) = this.task_waker.upgrade()
@@ -469,9 +469,9 @@ impl<T: Send + 'static, F: Future<Output = T> + Send + 'static> Future for Cance
         // aborts immediately without an unnecessary poll.
         if this.cancelled.load(Ordering::Acquire) {
             this.future = None;
-            this.finished.store(true, Ordering::Release);
             this.clear_task_waker();
             this.join.complete(Err(TaskCancelled));
+            this.finished.store(true, Ordering::Release);
             return Poll::Ready(());
         }
         let Some(fut) = this.future.as_mut() else {
@@ -481,7 +481,6 @@ impl<T: Send + 'static, F: Future<Output = T> + Send + 'static> Future for Cance
         match unsafe { Pin::new_unchecked(fut) }.poll(cx) {
             Poll::Ready(out) => {
                 this.future = None;
-                this.finished.store(true, Ordering::Release);
                 this.clear_task_waker();
                 let res = if this.cancelled.load(Ordering::Acquire) {
                     Err(TaskCancelled)
@@ -489,14 +488,15 @@ impl<T: Send + 'static, F: Future<Output = T> + Send + 'static> Future for Cance
                     Ok(out)
                 };
                 this.join.complete(res);
+                this.finished.store(true, Ordering::Release);
                 Poll::Ready(())
             }
             Poll::Pending => {
                 if this.cancelled.load(Ordering::Acquire) {
                     this.future = None;
-                    this.finished.store(true, Ordering::Release);
                     this.clear_task_waker();
                     this.join.complete(Err(TaskCancelled));
+                    this.finished.store(true, Ordering::Release);
                     Poll::Ready(())
                 } else {
                     Poll::Pending
@@ -578,18 +578,18 @@ where
 
     exec.spawn_blocking(Box::new(move || {
         if cancel_bg.load(Ordering::Acquire) {
-            fin_bg.store(true, Ordering::Release);
             join_bg.complete(Err(TaskCancelled));
+            fin_bg.store(true, Ordering::Release);
             return;
         }
         let val = f();
-        fin_bg.store(true, Ordering::Release);
         let res = if cancel_bg.load(Ordering::Acquire) {
             Err(TaskCancelled)
         } else {
             Ok(val)
         };
         join_bg.complete(res);
+        fin_bg.store(true, Ordering::Release);
     }));
 
     let join_waker_cancel = Arc::clone(&join.waker);

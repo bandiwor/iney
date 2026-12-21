@@ -235,6 +235,54 @@ impl View {
         self
     }
 
+    /// Scrolls a `virtual_list` directly to an exact pixel offset whenever `offset_sig` updates
+    /// to `Some(offset_y)` (used by minimaps and smooth scrollbar thumb dragging).
+    pub fn bind_virtual_scroll_offset(mut self, offset_sig: Signal<Option<f32>>) -> Self {
+        self.post_mount.push(Box::new(move |id, patches| {
+            let initialized = Cell::new(false);
+            create_effect(move || {
+                let target = offset_sig.get();
+                if initialized.replace(true)
+                    && let Some(y) = target
+                {
+                    patches.push(NodePatch::ScrollVirtualToOffset(id, y));
+                }
+            });
+        }));
+        self
+    }
+
+    /// Reactively updates a `virtual_list`'s estimated item height and re-materializes visible
+    /// slots at the new height while preserving the anchored top item (used for editor font zoom).
+    pub fn bind_virtual_item_height(mut self, height_sig: Signal<f32>) -> Self {
+        if let NodeContent::VirtualList(vl) = &mut self.content {
+            vl.state.set_estimated_height(height_sig.get_untracked());
+        }
+        self.post_mount.push(Box::new(move |id, patches| {
+            let initialized = Cell::new(false);
+            create_effect(move || {
+                let h = height_sig.get();
+                if initialized.replace(true) {
+                    patches.push(NodePatch::SetVirtualEstimatedHeight(id, h));
+                }
+            });
+        }));
+        self
+    }
+
+    /// Minimally scrolls an `Overflow::ScrollY` container whenever `child_idx_sig` updates to
+    /// `Some(index)` so the indexed flow child is fully visible inside the scroll viewport.
+    pub fn bind_scroll_child_into_view(mut self, child_idx_sig: Signal<Option<usize>>) -> Self {
+        self.post_mount.push(Box::new(move |id, patches| {
+            create_effect(move || {
+                if let Some(idx) = child_idx_sig.get() {
+                    patches.push(NodePatch::ScrollChildIntoView(id, idx));
+                }
+            });
+        }));
+        self
+    }
+
     pub fn bind_scroll_bottom_signal(mut self, distance_sig: Signal<f32>) -> Self {
         if let NodeContent::VirtualList(vl) = &mut self.content {
             vl.on_scroll_bottom_distance = Some(Rc::new(move |dist| {

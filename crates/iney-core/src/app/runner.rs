@@ -250,9 +250,15 @@ pub(crate) fn run_desktop_loop<H: DesktopHost, S>(
                         win.dirty = true;
                     }
                 }
-                PlatformEvent::Lifecycle(_)
-                | PlatformEvent::FocusChanged { focused: true, .. }
-                | PlatformEvent::PointerLeft { .. } => {}
+                PlatformEvent::Lifecycle(_) | PlatformEvent::FocusChanged { focused: true, .. } => {
+                }
+                PlatformEvent::PointerLeft { window } => {
+                    if let Some(win) = windows.iter_mut().find(|w| w.id == window) {
+                        win.scene.handle_pointer_leave();
+                        host.set_cursor(window, win.scene.cursor_shape());
+                        win.dirty = true;
+                    }
+                }
                 PlatformEvent::CloseRequested { window } => {
                     if window == primary_id {
                         held_key = None;

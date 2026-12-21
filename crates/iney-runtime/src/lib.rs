@@ -648,7 +648,11 @@ mod tests {
             while count_async_threads() > before && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            assert_eq!(count_async_threads(), before);
+            let after = count_async_threads();
+            assert!(
+                after <= before,
+                "pool drop leaked async worker threads: before={before}, after={after}"
+            );
         }
     }
 }

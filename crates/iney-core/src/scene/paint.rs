@@ -269,14 +269,14 @@ impl Scene {
             };
             let style = &n.style;
             let shadow = style.shadow();
+            let raw_transform = style.transform();
             if rect.is_empty() || style.opacity <= 0.001 {
                 return;
             }
-            if !rect.intersects(parent_clip) && shadow.is_none() {
+            if raw_transform.is_identity() && !rect.intersects(parent_clip) && shadow.is_none() {
                 return;
             }
 
-            let raw_transform = style.transform();
             let pushed_transform = !raw_transform.is_identity();
             if pushed_transform {
                 list.push_transform(effective_node_transform(rect, raw_transform));

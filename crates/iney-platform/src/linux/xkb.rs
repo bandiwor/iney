@@ -283,9 +283,13 @@ impl XkbState {
     }
 }
 
-/// Maps physical Linux evdev letter keycodes to canonical lowercase Latin letters for layout-independent shortcuts.
+/// Maps physical Linux evdev keycodes to canonical Latin/symbol characters for layout-independent shortcuts.
 pub fn evdev_to_latin_shortcut(evdev_key: u32) -> Option<char> {
     match evdev_key {
+        11 | 82 => Some('0'),
+        12 | 74 => Some('-'),
+        13 => Some('='),
+        78 => Some('+'),
         16 => Some('q'),
         17 => Some('w'),
         18 => Some('e'),
@@ -352,6 +356,9 @@ fn keysym_to_key(sym: u32, text: Option<&str>) -> Key {
         0xFF55 => Key::PageUp,
         0xFF56 => Key::PageDown,
         0xFF57 => Key::End,
+        0xFFAB => Key::Character('+'),
+        0xFFAD => Key::Character('-'),
+        0xFFB0 => Key::Character('0'),
         0xFFBE..=0xFFC9 => Key::F((sym - 0xFFBE + 1) as u8),
         _ => {
             if let Some(ch) = text.and_then(|s| s.chars().next()) {
@@ -377,6 +384,10 @@ mod tests {
         assert_eq!(evdev_to_latin_shortcut(45), Some('x'));
         assert_eq!(evdev_to_latin_shortcut(44), Some('z'));
         assert_eq!(evdev_to_latin_shortcut(21), Some('y'));
+        assert_eq!(evdev_to_latin_shortcut(11), Some('0'));
+        assert_eq!(evdev_to_latin_shortcut(12), Some('-'));
+        assert_eq!(evdev_to_latin_shortcut(13), Some('='));
+        assert_eq!(evdev_to_latin_shortcut(78), Some('+'));
         assert_eq!(evdev_to_latin_shortcut(1), None);
     }
 }
