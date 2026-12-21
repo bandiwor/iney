@@ -99,6 +99,8 @@ pub struct TextEngine {
     r8_uploaded_size: (u32, u32),
     rgba_uploaded_size: (u32, u32),
     rgba_gen_offset: u64,
+    /// Monotonic epoch bumped whenever either shelf atlas grows or clears (invalidating prior UVs).
+    atlas_epoch: u64,
     pub(crate) glyph_cache: HashMap<GlyphKey, Option<CachedGlyph>>,
 }
 
@@ -129,6 +131,7 @@ impl TextEngine {
             r8_uploaded_size: (0, 0),
             rgba_uploaded_size: (0, 0),
             rgba_gen_offset: 0,
+            atlas_epoch: 0,
             glyph_cache: HashMap::with_capacity(512),
         }
     }
@@ -238,6 +241,15 @@ impl TextEngine {
             .saturating_add(self.rgba_atlas.generation())
     }
 
+    /// Monotonic epoch incremented whenever the R8 or RGBA8 shelf atlas grows or clears.
+    ///
+    /// Callers recording a frame `DisplayList` compare this before and after painting: if it
+    /// changed mid-frame, earlier quads hold stale UVs and the frame is re-recorded once cleanly.
+    #[inline]
+    pub const fn atlas_epoch(&self) -> u64 {
+        self.atlas_epoch
+    }
+
     /// Uploads or updates an RGBA8 image/video frame inside the shared RGBA8 shelf atlas
     /// (zero allocation churn when dimensions stay constant across frames, growing the atlas
     /// cleanly up to `4096×4096` before ever recycling pages).
@@ -290,6 +302,7 @@ impl TextEngine {
                 self.grow_rgba_atlas(next_w, next_h);
             } else {
                 self.rgba_atlas.clear();
+                self.atlas_epoch = self.atlas_epoch.wrapping_add(1);
                 self.glyph_cache
                     .retain(|_, v| v.is_none_or(|g| !g.is_color));
             }
@@ -301,12 +314,14 @@ impl TextEngine {
     fn grow_rgba_atlas(&mut self, new_w: u32, new_h: u32) {
         self.rgba_gen_offset = self.rgba_atlas_generation();
         self.rgba_atlas = ShelfAtlas::new(new_w, new_h, PixelFormat::Rgba8);
+        self.atlas_epoch = self.atlas_epoch.wrapping_add(1);
         self.glyph_cache
             .retain(|_, v| v.is_none_or(|g| !g.is_color));
     }
 
     fn grow_r8_atlas(&mut self, new_w: u32, new_h: u32) {
         self.r8_atlas = ShelfAtlas::new(new_w, new_h, PixelFormat::R8);
+        self.atlas_epoch = self.atlas_epoch.wrapping_add(1);
         self.glyph_cache.retain(|_, v| v.is_none_or(|g| g.is_color));
     }
 
@@ -609,6 +624,7 @@ impl TextEngine {
                     self.grow_rgba_atlas(next_w, next_h);
                 } else {
                     self.rgba_atlas.clear();
+                    self.atlas_epoch = self.atlas_epoch.wrapping_add(1);
                     self.glyph_cache
                         .retain(|_, v| v.is_none_or(|g| !g.is_color));
                 }
@@ -632,8 +648,15 @@ impl TextEngine {
             }
             let res = self.r8_atlas.allocate(w, h, &img.data);
             if res.is_none() {
-                self.r8_atlas.clear();
-                self.glyph_cache.retain(|_, v| v.is_none_or(|g| g.is_color));
+                let next_w = self.r8_atlas.width().saturating_mul(2).min(4096);
+                let next_h = self.r8_atlas.height().saturating_mul(2).min(4096);
+                if next_w > self.r8_atlas.width() || next_h > self.r8_atlas.height() {
+                    self.grow_r8_atlas(next_w, next_h);
+                } else {
+                    self.r8_atlas.clear();
+                    self.atlas_epoch = self.atlas_epoch.wrapping_add(1);
+                    self.glyph_cache.retain(|_, v| v.is_none_or(|g| g.is_color));
+                }
                 self.r8_atlas.allocate(w, h, &img.data)
             } else {
                 res

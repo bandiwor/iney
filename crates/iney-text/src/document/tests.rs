@@ -401,3 +401,65 @@ fn grouped_undo_redo_coalesces_words_punctuation_backspace_delete_and_multicurso
     assert!(mc.redo());
     assert_eq!(mc.text(), "fn a()\nfn b()");
 }
+
+#[test]
+fn smart_indent_backspace_dedents_code_languages_only_and_preserves_midline_spaces() {
+    // 1. Language gating: code/config languages use smart soft-tab Backspace; Plain text does not.
+    assert!(SyntaxLanguage::Rust.uses_smart_indent_backspace());
+    assert!(SyntaxLanguage::Iney.uses_smart_indent_backspace());
+    assert!(SyntaxLanguage::Json.uses_smart_indent_backspace());
+    assert!(SyntaxLanguage::Toml.uses_smart_indent_backspace());
+    assert!(!SyntaxLanguage::Plain.uses_smart_indent_backspace());
+
+    // 2. Leading spaces snap cleanly back to previous 4-space tab stops (8 -> 4 -> 0; 6 -> 4 -> 0).
+    let mut doc = CodeDocument::new("        let a = 1;\n      let b = 2;\n  let c = 3;");
+    doc.set_cursor(8); // after 8 leading spaces on line 0
+    doc.backspace_indent_aware(4);
+    assert_eq!(doc.line_str(0), Some("    let a = 1;"));
+    doc.backspace_indent_aware(4);
+    assert_eq!(doc.line_str(0), Some("let a = 1;"));
+    // Each smart dedent is a distinct clean undo step.
+    assert!(doc.undo());
+    assert_eq!(doc.line_str(0), Some("    let a = 1;"));
+    assert!(doc.undo());
+    assert_eq!(doc.line_str(0), Some("        let a = 1;"));
+
+    // 6 spaces snaps to 4 spaces (removes 2), then next Backspace removes 4 -> 0.
+    let line1_col6 = doc.line_col_to_byte(1, 6);
+    doc.set_cursor(line1_col6);
+    doc.backspace_indent_aware(4);
+    assert_eq!(doc.line_str(1), Some("    let b = 2;"));
+    doc.backspace_indent_aware(4);
+    assert_eq!(doc.line_str(1), Some("let b = 2;"));
+
+    // 2 spaces snaps to 0.
+    let line2_col2 = doc.line_col_to_byte(2, 2);
+    doc.set_cursor(line2_col2);
+    doc.backspace_indent_aware(4);
+    assert_eq!(doc.line_str(2), Some("let c = 3;"));
+
+    // 3. Mid-line spaces NEVER eat multiple spaces (only removes 1 space!).
+    let mut mid = CodeDocument::new("let x =     1;");
+    mid.set_cursor(12); // after 5 mid-line spaces
+    mid.backspace_indent_aware(4);
+    assert_eq!(mid.text(), "let x =    1;");
+
+    // 4. Leading tab deletes just 1 tab, and column 0 merges with previous line.
+    let mut tab_doc = CodeDocument::new("a\n\t    b");
+    tab_doc.set_cursor(3); // right after `\t`
+    tab_doc.backspace_indent_aware(4);
+    assert_eq!(tab_doc.text(), "a\n    b");
+    tab_doc.set_cursor(2); // column 0 of line 1
+    tab_doc.backspace_indent_aware(4);
+    assert_eq!(tab_doc.text(), "a    b");
+
+    // 5. Multi-cursor: leading-indent cursor dedents 4 spaces while mid-line cursor deletes 1 char.
+    let mut mc = CodeDocument::new("        fn a()\nlet x =     1;");
+    mc.set_cursor(8); // 8 leading spaces on line 0
+    let l1_c12 = mc.line_col_to_byte(1, 12);
+    mc.add_cursor(Cursor::caret(l1_c12)); // mid-line spaces on line 1
+    mc.backspace_indent_aware(4);
+    assert_eq!(mc.text(), "    fn a()\nlet x =    1;");
+    assert!(mc.undo());
+    assert_eq!(mc.text(), "        fn a()\nlet x =     1;");
+}

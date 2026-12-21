@@ -90,6 +90,16 @@ impl SyntaxLanguage {
             Self::Plain => "Plain Text",
         }
     }
+
+    /// Returns `true` for structured code/config languages where Backspace inside leading
+    /// whitespace should remove one soft-tab indent stop at a time (disabled for plain prose).
+    #[must_use]
+    pub const fn uses_smart_indent_backspace(self) -> bool {
+        match self {
+            Self::Rust | Self::Iney | Self::Json | Self::Toml => true,
+            Self::Plain => false,
+        }
+    }
 }
 
 /// A single text cursor or selection (`anchor == head` means collapsed caret).

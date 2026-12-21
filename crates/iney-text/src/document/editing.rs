@@ -498,6 +498,17 @@ impl CodeDocument {
 
     /// Deletes the active selection or the previous UTF-8 character at EVERY cursor atomically.
     pub fn backspace_all(&mut self) {
+        self.backspace_inner(None);
+    }
+
+    /// Code-aware Backspace: when a collapsed cursor sits inside pure leading spaces at the start
+    /// of a line, removes spaces back to the previous `tab_spaces` indent stop (e.g. 4 spaces -> 0,
+    /// 6 spaces -> 4). Mid-line spaces, tabs, column 0, and selections behave like normal Backspace.
+    pub fn backspace_indent_aware(&mut self, tab_spaces: usize) {
+        self.backspace_inner((tab_spaces > 1).then_some(tab_spaces));
+    }
+
+    fn backspace_inner(&mut self, smart_tab_spaces: Option<usize>) {
         self.normalize_cursors();
         let before_cursors = self.cursors.clone();
 
@@ -506,8 +517,17 @@ impl CodeDocument {
             if !c.is_collapsed() {
                 ranges.push(c.start()..c.end());
             } else if c.head > 0 {
-                let prev = prev_char_boundary(&self.text, c.head);
-                ranges.push(prev..c.head);
+                let mut start = prev_char_boundary(&self.text, c.head);
+                if let Some(tab) = smart_tab_spaces {
+                    let (line, col_bytes) = self.byte_to_line_col(c.head);
+                    let line_start = self.line_starts[line];
+                    if col_bytes > 0 && self.text[line_start..c.head].bytes().all(|b| b == b' ') {
+                        let rem = col_bytes % tab;
+                        let remove = if rem == 0 { tab } else { rem };
+                        start = c.head.saturating_sub(remove);
+                    }
+                }
+                ranges.push(start..c.head);
             } else {
                 ranges.push(0..0);
             }
