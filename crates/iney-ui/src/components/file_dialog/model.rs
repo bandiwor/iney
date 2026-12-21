@@ -124,10 +124,10 @@ impl FileEntry {
             && !ext.is_empty()
         {
             let upper = ext.to_ascii_uppercase();
-            if upper.len() <= 5 {
+            if upper.chars().count() <= 5 {
                 return upper;
             }
-            return upper[..5].to_owned();
+            return upper.chars().take(5).collect();
         }
         String::from("FILE")
     }

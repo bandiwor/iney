@@ -210,6 +210,11 @@ impl FileDialogState {
         *self.active_scan.borrow_mut() = Some(handle.cancel_handle());
     }
 
+    pub(crate) fn cancel_active_scan(&self) {
+        let _ = self.cancel_pending_scan();
+        self.is_loading.set(false);
+    }
+
     fn cancel_pending_scan(&self) -> u64 {
         if let Some(prev) = self.active_scan.borrow_mut().take() {
             prev.cancel();
@@ -560,8 +565,11 @@ impl FileDialogState {
             return Err(msg);
         }
         let target = self.current_dir.get_untracked().join(name);
-        std::fs::create_dir(&target)
-            .map_err(|e| format!("Failed to create folder '{name}': {e}"))?;
+        if let Err(e) = std::fs::create_dir(&target) {
+            let msg = format!("Failed to create folder '{name}': {e}");
+            self.error_message.set(Some(msg.clone()));
+            return Err(msg);
+        }
         self.new_folder_open.set(false);
         self.new_folder_name.set(String::new());
         self.error_message.set(None);
@@ -580,10 +588,15 @@ impl FileDialogState {
             return None;
         }
         let mut path = self.current_dir.get().join(trimmed);
-        if path.extension().is_none()
-            && let Some(ext) = self.active_filter().primary_extension()
-        {
-            path.set_extension(ext);
+        if path.extension().is_none() {
+            let filters = self.config.get().resolved_filters();
+            let idx = self
+                .active_filter_idx
+                .get()
+                .min(filters.len().saturating_sub(1));
+            if let Some(ext) = filters.get(idx).and_then(FileFilter::primary_extension) {
+                path.set_extension(ext);
+            }
         }
         Some(path)
     }

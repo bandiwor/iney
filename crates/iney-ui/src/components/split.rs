@@ -167,14 +167,14 @@ pub fn resizable_split_collapsible(
             .align_center()
             .justify_center()
             .cursor(CursorShape::EwResize)
-            .hit_slop(Edges::symmetric(5.0, 0.0)),
+            .hit_slop(Edges::horizontal(5.0)),
         SplitOrientation::Vertical => row()
             .w_full()
             .h(config.handle_size.max(1.0))
             .align_center()
             .justify_center()
             .cursor(CursorShape::NsResize)
-            .hit_slop(Edges::symmetric(0.0, 5.0)),
+            .hit_slop(Edges::vertical(5.0)),
     };
 
     handle = handle

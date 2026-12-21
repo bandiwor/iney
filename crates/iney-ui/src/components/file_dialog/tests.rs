@@ -115,6 +115,11 @@ fn filters_match_extensions_exact_names_globs_and_custom_predicates() {
     assert!(combined.matches(&by_name("logo.png")));
     assert!(!combined.matches(&by_name("Cargo.toml"))); // fails size predicate
     assert_eq!(format_bytes(2048), "2.0 KB");
+
+    // Multi-byte UTF-8 extension longer than 5 bytes must truncate by char, never panic on byte slice.
+    let mut utf8_entry = by_name("logo.png");
+    utf8_entry.extension = Some(String::from("текстфайл"));
+    assert_eq!(utf8_entry.kind_badge(), "текст");
 }
 
 #[test]
@@ -265,21 +270,40 @@ fn state_supports_all_six_selection_modes_navigation_search_hidden_and_sorting()
     assert!(mixed.iter().any(|p| p.is_dir()));
     assert!(mixed.iter().any(|p| p.is_file()));
 
-    // 6. SaveFile: auto-appends filter extension + creates new subfolder cleanly.
+    // 6. SaveFile: auto-appends filter extension reactively + reports folder creation errors.
     cfg.set(
         FileDialogConfig::new(FileSelectionMode::SaveFile)
             .initial_dir(tree.path())
             .default_file_name("report")
-            .filter(FileFilter::extensions("PNG Image", ["png"])),
+            .filters([
+                FileFilter::extensions("PNG Image", ["png"]),
+                FileFilter::extensions("JSON", ["json"]),
+            ]),
     );
     state.reset_from_config();
+    let reactive_save = create_signal(None::<PathBuf>);
+    {
+        let st_eff = state.clone();
+        iney_reactive::create_effect(move || {
+            reactive_save.set(st_eff.resolved_save_path());
+        });
+    }
     assert_eq!(
-        state.resolved_save_path(),
+        reactive_save.get_untracked(),
         Some(tree.path().join("report.png"))
+    );
+    state.set_filter_index(1);
+    assert_eq!(
+        reactive_save.get_untracked(),
+        Some(tree.path().join("report.json"))
     );
     state.new_folder_name.set(String::from("exports"));
     assert!(state.create_new_folder().is_ok());
     assert!(tree.path().join("exports").is_dir());
+    // Creating an already-existing folder must populate `error_message` for the UI banner.
+    state.new_folder_name.set(String::from("exports"));
+    assert!(state.create_new_folder().is_err());
+    assert!(state.error_message.get_untracked().is_some());
 }
 
 #[test]

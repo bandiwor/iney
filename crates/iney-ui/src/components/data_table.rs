@@ -525,7 +525,7 @@ fn data_table_inner<T: 'static>(
                 .role(Role::Separator)
                 .aria_label(format!("Resize {} column", col_def.header))
                 .cursor(CursorShape::EwResize)
-                .hit_slop(Edges::symmetric(3.0, 0.0))
+                .hit_slop(Edges::horizontal(3.0))
                 .on_hover(move |h| res_hover.set(h))
                 .on_pointer_down(move |pos, _| {
                     d_down.set((pos.x, col_w.get_untracked()));

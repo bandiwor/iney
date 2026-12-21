@@ -91,7 +91,7 @@ pub fn titlebar(
                 row()
                     .w(1.0)
                     .h(16.0)
-                    .margin(Edges::symmetric(5.0, 0.0))
+                    .margin(Edges::horizontal(5.0))
                     .bind_bg(move || theme.get().border_subtle),
             );
         }
