@@ -564,13 +564,15 @@ impl Workspace {
         }
     }
 
-    /// Opens the native File Picker modal to open one or more real files from disk.
+    /// Opens the native File Picker modal to open one or more real files from disk (or the
+    /// current folder directly when nothing is explicitly selected).
     pub fn open_file_picker(&self) {
         let dir = self.active_dir_or_root();
         *self.dialog_purpose.borrow_mut() = FileDialogPurpose::OpenFiles;
         self.dialog_config.set(
             FileDialogConfig::new(FileSelectionMode::MultipleFiles)
                 .title(t("dialog.open_file_title"))
+                .allow_empty_dir_confirm(true)
                 .initial_dir(dir),
         );
         self.dialog_open.set(true);
@@ -617,11 +619,29 @@ impl Workspace {
         match (purpose, result) {
             (_, FileDialogResult::Cancelled) => {}
             (FileDialogPurpose::OpenFiles, FileDialogResult::Selected(paths)) => {
-                for p in paths {
-                    if let Err(err) = self.open_path(&p)
-                        && let Some(toasts) = ctx.toasts()
-                    {
-                        toasts.danger(format!("{}: {err}", t("toast.open_failed")));
+                if paths.len() == 1 && paths[0].is_dir() {
+                    let dir = &paths[0];
+                    match self.open_folder(dir) {
+                        Ok(()) => {
+                            if let Some(toasts) = ctx.toasts() {
+                                let name =
+                                    dir.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+                                toasts.info(format!("{}: {name}", t("toast.folder_opened")));
+                            }
+                        }
+                        Err(err) => {
+                            if let Some(toasts) = ctx.toasts() {
+                                toasts.danger(err);
+                            }
+                        }
+                    }
+                } else {
+                    for p in paths {
+                        if let Err(err) = self.open_path(&p)
+                            && let Some(toasts) = ctx.toasts()
+                        {
+                            toasts.danger(format!("{}: {err}", t("toast.open_failed")));
+                        }
                     }
                 }
             }
