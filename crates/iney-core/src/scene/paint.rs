@@ -474,16 +474,41 @@ impl Scene {
                 NodeContent::TextInput(data) => {
                     if let Some(shaped) = &data.cached {
                         let is_empty = data.editor.display_text().is_empty();
+                        let inner_h = (rect.height() - style.padding.vertical_sum()).max(0.0);
+                        let y_off = text_input_y_offset(
+                            inner_h,
+                            data.editor.multiline,
+                            shaped.logical_size.height,
+                        );
+                        let input_origin = Point::new(text_origin.x, text_origin.y + y_off);
+                        let scaled_size = data.style.size * prefs.text_scale;
+                        let line_h = scaled_size * data.style.line_height;
+                        let trimmed_single = !data.editor.multiline && data.style.trim_vertical_box;
+                        let bar_h = if trimmed_single {
+                            (scaled_size * 1.25).max(shaped.logical_size.height + 4.0)
+                        } else {
+                            line_h
+                        };
+                        let bar_y = if trimmed_single {
+                            (shaped.logical_size.height - bar_h) * 0.5
+                        } else {
+                            0.0
+                        };
+
                         if interaction.focused() && data.editor.has_selection() {
                             let sel = data.editor.selection();
-                            let line_h = data.style.size * data.style.line_height;
                             for r in shaped.selection_rects(sel.start, sel.end, line_h) {
+                                let (ry, rh) = if trimmed_single {
+                                    (bar_y, bar_h)
+                                } else {
+                                    (r.y(), r.height())
+                                };
                                 list.push_solid_quad(
                                     Rect::new(
-                                        text_origin.x + r.x(),
-                                        text_origin.y + r.y(),
+                                        input_origin.x + r.x(),
+                                        input_origin.y + ry,
                                         r.width(),
-                                        r.height(),
+                                        rh,
                                     ),
                                     Corners::all(3.0),
                                     data.selection_color,
@@ -493,9 +518,9 @@ impl Scene {
                             }
                         }
                         let paint_origin = if is_empty && interaction.focused() {
-                            Point::new(text_origin.x + 4.0, text_origin.y)
+                            Point::new(input_origin.x + 4.0, input_origin.y)
                         } else {
-                            text_origin
+                            input_origin
                         };
                         let ink = if is_empty {
                             data.placeholder_color
@@ -504,16 +529,20 @@ impl Scene {
                         };
                         text_engine.paint(shaped, paint_origin, Some(ink), list);
                         if interaction.focused() {
-                            let line_h = data.style.size * data.style.line_height;
                             let caret = if is_empty {
-                                Rect::new(0.0, 0.0, 1.75, line_h)
+                                Rect::new(0.0, bar_y, 1.75, bar_h)
                             } else {
-                                shaped.caret_rect(data.editor.caret(), line_h)
+                                let raw = shaped.caret_rect(data.editor.caret(), line_h);
+                                if trimmed_single {
+                                    Rect::new(raw.x(), bar_y, 1.75, bar_h)
+                                } else {
+                                    raw
+                                }
                             };
                             list.push_solid_quad(
                                 Rect::new(
-                                    text_origin.x + caret.x(),
-                                    text_origin.y + caret.y(),
+                                    input_origin.x + caret.x(),
+                                    input_origin.y + caret.y(),
                                     1.75,
                                     caret.height(),
                                 ),
@@ -682,5 +711,15 @@ impl Scene {
         if pushed_transform {
             list.pop_transform();
         }
+    }
+}
+
+/// Vertical centering offset for single-line `TextInput` content inside its padded inner height.
+#[inline]
+pub(super) fn text_input_y_offset(inner_h: f32, multiline: bool, shaped_h: f32) -> f32 {
+    if !multiline && inner_h > shaped_h + 0.5 {
+        (inner_h - shaped_h) * 0.5
+    } else {
+        0.0
     }
 }

@@ -280,11 +280,20 @@ pub struct PointerDownEvent {
     pub click_count: u8,
 }
 
+/// Mouse-wheel / trackpad scroll event carrying live keyboard [`Modifiers`] (enabling `Ctrl+Scroll`
+/// zoom alongside regular scrolling).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WheelEvent {
+    pub delta_x: f32,
+    pub delta_y: f32,
+    pub modifiers: Modifiers,
+}
+
 /// Callback signatures stored on interactive nodes (cloned out before invoking to prevent re-entrancy).
 pub type ClickCallback = Rc<dyn Fn()>;
 pub type HoverCallback = Rc<dyn Fn(bool)>;
 pub type FocusCallback = Rc<dyn Fn(bool)>;
-pub type WheelCallback = Rc<dyn Fn(f32, f32) -> bool>;
+pub type WheelCallback = Rc<dyn Fn(WheelEvent) -> bool>;
 pub type PointCallback = Rc<dyn Fn(Point)>;
 pub type PointerRectCallback = Rc<dyn Fn(Point, Rect)>;
 pub type PointerModsCallback = Rc<dyn Fn(Point, Rect, Modifiers)>;

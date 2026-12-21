@@ -94,6 +94,10 @@ pub(super) fn handle_mouse_button(
             (None, None)
         };
         if let Some(position) = pos {
+            st.events.push(PlatformEvent::ModifiersChanged {
+                window: window_id,
+                modifiers: current_modifiers(),
+            });
             st.events.push(PlatformEvent::PointerButton {
                 window: window_id,
                 button,
@@ -133,6 +137,10 @@ pub(super) fn handle_wheel(
         (0.0, vertical_wheel_to_scroll(delta))
     };
     if let Ok(mut st) = shared.try_borrow_mut() {
+        st.events.push(PlatformEvent::ModifiersChanged {
+            window: window_id,
+            modifiers: current_modifiers(),
+        });
         st.events.push(PlatformEvent::Scroll {
             window: window_id,
             delta_x,
@@ -167,6 +175,11 @@ pub(super) fn handle_key_down(
                 text,
             });
         }
+    } else if let Ok(mut st) = shared.try_borrow_mut() {
+        st.events.push(PlatformEvent::ModifiersChanged {
+            window: window_id,
+            modifiers,
+        });
     }
 }
 
@@ -177,16 +190,21 @@ pub(super) fn handle_key_up(
 ) {
     let vk = wparam as u32;
     let modifiers = current_modifiers();
-    if let Some(key) = vk_to_key(vk, modifiers)
-        && let Ok(mut st) = shared.try_borrow_mut()
-    {
-        st.events.push(PlatformEvent::KeyInput {
+    if let Some(key) = vk_to_key(vk, modifiers) {
+        if let Ok(mut st) = shared.try_borrow_mut() {
+            st.events.push(PlatformEvent::KeyInput {
+                window: window_id,
+                key,
+                pressed: false,
+                repeat: false,
+                modifiers,
+                text: None,
+            });
+        }
+    } else if let Ok(mut st) = shared.try_borrow_mut() {
+        st.events.push(PlatformEvent::ModifiersChanged {
             window: window_id,
-            key,
-            pressed: false,
-            repeat: false,
             modifiers,
-            text: None,
         });
     }
 }

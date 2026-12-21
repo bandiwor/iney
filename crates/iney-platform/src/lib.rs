@@ -301,6 +301,12 @@ pub enum PlatformEvent {
         modifiers: Modifiers,
         text: Option<String>,
     },
+    /// Live keyboard modifier state update (emitted on standalone `Ctrl`/`Shift`/`Alt`/`Super`
+    /// presses and before wheel/pointer gestures so `Ctrl+Scroll` and `Shift+Click` stay in sync).
+    ModifiersChanged {
+        window: WindowId,
+        modifiers: Modifiers,
+    },
     Ime {
         window: WindowId,
         event: ImeEvent,
@@ -347,6 +353,7 @@ impl PlatformEvent {
             | Self::Scroll { window, .. }
             | Self::Touch { window, .. }
             | Self::KeyInput { window, .. }
+            | Self::ModifiersChanged { window, .. }
             | Self::Ime { window, .. }
             | Self::FileDragEntered { window, .. }
             | Self::FileDragMoved { window, .. }

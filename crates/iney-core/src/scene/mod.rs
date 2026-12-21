@@ -32,7 +32,7 @@ pub use types::{
     KeyCallback, KeyContext, KeyEvent, KeyEventCallback, LayoutSizeCallback, LiveAnnouncement,
     PasteCallback, PointCallback, PointerDownEvent, PointerDownEventCallback, PointerModsCallback,
     PointerRectCallback, ScrollStateCallback, Semantics, TextCallback, VirtualItemBuilder,
-    WheelCallback, WindowCommand, WindowCommandQueue,
+    WheelCallback, WheelEvent, WindowCommand, WindowCommandQueue,
 };
 
 use types::{ActiveTouch, ActiveUiDrag};

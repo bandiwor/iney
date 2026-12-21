@@ -291,9 +291,15 @@ impl Scene {
                 let idx = if !data.editor.display_text().is_empty()
                     && let Some(shaped) = data.cached.as_ref()
                 {
+                    let inner_h = (frect.height() - n.style.padding.vertical_sum()).max(0.0);
+                    let y_off = super::super::paint::text_input_y_offset(
+                        inner_h,
+                        data.editor.multiline,
+                        shaped.logical_size.height,
+                    );
                     let local = Point::new(
                         local_fpos.x - (frect.left() + n.style.padding.left),
-                        local_fpos.y - (frect.top() + n.style.padding.top),
+                        local_fpos.y - (frect.top() + n.style.padding.top + y_off),
                     );
                     shaped.hit_byte_index(
                         data.editor.text(),

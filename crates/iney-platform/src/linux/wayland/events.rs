@@ -405,6 +405,12 @@ impl WaylandPlatform {
                 self.pointer_pos = Point::new(x, y);
                 self.pointer_focus = self.surface_to_window.get(&surf).copied();
                 if let Some(window) = self.pointer_focus {
+                    if let Some(xkb) = &self.xkb {
+                        self.pending_events.push(PlatformEvent::ModifiersChanged {
+                            window,
+                            modifiers: xkb.modifiers(),
+                        });
+                    }
                     self.pending_events.push(PlatformEvent::PointerMoved {
                         window,
                         position: self.pointer_pos,
@@ -558,6 +564,12 @@ impl WaylandPlatform {
                 let group = r.u32().unwrap_or(0);
                 if let Some(xkb) = &mut self.xkb {
                     xkb.update_modifiers(depressed, latched, locked, group);
+                    if let Some(window) = self.keyboard_focus.or(self.pointer_focus) {
+                        self.pending_events.push(PlatformEvent::ModifiersChanged {
+                            window,
+                            modifiers: xkb.modifiers(),
+                        });
+                    }
                 }
             }
             5 => {

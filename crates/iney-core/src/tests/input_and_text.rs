@@ -719,3 +719,81 @@ fn static_hover_skips_spurious_redraws_and_selective_virtual_refresh_rebuilds_on
     app.render_frame().expect("after noop scroll");
     assert_eq!(builds.get(), builds_after_noop_scroll);
 }
+
+#[test]
+fn wheel_event_delivers_modifiers_and_trimmed_single_line_input_centers_vertically() {
+    use crate::scene::NodeContent;
+
+    reset_runtime();
+    crate::reset_animations();
+
+    let last_wheel: Rc<Cell<Option<(f32, bool)>>> = Rc::new(Cell::new(None));
+    let last_wheel_cb = Rc::clone(&last_wheel);
+    let icon_id = create_signal(None);
+    let input_id = create_signal(None);
+
+    let mut app = HeadlessApp::new(360, 120, 1.0, Color::BLACK, move |_, _| {
+        row()
+            .w_full()
+            .h(32.0)
+            .px(10.0)
+            .gap(8.0)
+            .align_center()
+            .on_wheel_event(move |ev| {
+                last_wheel_cb.set(Some((ev.delta_y, ev.modifiers.ctrl)));
+                true
+            })
+            .child(
+                row()
+                    .w(14.0)
+                    .h(14.0)
+                    .bg(Color::WHITE)
+                    .capture_id(move |id| icon_id.set(Some(id))),
+            )
+            .child(
+                text_input("Search across open buffers...")
+                    .flex_grow(1.0)
+                    .min_w(0.0)
+                    .h_full()
+                    .font_size(13.0)
+                    .trim_text_box()
+                    .clip()
+                    .capture_id(move |id| input_id.set(Some(id))),
+            )
+    });
+    app.render_frame().expect("frame");
+
+    // 1. `on_wheel_event` receives exact `Modifiers` updated via `set_modifiers`.
+    app.scene_mut().handle_pointer_move(Point::new(80.0, 16.0));
+    app.scene_mut().set_modifiers(Modifiers {
+        ctrl: true,
+        ..Modifiers::default()
+    });
+    app.scene_mut().handle_scroll(0.0, -30.0);
+    assert_eq!(last_wheel.get(), Some((-30.0, true)));
+
+    // 2. Single-line `TextInput` with `trim_text_box()` fills the 32px row and aligns centers with the 14px icon.
+    let ico_rect = app
+        .scene()
+        .node_rect(icon_id.get_untracked().expect("icon"));
+    let inp_id = input_id.get_untracked().expect("input");
+    let inp_rect = app.scene().node_rect(inp_id);
+    assert!(
+        (ico_rect.center().y - inp_rect.center().y).abs() < 0.5,
+        "icon center ({}) and input center ({}) must align",
+        ico_rect.center().y,
+        inp_rect.center().y
+    );
+    let inp_node = app.scene().node(inp_id).expect("input node");
+    let NodeContent::TextInput(data) = &inp_node.content else {
+        panic!("expected TextInput");
+    };
+    assert!(data.style.trim_vertical_box);
+    let shaped = data.cached.as_ref().expect("shaped placeholder");
+    assert!(
+        shaped.trim_top > 0.5 && shaped.logical_size.height < 13.0,
+        "expected optically trimmed cap-height box, got trim_top={} h={}",
+        shaped.trim_top,
+        shaped.logical_size.height
+    );
+}

@@ -3,7 +3,7 @@
 use iney_math::Point;
 use iney_platform::CursorShape;
 
-use super::super::{ActiveUiDrag, DirtyFlags, NodeContent, Scene};
+use super::super::{ActiveUiDrag, DirtyFlags, NodeContent, Scene, WheelEvent};
 use crate::NodeId;
 use crate::style::{Overflow, OverlayKind, ScrollDirection};
 
@@ -227,9 +227,15 @@ impl Scene {
                     if !data.editor.display_text().is_empty()
                         && let Some(shaped) = data.cached.as_ref()
                     {
+                        let inner_h = (cap_rect.height() - n.style.padding.vertical_sum()).max(0.0);
+                        let y_off = super::super::paint::text_input_y_offset(
+                            inner_h,
+                            data.editor.multiline,
+                            shaped.logical_size.height,
+                        );
                         let local = Point::new(
                             local_cap_pos.x - (cap_rect.left() + n.style.padding.left),
-                            local_cap_pos.y - (cap_rect.top() + n.style.padding.top),
+                            local_cap_pos.y - (cap_rect.top() + n.style.padding.top + y_off),
                         );
                         let idx = shaped.hit_byte_index(
                             data.editor.text(),
@@ -302,12 +308,18 @@ impl Scene {
             ScrollDirection::Idle
         };
 
+        let wheel_ev = WheelEvent {
+            delta_x,
+            delta_y,
+            modifiers: self.modifiers,
+        };
+
         loop {
             let wheel_cb = self
                 .node(cur)
                 .and_then(|n| n.rare.as_deref().and_then(|r| r.on_wheel.clone()));
             if let Some(cb) = wheel_cb
-                && self.run_in_node_scope(cur, || cb(delta_x, delta_y))
+                && self.run_in_node_scope(cur, || cb(wheel_ev))
             {
                 self.needs_redraw = true;
                 return;

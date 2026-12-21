@@ -400,6 +400,11 @@ pub(crate) fn run_desktop_loop<H: DesktopHost, S>(
                         }
                     }
                 }
+                PlatformEvent::ModifiersChanged { window, modifiers } => {
+                    if let Some(win) = windows.iter_mut().find(|w| w.id == window) {
+                        win.scene.set_modifiers(modifiers);
+                    }
+                }
                 PlatformEvent::Ime { window, event } => {
                     if let Some(win) = windows.iter_mut().find(|w| w.id == window) {
                         win.scene.handle_ime(event);

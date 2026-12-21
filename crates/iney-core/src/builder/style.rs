@@ -333,6 +333,7 @@ impl View {
         match &mut self.content {
             NodeContent::Text(d) => d.style.trim_vertical_box = true,
             NodeContent::RichText(d) => d.style.trim_vertical_box = true,
+            NodeContent::TextInput(d) => d.style.trim_vertical_box = true,
             _ => {}
         }
         self

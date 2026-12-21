@@ -10,7 +10,9 @@ use iney_render::Brush;
 use iney_runtime::{CancelHandle, spawn_local};
 
 use super::{FocusHandle, View};
-use crate::scene::{DragPayload, KeyContext, KeyEvent, NodeContent, NodePatch, PointerDownEvent};
+use crate::scene::{
+    DragPayload, KeyContext, KeyEvent, NodeContent, NodePatch, PointerDownEvent, WheelEvent,
+};
 use crate::style::ScrollDirection;
 
 impl View {
@@ -233,6 +235,13 @@ impl View {
     /// Handles mouse-wheel / trackpad scroll deltas `(delta_x, delta_y)` before container scrolling.
     /// Return `true` to consume the wheel event and stop bubbling.
     pub fn on_wheel(mut self, f: impl Fn(f32, f32) -> bool + 'static) -> Self {
+        self.rare_mut().on_wheel = Some(Rc::new(move |ev: WheelEvent| f(ev.delta_x, ev.delta_y)));
+        self
+    }
+
+    /// Rich mouse-wheel / trackpad handler delivering [`WheelEvent`] (including live keyboard
+    /// [`Modifiers`] for `Ctrl+Scroll` zooming). Return `true` to consume and stop bubbling.
+    pub fn on_wheel_event(mut self, f: impl Fn(WheelEvent) -> bool + 'static) -> Self {
         self.rare_mut().on_wheel = Some(Rc::new(f));
         self
     }

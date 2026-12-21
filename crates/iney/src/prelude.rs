@@ -17,9 +17,9 @@ pub use iney_core::{
     A11yAction, A11yTree, Align, AnchorPlacement, Brush, CanvasContext, Component, DisplayMode,
     DockNode, DockTab, DockTree, DropZone, FocusHandle, GridTrack, ImageFrame, Justify, KeyContext,
     KeyEvent, Length, LineCap, NodeId, Overflow, PaneId, PointerDownEvent, Role, Scene, SplitAxis,
-    SplitId, StrokeStyle, VectorPath, View, canvas, col, context_provider, dynamic_view, grid,
-    image_canvas, modal_dialog, popover, render_component, rich_text, row, scoped_view, scroll_x,
-    scroll_y, stack, text, text_input, text_reactive, virtual_list,
+    SplitId, StrokeStyle, VectorPath, View, WheelEvent, canvas, col, context_provider,
+    dynamic_view, grid, image_canvas, modal_dialog, popover, render_component, rich_text, row,
+    scoped_view, scroll_x, scroll_y, stack, text, text_input, text_reactive, virtual_list,
 };
 
 pub use iney_math::{Color, Corners, Edges, Point, Rect, Size, Transform2D, Vec2};

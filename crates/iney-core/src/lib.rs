@@ -48,7 +48,7 @@ pub use motion::{
 };
 pub use scene::{
     CanvasCallback, CanvasContext, DragPayload, ImageFrame, KeyContext, KeyEvent, LiveAnnouncement,
-    NodePatch, PatchQueue, PointerDownEvent, Scene, WindowCommand, WindowCommandQueue,
+    NodePatch, PatchQueue, PointerDownEvent, Scene, WheelEvent, WindowCommand, WindowCommandQueue,
 };
 pub use style::{
     Align, AnchorPlacement, BackdropBlurStyle, DisplayMode, GridTrack, Justify, Length, Overflow,

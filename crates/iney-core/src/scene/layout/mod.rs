@@ -420,7 +420,11 @@ impl Scene {
             return Size::ZERO;
         };
 
-        let min_h = data.style.size * text_scale * data.style.line_height;
+        let min_h = if data.style.trim_vertical_box && !data.editor.multiline {
+            data.style.size * text_scale * 0.72
+        } else {
+            data.style.size * text_scale * data.style.line_height
+        };
         let needs_reshape = data.cached.is_none()
             || (data.editor.multiline && (data.cached_width - max_width).abs() > 0.5)
             || data
