@@ -3,14 +3,6 @@ let theme = use_context::<Theme>()
 let ws = use_context::<Workspace>()
 let telemetry = ctx.telemetry()
 let i18n = ctx.i18n().cloned()
-let ws_err = ws.clone()
-let ws_warn = ws.clone()
-let ws_diag_click = ws.clone()
-let ws_cursor = ws.clone()
-let ws_zoom = ws.clone()
-let auto_close_sig = ws.auto_close_pairs
-let font_sig = ws.editor_font_size
-let ws_lang = ws
 
 col(w = 100%, role = footer, bg = @theme.get().surface)
     hairline()
@@ -30,26 +22,26 @@ col(w = 100%, role = footer, bg = @theme.get().surface)
                 tooltip_placement = top,
                 hover_bg = @theme.get().surface_hover,
                 @click = {
-                    ws_diag_click.bottom_tab.set(BottomTab::Problems);
-                    ws_diag_click.bottom_open.update(|v| *v = !*v);
+                    ws.bottom_tab.set(BottomTab::Problems);
+                    ws.bottom_open.update(|v| *v = !*v);
                 },
             )
                 StatusCounter(
                     kind = Icon::ErrorCircle,
                     is_error = true,
                     count = @{
-                        let _ = ws_err.tabs_revision.get();
-                        let _ = ws_err.active_id.get();
-                        ws_err.active_buffer().map_or(0, |b| b.editor.error_count.get())
+                        let _ = ws.tabs_revision.get();
+                        let _ = ws.active_id.get();
+                        ws.active_buffer().map_or(0, |b| b.editor.error_count.get())
                     },
                 )
                 StatusCounter(
                     kind = Icon::WarningTriangle,
                     is_error = false,
                     count = @{
-                        let _ = ws_warn.tabs_revision.get();
-                        let _ = ws_warn.active_id.get();
-                        ws_warn.active_buffer().map_or(0, |b| b.editor.warning_count.get())
+                        let _ = ws.tabs_revision.get();
+                        let _ = ws.active_id.get();
+                        ws.active_buffer().map_or(0, |b| b.editor.warning_count.get())
                     },
                 )
             text(
@@ -65,8 +57,8 @@ col(w = 100%, role = footer, bg = @theme.get().surface)
         row(gap = 14px, align = center)
             text(
                 @{
-                    let _ = ws_cursor.active_id.get();
-                    let Some(buf) = ws_cursor.active_buffer() else {
+                    let _ = ws.active_id.get();
+                    let Some(buf) = ws.active_buffer() else {
                         return String::from("Ln —, Col —");
                     };
                     let (ln, col) = buf.editor.cursor_line_col.get();
@@ -93,7 +85,7 @@ col(w = 100%, role = footer, bg = @theme.get().surface)
                 tooltip = @t("actions.toggle_auto_close"),
                 tooltip_placement = top,
                 hover_bg = @theme.get().surface_hover,
-                @click = auto_close_sig.update(|v| *v = !*v),
+                @click = ws.auto_close_pairs.update(|v| *v = !*v),
             )
                 text(
                     "\"\"()",
@@ -102,7 +94,7 @@ col(w = 100%, role = footer, bg = @theme.get().surface)
                     trim_text_box = true,
                     color = @{
                         let t = theme.get();
-                        if auto_close_sig.get() { t.accent } else { t.text_muted.with_alpha(0.55) }
+                        if ws.auto_close_pairs.get() { t.accent } else { t.text_muted.with_alpha(0.55) }
                     },
                 )
             row(
@@ -117,10 +109,10 @@ col(w = 100%, role = footer, bg = @theme.get().surface)
                 tooltip_shortcut = "Ctrl+0",
                 tooltip_placement = top,
                 hover_bg = @theme.get().surface_hover,
-                @click = ws_zoom.zoom_reset(),
+                @click = ws.zoom_reset(),
             )
                 text(
-                    @format!("{:.1}px", font_sig.get()),
+                    @format!("{:.1}px", ws.editor_font_size.get()),
                     font_size = 11px,
                     font_family = "monospace",
                     trim_text_box = true,
@@ -128,8 +120,8 @@ col(w = 100%, role = footer, bg = @theme.get().surface)
                 )
             text(
                 @{
-                    let _ = ws_lang.active_id.get();
-                    let lang = ws_lang.active_buffer().map_or("Plain", |b| b.language.label());
+                    let _ = ws.active_id.get();
+                    let lang = ws.active_buffer().map_or("Plain", |b| b.language.label());
                     let loc = i18n
                         .as_ref()
                         .map_or_else(|| String::from("en"), |i| i.locale().as_str().to_owned());

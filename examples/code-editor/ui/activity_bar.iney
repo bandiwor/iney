@@ -1,7 +1,7 @@
 // Left vertical Activity Bar rail composed from reusable `ActivityBtn` and `tool_button`.
 let theme = use_context::<Theme>()
-let ws_save = ws.clone()
-let ctx_save = ctx.clone()
+let ws = use_context::<Workspace>()
+let ctx = ctx.clone()
 
 row(w = 44px, h = 100%, bg = @theme.get().surface)
     col(grow = 1, h = 100%, py = 8px, gap = 4px, align = center, justify = between)
@@ -16,6 +16,6 @@ row(w = 44px, h = 100%, bg = @theme.get().surface)
                 tooltip = @t("actions.save"),
                 tooltip_shortcut = "Ctrl+S",
                 tooltip_placement = right,
-                @click = crate::actions::trigger_save(&ws_save, &ctx_save),
+                @click = crate::actions::trigger_save(&ws, &ctx),
             )
     hairline(vertical)

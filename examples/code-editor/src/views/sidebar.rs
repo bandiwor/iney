@@ -191,6 +191,8 @@ pub fn build_sidebar(theme: Theme, ws: &Workspace, ctx: &AppContext) -> View {
     let search_q = ws.global_search_query;
     let search_open_bufs = ws.search_in_open_buffers;
     let search_in_ws = ws.search_in_project;
+    let tabs_rev = ws.tabs_revision;
+    let root_dir = ws.root_dir;
     let scope_row = row()
         .w_full()
         .gap(10.0)
@@ -235,10 +237,10 @@ pub fn build_sidebar(theme: Theme, ws: &Workspace, ctx: &AppContext) -> View {
                         }
                         Some((
                             search_q.get(),
-                            ws_search.tabs_revision.get(),
+                            tabs_rev.get(),
                             search_open_bufs.get(),
                             search_in_ws.get(),
-                            ws_search.root_dir.get(),
+                            root_dir.get(),
                         ))
                     },
                     move |state| {

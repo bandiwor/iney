@@ -1,12 +1,8 @@
 // Right-side titlebar toolbar: layout toggles, reactive theme button, and locale switcher.
 let theme = use_context::<Theme>()
 let ws = use_context::<Workspace>()
-let ctx_theme = ctx.clone()
-let ctx_loc = ctx.clone()
-let i18n_badge = ctx.i18n().cloned()
-let side_open = ws.sidebar_open
-let bot_open = ws.bottom_open
-let mini_open = ws.show_minimap
+let ctx = ctx.clone()
+let i18n = ctx.i18n().cloned()
 let theme_hovered = create_signal(false)
 
 row(gap = 2px, align = center)
@@ -16,8 +12,8 @@ row(gap = 2px, align = center)
         tooltip = @t("actions.toggle_sidebar"),
         tooltip_shortcut = "Ctrl+B",
         tooltip_placement = bottom,
-        active = @side_open.get(),
-        @click = side_open.update(|v| *v = !*v),
+        active = @ws.sidebar_open.get(),
+        @click = ws.sidebar_open.update(|v| *v = !*v),
     )
     tool_button_toggle(
         PanelBottom,
@@ -25,8 +21,8 @@ row(gap = 2px, align = center)
         tooltip = @t("actions.toggle_panel"),
         tooltip_shortcut = "Ctrl+J",
         tooltip_placement = bottom,
-        active = @bot_open.get(),
-        @click = bot_open.update(|v| *v = !*v),
+        active = @ws.bottom_open.get(),
+        @click = ws.bottom_open.update(|v| *v = !*v),
     )
     tool_button_toggle(
         Minimap,
@@ -34,8 +30,8 @@ row(gap = 2px, align = center)
         tooltip = @t("actions.toggle_minimap"),
         tooltip_shortcut = "Ctrl+M",
         tooltip_placement = bottom,
-        active = @mini_open.get(),
-        @click = mini_open.update(|v| *v = !*v),
+        active = @ws.show_minimap.get(),
+        @click = ws.show_minimap.update(|v| *v = !*v),
     )
     row(
         size = 28px,
@@ -53,7 +49,7 @@ row(gap = 2px, align = center)
         active_bg = @theme.get().surface_active,
         focus_ring = @theme.get().focus_ring,
         @hover(h) = theme_hovered.set(h),
-        @click = crate::actions::cycle_theme(&ctx_theme),
+        @click = crate::actions::cycle_theme(&ctx),
     )
         icon(
             @{
@@ -86,11 +82,11 @@ row(gap = 2px, align = center)
         hover_bg = @theme.get().surface_hover,
         active_bg = @theme.get().surface_active,
         focus_ring = @theme.get().focus_ring,
-        @click = crate::actions::toggle_locale(&ctx_loc),
+        @click = crate::actions::toggle_locale(&ctx),
     )
         icon(Globe, size = 13.5px, muted = true)
         text(
-            @i18n_badge.as_ref().map_or_else(|| String::from("EN"), |i| i.locale().as_str().to_uppercase()),
+            @i18n.as_ref().map_or_else(|| String::from("EN"), |i| i.locale().as_str().to_uppercase()),
             font_size = 11px,
             font_weight = 600,
             font_family = "monospace",

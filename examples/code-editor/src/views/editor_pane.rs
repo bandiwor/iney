@@ -32,10 +32,11 @@ pub fn build_center_stack(theme: Theme, ws: &Workspace, ctx: &AppContext) -> Vie
     );
 
     let ws_bc = ws.clone();
-    let ws_bc_vis = ws.clone();
+    let active_sig = ws.active_id;
+    let root_sig = ws.root_dir;
     let breadcrumb_bar = col()
         .w_full()
-        .visible_when(move || ws_bc_vis.active_id.get().is_some())
+        .visible_when(move || active_sig.get().is_some())
         .bind_bg(move || theme.get().bg)
         .child(
             row()
@@ -46,7 +47,7 @@ pub fn build_center_stack(theme: Theme, ws: &Workspace, ctx: &AppContext) -> Vie
                 .align_center()
                 .justify_between()
                 .bind_children(
-                    move || (ws_bc.active_id.get(), ws_bc.root_dir.get()),
+                    move || (active_sig.get(), root_sig.get()),
                     move |(active, _root)| {
                         let Some(id) = active else {
                             return Vec::new();
@@ -86,7 +87,7 @@ pub fn build_center_stack(theme: Theme, ws: &Workspace, ctx: &AppContext) -> Vie
 
     let ws_editor = ws.clone();
     let editor_slot = dynamic_view(
-        move || ws_editor.active_id.get(),
+        move || active_sig.get(),
         move |active| {
             let Some(buf) = active.and_then(|id| ws_editor.buffers.borrow().get(&id).cloned())
             else {

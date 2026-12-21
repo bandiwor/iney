@@ -23,6 +23,8 @@ fn build_problems_list(
     bottom_open: Signal<bool>,
 ) -> View {
     let ws_prob = ws.clone();
+    let active_id = ws.active_id;
+    let tabs_rev = ws.tabs_revision;
     scroll_y()
         .w_full()
         .flex_grow(1.0)
@@ -35,7 +37,7 @@ fn build_problems_list(
                 if !bottom_open.get() || tab.get() != BottomTab::Problems {
                     return None;
                 }
-                Some((ws_prob.active_id.get(), ws_prob.tabs_revision.get()))
+                Some((active_id.get(), tabs_rev.get()))
             },
             move |state| {
                 let Some((active, _)) = state else {

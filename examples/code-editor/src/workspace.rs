@@ -97,17 +97,16 @@ pub enum BottomTab {
     Metrics,
 }
 
-/// Central reactive IDE workspace state shared across primary and detached windows.
-#[derive(Clone)]
-pub struct Workspace {
+/// Shared inner state owned behind a single 8-byte `Rc` in [`Workspace`].
+pub struct WorkspaceInner {
     /// Root reactive scope captured at workspace creation so dynamically opened buffers
     /// (triggered from transient `VirtualList` rows or `dynamic_view` scopes) are never
     /// prematurely disposed when a tree row or empty state unmounts.
     pub owner_scope: ScopeId,
     pub root_dir: Signal<Option<PathBuf>>,
-    pub buffers: Rc<RefCell<HashMap<String, BufferEntry>>>,
-    pub detached_ids: Rc<RefCell<HashSet<String>>>,
-    pub dock: Rc<RefCell<DockTree>>,
+    pub buffers: RefCell<HashMap<String, BufferEntry>>,
+    pub detached_ids: RefCell<HashSet<String>>,
+    pub dock: RefCell<DockTree>,
     pub tabs: Signal<Vec<TabItem>>,
     pub active_id: Signal<Option<String>>,
     pub tree_roots: Signal<Vec<TreeNode>>,
@@ -135,12 +134,30 @@ pub struct Workspace {
     pub palette_open: Signal<bool>,
     pub dialog_open: Signal<bool>,
     pub dialog_config: Signal<FileDialogConfig>,
-    pub dialog_purpose: Rc<RefCell<FileDialogPurpose>>,
+    pub dialog_purpose: RefCell<FileDialogPurpose>,
     pub output_log: Signal<Vec<String>>,
     pub next_scratch_num: Signal<usize>,
     pub detached_count: Signal<usize>,
     /// Bumps whenever any buffer's dirty/diagnostic/open state changes so tab badges refresh cleanly.
     pub tabs_revision: Signal<u64>,
+}
+
+/// Central reactive IDE workspace handle shared across primary and detached windows
+/// (compact 8-byte `Rc` handle — cloning is a single refcount increment).
+#[derive(Clone)]
+pub struct Workspace(Rc<WorkspaceInner>);
+
+const _: () = {
+    assert!(size_of::<Workspace>() == size_of::<usize>());
+};
+
+impl std::ops::Deref for Workspace {
+    type Target = WorkspaceInner;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
 impl std::fmt::Debug for Workspace {
@@ -173,12 +190,12 @@ impl Workspace {
             None => String::from("[ready] Iney Studio ready (no folder opened)"),
         };
 
-        let ws = Self {
+        let ws = Self(Rc::new(WorkspaceInner {
             owner_scope,
             root_dir: create_signal(resolved_root),
-            buffers: Rc::new(RefCell::new(HashMap::new())),
-            detached_ids: Rc::new(RefCell::new(HashSet::new())),
-            dock: Rc::new(RefCell::new(dock)),
+            buffers: RefCell::new(HashMap::new()),
+            detached_ids: RefCell::new(HashSet::new()),
+            dock: RefCell::new(dock),
             tabs: create_signal(Vec::new()),
             active_id: create_signal(None),
             tree_roots: create_signal(Vec::new()),
@@ -206,12 +223,12 @@ impl Workspace {
             palette_open: create_signal(false),
             dialog_open: create_signal(false),
             dialog_config: create_signal(initial_dialog_cfg),
-            dialog_purpose: Rc::new(RefCell::new(FileDialogPurpose::OpenFiles)),
+            dialog_purpose: RefCell::new(FileDialogPurpose::OpenFiles),
             output_log: create_signal(vec![ready_msg]),
             next_scratch_num: create_signal(1),
             detached_count: create_signal(0),
             tabs_revision: create_signal(1),
-        };
+        }));
 
         ws.refresh_folder();
 
