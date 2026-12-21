@@ -1,0 +1,92 @@
+// Bottom IDE status bar using reusable `StatusCounter` components.
+let theme = use_context::<Theme>()
+let ws = use_context::<Workspace>()
+let telemetry = ctx.telemetry()
+let i18n = ctx.i18n().cloned()
+let ws_err = ws.clone()
+let ws_warn = ws.clone()
+let ws_diag_click = ws.clone()
+let ws_cursor = ws.clone()
+let ws_lang = ws
+
+col(w = 100%, role = footer, bg = @theme.get().surface)
+    hairline()
+    row(w = 100%, h = 25px, px = 12px, gap = 16px, align = center, justify = between)
+        row(gap = 14px, align = center)
+            row(
+                px = 6px,
+                h = 20px,
+                gap = 8px,
+                rounded = 5px,
+                align = center,
+                cursor = pointer,
+                role = button,
+                aria_label = "Toggle problems panel",
+                hover_bg = @theme.get().surface_hover,
+                @click = {
+                    ws_diag_click.bottom_tab.set(BottomTab::Problems);
+                    ws_diag_click.bottom_open.update(|v| *v = !*v);
+                },
+            )
+                StatusCounter(
+                    kind = Icon::ErrorCircle,
+                    is_error = true,
+                    count = @{
+                        let _ = ws_err.tabs_revision.get();
+                        let _ = ws_err.active_id.get();
+                        ws_err.active_buffer().map_or(0, |b| b.editor.error_count.get())
+                    },
+                )
+                StatusCounter(
+                    kind = Icon::WarningTriangle,
+                    is_error = false,
+                    count = @{
+                        let _ = ws_warn.tabs_revision.get();
+                        let _ = ws_warn.active_id.get();
+                        ws_warn.active_buffer().map_or(0, |b| b.editor.warning_count.get())
+                    },
+                )
+            text(
+                @{
+                    let m = telemetry.get();
+                    format!("{} · {:.1} ms · {:.1} MiB", m.backend, m.frame_ms, m.rss_mb)
+                },
+                font_size = 11px,
+                font_family = "monospace",
+                trim_text_box = true,
+                color = @theme.get().text_muted,
+            )
+        row(gap = 16px, align = center)
+            text(
+                @{
+                    let _ = ws_cursor.active_id.get();
+                    let Some(buf) = ws_cursor.active_buffer() else {
+                        return String::from("Ln —, Col —");
+                    };
+                    let (ln, col) = buf.editor.cursor_line_col.get();
+                    let curs = buf.editor.cursor_count.get();
+                    if curs > 1 {
+                        format!("Ln {ln}, Col {col}  ({curs} cursors)")
+                    } else {
+                        format!("Ln {ln}, Col {col}")
+                    }
+                },
+                font_size = 11px,
+                font_family = "monospace",
+                trim_text_box = true,
+                color = @theme.get().text,
+            )
+            text(
+                @{
+                    let _ = ws_lang.active_id.get();
+                    let lang = ws_lang.active_buffer().map_or("Plain", |b| b.language.label());
+                    let loc = i18n
+                        .as_ref()
+                        .map_or_else(|| String::from("en"), |i| i.locale().as_str().to_owned());
+                    format!("Spaces: 4   UTF-8   {lang}   {}", loc.to_uppercase())
+                },
+                font_size = 11px,
+                font_family = "monospace",
+                trim_text_box = true,
+                color = @theme.get().text_muted,
+            )

@@ -1,0 +1,177 @@
+// Reusable UI components for Iney Studio — declared purely in `.iney` and compiled
+// into zero-cost static `Component` builders via `include_component!`.
+
+pub component ActivityBtn(
+    kind: Icon,
+    label: &'static str,
+    mode: Signal<SidebarMode>,
+    open: Signal<bool>,
+    target: SidebarMode,
+)
+    let theme = use_context::<Theme>()
+    let hovered = create_signal(false)
+    row(
+        w = 43px,
+        h = 38px,
+        align = center,
+        justify = between,
+        cursor = pointer,
+        role = button,
+        aria_label = label,
+        focus_ring = @theme.get().focus_ring,
+        @hover(h) = hovered.set(h),
+        @click = {
+            if open.get_untracked() && mode.get_untracked() == target {
+                open.set(false);
+            } else {
+                mode.set(target);
+                open.set(true);
+            }
+        },
+    )
+        row(
+            w = 2px,
+            h = 20px,
+            rounded = 1px,
+            bg = @if open.get() && mode.get() == target { theme.get().accent } else { Color::TRANSPARENT },
+        )
+        row(
+            size = 32px,
+            rounded = 7px,
+            align = center,
+            justify = center,
+            bg = @{
+                let t = theme.get();
+                if open.get() && mode.get() == target {
+                    t.accent.with_alpha(if t.scheme == ColorScheme::Dark { 0.16 } else { 0.12 })
+                } else if hovered.get() {
+                    t.surface_hover
+                } else {
+                    Color::TRANSPARENT
+                }
+            },
+        )
+            icon(
+                kind,
+                size = 17px,
+                color = @{
+                    let t = theme.get();
+                    if open.get() && mode.get() == target {
+                        t.accent
+                    } else if hovered.get() {
+                        t.text
+                    } else {
+                        t.text_muted
+                    }
+                },
+            )
+        row(w = 4px, h = 1px)
+
+pub component PanelTab(
+    label_key: &'static str,
+    active: Signal<BottomTab>,
+    target: BottomTab,
+)
+    let theme = use_context::<Theme>()
+    col(
+        h = 33px,
+        align = stretch,
+        justify = between,
+        cursor = pointer,
+        role = tab,
+        aria_label = label_key,
+        hover_bg = @theme.get().surface_hover,
+        @click = active.set(target),
+    )
+        row(grow = 1, px = 11px, align = center, justify = center)
+            text(
+                @t(label_key),
+                font_size = 12px,
+                font_weight = 580,
+                trim_text_box = true,
+                color = @if active.get() == target { theme.get().text } else { theme.get().text_muted },
+            )
+        row(
+            w = 100%,
+            h = 2px,
+            bg = @if active.get() == target { theme.get().accent } else { Color::TRANSPARENT },
+        )
+
+pub component StatusCounter(
+    kind: Icon,
+    is_error: bool,
+    count: impl Fn() -> usize + 'static,
+)
+    let theme = use_context::<Theme>()
+    let count_rc = std::rc::Rc::new(count)
+    let count_ico = std::rc::Rc::clone(&count_rc)
+    row(gap = 4px, align = center)
+        icon(
+            kind,
+            size = 12px,
+            color = @{
+                let t = theme.get();
+                if count_ico() > 0 {
+                    if is_error { t.danger } else { t.warning }
+                } else {
+                    t.text_muted
+                }
+            },
+        )
+        text(
+            @format!("{}", count_rc()),
+            font_size = 11px,
+            font_family = "monospace",
+            trim_text_box = true,
+            color = @theme.get().text_muted,
+        )
+
+pub component PanelHeader(
+    title: impl Fn() -> String + 'static,
+    children: Vec<View>,
+)
+    let theme = use_context::<Theme>()
+    col(w = 100%, bg = @theme.get().surface)
+        row(w = 100%, h = 35px, px = 12px, align = center, justify = between)
+            text(
+                @title(),
+                font_size = 11px,
+                font_weight = 650,
+                trim_text_box = true,
+                color = @theme.get().text_muted,
+            )
+            row(gap = 4px, align = center)
+                @children children
+        hairline()
+
+pub component QuickOpenPill(ws: Workspace)
+    let theme = use_context::<Theme>()
+    let ws_click = ws.clone()
+    row(
+        w = 310px,
+        h = 26px,
+        px = 9px,
+        gap = 8px,
+        rounded = 7px,
+        align = center,
+        justify = between,
+        cursor = pointer,
+        role = button,
+        aria_label = "Open Command Palette",
+        bg = @theme.get().bg,
+        hover_bg = @theme.get().surface_hover,
+        active_bg = @theme.get().surface_active,
+        border = @(1px, theme.get().border_subtle),
+        focus_ring = @theme.get().focus_ring,
+        @click = ws_click.palette_open.set(true),
+    )
+        row(grow = 1, min_w = 0px, gap = 7px, align = center)
+            icon(Search, size = 13px, muted = true)
+            text(
+                @ws.active_id.get().unwrap_or_else(|| t("app.quick_open")),
+                font_size = 12px,
+                text_wrap = nowrap,
+                trim_text_box = true,
+                color = @theme.get().text_muted,
+            )
+        kbd("Ctrl+P")

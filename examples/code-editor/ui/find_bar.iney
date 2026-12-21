@@ -1,0 +1,146 @@
+// Inline Find & Replace strip docked directly above the code editor.
+let theme = use_context::<Theme>()
+let find_open = ws.find_open
+let replace_open = ws.replace_open
+let find_q = ws.find_query
+let replace_q = ws.replace_query
+let case_s = ws.find_case_sensitive
+let ws_prev = ws.clone()
+let ws_next = ws.clone()
+let ws_next_enter = ws.clone()
+let ws_rep = ws.clone()
+let ws_rep_all = ws.clone()
+let ws_close = ws.clone()
+let ws_count = ws.clone()
+
+col(w = 100%, visible = @find_open.get(), bg = @theme.get().surface)
+    col(w = 100%, px = 12px, py = 7px, gap = 6px)
+        row(w = 100%, gap = 6px, align = center)
+            text_input(
+                "Find in file...",
+                focus_handle = ws.find_focus,
+                w = 240px,
+                px = 9px,
+                py = 5px,
+                rounded = 6px,
+                font_size = 12.5px,
+                aria_label = "Find query",
+                value = @find_q.get(),
+                bg = @theme.get().bg,
+                color = @theme.get().text,
+                border = @(1px, theme.get().border_subtle),
+                focus_ring = @theme.get().focus_ring,
+                @change(txt) = find_q.set(txt.to_owned()),
+                @submit(_) = {
+                    if let Some(buf) = ws_next_enter.active_buffer() {
+                        buf.editor.next_match();
+                    }
+                },
+            )
+            row(
+                px = 7px,
+                h = 26px,
+                rounded = 6px,
+                align = center,
+                justify = center,
+                cursor = pointer,
+                role = button,
+                aria_label = "Toggle match case",
+                bg = @if case_s.get() { theme.get().accent.with_alpha(0.20) } else { Color::TRANSPARENT },
+                hover_bg = @theme.get().surface_hover,
+                @click = case_s.update(|c| *c = !*c),
+            )
+                text(
+                    "Aa",
+                    font_size = 11.5px,
+                    font_weight = 650,
+                    font_family = "monospace",
+                    trim_text_box = true,
+                    color = @if case_s.get() { theme.get().accent } else { theme.get().text_muted },
+                )
+            text(
+                @{
+                    let _ = find_q.get();
+                    let _ = ws_count.active_id.get();
+                    let Some(buf) = ws_count.active_buffer() else {
+                        return t("find.no_results");
+                    };
+                    let total = buf.editor.search_matches.with(Vec::len);
+                    if total == 0 {
+                        t("find.no_results")
+                    } else {
+                        let cur = buf.editor.active_match.get() + 1;
+                        format!("{cur} / {total}")
+                    }
+                },
+                font_size = 11.5px,
+                font_family = "monospace",
+                px = 4px,
+                trim_text_box = true,
+                color = @theme.get().text_muted,
+            )
+            tool_button(
+                ArrowUp,
+                aria_label = "Previous match",
+                @click = {
+                    if let Some(buf) = ws_prev.active_buffer() {
+                        buf.editor.prev_match();
+                    }
+                },
+            )
+            tool_button(
+                ArrowDown,
+                aria_label = "Next match",
+                @click = {
+                    if let Some(buf) = ws_next.active_buffer() {
+                        buf.editor.next_match();
+                    }
+                },
+            )
+            tool_button_toggle(
+                Replace,
+                aria_label = "Toggle replace",
+                active = @replace_open.get(),
+                @click = replace_open.update(|v| *v = !*v),
+            )
+            tool_button(Close, aria_label = "Close find bar", @click = ws_close.close_find())
+        row(w = 100%, gap = 6px, align = center, visible = @replace_open.get())
+            text_input(
+                "Replace with...",
+                w = 240px,
+                px = 9px,
+                py = 5px,
+                rounded = 6px,
+                font_size = 12.5px,
+                aria_label = "Replace value",
+                value = @replace_q.get(),
+                bg = @theme.get().bg,
+                color = @theme.get().text,
+                border = @(1px, theme.get().border_subtle),
+                focus_ring = @theme.get().focus_ring,
+                @change(txt) = replace_q.set(txt.to_owned()),
+            )
+            button(
+                "Replace",
+                variant = secondary,
+                size = sm,
+                @click = {
+                    if let Some(buf) = ws_rep.active_buffer() {
+                        let rep = replace_q.get_untracked();
+                        let _ = buf.editor.replace_active_match(&rep);
+                    }
+                },
+            )
+            button(
+                "Replace All",
+                variant = primary,
+                size = sm,
+                @click = {
+                    if let Some(buf) = ws_rep_all.active_buffer() {
+                        let rep = replace_q.get_untracked();
+                        let n = buf.editor.replace_all_matches(&rep);
+                        ws_rep_all.log(format!("Replaced {n} occurrence(s) in {}", buf.title));
+                    }
+                },
+            )
+    hairline()

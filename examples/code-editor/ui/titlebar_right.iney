@@ -1,0 +1,87 @@
+// Right-side titlebar toolbar: layout toggles, reactive theme button, and locale switcher.
+let theme = use_context::<Theme>()
+let ws = use_context::<Workspace>()
+let ctx_theme = ctx.clone()
+let ctx_loc = ctx.clone()
+let i18n_badge = ctx.i18n().cloned()
+let side_open = ws.sidebar_open
+let bot_open = ws.bottom_open
+let mini_open = ws.show_minimap
+let theme_hovered = create_signal(false)
+
+row(gap = 2px, align = center)
+    tool_button_toggle(
+        SidebarLeft,
+        aria_label = "Toggle sidebar (Ctrl+B)",
+        active = @side_open.get(),
+        @click = side_open.update(|v| *v = !*v),
+    )
+    tool_button_toggle(
+        PanelBottom,
+        aria_label = "Toggle bottom panel (Ctrl+J)",
+        active = @bot_open.get(),
+        @click = bot_open.update(|v| *v = !*v),
+    )
+    tool_button_toggle(
+        Minimap,
+        aria_label = "Toggle minimap (Ctrl+M)",
+        active = @mini_open.get(),
+        @click = mini_open.update(|v| *v = !*v),
+    )
+    row(
+        size = 28px,
+        rounded = 6px,
+        align = center,
+        justify = center,
+        hit_slop = 4px,
+        cursor = pointer,
+        role = button,
+        aria_label = "Cycle theme",
+        bg = @Color::TRANSPARENT,
+        hover_bg = @theme.get().surface_hover,
+        active_bg = @theme.get().surface_active,
+        focus_ring = @theme.get().focus_ring,
+        @hover(h) = theme_hovered.set(h),
+        @click = crate::actions::cycle_theme(&ctx_theme),
+    )
+        icon(
+            @{
+                let t = theme.get();
+                if t.high_contrast {
+                    Icon::Contrast
+                } else if t.scheme == ColorScheme::Dark {
+                    Icon::Sun
+                } else {
+                    Icon::Moon
+                }
+            },
+            size = 15px,
+            color = @if theme_hovered.get() { theme.get().text } else { theme.get().text_muted },
+        )
+    row(
+        h = 28px,
+        px = 7px,
+        gap = 5px,
+        rounded = 6px,
+        align = center,
+        justify = center,
+        hit_slop = 4px,
+        cursor = pointer,
+        role = button,
+        aria_label = "Switch interface language",
+        bg = @Color::TRANSPARENT,
+        hover_bg = @theme.get().surface_hover,
+        active_bg = @theme.get().surface_active,
+        focus_ring = @theme.get().focus_ring,
+        @click = crate::actions::toggle_locale(&ctx_loc),
+    )
+        icon(Globe, size = 13.5px, muted = true)
+        text(
+            @i18n_badge.as_ref().map_or_else(|| String::from("EN"), |i| i.locale().as_str().to_uppercase()),
+            font_size = 11px,
+            font_weight = 600,
+            font_family = "monospace",
+            text_wrap = nowrap,
+            trim_text_box = true,
+            color = @theme.get().text_muted,
+        )
