@@ -132,12 +132,14 @@ fn apply_prop(out: &mut String, prop: &Prop, paths: &CratePaths) -> Result<(), D
         PropKind::EventShort { params, body } => match name {
             "click" => {
                 let blk = emit_unit_block(body);
-                let _ = write!(out, ".on_click(move || {blk})");
+                let cl = paths.wrap_closure(&format!("move || {blk}"), body, &[]);
+                let _ = write!(out, ".on_click({cl})");
                 Ok(())
             }
             "click_async" => {
                 let blk = emit_unit_block(body);
-                let _ = write!(out, ".on_click_async(move || async move {blk})");
+                let cl = paths.wrap_closure(&format!("move || async move {blk}"), body, &[]);
+                let _ = write!(out, ".on_click_async({cl})");
                 Ok(())
             }
             "nav" => {
@@ -153,47 +155,58 @@ fn apply_prop(out: &mut String, prop: &Prop, paths: &CratePaths) -> Result<(), D
             "hover" => {
                 let p = params.first().map_or("_", String::as_str);
                 let blk = emit_unit_block(body);
-                let _ = write!(out, ".on_hover(move |{p}| {blk})");
+                let cl = paths.wrap_closure(&format!("move |{p}| {blk}"), body, &[p]);
+                let _ = write!(out, ".on_hover({cl})");
                 Ok(())
             }
             "change" | "text_change" => {
                 let p = params.first().map_or("_", String::as_str);
                 let blk = emit_unit_block(body);
-                let _ = write!(out, ".on_text_change(move |{p}| {blk})");
+                let cl = paths.wrap_closure(&format!("move |{p}| {blk}"), body, &[p]);
+                let _ = write!(out, ".on_text_change({cl})");
                 Ok(())
             }
             "submit" => {
                 let p = params.first().map_or("_", String::as_str);
                 let blk = emit_unit_block(body);
-                let _ = write!(out, ".on_submit(move |{p}| {blk})");
+                let cl = paths.wrap_closure(&format!("move |{p}| {blk}"), body, &[p]);
+                let _ = write!(out, ".on_submit({cl})");
                 Ok(())
             }
             "submit_async" => {
                 let p = params.first().map_or("_", String::as_str);
                 let blk = emit_unit_block(body);
-                let _ = write!(out, ".on_submit_async(move |{p}: String| async move {blk})");
+                let cl =
+                    paths.wrap_closure(&format!("move |{p}: String| async move {blk}"), body, &[p]);
+                let _ = write!(out, ".on_submit_async({cl})");
                 Ok(())
             }
             "blur" => {
                 let blk = emit_unit_block(body);
-                let _ = write!(out, ".on_blur(move || {blk})");
+                let cl = paths.wrap_closure(&format!("move || {blk}"), body, &[]);
+                let _ = write!(out, ".on_blur({cl})");
                 Ok(())
             }
             "dismiss" => {
                 let blk = emit_unit_block(body);
-                let _ = write!(out, ".on_dismiss(move || {blk})");
+                let cl = paths.wrap_closure(&format!("move || {blk}"), body, &[]);
+                let _ = write!(out, ".on_dismiss({cl})");
                 Ok(())
             }
             "key" => {
                 let p0 = params.first().map_or("_", String::as_str);
                 let p1 = params.get(1).map_or("_", String::as_str);
-                let _ = write!(out, ".on_key(move |{p0}, {p1}| {{ {body} }})");
+                let cl =
+                    paths.wrap_closure(&format!("move |{p0}, {p1}| {{ {body} }}"), body, &[p0, p1]);
+                let _ = write!(out, ".on_key({cl})");
                 Ok(())
             }
             "shortcut" => {
                 let p0 = params.first().map_or("_", String::as_str);
                 let p1 = params.get(1).map_or("_", String::as_str);
-                let _ = write!(out, ".on_shortcut(move |{p0}, {p1}| {{ {body} }})");
+                let cl =
+                    paths.wrap_closure(&format!("move |{p0}, {p1}| {{ {body} }}"), body, &[p0, p1]);
+                let _ = write!(out, ".on_shortcut({cl})");
                 Ok(())
             }
             other => Err(DslError::new(
@@ -207,58 +220,72 @@ fn apply_prop(out: &mut String, prop: &Prop, paths: &CratePaths) -> Result<(), D
 
         PropKind::Reactive(expr) => match name {
             "bg" => {
-                let _ = write!(out, ".bind_bg(move || {{ {expr} }})");
+                let cl = paths.wrap_closure(&format!("move || {{ {expr} }}"), expr, &[]);
+                let _ = write!(out, ".bind_bg({cl})");
                 Ok(())
             }
             "hover_bg" => {
-                let _ = write!(out, ".bind_hover_bg(move || {{ {expr} }})");
+                let cl = paths.wrap_closure(&format!("move || {{ {expr} }}"), expr, &[]);
+                let _ = write!(out, ".bind_hover_bg({cl})");
                 Ok(())
             }
             "active_bg" => {
-                let _ = write!(out, ".bind_active_bg(move || {{ {expr} }})");
+                let cl = paths.wrap_closure(&format!("move || {{ {expr} }}"), expr, &[]);
+                let _ = write!(out, ".bind_active_bg({cl})");
                 Ok(())
             }
             "color" => {
-                let _ = write!(out, ".bind_text_color(move || {{ {expr} }})");
+                let cl = paths.wrap_closure(&format!("move || {{ {expr} }}"), expr, &[]);
+                let _ = write!(out, ".bind_text_color({cl})");
                 Ok(())
             }
             "focus_ring" => {
-                let _ = write!(out, ".bind_focus_ring(move || {{ {expr} }})");
+                let cl = paths.wrap_closure(&format!("move || {{ {expr} }}"), expr, &[]);
+                let _ = write!(out, ".bind_focus_ring({cl})");
                 Ok(())
             }
             "opacity" => {
-                let _ = write!(out, ".bind_opacity(move || {{ {expr} }})");
+                let cl = paths.wrap_closure(&format!("move || {{ {expr} }}"), expr, &[]);
+                let _ = write!(out, ".bind_opacity({cl})");
                 Ok(())
             }
             "transform" => {
-                let _ = write!(out, ".bind_transform(move || {{ {expr} }})");
+                let cl = paths.wrap_closure(&format!("move || {{ {expr} }}"), expr, &[]);
+                let _ = write!(out, ".bind_transform({cl})");
                 Ok(())
             }
             "visible" => {
-                let _ = write!(out, ".visible_when(move || {{ {expr} }})");
+                let cl = paths.wrap_closure(&format!("move || {{ {expr} }}"), expr, &[]);
+                let _ = write!(out, ".visible_when({cl})");
                 Ok(())
             }
             "disabled" => {
-                let _ = write!(out, ".bind_disabled(move || {{ {expr} }})");
+                let cl = paths.wrap_closure(&format!("move || {{ {expr} }}"), expr, &[]);
+                let _ = write!(out, ".bind_disabled({cl})");
                 Ok(())
             }
             "cursor" => {
-                let _ = write!(out, ".bind_cursor(move || {{ {expr} }})");
+                let cl = paths.wrap_closure(&format!("move || {{ {expr} }}"), expr, &[]);
+                let _ = write!(out, ".bind_cursor({cl})");
                 Ok(())
             }
             "w" | "width" => {
-                let _ = write!(out, ".bind_width(move || {{ {expr} }})");
+                let cl = paths.wrap_closure(&format!("move || {{ {expr} }}"), expr, &[]);
+                let _ = write!(out, ".bind_width({cl})");
                 Ok(())
             }
             "h" | "height" => {
-                let _ = write!(out, ".bind_height(move || {{ {expr} }})");
+                let cl = paths.wrap_closure(&format!("move || {{ {expr} }}"), expr, &[]);
+                let _ = write!(out, ".bind_height({cl})");
                 Ok(())
             }
             "border" => {
                 if let Some((w_expr, c_expr)) = split_reactive_border(expr, prop.span)? {
-                    let _ = write!(out, ".bind_border({w_expr}, move || {{ {c_expr} }})");
+                    let cl = paths.wrap_closure(&format!("move || {{ {c_expr} }}"), &c_expr, &[]);
+                    let _ = write!(out, ".bind_border({w_expr}, {cl})");
                 } else {
-                    let _ = write!(out, ".bind_border(1.0_f32, move || {{ {expr} }})");
+                    let cl = paths.wrap_closure(&format!("move || {{ {expr} }}"), expr, &[]);
+                    let _ = write!(out, ".bind_border(1.0_f32, {cl})");
                 }
                 Ok(())
             }

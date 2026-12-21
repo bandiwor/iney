@@ -67,7 +67,9 @@ pub(super) fn emit_text_input(elem: &ElementNode, paths: &CratePaths) -> Result<
             }
             PropKind::Static(val) => {
                 let expr = emit_value_as_rust(val, p.span, paths)?;
-                let _ = write!(base, ".bind_text(move || {{ ({expr}).to_owned() }})");
+                let cl =
+                    paths.wrap_closure(&format!("move || {{ ({expr}).to_owned() }}"), &expr, &[]);
+                let _ = write!(base, ".bind_text({cl})");
             }
             PropKind::EventShort { .. } => {
                 return Err(DslError::new(

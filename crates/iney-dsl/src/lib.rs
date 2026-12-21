@@ -284,11 +284,13 @@ fn expand_include_component_impl(
     }
 
     for def in defs {
+        let param_names = codegen::extract_component_param_idents(&def.params);
         let body_file = ast::DslFile { items: def.body };
-        let body_rust = match codegen::generate_file(&body_file, None, paths) {
-            Ok(code) => code,
-            Err(e) => return compile_err_at(lit_span, &format!("{abs_display}:{e}")),
-        };
+        let body_rust =
+            match codegen::generate_file_with_params(&body_file, None, paths, &param_names) {
+                Ok(code) => code,
+                Err(e) => return compile_err_at(lit_span, &format!("{abs_display}:{e}")),
+            };
         let vis = if def.vis.is_empty() {
             String::new()
         } else {
@@ -934,5 +936,28 @@ row(gap = 8px)
         assert!(rust.contains("::iney_core::AnchorPlacement::Right"));
         assert!(rust.contains("::iney_core::AnchorPlacement::Bottom"));
         assert!(rust.contains(".shortcut(\"Ctrl+S\")"));
+    }
+
+    #[test]
+    fn auto_capture_clones_shared_bindings_and_moves_single_use_closures() {
+        let src = r#"
+let ws = use_context::<Workspace>()
+let one_shot = make_non_clone_fn()
+col(gap = 4px)
+    text(@ws.title(), color = @ws.color())
+    button("Go", @click = ws.run())
+    text(@one_shot())
+"#;
+        let ast = parser::parse_dsl(src).expect("parse auto-capture");
+        let rust = codegen::generate_file(&ast, None, &CratePaths::direct()).expect("codegen");
+        // `ws` is shared across 3 closures -> auto-cloned with `#[allow(clippy::clone_on_copy)]`.
+        assert_eq!(
+            rust.matches("let ws = ::core::clone::Clone::clone(&ws);")
+                .count(),
+            3
+        );
+        // `one_shot` is only used in 1 closure -> moved directly without requiring `Clone`.
+        assert!(!rust.contains("Clone::clone(&one_shot)"));
+        assert!(rust.contains("move || { one_shot() }"));
     }
 }

@@ -207,7 +207,7 @@ pub(super) fn emit_async_button(
     } else if let Some(p) = find_prop(elem, "click")
         && let PropKind::EventShort { body, .. } = &p.kind
     {
-        format!("move || async move {{ {body}; }}")
+        paths.wrap_closure(&format!("move || async move {{ {body}; }}"), body, &[])
     } else {
         String::from("|| async {}")
     };
@@ -406,7 +406,8 @@ fn emit_custom_button(
                     let _ = write!(lbl, ".text_color({c})");
                 }
                 PropKind::Reactive(expr) => {
-                    let _ = write!(lbl, ".bind_text_color(move || {{ {expr} }})");
+                    let cl = paths.wrap_closure(&format!("move || {{ {expr} }}"), expr, &[]);
+                    let _ = write!(lbl, ".bind_text_color({cl})");
                 }
                 PropKind::EventShort { .. } => {
                     return Err(DslError::new(
@@ -488,10 +489,12 @@ pub(super) fn emit_icon(elem: &ElementNode, paths: &CratePaths) -> Result<String
         ArgExpr::Reactive(kind_expr) => {
             let color_closure = if let Some(cp) = color_prop {
                 match &cp.kind {
-                    PropKind::Reactive(ce) => format!("move || {{ {ce} }}"),
+                    PropKind::Reactive(ce) => {
+                        paths.wrap_closure(&format!("move || {{ {ce} }}"), ce, &[])
+                    }
                     PropKind::Static(v) => {
                         let c = emit_color_expr(v, cp.span, &paths.math)?;
-                        format!("move || {{ {c} }}")
+                        paths.wrap_closure(&format!("move || {{ {c} }}"), &c, &[])
                     }
                     PropKind::EventShort { .. } => {
                         return Err(DslError::new(
@@ -506,8 +509,9 @@ pub(super) fn emit_icon(elem: &ElementNode, paths: &CratePaths) -> Result<String
                 let field = if is_muted { "text_muted" } else { "text" };
                 format!("{{ let __t = {theme_expr}; move || __t.get().{field} }}")
             };
+            let kind_cl = paths.wrap_closure(&format!("move || {{ {kind_expr} }}"), kind_expr, &[]);
             format!(
-                "{}::icon_reactive({size}, move || {{ {kind_expr} }}, {color_closure})",
+                "{}::icon_reactive({size}, {kind_cl}, {color_closure})",
                 paths.ui
             )
         }
@@ -515,10 +519,12 @@ pub(super) fn emit_icon(elem: &ElementNode, paths: &CratePaths) -> Result<String
             let kind_rust = emit_icon_arg(val, elem.span, paths)?;
             if let Some(cp) = color_prop {
                 let color_closure = match &cp.kind {
-                    PropKind::Reactive(ce) => format!("move || {{ {ce} }}"),
+                    PropKind::Reactive(ce) => {
+                        paths.wrap_closure(&format!("move || {{ {ce} }}"), ce, &[])
+                    }
                     PropKind::Static(v) => {
                         let c = emit_color_expr(v, cp.span, &paths.math)?;
-                        format!("move || {{ {c} }}")
+                        paths.wrap_closure(&format!("move || {{ {c} }}"), &c, &[])
                     }
                     PropKind::EventShort { .. } => {
                         return Err(DslError::new(
@@ -603,10 +609,12 @@ pub(super) fn emit_tool_button_toggle(
     };
     let active_closure = if let Some(p) = find_prop(elem, "active") {
         match &p.kind {
-            PropKind::Reactive(expr) => format!("move || {{ {expr} }}"),
+            PropKind::Reactive(expr) => {
+                paths.wrap_closure(&format!("move || {{ {expr} }}"), expr, &[])
+            }
             PropKind::Static(val) => {
                 let expr = emit_value_as_rust(val, p.span, paths)?;
-                format!("move || {{ {expr} }}")
+                paths.wrap_closure(&format!("move || {{ {expr} }}"), &expr, &[])
             }
             PropKind::EventShort { .. } => {
                 return Err(DslError::new(

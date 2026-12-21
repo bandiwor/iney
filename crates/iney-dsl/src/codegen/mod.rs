@@ -3,15 +3,18 @@
 //! shortcuts, `@nav` router shortcuts, pure `.iney` components, and static `Component` + `slot`
 //! compilation.
 
+mod auto_capture;
 mod components;
 mod core_nodes;
 mod props;
 mod ui_widgets;
 mod values;
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use crate::ast::{DslError, DslFile, ElementNode, SpanInfo, Stmt};
+pub(crate) use auto_capture::extract_component_param_idents;
 
 /// Target Rust module paths used by generated code.
 ///
@@ -28,6 +31,7 @@ pub struct CratePaths {
     pub reactive: String,
     pub i18n: String,
     pub router: String,
+    pub(super) shared_captures: HashSet<String>,
 }
 
 impl Default for CratePaths {
@@ -48,6 +52,7 @@ impl CratePaths {
             reactive: String::from("::iney_reactive"),
             i18n: String::from("::iney_i18n"),
             router: String::from("::iney_router"),
+            shared_captures: HashSet::new(),
         }
     }
 
@@ -63,7 +68,23 @@ impl CratePaths {
             reactive: format!("{r}::reactive"),
             i18n: format!("{r}::i18n"),
             router: format!("{r}::router"),
+            shared_captures: HashSet::new(),
         }
+    }
+
+    pub(super) fn with_shared_captures(&self, shared: HashSet<String>) -> Self {
+        let mut next = self.clone();
+        next.shared_captures = shared;
+        next
+    }
+
+    pub(super) fn wrap_closure(
+        &self,
+        closure_code: &str,
+        body_expr: &str,
+        shadowed: &[&str],
+    ) -> String {
+        auto_capture::wrap_with_captures(closure_code, body_expr, shadowed, &self.shared_captures)
     }
 }
 
@@ -73,6 +94,21 @@ pub fn generate_file(
     track_abs_path: Option<&str>,
     paths: &CratePaths,
 ) -> Result<String, DslError> {
+    generate_file_with_params(file, track_abs_path, paths, &[])
+}
+
+/// Generates a complete Rust expression for a parsed `.iney` file or `include_component!` body,
+/// automatically cloning any shared local `let` bindings or component parameters captured by
+/// multiple reactive/event closures.
+pub fn generate_file_with_params(
+    file: &DslFile,
+    track_abs_path: Option<&str>,
+    paths: &CratePaths,
+    param_names: &[String],
+) -> Result<String, DslError> {
+    let shared = auto_capture::collect_shared_bindings(&file.items, param_names);
+    let scoped = paths.with_shared_captures(shared);
+    let paths = &scoped;
     if file.items.is_empty() {
         return Err(DslError::new(
             1,
@@ -203,6 +239,7 @@ pub(super) fn emit_when(
             "`when` block must contain at least one indented child",
         ));
     }
+    let cond_closure = paths.wrap_closure(&format!("move || ({cond})"), cond, &[]);
     if children.len() == 1
         && matches!(
             children[0],
@@ -210,10 +247,10 @@ pub(super) fn emit_when(
         )
     {
         let inner = emit_root_stmt(&children[0], paths)?;
-        return Ok(format!("({inner}).visible_when(move || ({cond}))"));
+        return Ok(format!("({inner}).visible_when({cond_closure})"));
     }
     let mut out = format!(
-        "{{ let mut __v = {}::col().w_full().visible_when(move || ({cond})); ",
+        "{{ let mut __v = {}::col().w_full().visible_when({cond_closure}); ",
         paths.core
     );
     emit_child_stmts(children, "__v", &mut out, paths)?;

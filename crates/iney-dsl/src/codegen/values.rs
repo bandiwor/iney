@@ -23,7 +23,7 @@ pub(super) fn emit_reactive_closure(
     if let Some(i18n_closure) = try_emit_i18n_shortcut(expr, span, paths)? {
         return Ok(i18n_closure);
     }
-    Ok(format!("move || {{ {expr} }}"))
+    Ok(paths.wrap_closure(&format!("move || {{ {expr} }}"), expr, &[]))
 }
 
 fn try_emit_i18n_shortcut(
@@ -54,12 +54,13 @@ fn try_emit_i18n_shortcut(
 
     let key_expr = parts[0];
     if parts.len() == 1 {
-        return Ok(Some(format!(
+        let inner = format!(
             "{{ let __i18n = {reactive}::use_context::<{i18n}::I18n>(); \
                 move || {{ __i18n.t({key_expr}) }} }}",
             reactive = paths.reactive,
             i18n = paths.i18n,
-        )));
+        );
+        return Ok(Some(paths.wrap_closure(&inner, key_expr, &[])));
     }
 
     let arg_count = parts.len() - 1;
@@ -96,12 +97,13 @@ fn try_emit_i18n_shortcut(
         }
     }
 
-    Ok(Some(format!(
+    let closure = format!(
         "{{ let __i18n = {reactive}::use_context::<{i18n}::I18n>(); \
             move || {{ __i18n.t_args({key_expr}, &{args_builder}) }} }}",
         reactive = paths.reactive,
         i18n = paths.i18n,
-    )))
+    );
+    Ok(Some(paths.wrap_closure(&closure, inner, &[])))
 }
 
 /// Emits a zero-lookup click closure backed by `use_context::<Router>()` captured once at build time.
@@ -122,12 +124,13 @@ pub(super) fn emit_router_nav_closure(
     } else {
         format!("let _ = __router.push({trimmed});")
     };
-    format!(
+    let raw = format!(
         "{{ let __router = {reactive}::use_context::<{router}::Router>(); \
             move || {{ {call} }} }}",
         reactive = paths.reactive,
         router = paths.router,
-    )
+    );
+    paths.wrap_closure(&raw, target_expr, &[])
 }
 
 pub(super) fn find_prop<'a>(elem: &'a ElementNode, name: &str) -> Option<&'a Prop> {
@@ -171,7 +174,8 @@ pub(super) fn extract_click_closure(
     if let Some(p) = find_prop(elem, "click")
         && let PropKind::EventShort { body, .. } = &p.kind
     {
-        return Ok(format!("move || {}", emit_unit_block(body)));
+        let c = format!("move || {}", emit_unit_block(body));
+        return Ok(paths.wrap_closure(&c, body, &[]));
     }
     if let Some(p) = find_prop(elem, "nav")
         && let PropKind::EventShort { body, .. } = &p.kind
@@ -196,10 +200,8 @@ pub(super) fn extract_async_click_closure(
     if let Some(p) = find_prop(elem, "click_async")
         && let PropKind::EventShort { body, .. } = &p.kind
     {
-        return Ok(Some(format!(
-            "move || async move {}",
-            emit_unit_block(body)
-        )));
+        let c = format!("move || async move {}", emit_unit_block(body));
+        return Ok(Some(paths.wrap_closure(&c, body, &[])));
     }
     if let Some(p) = find_prop(elem, "on_click_async") {
         return Ok(Some(emit_prop_static_expr(p, paths)?));

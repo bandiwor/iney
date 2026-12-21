@@ -86,10 +86,14 @@ pub(super) fn emit_custom_component(
                         format!("on_{}", prop.name)
                     };
                     if params.is_empty() {
-                        let _ = write!(base, ".{method}(move || {{ {body}; }})");
+                        let cl = paths.wrap_closure(&format!("move || {{ {body}; }}"), body, &[]);
+                        let _ = write!(base, ".{method}({cl})");
                     } else {
                         let p = params.join(", ");
-                        let _ = write!(base, ".{method}(move |{p}| {{ {body}; }})");
+                        let sh: Vec<&str> = params.iter().map(String::as_str).collect();
+                        let cl =
+                            paths.wrap_closure(&format!("move |{p}| {{ {body}; }}"), body, &sh);
+                        let _ = write!(base, ".{method}({cl})");
                     }
                 }
             }
