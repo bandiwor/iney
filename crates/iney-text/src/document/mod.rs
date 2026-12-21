@@ -2,7 +2,7 @@
 //! - `O(1)` line lookup & `O(log L)` byte->(line, col) indexing for 100k+ line files;
 //! - multi-cursor editing with automatic overlap merging and atomic Undo/Redo;
 //! - dirty-line incremental shaping cache (`O(visible)` viewport shaping);
-//! - zero-dependency lexical syntax highlighting (Rust, `.iney` DSL, JSON, TOML) and diagnostic layers.
+//! - zero-dependency lexical syntax highlighting (Rust, C/H, `.iney` DSL, JSON, TOML) and diagnostic layers.
 
 mod editing;
 mod highlight;
@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 use crate::{ShapedText, TextAlign, TextEngine, TextStyle, TextWrap};
 
 pub use highlight::{
-    SyntaxPalette, first_token_kind, highlight_iney_line, highlight_json_line, highlight_line,
-    highlight_rust_line, highlight_toml_line, line_to_rich_text,
+    SyntaxPalette, first_token_kind, highlight_c_line, highlight_iney_line, highlight_json_line,
+    highlight_line, highlight_rust_line, highlight_toml_line, line_to_rich_text,
 };
 
 /// Cursor navigation direction for [`CodeDocument::move_cursors`].
@@ -42,6 +42,7 @@ pub enum MoveDir {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum SyntaxLanguage {
     Rust,
+    C,
     Iney,
     Json,
     Toml,
@@ -56,6 +57,7 @@ impl SyntaxLanguage {
         let e = ext.trim_start_matches('.').to_ascii_lowercase();
         match e.as_str() {
             "rs" => Self::Rust,
+            "c" | "h" => Self::C,
             "iney" => Self::Iney,
             "json" => Self::Json,
             "toml" => Self::Toml,
@@ -75,7 +77,7 @@ impl SyntaxLanguage {
     pub const fn comment_prefix(self) -> &'static str {
         match self {
             Self::Toml => "#",
-            Self::Rust | Self::Iney | Self::Json | Self::Plain => "//",
+            Self::Rust | Self::C | Self::Iney | Self::Json | Self::Plain => "//",
         }
     }
 
@@ -84,6 +86,7 @@ impl SyntaxLanguage {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Rust => "Rust",
+            Self::C => "C",
             Self::Iney => "Iney DSL",
             Self::Json => "JSON",
             Self::Toml => "TOML",
@@ -96,7 +99,7 @@ impl SyntaxLanguage {
     #[must_use]
     pub const fn uses_smart_indent_backspace(self) -> bool {
         match self {
-            Self::Rust | Self::Iney | Self::Json | Self::Toml => true,
+            Self::Rust | Self::C | Self::Iney | Self::Json | Self::Toml => true,
             Self::Plain => false,
         }
     }

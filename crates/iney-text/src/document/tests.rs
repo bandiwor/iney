@@ -277,6 +277,18 @@ fn compact_rich_span_delta_undo_redo_all_ops_ascii_utf8_search_and_first_token_k
         Some(SyntaxKind::Macro)
     );
     assert_eq!(
+        first_token_kind(SyntaxLanguage::C, "  #include <stdio.h>"),
+        Some(SyntaxKind::Attribute)
+    );
+    assert_eq!(
+        first_token_kind(SyntaxLanguage::C, "  static size_t len = 0;"),
+        Some(SyntaxKind::Keyword)
+    );
+    assert_eq!(
+        first_token_kind(SyntaxLanguage::C, "  uint32_t mask = 0xFF;"),
+        Some(SyntaxKind::Type)
+    );
+    assert_eq!(
         first_token_kind(SyntaxLanguage::Iney, "  gap: 8px"),
         Some(SyntaxKind::Property)
     );
@@ -406,6 +418,7 @@ fn grouped_undo_redo_coalesces_words_punctuation_backspace_delete_and_multicurso
 fn smart_indent_backspace_dedents_code_languages_only_and_preserves_midline_spaces() {
     // 1. Language gating: code/config languages use smart soft-tab Backspace; Plain text does not.
     assert!(SyntaxLanguage::Rust.uses_smart_indent_backspace());
+    assert!(SyntaxLanguage::C.uses_smart_indent_backspace());
     assert!(SyntaxLanguage::Iney.uses_smart_indent_backspace());
     assert!(SyntaxLanguage::Json.uses_smart_indent_backspace());
     assert!(SyntaxLanguage::Toml.uses_smart_indent_backspace());
@@ -462,4 +475,60 @@ fn smart_indent_backspace_dedents_code_languages_only_and_preserves_midline_spac
     assert_eq!(mc.text(), "    fn a()\nlet x =    1;");
     assert!(mc.undo());
     assert_eq!(mc.text(), "        fn a()\nlet x =     1;");
+}
+
+#[test]
+fn c_and_h_syntax_highlighting_covers_preprocessor_keywords_types_literals_and_comments() {
+    use super::highlight::{C_KEYWORDS, C_STD_TYPES};
+
+    // Binary search tables MUST stay strictly sorted in ASCII order.
+    assert!(C_KEYWORDS.windows(2).all(|w| w[0] < w[1]));
+    assert!(C_STD_TYPES.windows(2).all(|w| w[0] < w[1]));
+
+    assert_eq!(SyntaxLanguage::from_path("src/main.c"), SyntaxLanguage::C);
+    assert_eq!(
+        SyntaxLanguage::from_path("include/api.h"),
+        SyntaxLanguage::C
+    );
+    assert_eq!(SyntaxLanguage::from_extension(".H"), SyntaxLanguage::C);
+    assert_eq!(SyntaxLanguage::C.label(), "C");
+    assert_eq!(SyntaxLanguage::C.comment_prefix(), "//");
+
+    let inc = highlight_line(SyntaxLanguage::C, "#include <stdio.h> /* header */", 0);
+    assert_eq!(
+        inc.iter().map(|s| s.kind).collect::<Vec<_>>(),
+        vec![
+            SyntaxKind::Attribute,
+            SyntaxKind::String,
+            SyntaxKind::Comment
+        ]
+    );
+
+    let def = highlight_line(SyntaxLanguage::C, "#define MAX_LEN 0x400u // cap", 0);
+    assert_eq!(
+        def.iter().map(|s| s.kind).collect::<Vec<_>>(),
+        vec![
+            SyntaxKind::Attribute,
+            SyntaxKind::Macro,
+            SyntaxKind::Number,
+            SyntaxKind::Comment,
+        ]
+    );
+
+    let line = "static size_t render(const char *s, my_ctx_t *ctx) { printf(\"%s\\n\", s); return '\\0'; }";
+    let spans = highlight_line(SyntaxLanguage::C, line, 0);
+    let tokens: Vec<(&str, SyntaxKind)> = spans
+        .iter()
+        .map(|s| (&line[s.range.clone()], s.kind))
+        .collect();
+    assert!(tokens.contains(&("static", SyntaxKind::Keyword)));
+    assert!(tokens.contains(&("size_t", SyntaxKind::Type)));
+    assert!(tokens.contains(&("render", SyntaxKind::Tag)));
+    assert!(tokens.contains(&("const", SyntaxKind::Keyword)));
+    assert!(tokens.contains(&("char", SyntaxKind::Keyword)));
+    assert!(tokens.contains(&("my_ctx_t", SyntaxKind::Type)));
+    assert!(tokens.contains(&("printf", SyntaxKind::Tag)));
+    assert!(tokens.contains(&("\"%s\\n\"", SyntaxKind::String)));
+    assert!(tokens.contains(&("return", SyntaxKind::Keyword)));
+    assert!(tokens.contains(&("'\\0'", SyntaxKind::String)));
 }

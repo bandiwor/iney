@@ -1,4 +1,4 @@
-//! Live zero-dependency static analyzer & symbol outline extractor for Rust, `.iney` DSL,
+//! Live zero-dependency static analyzer & symbol outline extractor for Rust, C/H, `.iney` DSL,
 //! JSON, and TOML buffers.
 
 use iney::prelude::*;
@@ -16,6 +16,7 @@ pub struct OutlineSymbol {
 pub fn analyze_buffer(text: &str, lang: SyntaxLanguage) -> Vec<Diagnostic> {
     match lang {
         SyntaxLanguage::Rust => analyze_rust(text),
+        SyntaxLanguage::C => analyze_c(text),
         SyntaxLanguage::Iney => analyze_iney(text),
         SyntaxLanguage::Json => analyze_json(text),
         SyntaxLanguage::Toml => analyze_toml(text),
@@ -67,6 +68,11 @@ pub fn extract_symbols(text: &str, lang: SyntaxLanguage) -> Vec<OutlineSymbol> {
                         }
                         break;
                     }
+                }
+            }
+            SyntaxLanguage::C => {
+                if let Some(sym) = extract_c_symbol(raw_line, trimmed, line_idx) {
+                    out.push(sym);
                 }
             }
             SyntaxLanguage::Iney => {
@@ -232,6 +238,205 @@ fn analyze_rust(text: &str) -> Vec<Diagnostic> {
             });
         }
         search = pos + 9;
+    }
+
+    diags.sort_by_key(|d| d.range.start);
+    diags
+}
+
+fn extract_c_symbol(raw_line: &str, trimmed: &str, line_idx: usize) -> Option<OutlineSymbol> {
+    if trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with('*') {
+        return None;
+    }
+    if let Some(after_hash) = trimmed.strip_prefix('#') {
+        let rest = after_hash.trim_start();
+        if let Some(after_def) = rest.strip_prefix("define ") {
+            let name: String = after_def
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            if !name.is_empty() {
+                return Some(OutlineSymbol {
+                    name,
+                    kind: "def",
+                    line: line_idx,
+                });
+            }
+        }
+        return None;
+    }
+    let rest = trimmed.strip_prefix("typedef ").unwrap_or(trimmed);
+    for (kw, kind) in [
+        ("struct ", "struct"),
+        ("enum ", "enum"),
+        ("union ", "union"),
+    ] {
+        if let Some(after) = rest.strip_prefix(kw) {
+            let name: String = after
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            if !name.is_empty() && (trimmed.contains('{') || trimmed.ends_with(';')) {
+                return Some(OutlineSymbol {
+                    name,
+                    kind,
+                    line: line_idx,
+                });
+            }
+        }
+    }
+    // Top-level C function definition/prototype (column 0, `ret_type fn_name(...)`).
+    if !raw_line.starts_with(' ')
+        && !raw_line.starts_with('\t')
+        && let Some(paren) = trimmed.find('(')
+    {
+        let before = trimmed[..paren].trim_end();
+        let name: String = before
+            .chars()
+            .rev()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        let has_prefix = before.len() > name.len();
+        if has_prefix
+            && !name.is_empty()
+            && !matches!(
+                name.as_str(),
+                "if" | "for" | "while" | "switch" | "return" | "sizeof"
+            )
+            && (trimmed.ends_with('{') || trimmed.ends_with(';') || trimmed.ends_with(')'))
+        {
+            return Some(OutlineSymbol {
+                name,
+                kind: "fn",
+                line: line_idx,
+            });
+        }
+    }
+    None
+}
+
+fn analyze_c(text: &str) -> Vec<Diagnostic> {
+    let mut diags = Vec::new();
+    let bytes = text.as_bytes();
+    let mut stack: Vec<(u8, usize)> = Vec::new();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Line comment `//...`
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            let comment = &text[start..i];
+            if let Some(rel) = comment.find("FIXME") {
+                diags.push(Diagnostic {
+                    range: (start + rel)..(start + rel + 5),
+                    severity: DiagnosticSeverity::Warning,
+                    message: String::from("FIXME marker requires attention"),
+                });
+            } else if let Some(rel) = comment.find("TODO") {
+                diags.push(Diagnostic {
+                    range: (start + rel)..(start + rel + 4),
+                    severity: DiagnosticSeverity::Info,
+                    message: String::from("Pending TODO item"),
+                });
+            }
+            continue;
+        }
+        // Block comment `/* ... */`
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let start = i;
+            i += 2;
+            let mut closed = false;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                diags.push(Diagnostic {
+                    range: start..(start + 2).min(bytes.len()),
+                    severity: DiagnosticSeverity::Error,
+                    message: String::from("Unterminated block comment `/*`"),
+                });
+                break;
+            }
+            continue;
+        }
+        // String or char literal
+        if b == b'"' || b == b'\'' {
+            let quote = b;
+            let start = i;
+            i += 1;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                if bytes[i] == b'\n' {
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                diags.push(Diagnostic {
+                    range: start..i.min(bytes.len()),
+                    severity: DiagnosticSeverity::Error,
+                    message: if quote == b'"' {
+                        String::from("Unterminated string literal")
+                    } else {
+                        String::from("Unterminated character literal")
+                    },
+                });
+            }
+            continue;
+        }
+        // Delimiter balancing
+        if matches!(b, b'(' | b'[' | b'{') {
+            stack.push((b, i));
+        } else if matches!(b, b')' | b']' | b'}') {
+            let expected = match b {
+                b')' => b'(',
+                b']' => b'[',
+                _ => b'{',
+            };
+            if let Some(&(open, _)) = stack.last()
+                && open == expected
+            {
+                stack.pop();
+            } else {
+                diags.push(Diagnostic {
+                    range: i..(i + 1),
+                    severity: DiagnosticSeverity::Error,
+                    message: format!("Unexpected closing delimiter `{}`", char::from(b)),
+                });
+            }
+        }
+        i += 1;
+    }
+
+    for (open, pos) in stack {
+        diags.push(Diagnostic {
+            range: pos..(pos + 1),
+            severity: DiagnosticSeverity::Error,
+            message: format!("Unclosed delimiter `{}`", char::from(open)),
+        });
     }
 
     diags.sort_by_key(|d| d.range.start);

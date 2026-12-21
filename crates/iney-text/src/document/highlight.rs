@@ -1,4 +1,4 @@
-//! Zero-dependency single-line lexical syntax highlighters (Rust, `.iney` DSL, JSON, TOML)
+//! Zero-dependency single-line lexical syntax highlighters (Rust, C/H, `.iney` DSL, JSON, TOML)
 //! and styled [`RichText`] line conversion.
 
 use std::ops::Range;
@@ -149,6 +149,265 @@ const RUST_KEYWORDS: &[&str] = &[
     "mut", "pub", "ref", "return", "self", "static", "struct", "super", "trait", "true", "type",
     "unsafe", "use", "where", "while",
 ];
+
+pub(super) const C_KEYWORDS: &[&str] = &[
+    "_Alignas",
+    "_Alignof",
+    "_Atomic",
+    "_Bool",
+    "_Complex",
+    "_Generic",
+    "_Imaginary",
+    "_Noreturn",
+    "_Static_assert",
+    "_Thread_local",
+    "alignas",
+    "alignof",
+    "auto",
+    "bool",
+    "break",
+    "case",
+    "char",
+    "const",
+    "constexpr",
+    "continue",
+    "default",
+    "do",
+    "double",
+    "else",
+    "enum",
+    "extern",
+    "false",
+    "float",
+    "for",
+    "goto",
+    "if",
+    "inline",
+    "int",
+    "long",
+    "nullptr",
+    "register",
+    "restrict",
+    "return",
+    "short",
+    "signed",
+    "sizeof",
+    "static",
+    "static_assert",
+    "struct",
+    "switch",
+    "thread_local",
+    "true",
+    "typedef",
+    "typeof",
+    "union",
+    "unsigned",
+    "void",
+    "volatile",
+    "while",
+];
+
+pub(super) const C_STD_TYPES: &[&str] = &[
+    "FILE",
+    "int16_t",
+    "int32_t",
+    "int64_t",
+    "int8_t",
+    "intmax_t",
+    "intptr_t",
+    "off_t",
+    "pid_t",
+    "ptrdiff_t",
+    "size_t",
+    "ssize_t",
+    "time_t",
+    "uint16_t",
+    "uint32_t",
+    "uint64_t",
+    "uint8_t",
+    "uintmax_t",
+    "uintptr_t",
+    "va_list",
+    "wchar_t",
+];
+
+fn is_c_all_caps_macro(word: &str) -> bool {
+    word.len() >= 2
+        && word
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        && word.bytes().any(|b| b.is_ascii_uppercase())
+}
+
+fn is_c_type_ident(word: &str) -> bool {
+    C_STD_TYPES.binary_search(&word).is_ok()
+        || (word.len() > 2 && word.ends_with("_t"))
+        || (word.as_bytes()[0].is_ascii_uppercase() && word.bytes().any(|b| b.is_ascii_lowercase()))
+}
+
+/// Zero-dependency lexical syntax highlighter for a single line of **C** (`.c` / `.h`) source code.
+#[allow(clippy::too_many_lines)]
+#[must_use]
+pub fn highlight_c_line(line: &str, base_offset: usize) -> Vec<HighlightSpan> {
+    let bytes = line.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0;
+
+    // Leading preprocessor directive (`#include`, `#define`, `#ifdef`, `#pragma`, ...).
+    let trimmed_start = line.len() - line.trim_start().len();
+    if bytes.get(trimmed_start) == Some(&b'#') {
+        let mut p = trimmed_start + 1;
+        while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        let dir_start = p;
+        while p < bytes.len() && (bytes[p].is_ascii_alphanumeric() || bytes[p] == b'_') {
+            p += 1;
+        }
+        let directive = &line[dir_start..p];
+        spans.push(HighlightSpan {
+            range: (base_offset + trimmed_start)..(base_offset + p),
+            kind: SyntaxKind::Attribute,
+        });
+        i = p;
+
+        if directive == "include" {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'<' || bytes[i] == b'"') {
+                let close = if bytes[i] == b'<' { b'>' } else { b'"' };
+                let start = i;
+                i += 1;
+                while i < bytes.len() && bytes[i] != close {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+                spans.push(HighlightSpan {
+                    range: (base_offset + start)..(base_offset + i),
+                    kind: SyntaxKind::String,
+                });
+            }
+        } else if matches!(directive, "define" | "undef" | "ifdef" | "ifndef") {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                spans.push(HighlightSpan {
+                    range: (base_offset + start)..(base_offset + i),
+                    kind: SyntaxKind::Macro,
+                });
+            }
+        }
+    }
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Line comment `//...`
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            spans.push(HighlightSpan {
+                range: (base_offset + i)..(base_offset + bytes.len()),
+                kind: SyntaxKind::Comment,
+            });
+            break;
+        }
+        // Block comment `/* ... */` (or unclosed `/* ...` to end of line)
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let start = i;
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = if i + 1 < bytes.len() {
+                i + 2
+            } else {
+                bytes.len()
+            };
+            spans.push(HighlightSpan {
+                range: (base_offset + start)..(base_offset + i),
+                kind: SyntaxKind::Comment,
+            });
+            continue;
+        }
+        // String or character literal (`"..."` / `'x'`)
+        if b == b'"' || b == b'\'' {
+            let quote = b;
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            spans.push(HighlightSpan {
+                range: (base_offset + start)..(base_offset + i),
+                kind: SyntaxKind::String,
+            });
+            continue;
+        }
+        // Numeric literal (decimal, hex `0x..`, binary `0b..`, float `3.14f`, C23 `1'000`)
+        if b.is_ascii_digit() || (b == b'.' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)) {
+            let start = i;
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'.' | b'_' | b'\''))
+            {
+                i += 1;
+            }
+            spans.push(HighlightSpan {
+                range: (base_offset + start)..(base_offset + i),
+                kind: SyntaxKind::Number,
+            });
+            continue;
+        }
+        // Identifier / keyword / std type / ALL_CAPS macro / function call
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &line[start..i];
+            if C_KEYWORDS.binary_search(&word).is_ok() {
+                spans.push(HighlightSpan {
+                    range: (base_offset + start)..(base_offset + i),
+                    kind: SyntaxKind::Keyword,
+                });
+            } else if is_c_type_ident(word) {
+                spans.push(HighlightSpan {
+                    range: (base_offset + start)..(base_offset + i),
+                    kind: SyntaxKind::Type,
+                });
+            } else if is_c_all_caps_macro(word) {
+                spans.push(HighlightSpan {
+                    range: (base_offset + start)..(base_offset + i),
+                    kind: SyntaxKind::Macro,
+                });
+            } else if bytes.get(i) == Some(&b'(') {
+                spans.push(HighlightSpan {
+                    range: (base_offset + start)..(base_offset + i),
+                    kind: SyntaxKind::Tag,
+                });
+            }
+            continue;
+        }
+        i += 1;
+    }
+    spans
+}
 
 /// Zero-dependency lexical syntax highlighter for a single line of **Rust** source code.
 #[must_use]
@@ -469,6 +728,7 @@ pub fn highlight_toml_line(line: &str, base_offset: usize) -> Vec<HighlightSpan>
 pub fn highlight_line(lang: SyntaxLanguage, line: &str, base_offset: usize) -> Vec<HighlightSpan> {
     match lang {
         SyntaxLanguage::Rust => highlight_rust_line(line, base_offset),
+        SyntaxLanguage::C => highlight_c_line(line, base_offset),
         SyntaxLanguage::Iney => highlight_iney_line(line, base_offset),
         SyntaxLanguage::Json => highlight_json_line(line, base_offset),
         SyntaxLanguage::Toml => highlight_toml_line(line, base_offset),
@@ -511,6 +771,40 @@ pub fn first_token_kind(lang: SyntaxLanguage, line: &str) -> Option<SyntaxKind> 
                 }
                 if word.as_bytes()[0].is_ascii_uppercase() {
                     return Some(SyntaxKind::Type);
+                }
+            }
+            None
+        }
+        SyntaxLanguage::C => {
+            if trimmed.starts_with("//") || trimmed.starts_with("/*") {
+                return Some(SyntaxKind::Comment);
+            }
+            if b0 == b'#' {
+                return Some(SyntaxKind::Attribute);
+            }
+            if b0 == b'"' || b0 == b'\'' {
+                return Some(SyntaxKind::String);
+            }
+            if b0.is_ascii_digit() {
+                return Some(SyntaxKind::Number);
+            }
+            if b0.is_ascii_alphabetic() || b0 == b'_' {
+                let end = trimmed
+                    .bytes()
+                    .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                    .count();
+                let word = &trimmed[..end];
+                if C_KEYWORDS.binary_search(&word).is_ok() {
+                    return Some(SyntaxKind::Keyword);
+                }
+                if is_c_type_ident(word) {
+                    return Some(SyntaxKind::Type);
+                }
+                if is_c_all_caps_macro(word) {
+                    return Some(SyntaxKind::Macro);
+                }
+                if trimmed.as_bytes().get(end) == Some(&b'(') {
+                    return Some(SyntaxKind::Tag);
                 }
             }
             None

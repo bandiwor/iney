@@ -263,9 +263,9 @@ fn scan_dir_children(dir: &Path, depth: usize, budget: &mut usize) -> Vec<TreeNo
 pub const fn vector_icon_for_lang(lang: SyntaxLanguage) -> Icon {
     match lang {
         SyntaxLanguage::Rust => Icon::FileRust,
+        SyntaxLanguage::C | SyntaxLanguage::Plain => Icon::FileCode,
         SyntaxLanguage::Iney => Icon::FileDiamond,
         SyntaxLanguage::Json => Icon::FileBraces,
         SyntaxLanguage::Toml => Icon::FileSliders,
-        SyntaxLanguage::Plain => Icon::FileCode,
     }
 }
