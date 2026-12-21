@@ -582,6 +582,7 @@ fn apply_static_prop(
                     "nowrap" => "NoWrap",
                     "balance" => "Balance",
                     "pretty" => "Pretty",
+                    "ellipsis" => "Ellipsis",
                     _ => {
                         return Err(DslError::new(
                             span.line,

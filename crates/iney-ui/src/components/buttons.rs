@@ -105,6 +105,16 @@ impl ButtonSize {
             Self::Lg => (18.0, 11.0, 14.0),
         }
     }
+
+    /// Minimum accessible target height in logical pixels for this button size.
+    #[inline]
+    pub const fn min_height(self) -> f32 {
+        match self {
+            Self::Sm => 28.0,
+            Self::Md => 34.0,
+            Self::Lg => 42.0,
+        }
+    }
 }
 
 /// Accessible push button with distinct hover/active/focus-visible states and WCAG AA colors.
@@ -120,6 +130,7 @@ pub fn button(
     let radius = theme.get_untracked().radius_md;
 
     row()
+        .min_h(size.min_height())
         .px(px)
         .py(py)
         .rounded(radius)
@@ -167,6 +178,7 @@ pub(crate) fn build_loading_button(
     let is_loading_txt = is_loading;
 
     row()
+        .min_h(size.min_height())
         .px(px)
         .py(py)
         .gap(8.0)
@@ -478,7 +490,7 @@ pub fn tool_button_toggle(
 pub fn badge(theme: Theme, label: impl Into<String>, accent: bool) -> View {
     row()
         .px(7.0)
-        .py(2.5)
+        .py(4.5)
         .rounded(999.0)
         .align_center()
         .justify_center()

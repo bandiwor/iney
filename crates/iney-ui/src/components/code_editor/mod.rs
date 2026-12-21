@@ -18,12 +18,12 @@ use std::rc::Rc;
 use std::sync::OnceLock;
 
 use iney_core::{
-    Align, Justify, PointerDownEvent, Role, View, canvas, rich_text, row, scoped_view, stack, text,
-    virtual_list,
+    Align, Justify, PointerDownEvent, Role, View, WheelEvent, canvas, rich_text, row, scoped_view,
+    stack, text, virtual_list,
 };
 use iney_math::{Corners, Edges, Point, Rect, Transform2D};
 use iney_platform::{ColorScheme, CursorShape, ImeEvent};
-use iney_reactive::{create_effect, create_signal};
+use iney_reactive::{Signal, create_effect, create_signal};
 use iney_text::{
     CodeDocument, Cursor, DiagnosticSeverity, RichTextPalette, SyntaxPalette, TextAlign, TextWrap,
     line_to_rich_text,
@@ -227,7 +227,7 @@ fn build_line_row(
         gutter = gutter.child(
             text(format!("{}", line_idx + 1))
                 .font_family("monospace")
-                .font_size(m.font_sz - 1.5)
+                .font_size((m.font_sz - 1.5).max(5.5))
                 .text_align(TextAlign::End)
                 .text_wrap(TextWrap::NoWrap)
                 .trim_text_box()
@@ -247,10 +247,49 @@ pub fn code_editor(theme: Theme, state: &CodeEditorState, config: CodeEditorConf
     scoped_view(move |_| code_editor_inner(theme, &state, config))
 }
 
+/// Applies `Ctrl+Wheel` zoom to `font_size_sig` (scroll up = zoom in, scroll down = zoom out).
+/// Fires immediately on discrete wheel notches (`|dy| >= 6.0`) and smoothly accumulates fine
+/// high-resolution trackpad deltas without jitter.
+pub(super) fn apply_ctrl_wheel_zoom(
+    font_size_sig: Signal<f32>,
+    delta_y: f32,
+    accum: &Cell<f32>,
+) -> bool {
+    if delta_y.abs() <= 0.01 {
+        return true;
+    }
+    let dir = if delta_y.abs() >= 6.0 {
+        accum.set(0.0);
+        if delta_y < 0.0 { 1.0_f32 } else { -1.0_f32 }
+    } else {
+        let next_acc = accum.get() + delta_y;
+        if next_acc.abs() >= 6.0 {
+            accum.set(0.0);
+            if next_acc < 0.0 { 1.0_f32 } else { -1.0_f32 }
+        } else {
+            accum.set(next_acc);
+            return true;
+        }
+    };
+    let cur = font_size_sig.get_untracked();
+    let step = if cur >= 32.0 {
+        EDITOR_FONT_ZOOM_STEP * 2.0
+    } else if cur <= 10.5 {
+        1.0
+    } else {
+        EDITOR_FONT_ZOOM_STEP
+    };
+    let next = (cur + dir * step).clamp(MIN_EDITOR_FONT_SIZE, MAX_EDITOR_FONT_SIZE);
+    if (next - cur).abs() > 0.05 {
+        font_size_sig.set(next);
+    }
+    true
+}
+
 fn metrics_for_font(font_sz: f32, config: CodeEditorConfig) -> LineMetrics {
     let clamped = font_sz.clamp(MIN_EDITOR_FONT_SIZE, MAX_EDITOR_FONT_SIZE);
     let line_h = if config.font_size_signal.is_none() && (clamped - config.font_size).abs() < 0.05 {
-        config.line_height.max(16.0)
+        config.line_height.max(10.0)
     } else {
         line_height_for_font(clamped)
     };
@@ -486,6 +525,8 @@ fn code_editor_inner(theme: Theme, state: &CodeEditorState, config: CodeEditorCo
     });
 
     // Layer 2 (Middle): O(visible) virtualized syntax-highlighted line rows.
+    let wheel_zoom_accum = Rc::new(Cell::new(0.0_f32));
+    let wheel_zoom_lines = Rc::clone(&wheel_zoom_accum);
     let lines_view = virtual_list(initial_lines, init_metrics.line_h, false, move |line_idx| {
         let m = metrics_for_font(font_size_sig.get_untracked(), config);
         build_line_row(theme, &st_item, line_idx, m)
@@ -494,6 +535,13 @@ fn code_editor_inner(theme: Theme, state: &CodeEditorState, config: CodeEditorCo
     .h_full()
     .flex_grow(1.0)
     .gap(0.0)
+    .on_wheel_event(move |ev: WheelEvent| {
+        if ev.modifiers.ctrl && !ev.modifiers.alt {
+            apply_ctrl_wheel_zoom(font_size_sig, ev.delta_y, &wheel_zoom_lines)
+        } else {
+            false
+        }
+    })
     .bind_virtual_count(state.line_count.read_only())
     .bind_virtual_item_height(line_h_sig)
     .bind_virtual_refresh(state.full_lines_version)
@@ -606,6 +654,13 @@ fn code_editor_inner(theme: Theme, state: &CodeEditorState, config: CodeEditorCo
         .h_full()
         .cursor(CursorShape::Text)
         .clip()
+        .on_wheel_event(move |ev: WheelEvent| {
+            if ev.modifiers.ctrl && !ev.modifiers.alt {
+                apply_ctrl_wheel_zoom(font_size_sig, ev.delta_y, &wheel_zoom_accum)
+            } else {
+                false
+            }
+        })
         .on_pointer_event(move |ev: PointerDownEvent| {
             let scroll_x = st_down.scroll_x.get_untracked();
             let scroll_y = st_down.scroll_y.get_untracked();
@@ -728,7 +783,8 @@ fn code_editor_inner(theme: Theme, state: &CodeEditorState, config: CodeEditorCo
         .child(lines_view)
         .child(caret_canvas);
 
-    let minimap_view = minimap::build_minimap(theme, state, show_minimap_sig, line_h_sig);
+    let minimap_view =
+        minimap::build_minimap(theme, state, show_minimap_sig, line_h_sig, font_size_sig);
 
     row()
         .w_full()

@@ -394,6 +394,7 @@ impl TooltipGroupState {
 }
 
 thread_local! {
+    #[cfg_attr(target_os = "android", allow(clippy::missing_const_for_thread_local))]
     static TOOLTIP_GROUP: RefCell<TooltipGroupState> = const { RefCell::new(TooltipGroupState::new()) };
 }
 
@@ -739,7 +740,7 @@ fn build_tooltip_view(
         tip_pop = tip_pop.child(
             row()
                 .px(5.0)
-                .py(2.0)
+                .py(3.5)
                 .rounded(4.0)
                 .align_center()
                 .justify_center()

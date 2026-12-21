@@ -226,6 +226,7 @@ impl Animator {
 }
 
 thread_local! {
+    #[cfg_attr(target_os = "android", allow(clippy::missing_const_for_thread_local))]
     static ANIMATOR: RefCell<Animator> = const { RefCell::new(Animator::new()) };
 }
 

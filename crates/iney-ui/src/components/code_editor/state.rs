@@ -10,8 +10,8 @@ use iney_reactive::{Signal, batch, create_signal};
 use iney_text::{CodeDocument, Diagnostic, DiagnosticSeverity, MoveDir, SyntaxLanguage};
 
 pub const DEFAULT_EDITOR_FONT_SIZE: f32 = 13.5;
-pub const MIN_EDITOR_FONT_SIZE: f32 = 9.0;
-pub const MAX_EDITOR_FONT_SIZE: f32 = 32.0;
+pub const MIN_EDITOR_FONT_SIZE: f32 = 6.0;
+pub const MAX_EDITOR_FONT_SIZE: f32 = 64.0;
 pub const EDITOR_FONT_ZOOM_STEP: f32 = 1.5;
 
 /// Computes a crisp monospace line height for `font_size`.
@@ -19,7 +19,7 @@ pub const EDITOR_FONT_ZOOM_STEP: f32 = 1.5;
 pub fn line_height_for_font(font_size: f32) -> f32 {
     (font_size.clamp(MIN_EDITOR_FONT_SIZE, MAX_EDITOR_FONT_SIZE) * 1.56)
         .round()
-        .max(16.0)
+        .max(10.0)
 }
 
 /// Computes proportional gutter width for `font_size`.
@@ -27,7 +27,7 @@ pub fn line_height_for_font(font_size: f32) -> f32 {
 pub fn gutter_width_for_font(font_size: f32) -> f32 {
     (font_size.clamp(MIN_EDITOR_FONT_SIZE, MAX_EDITOR_FONT_SIZE) * 4.0)
         .round()
-        .max(48.0)
+        .max(36.0)
 }
 
 /// Visual and editing configuration for [`super::code_editor`].
@@ -207,19 +207,21 @@ impl CodeEditorState {
         }
     }
 
-    /// Marks the buffer clean after saving to disk.
+    /// Marks the buffer clean after saving to disk and seals the active undo group so edits
+    /// made after a save checkpoint never merge into pre-save typing.
     pub fn mark_saved(&self) {
+        self.doc.borrow_mut().break_undo_group();
         if self.dirty.get_untracked() {
             self.dirty.set(false);
         }
     }
 
-    /// Increases the buffer's font size by one zoom step (clamped to `9.0..=32.0`).
+    /// Increases the buffer's font size by one zoom step (clamped to `6.0..=64.0`).
     pub fn zoom_in(&self) {
         self.set_font_size(self.font_size.get_untracked() + EDITOR_FONT_ZOOM_STEP);
     }
 
-    /// Decreases the buffer's font size by one zoom step (clamped to `9.0..=32.0`).
+    /// Decreases the buffer's font size by one zoom step (clamped to `6.0..=64.0`).
     pub fn zoom_out(&self) {
         self.set_font_size(self.font_size.get_untracked() - EDITOR_FONT_ZOOM_STEP);
     }
@@ -229,7 +231,7 @@ impl CodeEditorState {
         self.set_font_size(DEFAULT_EDITOR_FONT_SIZE);
     }
 
-    /// Sets the buffer's font size in logical pixels (`9.0..=32.0`).
+    /// Sets the buffer's font size in logical pixels (`6.0..=64.0`).
     pub fn set_font_size(&self, px: f32) {
         let clamped = px.clamp(MIN_EDITOR_FONT_SIZE, MAX_EDITOR_FONT_SIZE);
         if (self.font_size.get_untracked() - clamped).abs() > 0.05 {

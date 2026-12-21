@@ -217,8 +217,8 @@ pub fn search_input(theme: Theme, placeholder: impl Into<String>, query: Signal<
     let ph = placeholder.into();
     row()
         .w_full()
+        .h(32.0)
         .px(10.0)
-        .py(6.5)
         .gap(8.0)
         .rounded(8.0)
         .align_center()
@@ -228,7 +228,11 @@ pub fn search_input(theme: Theme, placeholder: impl Into<String>, query: Signal<
         .child(
             text_input(ph)
                 .flex_grow(1.0)
+                .min_w(0.0)
+                .h_full()
                 .font_size(13.0)
+                .trim_text_box()
+                .clip()
                 .aria_label("Search")
                 .bind_text(move || query.get())
                 .bind_text_color(move || theme.get().text)

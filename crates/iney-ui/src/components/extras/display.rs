@@ -308,7 +308,7 @@ pub fn divider(theme: Theme, label: Option<&str>) -> View {
 pub fn kbd(theme: Theme, keys: impl Into<String>) -> View {
     row()
         .px(5.5)
-        .py(2.0)
+        .py(4.0)
         .rounded(5.0)
         .align_center()
         .justify_center()

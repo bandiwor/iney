@@ -442,6 +442,7 @@ impl Drop for LocalExecutorGuard {
 }
 
 thread_local! {
+    #[cfg_attr(target_os = "android", allow(clippy::missing_const_for_thread_local))]
     static CURRENT_LOCAL: RefCell<Option<Rc<LocalExecutorInner>>> = const { RefCell::new(None) };
 }
 

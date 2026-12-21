@@ -3,15 +3,20 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use iney_core::{View, canvas, col, row};
+use iney_core::{View, WheelEvent, canvas, col, row};
 use iney_math::{Color, Corners, Rect};
 use iney_platform::{ColorScheme, CursorShape};
 use iney_reactive::Signal;
 use iney_text::{DiagnosticSeverity, SyntaxLanguage, first_token_kind};
 
+use super::apply_ctrl_wheel_zoom;
 use super::state::CodeEditorState;
 use super::syntax_palette_for_theme;
 use crate::theme::Theme;
+
+const MINIMAP_PAD_Y: f32 = 4.0;
+const MINIMAP_LINE_STEP: f32 = 3.0;
+const MINIMAP_BAR_H: f32 = 2.0;
 
 #[derive(PartialEq, Eq)]
 struct MinimapCacheKey {
@@ -31,31 +36,67 @@ struct MinimapCache {
     bars: Vec<(Rect, f32, Color)>,
 }
 
-/// Computes `(slider_y, slider_h, max_scroll, track_h)` for the minimap viewport indicator.
-/// Safely handles tiny heights (`4.0..18.0` px) without `f32::clamp` panics.
-#[inline]
-fn minimap_slider_metrics(
-    st: &CodeEditorState,
-    line_h: f32,
-    canvas_h: f32,
-) -> (f32, f32, f32, f32) {
-    let lh = line_h.max(16.0);
-    let total_lines = st.line_count.get_untracked().max(1);
-    let scroll_y = st.scroll_y.get_untracked();
-    let view_h = st.viewport_height.get_untracked().max(lh);
-    let total_doc_px = (total_lines as f32 * lh).max(view_h);
-    let vis_frac = (view_h / total_doc_px).clamp(0.06, 1.0);
-    let min_slider = 18.0_f32.min(canvas_h);
-    let slider_h = (vis_frac * canvas_h).clamp(min_slider, canvas_h);
-    let max_scroll = (total_doc_px - view_h).max(0.0);
-    let track_h = (canvas_h - slider_h).max(0.0);
-    let scroll_frac = if max_scroll > 0.0 {
-        (scroll_y / max_scroll).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let slider_y = scroll_frac * track_h;
-    (slider_y, slider_h, max_scroll, track_h)
+/// Unified coordinate geometry shared by the minimap code stripes, diagnostic/search rails,
+/// viewport slider thumb, pointer scrubbing, and accelerated wheel scroll.
+///
+/// Both short files (`total_lines * 3px < usable_h`) and long files (`total_lines * 3px >= usable_h`)
+/// map strictly onto `[track_top .. track_top + content_h]`, so the viewport highlight box ALWAYS
+/// aligns 1:1 with the actual visible lines in the code preview.
+#[derive(Clone, Copy)]
+struct MinimapGeometry {
+    total_lines: usize,
+    track_top: f32,
+    content_h: f32,
+    slider_y: f32,
+    slider_h: f32,
+    track_h: f32,
+    max_scroll: f32,
+    view_h: f32,
+}
+
+impl MinimapGeometry {
+    #[inline]
+    fn compute(st: &CodeEditorState, line_h: f32, canvas_h: f32) -> Self {
+        let lh = line_h.max(10.0);
+        let total_lines = st.line_count.get_untracked().max(1);
+        let view_h = st.viewport_height.get_untracked().max(lh);
+        let total_doc_px = (total_lines as f32 * lh).max(view_h);
+        let max_scroll = (total_doc_px - view_h).max(0.0);
+        let scroll_y = st.scroll_y.get_untracked().clamp(0.0, max_scroll);
+
+        let pad_y = MINIMAP_PAD_Y.min((canvas_h * 0.2).max(0.0));
+        let usable_h = (canvas_h - pad_y * 2.0).max(1.0);
+        let natural_h = (total_lines as f32) * MINIMAP_LINE_STEP;
+        let content_h = natural_h.min(usable_h).max(1.0);
+
+        let vis_frac = (view_h / total_doc_px).clamp(0.0, 1.0);
+        let min_slider = 18.0_f32.min(content_h);
+        let slider_h = (vis_frac * content_h).clamp(min_slider, content_h);
+        let track_h = (content_h - slider_h).max(0.0);
+        let scroll_frac = if max_scroll > 0.0 {
+            (scroll_y / max_scroll).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let slider_y = pad_y + scroll_frac * track_h;
+
+        Self {
+            total_lines,
+            track_top: pad_y,
+            content_h,
+            slider_y,
+            slider_h,
+            track_h,
+            max_scroll,
+            view_h,
+        }
+    }
+
+    /// Maps a 0-based document line index onto the exact Y coordinate inside the rendered minimap.
+    #[inline]
+    fn line_to_y(&self, line_idx: usize) -> f32 {
+        self.track_top + ((line_idx as f32) / (self.total_lines as f32)) * self.content_h
+    }
 }
 
 /// Builds the interactive GPU Canvas minimap (`0.0%` CPU when idle; caches syntax micro-bars
@@ -65,6 +106,7 @@ pub(super) fn build_minimap(
     state: &CodeEditorState,
     show_minimap_sig: Signal<bool>,
     line_h_sig: Signal<f32>,
+    font_size_sig: Signal<f32>,
 ) -> View {
     let st_mini_draw = state.clone();
     let st_mini_track = state.clone();
@@ -74,6 +116,7 @@ pub(super) fn build_minimap(
     let grab_offset = Rc::new(Cell::new(0.0_f32));
     let grab_down = Rc::clone(&grab_offset);
     let grab_move = grab_offset;
+    let zoom_accum = Cell::new(0.0_f32);
     let bar_cache = Rc::new(RefCell::new(MinimapCache::default()));
 
     row()
@@ -96,47 +139,55 @@ pub(super) fn build_minimap(
                     let h = rect.height().max(1.0);
                     let local_y = (pos.y - rect.top()).clamp(0.0, h);
                     let lh = line_h_sig.get_untracked();
-                    let (slider_y, slider_h, max_scroll, track_h) =
-                        minimap_slider_metrics(&st_mini_down, lh, h);
-                    if max_scroll <= 0.0 || track_h <= 0.0 {
+                    let g = MinimapGeometry::compute(&st_mini_down, lh, h);
+                    if g.max_scroll <= 0.0 || g.track_h <= 0.0 {
                         grab_down.set(0.0);
                         return;
                     }
-                    if local_y >= slider_y && local_y <= slider_y + slider_h {
+                    if local_y >= g.slider_y && local_y <= g.slider_y + g.slider_h {
                         // Grab the viewport thumb at the exact clicked offset for 1:1 smooth dragging.
-                        grab_down.set(local_y - slider_y);
+                        grab_down.set(local_y - g.slider_y);
                     } else {
                         // Click anywhere outside the thumb: center thumb on pointer and keep dragging.
-                        let half = slider_h * 0.5;
+                        let half = g.slider_h * 0.5;
                         grab_down.set(half);
-                        let desired_y = (local_y - half).clamp(0.0, track_h);
+                        let rel_y = (local_y - g.track_top - half).clamp(0.0, g.track_h);
                         st_mini_down
                             .scroll_to_offset
-                            .set(Some((desired_y / track_h) * max_scroll));
+                            .set(Some((rel_y / g.track_h) * g.max_scroll));
                     }
                 })
                 .on_pointer_move(move |pos, rect| {
                     let h = rect.height().max(1.0);
                     let local_y = pos.y - rect.top();
                     let lh = line_h_sig.get_untracked();
-                    let (_, _, max_scroll, track_h) = minimap_slider_metrics(&st_mini_move, lh, h);
-                    if max_scroll <= 0.0 || track_h <= 0.0 {
+                    let g = MinimapGeometry::compute(&st_mini_move, lh, h);
+                    if g.max_scroll <= 0.0 || g.track_h <= 0.0 {
                         return;
                     }
-                    let desired_y = (local_y - grab_move.get()).clamp(0.0, track_h);
+                    let rel_y = (local_y - g.track_top - grab_move.get()).clamp(0.0, g.track_h);
                     st_mini_move
                         .scroll_to_offset
-                        .set(Some((desired_y / track_h) * max_scroll));
+                        .set(Some((rel_y / g.track_h) * g.max_scroll));
                 })
-                .on_wheel(move |_dx, dy| {
-                    if dy.abs() <= 0.01 {
+                .on_wheel_event(move |ev: WheelEvent| {
+                    if ev.modifiers.ctrl && !ev.modifiers.alt {
+                        return apply_ctrl_wheel_zoom(font_size_sig, ev.delta_y, &zoom_accum);
+                    }
+                    if ev.delta_y.abs() <= 0.01 {
                         return false;
                     }
-                    let lh = line_h_sig.get_untracked().max(16.0);
+                    let lh = line_h_sig.get_untracked().max(10.0);
                     let view_h = st_mini_wheel.viewport_height.get_untracked().max(lh);
-                    let (_, _, max_scroll, _) = minimap_slider_metrics(&st_mini_wheel, lh, view_h);
+                    let g = MinimapGeometry::compute(&st_mini_wheel, lh, view_h);
+                    if g.max_scroll <= 0.0 {
+                        return true;
+                    }
+                    // Accelerated overview scroll: >=4.5x faster than regular editor wheel (`3.0`),
+                    // scaling gently up to ~12x on very large multi-thousand-line files.
+                    let length_boost = (g.max_scroll / (g.view_h * 14.0)).clamp(1.0, 2.8);
                     let cur = st_mini_wheel.scroll_y.get_untracked();
-                    let next = (cur + dy * 3.0).clamp(0.0, max_scroll);
+                    let next = (cur + ev.delta_y * 13.5 * length_boost).clamp(0.0, g.max_scroll);
                     st_mini_wheel.scroll_to_offset.set(Some(next));
                     true
                 })
@@ -146,20 +197,21 @@ pub(super) fn build_minimap(
                         if sz.width < 4.0 || sz.height < 4.0 {
                             return;
                         }
-                        let t = theme.get_untracked();
+                        let tokens = theme.get_untracked();
                         let lh = line_h_sig.get_untracked();
+                        let geom = MinimapGeometry::compute(&st_mini_draw, lh, sz.height);
 
-                        // 1. Dynamic viewport slider (cheap single SDF rect; updates on scroll).
-                        let (slider_y, slider_h, _, _) =
-                            minimap_slider_metrics(&st_mini_draw, lh, sz.height);
+                        // 1. Dynamic viewport slider aligned 1:1 with the rendered code bars.
                         ctx.fill_solid_rect(
-                            Rect::new(2.0, slider_y, (sz.width - 4.0).max(4.0), slider_h),
-                            Corners::all(4.0_f32.min(slider_h * 0.5)),
-                            t.text.with_alpha(if t.scheme == ColorScheme::Dark {
-                                0.09
-                            } else {
-                                0.08
-                            }),
+                            Rect::new(2.0, geom.slider_y, (sz.width - 4.0).max(4.0), geom.slider_h),
+                            Corners::all(4.0_f32.min(geom.slider_h * 0.5)),
+                            tokens
+                                .text
+                                .with_alpha(if tokens.scheme == ColorScheme::Dark {
+                                    0.10
+                                } else {
+                                    0.08
+                                }),
                         );
 
                         // 2. Cached syntax micro-bars + diagnostic/search rails (rebuilt ONLY on content/theme/resize).
@@ -169,8 +221,8 @@ pub(super) fn build_minimap(
                             diagnostics_version: st_mini_draw.diagnostics_version.get_untracked(),
                             search_version: st_mini_draw.search_version.get_untracked(),
                             lang,
-                            scheme: t.scheme,
-                            high_contrast: t.high_contrast,
+                            scheme: tokens.scheme,
+                            high_contrast: tokens.high_contrast,
                             width_px: sz.width.round() as u32,
                             height_px: sz.height.round() as u32,
                         };
@@ -178,13 +230,11 @@ pub(super) fn build_minimap(
                         if cache.key.as_ref() != Some(&key) {
                             cache.bars.clear();
                             let palette = syntax_palette_for_theme(theme);
-                            let total_lines = st_mini_draw.line_count.get_untracked().max(1);
-                            let max_bars = ((sz.height / 3.0).floor() as usize).clamp(1, 240);
+                            let total_lines = geom.total_lines;
+                            let max_bars = ((geom.content_h / MINIMAP_LINE_STEP).floor() as usize)
+                                .clamp(1, 512);
                             let step = (total_lines as f32 / max_bars as f32).max(1.0);
-                            let bar_h = 2.0_f32;
                             let max_bar_w = (sz.width - 14.0).max(8.0);
-                            let usable_h = (sz.height - 8.0).max(1.0);
-                            let rail_h = (sz.height - 4.0).max(1.0);
 
                             st_mini_draw.with_doc(|doc| {
                                 let mut sample_idx = 0_usize;
@@ -193,12 +243,8 @@ pub(super) fn build_minimap(
                                     if line_idx >= total_lines {
                                         break;
                                     }
-                                    let y = if total_lines <= max_bars {
-                                        (line_idx as f32) * 3.0 + 4.0
-                                    } else {
-                                        ((line_idx as f32) / (total_lines as f32)) * usable_h + 4.0
-                                    };
-                                    if y + bar_h > sz.height {
+                                    let bar_y = geom.line_to_y(line_idx);
+                                    if bar_y + MINIMAP_BAR_H > sz.height {
                                         break;
                                     }
                                     let line = doc.line_str(line_idx).unwrap_or("");
@@ -206,22 +252,25 @@ pub(super) fn build_minimap(
                                     if !trimmed.is_empty() {
                                         let indent =
                                             (line.len() - line.trim_start().len()).min(24) as f32;
-                                        let x = 6.0 + indent * 0.7;
-                                        let w = ((trimmed.len() as f32) * 0.72)
+                                        let bar_x = 6.0 + indent * 0.7;
+                                        let bar_w = ((trimmed.len() as f32) * 0.72)
                                             .clamp(4.0, (max_bar_w - indent * 0.7).max(4.0));
                                         let bar_col = first_token_kind(lang, line)
                                             .map_or(palette.text, |k| palette.color_for(k))
-                                            .with_alpha(0.54);
-                                        cache.bars.push((Rect::new(x, y, w, bar_h), 1.0, bar_col));
+                                            .with_alpha(0.56);
+                                        cache.bars.push((
+                                            Rect::new(bar_x, bar_y, bar_w, MINIMAP_BAR_H),
+                                            1.0,
+                                            bar_col,
+                                        ));
                                     }
                                     sample_idx += 1;
                                 }
 
-                                // Diagnostic markers on the right minimap rail.
+                                // Diagnostic markers aligned identically with code lines on the right rail.
                                 for diag in doc.diagnostics() {
                                     let line_idx = doc.byte_to_line_col(diag.range.start).0;
-                                    let y =
-                                        ((line_idx as f32) / (total_lines as f32)) * rail_h + 2.0;
+                                    let marker_y = geom.line_to_y(line_idx);
                                     let col = match diag.severity {
                                         DiagnosticSeverity::Error => palette.error_underline,
                                         DiagnosticSeverity::Warning => palette.warning_underline,
@@ -230,23 +279,21 @@ pub(super) fn build_minimap(
                                         }
                                     };
                                     cache.bars.push((
-                                        Rect::new(sz.width - 7.0, y, 5.0, 3.0),
+                                        Rect::new(sz.width - 7.0, marker_y, 5.0, 3.0),
                                         1.5,
                                         col,
                                     ));
                                 }
 
-                                // Search match markers on the minimap rail (borrowed without cloning Vec).
+                                // Search match markers aligned identically with code lines (zero Vec clone).
                                 st_mini_draw.search_matches.with_untracked(|matches| {
                                     if !matches.is_empty() {
                                         let hit_col = palette.active_match_bg.with_alpha(0.95);
                                         for m in matches.iter().take(128) {
                                             let line_idx = doc.byte_to_line_col(m.start).0;
-                                            let y = ((line_idx as f32) / (total_lines as f32))
-                                                * rail_h
-                                                + 2.0;
+                                            let marker_y = geom.line_to_y(line_idx);
                                             cache.bars.push((
-                                                Rect::new(sz.width - 13.0, y, 4.0, 2.5),
+                                                Rect::new(sz.width - 13.0, marker_y, 4.0, 2.5),
                                                 1.0,
                                                 hit_col,
                                             ));

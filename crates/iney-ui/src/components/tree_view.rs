@@ -261,25 +261,13 @@ fn build_tree_view(
         let sel_cb = Rc::clone(&sel_item_cb);
         let sel_sig = st_item.selected;
 
-        // Purely visual expansion chevron — clicking anywhere on a folder row expands/collapses it.
-        let chevron = if has_children {
-            let chev_kind = if is_expanded {
-                Icon::ChevronDown
-            } else {
-                Icon::ChevronRight
-            };
-            row()
-                .w(18.0)
-                .h(18.0)
-                .align_center()
-                .justify_center()
-                .child(icon_muted(theme, chev_kind, 13.0))
-        } else {
-            row().w(18.0).h(18.0)
-        };
+        let has_any_branch = rows.iter().any(|r| r.has_children);
 
-        let depth_indent = (entry.depth as f32) * 16.0;
-        let active_bar = row().w(2.5).h(16.0).rounded(1.25).bind_bg(move || {
+        // Purely visual expansion chevron — clicking anywhere on a folder row expands/collapses it.
+        // Depth indentation is applied as left margin directly on the leading slot so it never
+        // introduces an extra flex gap, keeping left and right row padding visually symmetric.
+        let depth_indent = (entry.depth as f32) * 10.0;
+        let active_bar = row().w(2.0).h(15.0).rounded(1.0).bind_bg(move || {
             let t = theme.get();
             if sel_sig.get().as_deref() == Some(row_id_bar.as_str()) {
                 t.accent
@@ -291,8 +279,8 @@ fn build_tree_view(
         let mut item = row()
             .w_full()
             .h(32.0)
-            .padding(Edges::new(0.0, 10.0, 0.0, 6.0))
-            .gap(6.0)
+            .padding(Edges::new(0.0, 8.0, 0.0, 4.0))
+            .gap(4.0)
             .align_center()
             .rounded(6.0)
             .cursor(CursorShape::Pointer)
@@ -321,17 +309,37 @@ fn build_tree_view(
             })
             .focusable(false)
             .child(active_bar);
-        if depth_indent > 0.5 {
-            item = item.child(row().w(depth_indent).h(1.0));
+
+        if has_children {
+            let chev_kind = if is_expanded {
+                Icon::ChevronDown
+            } else {
+                Icon::ChevronRight
+            };
+            let mut chev = row()
+                .w(12.0)
+                .h(16.0)
+                .align_center()
+                .justify_center()
+                .child(icon_muted(theme, chev_kind, 11.5));
+            if depth_indent > 0.5 {
+                chev = chev.margin(Edges::new(0.0, 0.0, 0.0, depth_indent));
+            }
+            item = item.child(chev);
+        } else if has_any_branch {
+            let mut spacer = row().w(12.0).h(16.0);
+            if depth_indent > 0.5 {
+                spacer = spacer.margin(Edges::new(0.0, 0.0, 0.0, depth_indent));
+            }
+            item = item.child(spacer);
         }
-        item = item.child(chevron);
 
         if let Some(vico) = entry.vector_icon {
             let resolved_icon = match (vico, has_children, is_expanded) {
                 (Icon::Folder, true, true) => Icon::FolderOpen,
                 _ => vico,
             };
-            item = item.child(icon_colored(resolved_icon, 16.0, move || {
+            item = item.child(icon_colored(resolved_icon, 15.5, move || {
                 let t = theme.get();
                 if sel_sig.get().as_deref() == Some(row_id_ico.as_str()) {
                     t.accent
@@ -351,29 +359,41 @@ fn build_tree_view(
             );
         }
 
+        // Clipped full-height label wrapper keeps descenders intact while guaranteeing truncated
+        // labels (`…`) can never bleed into the trailing file-type badge.
         let id_text_col = row_id.clone();
         item = item.child(
-            text(label.clone())
+            row()
                 .flex_grow(1.0)
                 .min_w(0.0)
-                .font_size(13.5)
-                .font_weight(if has_children { 580 } else { 460 })
-                .text_wrap(TextWrap::NoWrap)
-                .trim_text_box()
-                .bind_text_color(move || {
-                    let t = theme.get();
-                    if has_children || sel_sig.get().as_deref() == Some(id_text_col.as_str()) {
-                        t.text
-                    } else {
-                        t.text.mix_oklab(t.text_muted, 0.16)
-                    }
-                }),
+                .h_full()
+                .align_center()
+                .clip()
+                .child(
+                    text(label.clone())
+                        .flex_grow(1.0)
+                        .min_w(0.0)
+                        .font_size(13.5)
+                        .font_weight(if has_children { 580 } else { 460 })
+                        .text_wrap(TextWrap::Ellipsis)
+                        .trim_text_box()
+                        .bind_text_color(move || {
+                            let t = theme.get();
+                            if has_children
+                                || sel_sig.get().as_deref() == Some(id_text_col.as_str())
+                            {
+                                t.text
+                            } else {
+                                t.text.mix_oklab(t.text_muted, 0.16)
+                            }
+                        }),
+                ),
         );
 
         if let Some(badge_txt) = entry.badge {
             item = item.child(
                 text(badge_txt)
-                    .font_size(11.0)
+                    .font_size(10.5)
                     .font_family("monospace")
                     .text_wrap(TextWrap::NoWrap)
                     .trim_text_box()
@@ -412,7 +432,7 @@ fn build_tree_view(
         .padding(if framed {
             Edges::all(6.0)
         } else {
-            Edges::new(4.0, 6.0, 6.0, 4.0)
+            Edges::new(4.0, 6.0, 6.0, 6.0)
         })
         .role(Role::Tree)
         .aria_label("Tree view")

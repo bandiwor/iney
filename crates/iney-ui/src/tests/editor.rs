@@ -524,3 +524,127 @@ fn code_editor_cursor_moves_and_drag_skip_row_rebuilds_and_typing_rebuilds_only_
         "single-line typing must selectively refresh ONLY line 1, got changed={changed_lines:?}"
     );
 }
+
+#[test]
+fn code_editor_minimap_syncs_short_file_fast_wheel_ctrl_scroll_zoom_and_wide_range() {
+    use std::fmt::Write as _;
+
+    use iney_core::{HeadlessApp, col};
+    use iney_math::{Color, Point};
+    use iney_platform::Modifiers;
+    use iney_reactive::{create_signal, reset_runtime};
+    use iney_text::SyntaxLanguage;
+
+    reset_runtime();
+    iney_core::reset_animations();
+    let theme = Theme::new(ThemeTokens::dark(false));
+    let mut lines = String::new();
+    for i in 0..80 {
+        let _ = writeln!(lines, "let row_{i} = \"value_{i}\";");
+    }
+    let state = CodeEditorState::new(lines, SyntaxLanguage::Rust);
+    let font_sig = create_signal(18.0_f32);
+    let st_view = state.clone();
+    let mut app = HeadlessApp::new(720, 540, 1.0, Color::BLACK, move |_, _| {
+        let cfg = CodeEditorConfig {
+            font_size_signal: Some(font_sig),
+            ..CodeEditorConfig::default()
+        };
+        col()
+            .w_full()
+            .h_full()
+            .child(code_editor(theme, &st_view, cfg))
+    });
+    app.render_frame().expect("initial frame");
+
+    let editor_x = 240.0;
+    let mini_x = 720.0 - 40.0;
+
+    // 1. Minimap wheel scroll moves significantly faster (>= 3.5x) than regular editor wheel scroll!
+    app.scene_mut()
+        .handle_pointer_move(Point::new(editor_x, 200.0));
+    app.scene_mut().handle_scroll(0.0, 20.0);
+    app.render_frame().expect("editor wheel");
+    let editor_delta = state.scroll_y.get();
+
+    state.scroll_to_offset.set(Some(0.0));
+    app.render_frame().expect("reset top");
+    assert!(state.scroll_y.get() < 1.0);
+
+    app.scene_mut()
+        .handle_pointer_move(Point::new(mini_x, 120.0));
+    app.scene_mut().handle_scroll(0.0, 20.0);
+    app.render_frame().expect("minimap wheel");
+    let minimap_delta = state.scroll_y.get();
+    assert!(
+        minimap_delta >= editor_delta * 3.5,
+        "minimap wheel ({minimap_delta}) must scroll >= 3.5x faster than editor wheel ({editor_delta})"
+    );
+
+    // 2. Short/medium file minimap reality sync: 81 lines * 3px = 243px content inside 540px canvas.
+    //    Clicking the middle of the rendered code bars (~y=125) lands near ~50% scroll, while
+    //    clicking below the rendered code bars (y=360) clamps cleanly to max_scroll (100%)!
+    let lh = crate::components::code_editor::line_height_for_font(font_sig.get());
+    let max_scroll = (state.line_count.get() as f32 * lh - state.viewport_height.get()).max(1.0);
+
+    app.click(Point::new(mini_x, 125.0));
+    app.render_frame().expect("mid minimap click");
+    let mid_frac = state.scroll_y.get() / max_scroll;
+    assert!(
+        (0.32..=0.68).contains(&mid_frac),
+        "clicking middle of rendered 81-line code bars must land near 50%, got frac={mid_frac}"
+    );
+
+    app.click(Point::new(mini_x, 360.0));
+    app.render_frame().expect("bottom minimap click");
+    let bot_frac = state.scroll_y.get() / max_scroll;
+    assert!(
+        bot_frac > 0.95,
+        "clicking past end of rendered code bars must reach bottom (100%), got frac={bot_frac}"
+    );
+
+    // 3. Ctrl + Scroll over BOTH the code area AND minimap zooms font size WITHOUT scrolling!
+    let scroll_before_zoom = state.scroll_y.get();
+    app.scene_mut().set_modifiers(Modifiers {
+        ctrl: true,
+        ..Modifiers::default()
+    });
+    app.scene_mut()
+        .handle_pointer_move(Point::new(editor_x, 200.0));
+    app.scene_mut().handle_scroll(0.0, -30.0);
+    app.render_frame().expect("ctrl wheel zoom in over editor");
+    assert!(
+        font_sig.get() > 18.0,
+        "Ctrl+Scroll up over editor must increase font size, got {}",
+        font_sig.get()
+    );
+
+    let after_in = font_sig.get();
+    app.scene_mut()
+        .handle_pointer_move(Point::new(mini_x, 120.0));
+    app.scene_mut().handle_scroll(0.0, 30.0);
+    app.render_frame()
+        .expect("ctrl wheel zoom out over minimap");
+    assert!(
+        font_sig.get() < after_in,
+        "Ctrl+Scroll down over minimap must decrease font size, got {} (was {after_in})",
+        font_sig.get()
+    );
+    assert!(
+        (state.scroll_y.get() - scroll_before_zoom).abs() < lh * 3.0,
+        "Ctrl+Scroll must zoom rather than scroll away"
+    );
+
+    // 4. Widened font size range supports down to 6.0px and up to 64.0px cleanly without panic!
+    for _ in 0..40 {
+        app.scene_mut().handle_scroll(0.0, -30.0);
+    }
+    app.render_frame().expect("max zoom 64px");
+    assert!((font_sig.get() - 64.0).abs() < 0.1);
+
+    for _ in 0..60 {
+        app.scene_mut().handle_scroll(0.0, 30.0);
+    }
+    app.render_frame().expect("min zoom 6px");
+    assert!((font_sig.get() - 6.0).abs() < 0.1);
+}

@@ -20,7 +20,10 @@ pub use buttons::{
     ButtonSize, ButtonVariant, action_button, async_button, badge, button, icon_button,
     tool_button, tool_button_toggle,
 };
-pub use code_editor::{CodeEditorConfig, CodeEditorState, code_editor, syntax_palette_for_theme};
+pub use code_editor::{
+    CodeEditorConfig, CodeEditorState, DEFAULT_EDITOR_FONT_SIZE, EDITOR_FONT_ZOOM_STEP,
+    MAX_EDITOR_FONT_SIZE, MIN_EDITOR_FONT_SIZE, code_editor, syntax_palette_for_theme,
+};
 pub use data_table::{ColumnSort, DataTableState, TableColumn, data_table, data_table_async};
 pub use dnd::file_drop_zone;
 pub use extras::{

@@ -288,6 +288,13 @@ fn emit_custom_button(
     if !has_all_pad && find_prop(elem, "py").is_none() {
         base.push_str(".py(__btn_py)");
     }
+    if find_prop(elem, "h").is_none()
+        && find_prop(elem, "height").is_none()
+        && find_prop(elem, "min_h").is_none()
+        && find_prop(elem, "min_height").is_none()
+    {
+        base.push_str(".min_h(__btn_min_h)");
+    }
     if find_prop(elem, "rounded").is_none() && find_prop(elem, "radius").is_none() {
         base.push_str(".rounded(__btn_theme.get_untracked().radius_md)");
     }
@@ -349,8 +356,10 @@ fn emit_custom_button(
     let mut out = format!(
         "{{ let __btn_theme: {ui}::Theme = {theme_expr}; \
            let __btn_variant: {ui}::ButtonVariant = {variant_expr}; \
-           let (__btn_px, __btn_py, __btn_font_sz) = ({size_expr}).metrics(); \
-           let _ = (__btn_theme, __btn_variant, __btn_px, __btn_py, __btn_font_sz); ",
+           let __btn_size: {ui}::ButtonSize = {size_expr}; \
+           let (__btn_px, __btn_py, __btn_font_sz) = __btn_size.metrics(); \
+           let __btn_min_h = __btn_size.min_height(); \
+           let _ = (__btn_theme, __btn_variant, __btn_px, __btn_py, __btn_font_sz, __btn_min_h); ",
         ui = paths.ui,
     );
     if let Some(expr) = &static_label_expr {
