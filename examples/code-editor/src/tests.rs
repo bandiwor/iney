@@ -432,3 +432,181 @@ fn ide_default_empty_explorer_clean_canvas_and_visual_previews() {
         let _ = app.save_png(format!("{dir}/studio_light_tooltip.png"));
     }
 }
+
+#[test]
+fn ide_tree_ellipsis_no_badge_overlap_search_alignment_and_no_duplicate_actions() {
+    use std::fmt::Write as _;
+
+    // 1. Default empty launch must NOT duplicate Open File / Open Folder buttons anywhere.
+    let mut empty_app = build_app(None, Vec::new(), true)
+        .into_headless_view(1180, 720, build_ide_workspace)
+        .expect("boot empty studio");
+    empty_app.render_frame().expect("empty frame");
+    let visible_labels: Vec<String> = empty_app
+        .scene()
+        .iter_nodes()
+        .filter(|(id, n)| {
+            n.is_visible()
+                && n.semantics.role == Role::Button
+                && !empty_app.scene().node_rect(*id).is_empty()
+        })
+        .filter_map(|(_, n)| n.semantics.label().map(str::to_owned))
+        .collect();
+    assert_eq!(
+        visible_labels
+            .iter()
+            .filter(|l| l.starts_with("Open file"))
+            .count(),
+        1,
+        "empty state must have exactly 1 visible Open file button, got {visible_labels:?}"
+    );
+    assert_eq!(
+        visible_labels
+            .iter()
+            .filter(|l| l.starts_with("Open folder"))
+            .count(),
+        1,
+        "empty state must have exactly 1 visible Open folder button, got {visible_labels:?}"
+    );
+    assert_eq!(
+        visible_labels
+            .iter()
+            .filter(|l| l.starts_with("New file"))
+            .count(),
+        1,
+        "must have exactly 1 visible New file button (Explorer header only), got {visible_labels:?}"
+    );
+    assert_eq!(
+        visible_labels
+            .iter()
+            .filter(|l| l.starts_with("Save file"))
+            .count(),
+        1,
+        "must have exactly 1 visible Save button (Activity Bar bottom), got {visible_labels:?}"
+    );
+
+    // 2. Deeply nested JSON files in a narrow sidebar must truncate cleanly with `…` and NEVER
+    //    collide with the right-side `JSON` badge!
+    let proj = TempProject::new("ellipsis_symmetry_search");
+    let syntaxes = proj.dir.join("editors/iney/syntaxes");
+    fs::create_dir_all(&syntaxes).expect("mkdir syntaxes");
+    let tm_json = syntaxes.join("iney.tmLanguage.json");
+    let cfg_json = syntaxes.join("language-configuration.json");
+    let mut json_body = String::from("{\n  \"name\": \"iney\",\n  \"patterns\": [\n");
+    for i in 0..95 {
+        let _ = writeln!(
+            json_body,
+            "    {{ \"match\": \"rule_{i}\", \"name\": \"keyword.control.iney\" }},"
+        );
+    }
+    json_body.push_str("    {}\n  ]\n}\n");
+    fs::write(&tm_json, &json_body).expect("write tm json");
+    fs::write(
+        &cfg_json,
+        "{\n  \"comments\": { \"lineComment\": \"//\" }\n}\n",
+    )
+    .expect("write cfg json");
+
+    let mut app = build_app(Some(proj.dir.clone()), vec![tm_json.clone()], true)
+        .into_headless_view(1180, 720, build_ide_workspace)
+        .expect("boot studio with nested json");
+    let ws = app.use_context::<Workspace>();
+    // Narrow sidebar to force truncation on deeply nested JSON filenames.
+    ws.sidebar_width.set(210.0);
+    // Expand all folders so deeply nested JSON files are visible in the tree.
+    ws.tree_state.expand_all(&ws.tree_roots.get_untracked());
+    app.render_frame().expect("expanded nested tree");
+
+    // Verify `iney.tmLanguage.json` inside the Explorer TreeItem keeps full text in the model
+    // while staying strictly left of its `JSON` badge!
+    let (label_id, label_rect, wrapper_id, row_id) = app
+        .scene()
+        .iter_nodes()
+        .find_map(|(id, n)| {
+            if n.is_visible()
+                && matches!(
+                    &n.content,
+                    iney::core::scene::NodeContent::Text(t) if t.text == "iney.tmLanguage.json"
+                )
+            {
+                let wrapper = n.parent?;
+                let row = app.scene().node(wrapper)?.parent?;
+                if app.scene().node(row)?.semantics.role == Role::TreeItem {
+                    return Some((id, app.scene().node_rect(id), wrapper, row));
+                }
+            }
+            None
+        })
+        .expect("iney.tmLanguage.json TreeItem node");
+    let badge_rect = app
+        .scene()
+        .node(row_id)
+        .expect("row node")
+        .children
+        .iter()
+        .find_map(|&cid| {
+            let cn = app.scene().node(cid)?;
+            matches!(&cn.content, iney::core::scene::NodeContent::Text(t) if t.text == "JSON")
+                .then(|| app.scene().node_rect(cid))
+        })
+        .expect("JSON badge on same row");
+    let wrapper_rect = app.scene().node_rect(wrapper_id);
+    assert!(
+        wrapper_rect.right() < badge_rect.left() - 2.0,
+        "truncated label wrapper ({wrapper_rect:?}) must stay cleanly left of JSON badge ({badge_rect:?})"
+    );
+    let label_node = app.scene().node(label_id).expect("label node");
+    if let iney::core::scene::NodeContent::Text(t) = &label_node.content {
+        let shaped = t.cached.as_ref().expect("shaped ellipsis label");
+        assert!(
+            shaped.logical_size.width <= wrapper_rect.width() + 1.0,
+            "ellipsized label width {} must fit inside wrapper {} (rect {label_rect:?})",
+            shaped.logical_size.width,
+            wrapper_rect.width()
+        );
+    }
+
+    // Scroll active buffer to bottom to snapshot fixed minimap + fixed tree truncation!
+    if let Some(buf) = ws.active_buffer() {
+        buf.editor.scroll_to_offset.set(Some(999_999.0));
+    }
+    app.render_frame().expect("scrolled bottom with minimap");
+
+    if let Ok(dir) = std::env::var("INEY_PREVIEW_DIR") {
+        let _ = fs::create_dir_all(&dir);
+        let _ = app.save_png(format!("{dir}/fix_explorer_and_minimap.png"));
+    }
+
+    // 3. Switch to Search pane and verify Search icon & TextInput align optically on the same center Y!
+    ws.sidebar_width.set(248.0);
+    ws.sidebar_mode.set(SidebarMode::Search);
+    app.render_frame().expect("search pane frame");
+    let search_input_id = app
+        .scene()
+        .iter_nodes()
+        .find(|(_, n)| {
+            n.is_visible()
+                && matches!(&n.content, iney::core::scene::NodeContent::TextInput(_))
+                && n.semantics.label() == Some("Search")
+        })
+        .map(|(id, _)| id)
+        .expect("Search TextInput");
+    let search_parent = app
+        .scene()
+        .node(search_input_id)
+        .and_then(|n| n.parent)
+        .expect("search pill");
+    let search_icon_id = app.scene().node(search_parent).expect("pill node").children[0];
+    let icon_rect = app.scene().node_rect(search_icon_id);
+    let input_rect = app.scene().node_rect(search_input_id);
+    assert!(
+        (icon_rect.center().y - input_rect.center().y).abs() < 0.5,
+        "Search icon center ({}) and input center ({}) must align",
+        icon_rect.center().y,
+        input_rect.center().y
+    );
+
+    if let Ok(dir) = std::env::var("INEY_PREVIEW_DIR") {
+        let _ = app.save_png(format!("{dir}/fix_search_input.png"));
+    }
+}

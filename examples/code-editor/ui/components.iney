@@ -68,7 +68,7 @@ pub component ActivityBtn(
                     }
                 },
             )
-        row(w = 4px, h = 1px)
+        row(w = 2px, h = 1px)
 
 pub component PanelTab(
     label_key: &'static str,
@@ -180,13 +180,15 @@ pub component QuickOpenPill(ws: Workspace)
         focus_ring = @theme.get().focus_ring,
         @click = ws_click.palette_open.set(true),
     )
-        row(grow = 1, min_w = 0px, gap = 7px, align = center, clip = true)
+        row(grow = 1, min_w = 0px, h = 100%, gap = 7px, align = center, clip = true)
             icon(Search, size = 13.5px, muted = true)
             text(
                 @ws_lbl.quick_open_label(),
+                grow = 1,
+                min_w = 0px,
                 font_size = 12.5px,
                 font_weight = 500,
-                text_wrap = nowrap,
+                text_wrap = ellipsis,
                 trim_text_box = true,
                 color = @{
                     let t = theme.get();
@@ -199,7 +201,7 @@ pub component QuickOpenPill(ws: Workspace)
             )
         row(
             px = 6px,
-            py = 2px,
+            py = 4px,
             rounded = 5px,
             align = center,
             justify = center,

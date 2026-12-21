@@ -19,6 +19,8 @@ pub fn build_sidebar(theme: Theme, ws: &Workspace, ctx: &AppContext) -> View {
     let ws_empty_file = ws.clone();
     let ws_has_items = ws.clone();
     let ws_has_items_tree = ws.clone();
+    let ws_has_items_open_file = ws.clone();
+    let ws_has_items_open_dir = ws.clone();
 
     let header = PanelHeader::builder()
         .title(move || match mode.get() {
@@ -46,7 +48,11 @@ pub fn build_sidebar(theme: Theme, ws: &Workspace, ctx: &AppContext) -> View {
                 || t("actions.open_file"),
                 TooltipConfig::new().bottom().shortcut("Ctrl+O"),
             )
-            .visible_when(move || mode.get() == SidebarMode::Explorer),
+            .visible_when(move || {
+                mode.get() == SidebarMode::Explorer
+                    && (ws_has_items_open_file.root_dir.get().is_some()
+                        || !ws_has_items_open_file.tree_roots.with(Vec::is_empty))
+            }),
         )
         .child(
             with_tooltip_reactive(
@@ -60,7 +66,11 @@ pub fn build_sidebar(theme: Theme, ws: &Workspace, ctx: &AppContext) -> View {
                 || t("actions.open_folder"),
                 TooltipConfig::new().bottom().shortcut("Ctrl+Shift+O"),
             )
-            .visible_when(move || mode.get() == SidebarMode::Explorer),
+            .visible_when(move || {
+                mode.get() == SidebarMode::Explorer
+                    && (ws_has_items_open_dir.root_dir.get().is_some()
+                        || !ws_has_items_open_dir.tree_roots.with(Vec::is_empty))
+            }),
         )
         .render();
 
@@ -93,7 +103,7 @@ pub fn build_sidebar(theme: Theme, ws: &Workspace, ctx: &AppContext) -> View {
                     row()
                         .w_full()
                         .px(12.0)
-                        .py(8.0)
+                        .py(10.0)
                         .rounded(8.0)
                         .align_center()
                         .justify_center()
@@ -116,7 +126,7 @@ pub fn build_sidebar(theme: Theme, ws: &Workspace, ctx: &AppContext) -> View {
                     row()
                         .w_full()
                         .px(12.0)
-                        .py(8.0)
+                        .py(10.0)
                         .rounded(8.0)
                         .align_center()
                         .justify_center()
@@ -231,10 +241,12 @@ pub fn build_sidebar(theme: Theme, ws: &Workspace, ctx: &AppContext) -> View {
                                             }
                                         },
                                     )
-                                        row(w = 100%, justify = between)
-                                            text(title, font_size = 11.5px, font_weight = 650, color = @theme.get().accent)
-                                            text(loc, font_size = 10.5px, font_family = "monospace", color = @theme.get().text_muted)
-                                        text(preview, font_size = 11.5px, font_family = "monospace", text_wrap = nowrap, color = @theme.get().text)
+                                        row(w = 100%, gap = 6px, align = center)
+                                            row(grow = 1, min_w = 0px, clip = true)
+                                                text(title, grow = 1, min_w = 0px, font_size = 11.5px, font_weight = 650, text_wrap = ellipsis, color = @theme.get().accent)
+                                            text(loc, font_size = 10.5px, font_family = "monospace", text_wrap = nowrap, color = @theme.get().text_muted)
+                                        row(w = 100%, clip = true)
+                                            text(preview, grow = 1, min_w = 0px, font_size = 11.5px, font_family = "monospace", text_wrap = ellipsis, color = @theme.get().text)
                                 }
                             })
                             .collect()
@@ -315,10 +327,11 @@ pub fn build_sidebar(theme: Theme, ws: &Workspace, ctx: &AppContext) -> View {
                                 hover_bg = @theme.get().surface_hover,
                                 @click = ed.jump_to_line(target_line),
                             )
-                                row(gap = 7px, align = center)
+                                row(grow = 1, min_w = 0px, gap = 7px, align = center, clip = true)
                                     badge(kind, accent = true)
-                                    text(name, font_size = 12.5px, font_family = "monospace", text_wrap = nowrap, color = @theme.get().text)
-                                text(line_lbl, font_size = 11px, font_family = "monospace", color = @theme.get().text_muted)
+                                    row(grow = 1, min_w = 0px, clip = true)
+                                        text(name, grow = 1, min_w = 0px, font_size = 12.5px, font_family = "monospace", text_wrap = ellipsis, color = @theme.get().text)
+                                text(line_lbl, font_size = 11px, font_family = "monospace", text_wrap = nowrap, color = @theme.get().text_muted)
                         }
                     })
                     .collect()

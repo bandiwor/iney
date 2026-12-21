@@ -1,9 +1,5 @@
 // Left vertical Activity Bar rail composed from reusable `ActivityBtn` and `tool_button`.
 let theme = use_context::<Theme>()
-let ws_open = ws.clone()
-let ws_folder = ws.clone()
-let ws_new = ws.clone()
-let ctx_new = ctx.clone()
 let ws_save = ws.clone()
 let ctx_save = ctx.clone()
 
@@ -14,35 +10,6 @@ row(w = 44px, h = 100%, bg = @theme.get().surface)
             ActivityBtn(kind = Icon::Search, label = "Workspace Search", tooltip_key = "sidebar.search_tip", mode = ws.sidebar_mode, open = ws.sidebar_open, target = SidebarMode::Search)
             ActivityBtn(kind = Icon::Symbols, label = "Document Outline", tooltip_key = "sidebar.outline_tip", mode = ws.sidebar_mode, open = ws.sidebar_open, target = SidebarMode::Outline)
         col(gap = 4px, align = center)
-            tool_button(
-                FolderOpen,
-                aria_label = "Open file (Ctrl+O)",
-                tooltip = @t("actions.open_file"),
-                tooltip_shortcut = "Ctrl+O",
-                tooltip_placement = right,
-                @click = ws_open.open_file_picker(),
-            )
-            tool_button(
-                Folder,
-                aria_label = "Open folder (Ctrl+Shift+O)",
-                tooltip = @t("actions.open_folder"),
-                tooltip_shortcut = "Ctrl+Shift+O",
-                tooltip_placement = right,
-                @click = ws_folder.open_folder_picker(),
-            )
-            tool_button(
-                Plus,
-                aria_label = "New file (Ctrl+N)",
-                tooltip = @t("actions.new_file"),
-                tooltip_shortcut = "Ctrl+N",
-                tooltip_placement = right,
-                @click = {
-                    let _ = ws_new.create_new_file();
-                    if let Some(toasts) = ctx_new.toasts() {
-                        toasts.info(t("toast.new_buffer"));
-                    }
-                },
-            )
             tool_button(
                 Save,
                 aria_label = "Save file (Ctrl+S)",

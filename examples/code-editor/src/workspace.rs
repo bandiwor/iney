@@ -15,10 +15,10 @@ use crate::fs_io::{
     vector_icon_for_lang,
 };
 
-pub const DEFAULT_FONT_SIZE: f32 = 13.5;
-pub const MIN_FONT_SIZE: f32 = 9.0;
-pub const MAX_FONT_SIZE: f32 = 32.0;
-pub const FONT_ZOOM_STEP: f32 = 1.5;
+pub const DEFAULT_FONT_SIZE: f32 = iney::ui::DEFAULT_EDITOR_FONT_SIZE;
+pub const MIN_FONT_SIZE: f32 = iney::ui::MIN_EDITOR_FONT_SIZE;
+pub const MAX_FONT_SIZE: f32 = iney::ui::MAX_EDITOR_FONT_SIZE;
+pub const FONT_ZOOM_STEP: f32 = iney::ui::EDITOR_FONT_ZOOM_STEP;
 
 /// One open document buffer inside the workspace (disk-backed or new untitled buffer).
 #[derive(Clone)]
