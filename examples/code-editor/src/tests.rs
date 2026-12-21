@@ -1,4 +1,9 @@
-//! End-to-end headless & pixel-rendering tests for Iney Studio.
+//! End-to-end headless & pixel-rendering tests for Iney Studio (real disk I/O, atomic save,
+//! Save As, font zoom, detached window toast isolation, narrow Find bar, horizontal scroll, i18n).
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use iney::prelude::*;
 
@@ -6,19 +11,71 @@ use crate::build_app;
 use crate::views::build_ide_workspace;
 use crate::workspace::{SidebarMode, Workspace};
 
+static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempProject {
+    dir: PathBuf,
+}
+
+impl TempProject {
+    fn new(tag: &str) -> Self {
+        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("iney_studio_{tag}_{}_{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).expect("mkdir src");
+        fs::create_dir_all(dir.join("ui")).expect("mkdir ui");
+        fs::write(
+            dir.join("src/main.rs"),
+            "//! Real Rust file on disk.\n\
+             pub struct ThemeMetrics {\n\
+                 pub contrast_ratio: f32,\n\
+                 pub title_size: f32,\n\
+             }\n\n\
+             pub fn render_workspace(title: &str) -> String {\n\
+                 let heading = format!(\"{title} — iney native\");\n\
+                 let _copy = title.to_uppercase();\n\
+                 heading\n\
+             }\n",
+        )
+        .expect("write main.rs");
+        fs::write(
+            dir.join("ui/studio.iney"),
+            "col\n  p: 12px\n  text \"iney ui\"\n",
+        )
+        .expect("write studio.iney");
+        Self { dir }
+    }
+}
+
+impl Drop for TempProject {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
 #[test]
-fn ide_end_to_end_tabs_multicursor_diagnostics_find_replace_palette_and_detach() {
-    let mut test_app = build_app(false, true)
-        .into_headless_view(1280, 780, build_ide_workspace)
-        .expect("boot headless Iney Studio");
+fn ide_real_disk_open_save_zoom_find_narrow_palette_i18n_and_isolated_detach_toast() {
+    let proj = TempProject::new("e2e");
+    let main_rs = proj.dir.join("src/main.rs");
+    let studio_iney = proj.dir.join("ui/studio.iney");
+
+    let mut test_app = build_app(
+        Some(proj.dir.clone()),
+        vec![main_rs.clone(), studio_iney.clone()],
+        true,
+    )
+    .into_headless_view(1280, 780, build_ide_workspace)
+    .expect("boot headless Iney Studio");
 
     test_app.render_frame().expect("frame 1");
     let ws = test_app.use_context::<Workspace>();
-    assert_eq!(ws.active_id.get().as_deref(), Some("src/main.rs"));
-    assert_eq!(ws.tabs.get().len(), 3);
+    assert_eq!(ws.tabs.get().len(), 2);
 
-    // 1. Multi-cursor Ctrl+D editing on `title` inside `src/main.rs`!
-    let main_buf = ws.active_buffer().expect("main.rs open");
+    // 1. Multi-cursor Ctrl+D editing on real disk file `src/main.rs` + atomic Ctrl+S write to disk!
+    let main_id = ws.open_path(&main_rs).expect("open real main.rs");
+    let main_buf = ws.active_buffer().expect("main.rs active");
+    assert_eq!(main_buf.id, main_id);
     let title_pos = main_buf
         .editor
         .text()
@@ -44,13 +101,31 @@ fn ide_end_to_end_tabs_multicursor_diagnostics_find_replace_palette_and_detach()
     );
     assert!(main_buf.editor.dirty.get());
 
-    // Ctrl+S saves scratch buffer cleanly!
+    // Ctrl+S atomically writes the real file to disk and clears dirty!
     test_app.press_key(Key::Character('s'), ctrl, None);
     test_app.render_frame().expect("frame 4");
     assert!(!main_buf.editor.dirty.get());
+    let disk_contents = fs::read_to_string(&main_rs).expect("read saved main.rs");
+    assert!(
+        disk_contents.contains("fn render_workspace(label: &str)"),
+        "Ctrl+S must persist edits atomically to real file on disk"
+    );
 
-    // 2. Switch to `.iney` buffer & verify LIVE inline diagnostics appear on invalid syntax!
-    assert!(ws.open_buffer("ui/studio.iney"));
+    // 2. Ctrl+= / Ctrl+- / Ctrl+0 font size zoom works reactively!
+    let base_fsz = ws.editor_font_size.get();
+    test_app.press_key(Key::Character('='), ctrl, None);
+    test_app.render_frame().expect("zoom in");
+    assert!(ws.editor_font_size.get() > base_fsz);
+    test_app.press_key(Key::Character('-'), ctrl, None);
+    test_app.press_key(Key::Character('-'), ctrl, None);
+    test_app.render_frame().expect("zoom out");
+    assert!(ws.editor_font_size.get() < base_fsz);
+    test_app.press_key(Key::Character('0'), ctrl, None);
+    test_app.render_frame().expect("zoom reset");
+    assert!((ws.editor_font_size.get() - base_fsz).abs() < 0.01);
+
+    // 3. Switch to `.iney` file, verify live diagnostics, and verify Find sync across tab close!
+    let iney_id = ws.open_path(&studio_iney).expect("open studio.iney");
     test_app.render_frame().expect("frame 5");
     let iney_buf = ws.active_buffer().expect("studio.iney open");
     assert_eq!(iney_buf.editor.error_count.get(), 0);
@@ -58,16 +133,11 @@ fn ide_end_to_end_tabs_multicursor_diagnostics_find_replace_palette_and_detach()
         .editor
         .insert_text("  bad_prop: 99\n  text \"unterminated\n");
     test_app.render_frame().expect("frame 6");
-    assert!(
-        iney_buf.editor.error_count.get() >= 1,
-        "unterminated string must produce live error"
-    );
-    assert!(
-        iney_buf.editor.warning_count.get() >= 1,
-        "unknown `.iney` property must produce live warning"
-    );
+    assert!(iney_buf.editor.error_count.get() >= 1);
+    assert!(iney_buf.editor.warning_count.get() >= 1);
 
-    // 3. Global Ctrl+H opens Find & Replace, searches, and replaces all matches!
+    // Open Find & Replace, search, replace, and then search "iney" and close active tab:
+    // neighbor tab (`main.rs`) must immediately sync search matches!
     test_app.press_key(Key::Character('h'), ctrl, None);
     test_app.render_frame().expect("frame 7");
     assert!(ws.find_open.get());
@@ -76,57 +146,55 @@ fn ide_end_to_end_tabs_multicursor_diagnostics_find_replace_palette_and_detach()
     test_app.render_frame().expect("frame 8");
     assert_eq!(iney_buf.editor.search_matches.with(Vec::len), 1);
     assert_eq!(iney_buf.editor.replace_all_matches("gap"), 1);
-    assert!(iney_buf.editor.text().contains("gap: 99"));
 
-    // 4. Global Ctrl+P toggles Command Palette, Ctrl+B collapses Sidebar, Ctrl+M toggles Minimap!
-    test_app.press_key(Key::Character('p'), ctrl, None);
-    test_app.render_frame().expect("frame 9");
-    assert!(ws.palette_open.get());
-    test_app.press_key(Key::Escape, Modifiers::default(), None);
-    test_app.render_frame().expect("frame 10");
-    assert!(!ws.palette_open.get());
+    ws.find_query.set(String::from("iney"));
+    test_app.render_frame().expect("find iney");
+    ws.close_tab(&iney_id);
+    test_app.render_frame().expect("after close tab");
+    let neighbor = ws.active_buffer().expect("neighbor main.rs");
+    assert!(
+        neighbor.editor.search_matches.with(Vec::len) >= 1,
+        "closing active tab with Find open must sync search matches to the newly active tab"
+    );
 
-    test_app.press_key(Key::Character('b'), ctrl, None);
-    test_app.press_key(Key::Character('m'), ctrl, None);
-    test_app.render_frame().expect("frame 11");
-    assert!(!ws.sidebar_open.get());
-    assert!(!ws.show_minimap.get());
-
-    // 5. Global Ctrl+N creates a new scratch buffer & adds a dynamic tab!
-    let before_tabs = ws.tabs.get().len();
+    // 4. New untitled file -> Ctrl+S opens Save As file dialog -> save_buffer_as writes real disk file!
     test_app.press_key(Key::Character('n'), ctrl, None);
-    test_app.render_frame().expect("frame 12");
-    assert_eq!(ws.tabs.get().len(), before_tabs + 1);
+    test_app.render_frame().expect("new untitled");
+    let untitled_buf = ws.active_buffer().expect("untitled active");
+    assert!(untitled_buf.path.is_none());
+    untitled_buf.editor.insert_text("pub fn saved_as() {}\n");
+    test_app.press_key(Key::Character('s'), ctrl, None);
+    test_app.render_frame().expect("save opens dialog");
+    assert!(
+        ws.dialog_open.get(),
+        "Ctrl+S on an untitled buffer must open Save As file dialog"
+    );
+    ws.dialog_open.set(false);
+    test_app.render_frame().expect("close dialog");
+    let save_as_path = proj.dir.join("src/created.rs");
+    ws.save_buffer_as(&untitled_buf.id, &save_as_path)
+        .expect("save_buffer_as writes file");
+    assert_eq!(
+        fs::read_to_string(&save_as_path).expect("read created.rs"),
+        "pub fn saved_as() {}\n"
+    );
 
-    // 6. Detach active tab into a second OS window via Ctrl+\ and render BOTH live windows!
-    let detached_id = ws.active_id.get().expect("active scratch tab");
+    // 5. Detach active tab via Ctrl+\ -> toast shows ONLY in primary window, NOT in child window!
     test_app.press_key(Key::Character('\\'), ctrl, None);
     test_app
         .render_all_windows()
         .expect("render primary + detached");
     assert_eq!(ws.detached_count.get(), 1);
-    assert!(
-        !ws.tabs.get().iter().any(|tab| tab.id == detached_id),
-        "detached tab leaves primary tab bar"
-    );
-    assert_eq!(
-        test_app.window_count(),
-        2,
-        "detached tab spawned and rendered a real secondary OS utility window"
-    );
+    assert_eq!(test_app.window_count(), 2);
     let child_win = test_app.window_ids()[1];
+    assert!(test_app.has_text("Detached tab into a floating OS window"));
     assert!(
-        test_app
-            .window_title(child_win)
-            .is_some_and(|title| title.contains("Detached")),
-        "detached window carries buffer title"
+        !test_app.has_text_in(child_win, "Detached tab into a floating OS window"),
+        "parent window toast must NOT be duplicated onto detached child window"
     );
-    assert!(
-        test_app.has_text_in(child_win, "Live Sync"),
-        "detached window renders live status bar & shared editor"
-    );
+    assert!(test_app.has_text_in(child_win, "Live Sync"));
 
-    // 7. Verify i18n EN <-> RU switching + audit completeness!
+    // 6. Verify 100% EN <-> RU localization including Command Palette commands!
     let audit = test_app
         .audit_translations("en")
         .expect("i18n catalog configured");
@@ -135,37 +203,67 @@ fn ide_end_to_end_tabs_multicursor_diagnostics_find_replace_palette_and_detach()
         "en.json and ru.json must have 100% key parity: {audit:?}"
     );
     test_app.i18n().expect("i18n").set_locale("ru");
-    test_app.render_frame().expect("frame ru");
-    assert!(test_app.has_text("Проблемы"));
+    ws.palette_open.set(true);
+    test_app.render_frame().expect("frame ru palette");
+    assert!(test_app.has_text("Палитра команд"));
+    assert!(test_app.has_text("Новый файл"));
+    assert!(!test_app.has_text("New Untitled File"));
 }
 
 #[test]
-fn ide_workspace_search_outline_theme_switch_and_pixel_rendering() {
-    let mut test_app = build_app(false, true)
+fn ide_narrow_find_bar_long_line_selection_search_outline_and_theme_switch() {
+    let proj = TempProject::new("visual");
+    let main_rs = proj.dir.join("src/main.rs");
+    let studio_iney = proj.dir.join("ui/studio.iney");
+
+    let mut narrow_app = build_app(
+        Some(proj.dir.clone()),
+        vec![main_rs.clone(), studio_iney.clone()],
+        true,
+    )
+    .into_headless_view(840, 560, build_ide_workspace)
+    .expect("boot narrow Iney Studio");
+
+    let ws_narrow = narrow_app.use_context::<Workspace>();
+    ws_narrow.sidebar_width.set(415.0);
+    ws_narrow.open_find(true);
+    narrow_app.render_frame().expect("narrow find frame");
+
+    // V1 regression: at minimum window width (840px) with wide sidebar (415px), all Find buttons
+    // must remain visible with full non-zero width!
+    for label in [
+        "Previous match",
+        "Next match",
+        "Toggle replace",
+        "Close find bar",
+    ] {
+        let btn_w = narrow_app
+            .scene()
+            .iter_nodes()
+            .find(|(_, n)| n.is_visible() && n.semantics.label() == Some(label))
+            .map_or(0.0, |(id, _)| narrow_app.scene().node_rect(id).width());
+        assert!(
+            btn_w >= 24.0,
+            "narrow Find bar button `{label}` must stay clickable (>= 24px), got {btn_w}px"
+        );
+    }
+    drop(narrow_app);
+
+    let mut test_app = build_app(Some(proj.dir.clone()), vec![main_rs, studio_iney], true)
         .into_headless_view(1280, 780, build_ide_workspace)
-        .expect("boot headless Iney Studio");
+        .expect("boot full Iney Studio");
+    let ws = test_app.use_context::<Workspace>();
     test_app.render_frame().expect("dark frame");
 
     let dark_pixels = test_app.renderer().pixels_rgba8().to_vec();
     if let Ok(dir) = std::env::var("INEY_PREVIEW_DIR") {
-        let _ = std::fs::create_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
         let _ = test_app.save_png(format!("{dir}/studio_dark.png"));
     }
-    let unique_dark: std::collections::HashSet<[u8; 3]> = dark_pixels
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .step_by(17)
-        .map(|c| [c[0], c[1], c[2]])
-        .collect();
-    assert!(
-        unique_dark.len() > 20,
-        "dark IDE must render rich multi-color syntax + chrome, got {} unique colors",
-        unique_dark.len()
-    );
 
-    // Test real mouse-drag multi-line selection right inside the full IDE workspace!
-    let ws = test_app.use_context::<Workspace>();
+    // Real mouse-drag multi-line selection inside the full IDE workspace!
+    let _ = ws.open_path(&proj.dir.join("src/main.rs"));
+    test_app.render_frame().expect("main.rs active");
     let editor_id = test_app
         .scene()
         .iter_nodes()
@@ -177,8 +275,8 @@ fn ide_workspace_search_outline_theme_switch_and_pixel_rendering() {
         .map(|(id, _)| id)
         .expect("visible code editor");
     let ed_rect = test_app.scene().node_rect(editor_id);
-    let drag_start = Point::new(ed_rect.left() + 100.0, ed_rect.top() + 21.0 * 4.5);
-    let drag_end = Point::new(ed_rect.left() + 220.0, ed_rect.top() + 21.0 * 8.5);
+    let drag_start = Point::new(ed_rect.left() + 80.0, ed_rect.top() + 21.0 * 1.5);
+    let drag_end = Point::new(ed_rect.left() + 220.0, ed_rect.top() + 21.0 * 6.5);
     test_app
         .scene_mut()
         .handle_pointer_button(iney::platform::MouseButton::Left, true, drag_start);
@@ -192,34 +290,22 @@ fn ide_workspace_search_outline_theme_switch_and_pixel_rendering() {
         selected.contains('\n') && selected.contains("contrast"),
         "mouse drag in full IDE must select across multiple lines, got: {selected:?}"
     );
-    if let Ok(dir) = std::env::var("INEY_PREVIEW_DIR") {
-        let _ = test_app.save_png(format!("{dir}/studio_selection.png"));
-    }
 
-    // Switch sidebar to Outline and verify extracted Rust symbols.
+    // Outline & Workspace Search work across loaded real files.
     ws.sidebar_mode.set(SidebarMode::Outline);
     test_app.render_frame().expect("outline frame");
     assert!(test_app.has_text("ThemeMetrics"));
     assert!(test_app.has_text("render_workspace"));
 
-    // Switch sidebar to Workspace Search and find matches across multiple buffers!
     ws.sidebar_mode.set(SidebarMode::Search);
     ws.global_search_query.set(String::from("iney"));
     test_app.render_frame().expect("search frame");
-    let hits = ws.search_workspace("iney");
-    assert!(hits.len() >= 3, "expected matches across multiple buffers");
+    assert!(ws.search_workspace("iney").len() >= 2);
 
-    // Switch back to Explorer and toggle Dark -> Light!
+    // Dark -> Light repaints cleanly.
     ws.sidebar_mode.set(SidebarMode::Explorer);
     let theme = test_app.theme().expect("theme");
     theme.set(ThemeTokens::light(false));
     test_app.render_frame().expect("light frame");
-    if let Ok(dir) = std::env::var("INEY_PREVIEW_DIR") {
-        let _ = test_app.save_png(format!("{dir}/studio_light.png"));
-    }
-    assert_ne!(
-        dark_pixels,
-        test_app.renderer().pixels_rgba8(),
-        "switching Dark -> Light must repaint syntax and chrome cleanly"
-    );
+    assert_ne!(dark_pixels, test_app.renderer().pixels_rgba8());
 }

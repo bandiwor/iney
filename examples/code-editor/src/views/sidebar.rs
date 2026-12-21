@@ -5,9 +5,13 @@ use iney::prelude::*;
 use crate::components::PanelHeader;
 use crate::workspace::{SidebarMode, Workspace};
 
-pub fn build_sidebar(theme: Theme, ws: &Workspace) -> View {
+pub fn build_sidebar(theme: Theme, ws: &Workspace, ctx: &AppContext) -> View {
     let mode = ws.sidebar_mode;
     let ws_tree = ws.clone();
+    let ctx_tree = ctx.clone();
+    let ws_open_file = ws.clone();
+    let ws_open_dir = ws.clone();
+    let ws_new = ws.clone();
     let ws_search = ws.clone();
     let ws_outline = ws.clone();
 
@@ -17,6 +21,27 @@ pub fn build_sidebar(theme: Theme, ws: &Workspace) -> View {
             SidebarMode::Search => t("sidebar.search"),
             SidebarMode::Outline => t("sidebar.outline"),
         })
+        .child(
+            tool_button(theme, Icon::Plus, "New file (Ctrl+N)", move || {
+                let _ = ws_new.create_new_file();
+            })
+            .visible_when(move || mode.get() == SidebarMode::Explorer),
+        )
+        .child(
+            tool_button(theme, Icon::FolderOpen, "Open file (Ctrl+O)", move || {
+                ws_open_file.open_file_picker();
+            })
+            .visible_when(move || mode.get() == SidebarMode::Explorer),
+        )
+        .child(
+            tool_button(
+                theme,
+                Icon::Folder,
+                "Open folder (Ctrl+Shift+O)",
+                move || ws_open_dir.open_folder_picker(),
+            )
+            .visible_when(move || mode.get() == SidebarMode::Explorer),
+        )
         .render();
 
     let explorer_pane = col()
@@ -29,7 +54,11 @@ pub fn build_sidebar(theme: Theme, ws: &Workspace) -> View {
             ws.tree_roots,
             ws.tree_state.clone(),
             move |id| {
-                let _ = ws_tree.open_buffer(id);
+                if let Err(err) = ws_tree.open_tree_item(id)
+                    && let Some(toasts) = ctx_tree.toasts()
+                {
+                    toasts.danger(format!("{}: {err}", t("toast.open_failed")));
+                }
             },
             None,
         ));
@@ -44,7 +73,7 @@ pub fn build_sidebar(theme: Theme, ws: &Workspace) -> View {
         .visible_when(move || mode.get() == SidebarMode::Search)
         .child(search_input(
             theme,
-            "Search across open buffers...",
+            t("sidebar.search_placeholder"),
             search_q,
         ))
         .child(

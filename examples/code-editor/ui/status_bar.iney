@@ -1,4 +1,4 @@
-// Bottom IDE status bar using reusable `StatusCounter` components.
+// Bottom IDE status bar using reusable `StatusCounter` components and live font zoom readout.
 let theme = use_context::<Theme>()
 let ws = use_context::<Workspace>()
 let telemetry = ctx.telemetry()
@@ -7,6 +7,8 @@ let ws_err = ws.clone()
 let ws_warn = ws.clone()
 let ws_diag_click = ws.clone()
 let ws_cursor = ws.clone()
+let ws_zoom = ws.clone()
+let font_sig = ws.editor_font_size
 let ws_lang = ws
 
 col(w = 100%, role = footer, bg = @theme.get().surface)
@@ -56,7 +58,7 @@ col(w = 100%, role = footer, bg = @theme.get().surface)
                 trim_text_box = true,
                 color = @theme.get().text_muted,
             )
-        row(gap = 16px, align = center)
+        row(gap = 14px, align = center)
             text(
                 @{
                     let _ = ws_cursor.active_id.get();
@@ -76,6 +78,24 @@ col(w = 100%, role = footer, bg = @theme.get().surface)
                 trim_text_box = true,
                 color = @theme.get().text,
             )
+            row(
+                px = 5px,
+                h = 20px,
+                rounded = 4px,
+                align = center,
+                cursor = pointer,
+                role = button,
+                aria_label = "Reset editor font size (Ctrl+0)",
+                hover_bg = @theme.get().surface_hover,
+                @click = ws_zoom.zoom_reset(),
+            )
+                text(
+                    @format!("{:.1}px", font_sig.get()),
+                    font_size = 11px,
+                    font_family = "monospace",
+                    trim_text_box = true,
+                    color = @theme.get().text_muted,
+                )
             text(
                 @{
                     let _ = ws_lang.active_id.get();

@@ -1,17 +1,26 @@
-//! Multi-buffer IDE workspace controller backed by `DockTree`, `TreeViewState`, and per-buffer
-//! `CodeEditorState` instances (shared live across detached OS windows!).
+//! Multi-buffer IDE workspace controller backed by real filesystem I/O, `DockTree`,
+//! `TreeViewState`, native `FileDialog`, and per-buffer `CodeEditorState` instances
+//! (shared live across detached OS windows!).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use iney::prelude::*;
 
 use crate::analyzer::{OutlineSymbol, analyze_buffer, extract_symbols};
-use crate::starter_files::{STARTER_INEY, STARTER_JSON, STARTER_RUST, STARTER_TOML};
+use crate::fs_io::{
+    atomic_write_file, display_rel_path, normalize_path, read_text_file, scan_workspace_tree,
+    vector_icon_for_lang,
+};
 
-/// One open or discoverable document buffer inside the workspace.
+pub const DEFAULT_FONT_SIZE: f32 = 13.5;
+pub const MIN_FONT_SIZE: f32 = 9.0;
+pub const MAX_FONT_SIZE: f32 = 32.0;
+pub const FONT_ZOOM_STEP: f32 = 1.5;
+
+/// One open document buffer inside the workspace (disk-backed or new untitled buffer).
 #[derive(Clone)]
 pub struct BufferEntry {
     pub id: String,
@@ -27,9 +36,36 @@ impl std::fmt::Debug for BufferEntry {
         f.debug_struct("BufferEntry")
             .field("id", &self.id)
             .field("title", &self.title)
+            .field("path", &self.path)
             .field("language", &self.language)
             .finish_non_exhaustive()
     }
+}
+
+/// Result of attempting to save the active buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaveOutcome {
+    NoActiveBuffer,
+    NeedsSaveAs {
+        buffer_id: String,
+        suggested_name: String,
+    },
+    SavedDisk {
+        title: String,
+        path: PathBuf,
+    },
+    Error {
+        title: String,
+        error: String,
+    },
+}
+
+/// Active purpose of the mounted native `file_dialog` modal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileDialogPurpose {
+    OpenFiles,
+    OpenFolder,
+    SaveAs(String),
 }
 
 /// One cross-buffer workspace search match.
@@ -62,6 +98,7 @@ pub enum BottomTab {
 /// Central reactive IDE workspace state shared across primary and detached windows.
 #[derive(Clone)]
 pub struct Workspace {
+    pub root_dir: Signal<PathBuf>,
     pub buffers: Rc<RefCell<HashMap<String, BufferEntry>>>,
     pub dock: Rc<RefCell<DockTree>>,
     pub tabs: Signal<Vec<TabItem>>,
@@ -75,6 +112,7 @@ pub struct Workspace {
     pub bottom_tab: Signal<BottomTab>,
     pub bottom_height: Signal<f32>,
     pub show_minimap: Signal<bool>,
+    pub editor_font_size: Signal<f32>,
     pub find_open: Signal<bool>,
     pub replace_open: Signal<bool>,
     pub find_query: Signal<String>,
@@ -83,6 +121,9 @@ pub struct Workspace {
     pub find_focus: FocusHandle,
     pub global_search_query: Signal<String>,
     pub palette_open: Signal<bool>,
+    pub dialog_open: Signal<bool>,
+    pub dialog_config: Signal<FileDialogConfig>,
+    pub dialog_purpose: Rc<RefCell<FileDialogPurpose>>,
     pub output_log: Signal<Vec<String>>,
     pub next_scratch_num: Signal<usize>,
     pub detached_count: Signal<usize>,
@@ -93,6 +134,7 @@ pub struct Workspace {
 impl std::fmt::Debug for Workspace {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Workspace")
+            .field("root_dir", &self.root_dir.get_untracked())
             .field("buffers", &self.buffers.borrow().len())
             .field("active_id", &self.active_id.get_untracked())
             .finish_non_exhaustive()
@@ -100,13 +142,29 @@ impl std::fmt::Debug for Workspace {
 }
 
 impl Workspace {
-    /// Initializes a workspace with rich starter buffers plus optional real disk files discovered
-    /// in the current repository directory.
-    pub fn new(include_disk_files: bool) -> Self {
-        let mut dock = DockTree::new();
+    /// Initializes a workspace rooted at `initial_dir` (or current working directory) and opens
+    /// any real disk files passed in `initial_files`.
+    pub fn new(initial_dir: Option<PathBuf>, initial_files: Vec<PathBuf>) -> Self {
+        let resolved_root = initial_dir
+            .or_else(|| {
+                initial_files
+                    .first()
+                    .and_then(|p| p.parent())
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(Path::to_path_buf)
+            })
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let resolved_root = normalize_path(&resolved_root);
+
+        let dock = DockTree::new();
+        let initial_dialog_cfg = FileDialogConfig::new(FileSelectionMode::MultipleFiles)
+            .initial_dir(resolved_root.clone());
+
         let ws = Self {
+            root_dir: create_signal(resolved_root.clone()),
             buffers: Rc::new(RefCell::new(HashMap::new())),
-            dock: Rc::new(RefCell::new(dock.clone())),
+            dock: Rc::new(RefCell::new(dock)),
             tabs: create_signal(Vec::new()),
             active_id: create_signal(None),
             tree_roots: create_signal(Vec::new()),
@@ -114,10 +172,11 @@ impl Workspace {
             sidebar_mode: create_signal(SidebarMode::Explorer),
             sidebar_open: create_signal(true),
             sidebar_width: create_signal(248.0),
-            bottom_open: create_signal(true),
+            bottom_open: create_signal(false),
             bottom_tab: create_signal(BottomTab::Problems),
             bottom_height: create_signal(175.0),
             show_minimap: create_signal(true),
+            editor_font_size: create_signal(DEFAULT_FONT_SIZE),
             find_open: create_signal(false),
             replace_open: create_signal(false),
             find_query: create_signal(String::new()),
@@ -126,131 +185,84 @@ impl Workspace {
             find_focus: FocusHandle::new(),
             global_search_query: create_signal(String::new()),
             palette_open: create_signal(false),
-            output_log: create_signal(vec![String::from(
-                "[ready] Iney Studio initialized — 0.0% idle CPU native Vulkan/SDF renderer",
+            dialog_open: create_signal(false),
+            dialog_config: create_signal(initial_dialog_cfg),
+            dialog_purpose: Rc::new(RefCell::new(FileDialogPurpose::OpenFiles)),
+            output_log: create_signal(vec![format!(
+                "[ready] Iney Studio workspace: {}",
+                resolved_root.display()
             )]),
             next_scratch_num: create_signal(1),
             detached_count: create_signal(0),
             tabs_revision: create_signal(1),
         };
 
-        // Seed rich built-in project files covering Rust, `.iney` DSL, JSON, and TOML.
-        ws.register_buffer("src/main.rs", "main.rs", None, STARTER_RUST);
-        ws.register_buffer("ui/studio.iney", "studio.iney", None, STARTER_INEY);
-        ws.register_buffer("config/theme.json", "theme.json", None, STARTER_JSON);
-        ws.register_buffer("Cargo.toml", "Cargo.toml", None, STARTER_TOML);
+        ws.refresh_folder();
 
-        let mut disk_nodes = Vec::new();
-        if include_disk_files {
-            for rel in [
-                "Cargo.toml",
-                "README.md",
-                "crates/iney/src/lib.rs",
-                "crates/iney/src/prelude.rs",
-                "examples/dsl-demo/src/main.rs",
-                "examples/dsl-demo/ui/home.iney",
-            ] {
-                let path = PathBuf::from(rel);
-                if path.is_file()
-                    && let Ok(contents) = std::fs::read_to_string(&path)
-                {
-                    let id = format!("disk:{rel}");
-                    let title = path
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or(rel)
-                        .to_owned();
-                    let lang = SyntaxLanguage::from_path(&title);
-                    ws.register_buffer(&id, &title, Some(path), &contents);
-                    disk_nodes.push(
-                        TreeNode::leaf(id, rel)
-                            .vector_icon(vector_icon_for_lang(lang))
-                            .badge(lang.label()),
-                    );
-                }
+        for path in initial_files {
+            if let Err(err) = ws.open_path(&path) {
+                ws.log(format!("[error] {err}"));
             }
         }
-
-        // Open the first three starter tabs inside the primary DockTree pane.
-        let root_pane = dock.all_pane_ids()[0];
-        for id in ["src/main.rs", "ui/studio.iney", "config/theme.json"] {
-            if let Some(entry) = ws.buffers.borrow().get(id) {
-                dock.add_tab(
-                    root_pane,
-                    DockTab::new(entry.id.clone(), entry.title.clone()),
-                );
-            }
-        }
-        let _ = dock.set_active_tab(root_pane, "src/main.rs");
-        *ws.dock.borrow_mut() = dock;
-
-        // Build hierarchical Explorer tree with unified pure-vector icons.
-        let mut roots = vec![
-            TreeNode::branch(
-                "folder:project",
-                "iney-studio",
-                vec![
-                    TreeNode::branch(
-                        "folder:src",
-                        "src",
-                        vec![
-                            TreeNode::leaf("src/main.rs", "main.rs")
-                                .vector_icon(vector_icon_for_lang(SyntaxLanguage::Rust))
-                                .badge("rs"),
-                        ],
-                    )
-                    .vector_icon(Icon::Folder),
-                    TreeNode::branch(
-                        "folder:ui",
-                        "ui",
-                        vec![
-                            TreeNode::leaf("ui/studio.iney", "studio.iney")
-                                .vector_icon(vector_icon_for_lang(SyntaxLanguage::Iney))
-                                .badge("iney"),
-                        ],
-                    )
-                    .vector_icon(Icon::Folder),
-                    TreeNode::branch(
-                        "folder:config",
-                        "config",
-                        vec![
-                            TreeNode::leaf("config/theme.json", "theme.json")
-                                .vector_icon(vector_icon_for_lang(SyntaxLanguage::Json))
-                                .badge("json"),
-                        ],
-                    )
-                    .vector_icon(Icon::Folder),
-                    TreeNode::leaf("Cargo.toml", "Cargo.toml")
-                        .vector_icon(vector_icon_for_lang(SyntaxLanguage::Toml))
-                        .badge("toml"),
-                ],
-            )
-            .vector_icon(Icon::Files)
-            .badge("4"),
-        ];
-        if !disk_nodes.is_empty() {
-            roots.push(
-                TreeNode::branch("folder:disk", "workspace (disk)", disk_nodes)
-                    .vector_icon(Icon::HardDrive)
-                    .badge("disk"),
-            );
-        }
-
-        ws.tree_roots.set(roots);
-        ws.tree_state.set_expanded("folder:project", true);
-        ws.tree_state.set_expanded("folder:src", true);
-        ws.tree_state.set_expanded("folder:ui", true);
-        ws.tree_state.set_expanded("folder:config", true);
-        ws.tree_state
-            .selected
-            .set(Some(String::from("src/main.rs")));
-
-        ws.active_id.set(Some(String::from("src/main.rs")));
-        ws.sync_tabs();
         ws
     }
 
-    /// Registers a buffer and wires a fine-grained reactive effect for live diagnostics & outline.
+    /// Scans `self.root_dir` on disk and refreshes the Explorer tree while preserving expansion.
+    pub fn refresh_folder(&self) {
+        let dir = self.root_dir.get_untracked();
+        let (root_id, roots) = scan_workspace_tree(&dir);
+        self.tree_roots.set(roots);
+        self.tree_state.set_expanded(&root_id, true);
+    }
+
+    /// Switches the workspace Explorer folder to `dir`.
+    pub fn open_folder(&self, dir: &Path) -> Result<(), String> {
+        if !dir.is_dir() {
+            return Err(format!("not a folder: {}", dir.display()));
+        }
+        let normalized = normalize_path(dir);
+        self.root_dir.set(normalized.clone());
+        self.refresh_folder();
+        self.log(format!("Opened folder {}", normalized.display()));
+        Ok(())
+    }
+
+    /// Loads a real file from disk (or focuses its existing buffer if already open).
+    pub fn open_path(&self, path: &Path) -> Result<String, String> {
+        let normalized = normalize_path(path);
+        let id = normalized.to_string_lossy().into_owned();
+        if self.buffers.borrow().contains_key(&id) {
+            let _ = self.open_buffer(&id);
+            return Ok(id);
+        }
+        let content = read_text_file(&normalized)?;
+        let title = normalized
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("untitled")
+            .to_owned();
+        self.register_buffer(&id, &title, Some(normalized), &content);
+        let _ = self.open_buffer(&id);
+        Ok(id)
+    }
+
+    /// Opens an Explorer tree item: focuses an existing buffer or lazy-loads a real file from disk.
+    pub fn open_tree_item(&self, id: &str) -> Result<bool, String> {
+        if id.starts_with("dir:") {
+            return Ok(false);
+        }
+        if self.buffers.borrow().contains_key(id) {
+            return Ok(self.open_buffer(id));
+        }
+        let path = Path::new(id);
+        if path.is_file() {
+            let _ = self.open_path(path)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Registers a buffer and wires reactive effects for live diagnostics, outline, and tab badges.
     pub fn register_buffer(
         &self,
         id: &str,
@@ -261,8 +273,7 @@ impl Workspace {
         let lang = SyntaxLanguage::from_path(title);
         let editor = CodeEditorState::new(content, lang);
         let symbols = create_signal(extract_symbols(content, lang));
-        let initial_diags = analyze_buffer(content, lang);
-        editor.set_diagnostics(initial_diags);
+        editor.set_diagnostics(analyze_buffer(content, lang));
 
         let entry = BufferEntry {
             id: id.to_owned(),
@@ -276,7 +287,6 @@ impl Workspace {
             .borrow_mut()
             .insert(id.to_owned(), entry.clone());
 
-        // Live reactive diagnostics + symbol outline on every content edit!
         let ws_rev = self.clone();
         let ed_watch = editor.clone();
         let syms_watch = symbols;
@@ -311,7 +321,18 @@ impl Workspace {
         self.buffers.borrow().get(&id).cloned()
     }
 
-    /// Opens `id` in the tab bar (if it is a registered file buffer) and focuses it.
+    /// Returns a human-readable relative path label for `buffer_id`.
+    pub fn display_path(&self, buffer_id: &str) -> String {
+        let root = self.root_dir.get_untracked();
+        if let Some(entry) = self.buffers.borrow().get(buffer_id)
+            && let Some(path) = &entry.path
+        {
+            return display_rel_path(&root, path);
+        }
+        buffer_id.to_owned()
+    }
+
+    /// Opens `id` in the tab bar (if registered) and focuses its editor.
     pub fn open_buffer(&self, id: &str) -> bool {
         let Some(entry) = self.buffers.borrow().get(id).cloned() else {
             return false;
@@ -325,43 +346,24 @@ impl Workspace {
         self.active_id.set(Some(entry.id.clone()));
         self.tree_state.selected.set(Some(entry.id.clone()));
         self.sync_tabs();
-        // Keep active Find query synchronized when switching tabs.
-        let fq = self.find_query.get_untracked();
-        if self.find_open.get_untracked() && !fq.is_empty() {
-            entry
-                .editor
-                .update_search(fq, self.find_case_sensitive.get_untracked());
-        }
         entry.editor.focus.focus();
-        self.log(format!("Opened {}", entry.id));
+        self.log(format!("Opened {}", self.display_path(&entry.id)));
         true
     }
 
-    /// Creates a new untitled Rust scratch buffer, adds it to Explorer & Tab Bar, and focuses it.
+    /// Creates a clean empty untitled buffer ready to edit and save to disk via Save As.
     pub fn create_new_file(&self) -> String {
         let num = self.next_scratch_num.get_untracked();
         self.next_scratch_num.set(num + 1);
-        let id = format!("scratch/untitled_{num}.rs");
-        let title = format!("untitled_{num}.rs");
-        let template = format!(
-            "// Untitled buffer #{num}\npub fn run_{num}() -> &'static str {{\n    \"Hello from Iney Studio!\"\n}}\n"
-        );
-        self.register_buffer(&id, &title, None, &template);
-        self.tree_roots.update(|roots| {
-            if let Some(proj) = roots.first_mut() {
-                proj.children.push(
-                    TreeNode::leaf(id.clone(), title.clone())
-                        .vector_icon(vector_icon_for_lang(SyntaxLanguage::Rust))
-                        .badge("rs"),
-                );
-            }
-        });
+        let id = format!("untitled:{num}");
+        let title = format!("untitled_{num}.txt");
+        self.register_buffer(&id, &title, None, "");
         let _ = self.open_buffer(&id);
-        self.log(format!("Created {id}"));
+        self.log(format!("Created {title}"));
         id
     }
 
-    /// Closes tab `id` from `DockTree` and switches cleanly to a neighbor tab (or empty state).
+    /// Closes tab `id` from `DockTree` and switches cleanly to a neighbor tab (or welcome screen).
     pub fn close_tab(&self, id: &str) {
         let next_active = {
             let mut dock = self.dock.borrow_mut();
@@ -372,34 +374,246 @@ impl Workspace {
                 .map(|t| t.id.clone())
         };
         self.active_id.set(next_active.clone());
-        if let Some(nid) = next_active {
-            self.tree_state.selected.set(Some(nid));
-        }
+        self.tree_state.selected.set(next_active);
         self.sync_tabs();
         self.log(format!("Closed tab {id}"));
     }
 
-    /// Saves the active buffer (writes to disk if backed by a file path; marks scratch clean).
-    pub fn save_active(&self) -> Option<(String, bool)> {
-        let buf = self.active_buffer()?;
-        let saved_to_disk = if let Some(path) = &buf.path {
-            if std::fs::write(path, buf.editor.text()).is_ok() {
-                buf.editor.mark_saved();
-                true
-            } else {
-                false
-            }
-        } else {
-            buf.editor.mark_saved();
-            false
+    /// Atomically saves the active buffer to disk, or signals `NeedsSaveAs` if it has no path yet.
+    pub fn save_active(&self) -> SaveOutcome {
+        let Some(buf) = self.active_buffer() else {
+            return SaveOutcome::NoActiveBuffer;
         };
+        let Some(path) = buf.path.clone() else {
+            return SaveOutcome::NeedsSaveAs {
+                buffer_id: buf.id,
+                suggested_name: buf.title,
+            };
+        };
+        self.write_buffer_to_path(&buf, &path)
+    }
+
+    /// Atomically saves `buffer_id` to `target_path` (Save As), updating path, title, syntax
+    /// language, tabs, and Explorer tree.
+    pub fn save_buffer_as(&self, buffer_id: &str, target_path: &Path) -> Result<PathBuf, String> {
+        let Some(old_entry) = self.buffers.borrow().get(buffer_id).cloned() else {
+            return Err(format!("buffer not found: {buffer_id}"));
+        };
+        let content = old_entry.editor.text();
+        atomic_write_file(target_path, &content)
+            .map_err(|e| format!("{}: {e}", target_path.display()))?;
+
+        let normalized = normalize_path(target_path);
+        let new_id = normalized.to_string_lossy().into_owned();
+        let new_title = normalized
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&old_entry.title)
+            .to_owned();
+        let new_lang = SyntaxLanguage::from_path(&new_title);
+
+        old_entry.editor.language.set(new_lang);
+        old_entry.editor.mark_saved();
+        old_entry
+            .editor
+            .set_diagnostics(analyze_buffer(&content, new_lang));
+        old_entry.symbols.set(extract_symbols(&content, new_lang));
+
+        let updated = BufferEntry {
+            id: new_id.clone(),
+            title: new_title.clone(),
+            path: Some(normalized.clone()),
+            language: new_lang,
+            editor: old_entry.editor,
+            symbols: old_entry.symbols,
+        };
+
+        {
+            let mut map = self.buffers.borrow_mut();
+            if new_id != buffer_id {
+                map.remove(buffer_id);
+            }
+            map.insert(new_id.clone(), updated);
+        }
+
+        if new_id != buffer_id {
+            let mut dock = self.dock.borrow_mut();
+            let pane = dock.all_pane_ids().first().copied().unwrap_or(PaneId(1));
+            let _ = dock.close_tab(buffer_id);
+            dock.add_tab(pane, DockTab::new(new_id.clone(), new_title));
+            let _ = dock.set_active_tab(pane, &new_id);
+        }
+        if self.active_id.get_untracked().as_deref() == Some(buffer_id) {
+            self.active_id.set(Some(new_id.clone()));
+            self.tree_state.selected.set(Some(new_id));
+        }
+
+        if normalized.starts_with(self.root_dir.get_untracked()) {
+            self.refresh_folder();
+        }
         self.sync_tabs();
-        self.log(format!(
-            "Saved {} ({})",
-            buf.title,
-            if saved_to_disk { "disk" } else { "memory" }
-        ));
-        Some((buf.title, saved_to_disk))
+        self.log(format!("Saved {}", normalized.display()));
+        Ok(normalized)
+    }
+
+    fn write_buffer_to_path(&self, buf: &BufferEntry, path: &Path) -> SaveOutcome {
+        let text = buf.editor.text();
+        match atomic_write_file(path, &text) {
+            Ok(()) => {
+                buf.editor.mark_saved();
+                self.sync_tabs();
+                self.log(format!("Saved {}", path.display()));
+                SaveOutcome::SavedDisk {
+                    title: buf.title.clone(),
+                    path: path.to_path_buf(),
+                }
+            }
+            Err(err) => {
+                let msg = format!("{}: {err}", path.display());
+                self.log(format!("[error] Save failed: {msg}"));
+                SaveOutcome::Error {
+                    title: buf.title.clone(),
+                    error: msg,
+                }
+            }
+        }
+    }
+
+    /// Opens the native File Picker modal to open one or more real files from disk.
+    pub fn open_file_picker(&self) {
+        let dir = self.active_dir_or_root();
+        *self.dialog_purpose.borrow_mut() = FileDialogPurpose::OpenFiles;
+        self.dialog_config.set(
+            FileDialogConfig::new(FileSelectionMode::MultipleFiles)
+                .title(t("dialog.open_file_title"))
+                .initial_dir(dir),
+        );
+        self.dialog_open.set(true);
+    }
+
+    /// Opens the native Folder Picker modal to switch the workspace root directory.
+    pub fn open_folder_picker(&self) {
+        let dir = self.root_dir.get_untracked();
+        *self.dialog_purpose.borrow_mut() = FileDialogPurpose::OpenFolder;
+        self.dialog_config.set(
+            FileDialogConfig::new(FileSelectionMode::SingleFolder)
+                .title(t("dialog.open_folder_title"))
+                .initial_dir(dir),
+        );
+        self.dialog_open.set(true);
+    }
+
+    /// Opens the native Save As modal for `buffer_id`.
+    pub fn open_save_as_picker(&self, buffer_id: String, suggested_name: String) {
+        let dir = self.active_dir_or_root();
+        *self.dialog_purpose.borrow_mut() = FileDialogPurpose::SaveAs(buffer_id);
+        self.dialog_config.set(
+            FileDialogConfig::new(FileSelectionMode::SaveFile)
+                .default_file_name(suggested_name)
+                .title(t("dialog.save_as_title"))
+                .initial_dir(dir),
+        );
+        self.dialog_open.set(true);
+    }
+
+    fn active_dir_or_root(&self) -> PathBuf {
+        self.active_buffer()
+            .and_then(|b| b.path)
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .filter(|d| d.is_dir())
+            .unwrap_or_else(|| self.root_dir.get_untracked())
+    }
+
+    /// Handles the result emitted by the mounted `file_dialog` modal.
+    pub fn handle_file_dialog_result(&self, result: FileDialogResult, ctx: &AppContext) {
+        let purpose = self.dialog_purpose.borrow().clone();
+        match (purpose, result) {
+            (_, FileDialogResult::Cancelled) => {}
+            (FileDialogPurpose::OpenFiles, FileDialogResult::Selected(paths)) => {
+                for p in paths {
+                    if let Err(err) = self.open_path(&p)
+                        && let Some(toasts) = ctx.toasts()
+                    {
+                        toasts.danger(format!("{}: {err}", t("toast.open_failed")));
+                    }
+                }
+            }
+            (FileDialogPurpose::OpenFolder, FileDialogResult::Selected(paths)) => {
+                if let Some(dir) = paths.into_iter().next() {
+                    match self.open_folder(&dir) {
+                        Ok(()) => {
+                            if let Some(toasts) = ctx.toasts() {
+                                let name =
+                                    dir.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+                                toasts.info(format!("{}: {name}", t("toast.folder_opened")));
+                            }
+                        }
+                        Err(err) => {
+                            if let Some(toasts) = ctx.toasts() {
+                                toasts.danger(err);
+                            }
+                        }
+                    }
+                }
+            }
+            (FileDialogPurpose::SaveAs(buf_id), FileDialogResult::Selected(paths)) => {
+                if let Some(path) = paths.into_iter().next() {
+                    match self.save_buffer_as(&buf_id, &path) {
+                        Ok(saved) => {
+                            if let Some(toasts) = ctx.toasts() {
+                                let name =
+                                    saved.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+                                toasts.success(format!("{}: {name}", t("toast.saved_disk")));
+                            }
+                        }
+                        Err(err) => {
+                            if let Some(toasts) = ctx.toasts() {
+                                toasts.danger(format!("{}: {err}", t("toast.save_failed")));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Opens files or a folder dropped onto the window from the OS file manager.
+    pub fn handle_dropped_paths(&self, paths: &[PathBuf], ctx: &AppContext) {
+        if paths.len() == 1 && paths[0].is_dir() {
+            if let Err(err) = self.open_folder(&paths[0])
+                && let Some(toasts) = ctx.toasts()
+            {
+                toasts.danger(err);
+            }
+            return;
+        }
+        for path in paths {
+            if path.is_file()
+                && let Err(err) = self.open_path(path)
+                && let Some(toasts) = ctx.toasts()
+            {
+                toasts.danger(format!("{}: {err}", t("toast.open_failed")));
+            }
+        }
+    }
+
+    /// Increases shared editor font size (`Ctrl+=` / `Ctrl++`).
+    pub fn zoom_in(&self) {
+        let next = (self.editor_font_size.get_untracked() + FONT_ZOOM_STEP)
+            .clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+        self.editor_font_size.set(next);
+    }
+
+    /// Decreases shared editor font size (`Ctrl+-`).
+    pub fn zoom_out(&self) {
+        let next = (self.editor_font_size.get_untracked() - FONT_ZOOM_STEP)
+            .clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+        self.editor_font_size.set(next);
+    }
+
+    /// Resets shared editor font size to default `13.5` px (`Ctrl+0`).
+    pub fn zoom_reset(&self) {
+        self.editor_font_size.set(DEFAULT_FONT_SIZE);
     }
 
     /// Detaches tab `id` into an independent floating OS utility window sharing live `CodeEditorState`!
@@ -427,16 +641,65 @@ impl Workspace {
         let title = format!("{} — Iney Studio (Detached)", entry.title);
         let ed = entry.editor.clone();
         let minimap_sig = self.show_minimap;
+        let font_sig = self.editor_font_size;
         let lang_label = entry.language.label();
-        let file_id = entry.id;
+        let display_sub = self.display_path(&entry.id);
+        let ws_child = self.clone();
+        let buf_for_save = entry.clone();
         let handle = ctx.open_utility_window(title, Size::new(760.0, 520.0), move |child_ctx| {
             let theme = child_ctx.theme();
             let cfg = CodeEditorConfig {
                 minimap_visible: Some(minimap_sig),
+                font_size_signal: Some(font_sig),
                 ..CodeEditorConfig::default()
             };
+            let child_ctx_sc = child_ctx.clone();
             Shell::desktop()
-                .with_subtitle(format!("{file_id} · {lang_label}"))
+                .with_subtitle(format!("{display_sub} · {lang_label}"))
+                .with_shortcuts(move |key, mods| {
+                    if !mods.ctrl || mods.alt {
+                        return false;
+                    }
+                    match key {
+                        Key::Character('=' | '+') => {
+                            ws_child.zoom_in();
+                            true
+                        }
+                        Key::Character('-' | '_') => {
+                            ws_child.zoom_out();
+                            true
+                        }
+                        Key::Character('0') => {
+                            ws_child.zoom_reset();
+                            true
+                        }
+                        Key::Character('s' | 'S') => {
+                            if let Some(ref p) = buf_for_save.path {
+                                match ws_child.write_buffer_to_path(&buf_for_save, p) {
+                                    SaveOutcome::SavedDisk { title, .. } => {
+                                        if let Some(toasts) = child_ctx_sc.toasts() {
+                                            toasts.success(format!(
+                                                "{}: {title}",
+                                                t("toast.saved_disk")
+                                            ));
+                                        }
+                                    }
+                                    SaveOutcome::Error { error, .. } => {
+                                        if let Some(toasts) = child_ctx_sc.toasts() {
+                                            toasts.danger(format!(
+                                                "{}: {error}",
+                                                t("toast.save_failed")
+                                            ));
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            true
+                        }
+                        _ => false,
+                    }
+                })
                 .with_footer(move |fctx| {
                     let t = fctx.theme();
                     let ed_st = ed.clone();
@@ -468,10 +731,15 @@ impl Workspace {
                                     .bind_text_color(move || t.get().text_muted),
                                 )
                                 .child(
-                                    text(format!("Live Sync · {lang_label} · UTF-8"))
-                                        .font_size(11.5)
-                                        .trim_text_box()
-                                        .bind_text_color(move || t.get().accent),
+                                    text_reactive(move || {
+                                        format!(
+                                            "{:.1}px · Live Sync · {lang_label} · UTF-8",
+                                            font_sig.get()
+                                        )
+                                    })
+                                    .font_size(11.5)
+                                    .trim_text_box()
+                                    .bind_text_color(move || t.get().accent),
                                 ),
                         )
                 })
@@ -480,7 +748,7 @@ impl Workspace {
         Some(handle)
     }
 
-    /// Searches across ALL registered buffers and returns matching lines for the Search sidebar.
+    /// Searches across ALL loaded open buffers and returns matching lines for the Search sidebar.
     pub fn search_workspace(&self, query: &str) -> Vec<SearchHit> {
         let q = query.trim();
         if q.is_empty() {
@@ -527,8 +795,12 @@ impl Workspace {
     pub fn close_find(&self) {
         self.find_open.set(false);
         self.replace_open.set(false);
+        for entry in self.buffers.borrow().values() {
+            if !entry.editor.search_query.with_untracked(String::is_empty) {
+                entry.editor.update_search("", false);
+            }
+        }
         if let Some(buf) = self.active_buffer() {
-            buf.editor.update_search("", false);
             buf.editor.focus.focus();
         }
     }
@@ -571,15 +843,5 @@ impl Workspace {
             self.tabs.set(items);
             self.tabs_revision.update(|v| *v = v.wrapping_add(1));
         });
-    }
-}
-
-pub const fn vector_icon_for_lang(lang: SyntaxLanguage) -> Icon {
-    match lang {
-        SyntaxLanguage::Rust => Icon::FileRust,
-        SyntaxLanguage::Iney => Icon::FileDiamond,
-        SyntaxLanguage::Json => Icon::FileBraces,
-        SyntaxLanguage::Toml => Icon::FileSliders,
-        SyntaxLanguage::Plain => Icon::FileCode,
     }
 }

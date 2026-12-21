@@ -1,18 +1,23 @@
 //! **Iney Studio** — Modular native Rust code editor & IDE built atop `iney::prelude::*`,
 //! reusable `.iney` components (`include_component!`), `.iney` templates (`include_ui!`),
-//! `code_editor`, `tab_bar`, `tree_view_flat`, `resizable_split_collapsible`, `DockTree`,
-//! `I18n`, `KvStore`, and Multi-Window tab detaching.
+//! `code_editor`, `file_dialog`, `tab_bar`, `tree_view_flat`, `resizable_split_collapsible`,
+//! `DockTree`, `I18n`, `KvStore`, and Multi-Window tab detaching.
 //!
-//! Run live: `cargo run --release -p iney-code-editor`
+//! Run live:
+//!   `cargo run --release -p iney-code-editor`
+//!   `cargo run --release -p iney-code-editor -- path/to/file.rs`
+//!   `cargo run --release -p iney-code-editor -- path/to/project_dir`
 
 mod actions;
 mod analyzer;
 mod components;
-mod starter_files;
+mod fs_io;
 #[cfg(test)]
 mod tests;
 mod views;
 mod workspace;
+
+use std::path::PathBuf;
 
 use iney::include_locales;
 use iney::prelude::*;
@@ -21,9 +26,13 @@ use iney::storage::KvStore;
 use crate::views::{
     build_ide_workspace, build_status_bar, build_titlebar_center, build_titlebar_right,
 };
-use crate::workspace::Workspace;
+use crate::workspace::{MAX_FONT_SIZE, MIN_FONT_SIZE, Workspace};
 
-pub(crate) fn build_app(include_disk_files: bool, in_memory_storage: bool) -> App {
+pub(crate) fn build_app(
+    initial_dir: Option<PathBuf>,
+    initial_files: Vec<PathBuf>,
+    in_memory_storage: bool,
+) -> App {
     let locales = include_locales!("locales/");
     let app = App::new("dev.iney.code-editor")
         .title("Iney Studio")
@@ -38,7 +47,7 @@ pub(crate) fn build_app(include_disk_files: bool, in_memory_storage: bool) -> Ap
     };
     app.i18n(move |i| i.catalog(locales).default_locale("en"))
         .provide_with(move |ctx| {
-            let ws = Workspace::new(include_disk_files);
+            let ws = Workspace::new(initial_dir, initial_files);
             if let Some(store) = ctx.storage() {
                 hydrate_preferences(&ws, store);
                 persist_preferences(&ws, store.clone());
@@ -53,8 +62,23 @@ pub(crate) fn build_app(include_disk_files: bool, in_memory_storage: bool) -> Ap
         )
 }
 
+fn parse_cli_targets() -> (Option<PathBuf>, Vec<PathBuf>) {
+    let mut dir: Option<PathBuf> = None;
+    let mut files: Vec<PathBuf> = Vec::new();
+    for raw in std::env::args_os().skip(1) {
+        let p = PathBuf::from(raw);
+        if p.is_dir() {
+            dir = Some(p);
+        } else if p.is_file() {
+            files.push(p);
+        }
+    }
+    (dir, files)
+}
+
 fn main() -> iney::Result<()> {
-    build_app(true, false).run_view(build_ide_workspace)?;
+    let (initial_dir, initial_files) = parse_cli_targets();
+    build_app(initial_dir, initial_files, false).run_view(build_ide_workspace)?;
     Ok(())
 }
 
@@ -68,12 +92,18 @@ fn hydrate_preferences(ws: &Workspace, store: &KvStore) {
     if let Some(m) = store.get::<bool>("show_minimap") {
         ws.show_minimap.set(m);
     }
+    if let Some(fsz) = store.get::<f64>("editor_font_size") {
+        ws.editor_font_size
+            .set((fsz as f32).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE));
+    }
 }
 
 fn persist_preferences(ws: &Workspace, store: KvStore) {
     let sw = ws.sidebar_width;
     let bh = ws.bottom_height;
     let mm = ws.show_minimap;
+    let fsz = ws.editor_font_size;
+
     let first_sw = std::cell::Cell::new(true);
     let store_sw = store.clone();
     create_effect(move || {
@@ -91,10 +121,18 @@ fn persist_preferences(ws: &Workspace, store: KvStore) {
         }
     });
     let first_mm = std::cell::Cell::new(true);
+    let store_mm = store.clone();
     create_effect(move || {
         let v = mm.get();
         if !first_mm.replace(false) {
-            store.set_deferred("show_minimap", &v);
+            store_mm.set_deferred("show_minimap", &v);
+        }
+    });
+    let first_fsz = std::cell::Cell::new(true);
+    create_effect(move || {
+        let v = f64::from(fsz.get());
+        if !first_fsz.replace(false) {
+            store.set_deferred("editor_font_size", &v);
         }
     });
 }

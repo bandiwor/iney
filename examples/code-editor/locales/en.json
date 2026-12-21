@@ -4,7 +4,7 @@
     "subtitle": "Native Rust IDE",
     "quick_open": "Search files & commands...",
     "welcome_title": "Iney Studio",
-    "welcome_hint": "Select a file from Explorer or press Ctrl+P to jump anywhere."
+    "welcome_hint": "Open a file or folder from disk, drop files here, or press Ctrl+O."
   },
   "sidebar": {
     "explorer": "EXPLORER",
@@ -28,20 +28,50 @@
     "metrics": "Metrics",
     "no_problems": "No problems detected in active buffer."
   },
+  "palette": {
+    "title": "Command Palette",
+    "placeholder": "Type a command, file, or category...",
+    "empty": "No matching commands",
+    "cat_file": "File",
+    "cat_edit": "Edit",
+    "cat_cursor": "Multi-Cursor",
+    "cat_window": "Window",
+    "cat_view": "View",
+    "cat_appearance": "Appearance",
+    "open_buffer": "Open"
+  },
   "actions": {
+    "open_file": "Open File...",
+    "open_folder": "Open Folder...",
     "new_file": "New File",
     "save": "Save",
-    "detach": "Detach Window",
-    "toggle_sidebar": "Toggle Sidebar",
-    "toggle_panel": "Toggle Panel",
-    "toggle_minimap": "Toggle Minimap",
-    "toggle_theme": "Cycle Theme",
-    "toggle_locale": "EN / RU"
+    "save_as": "Save As...",
+    "refresh_folder": "Refresh Explorer",
+    "find_replace": "Find & Replace in File",
+    "toggle_comment": "Toggle Line Comment",
+    "add_cursor": "Add Cursor to Next Occurrence",
+    "detach": "Detach Active Tab to Floating Window",
+    "toggle_sidebar": "Toggle Left Sidebar",
+    "toggle_panel": "Toggle Bottom Panel",
+    "toggle_minimap": "Toggle Code Minimap",
+    "zoom_in": "Zoom In Font",
+    "zoom_out": "Zoom Out Font",
+    "zoom_reset": "Reset Font Size",
+    "toggle_theme": "Cycle Theme (Dark / Light / High Contrast)",
+    "toggle_locale": "Switch Interface Language (EN / RU)",
+    "command_palette": "Command Palette"
+  },
+  "dialog": {
+    "open_file_title": "Open File",
+    "open_folder_title": "Open Workspace Folder",
+    "save_as_title": "Save File As"
   },
   "toast": {
     "saved_disk": "Saved to disk",
-    "saved_memory": "Saved scratch buffer",
+    "save_failed": "Failed to save file",
+    "open_failed": "Failed to open file",
+    "folder_opened": "Opened folder",
     "detached": "Detached tab into a floating OS window",
-    "new_buffer": "Created new scratch buffer"
+    "new_buffer": "Created new untitled file"
   }
 }

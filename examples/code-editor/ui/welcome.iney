@@ -1,5 +1,7 @@
-// Empty workspace welcome screen.
+// Empty workspace welcome screen with real filesystem actions.
 let theme = use_context::<Theme>()
+let ws_open = ws.clone()
+let ws_folder = ws.clone()
 let ws_new = ws.clone()
 let ws_pal = ws.clone()
 
@@ -14,16 +16,28 @@ col(
 )
     text(@t("app.welcome_title"), font_size = 24px, font_weight = 750, color = @theme.get().text)
     text(@t("app.welcome_hint"), font_size = 13.5px, color = @theme.get().text_muted)
-    row(gap = 10px)
+    row(gap = 10px, wrap = true, justify = center)
         button(
-            "New File (Ctrl+N)",
+            @format!("{} (Ctrl+O)", t("actions.open_file")),
             variant = primary,
+            size = md,
+            @click = ws_open.open_file_picker(),
+        )
+        button(
+            @format!("{} (Ctrl+Shift+O)", t("actions.open_folder")),
+            variant = secondary,
+            size = md,
+            @click = ws_folder.open_folder_picker(),
+        )
+        button(
+            @format!("{} (Ctrl+N)", t("actions.new_file")),
+            variant = secondary,
             size = md,
             @click = { let _ = ws_new.create_new_file(); },
         )
         button(
-            "Command Palette (Ctrl+P)",
-            variant = secondary,
+            @format!("{} (Ctrl+P)", t("actions.command_palette")),
+            variant = ghost,
             size = md,
             @click = ws_pal.palette_open.set(true),
         )

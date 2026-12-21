@@ -43,18 +43,25 @@ pub fn build_center_stack(theme: Theme, ws: &Workspace, ctx: &AppContext) -> Vie
                 .align_center()
                 .justify_between()
                 .bind_children(
-                    move || ws_bc.active_id.get(),
-                    move |active| {
+                    move || (ws_bc.active_id.get(), ws_bc.root_dir.get()),
+                    move |(active, root)| {
                         let Some(id) = active else {
+                            let name = root
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("workspace")
+                                .to_owned();
                             return vec![
-                                text("workspace")
+                                text(name)
                                     .font_size(11.5)
                                     .trim_text_box()
                                     .bind_text_color(move || theme.get().text_muted),
                             ];
                         };
-                        let parts: Vec<(String, Rc<dyn Fn()>)> = id
-                            .split('/')
+                        let rel = ws_bc.display_path(&id);
+                        let parts: Vec<(String, Rc<dyn Fn()>)> = rel
+                            .split(['/', '\\'])
+                            .filter(|seg| !seg.is_empty())
                             .map(|seg| (seg.to_owned(), Rc::new(|| {}) as Rc<dyn Fn()>))
                             .collect();
                         let lang = ws_bc
@@ -85,6 +92,7 @@ pub fn build_center_stack(theme: Theme, ws: &Workspace, ctx: &AppContext) -> Vie
             };
             let cfg = CodeEditorConfig {
                 minimap_visible: Some(ws_editor.show_minimap),
+                font_size_signal: Some(ws_editor.editor_font_size),
                 ..CodeEditorConfig::default()
             };
             code_editor(theme, &buf.editor, cfg)
@@ -131,12 +139,16 @@ fn build_find_replace_bar(ws: &Workspace) -> View {
     let find_q = ws.find_query;
     let case_s = ws.find_case_sensitive;
 
+    // Track `active_id` as well as query/case/open so closing or switching tabs keeps
+    // search highlights, match counters, and Replace synchronized immediately.
     let ws_sync = ws.clone();
     create_effect(move || {
         let q = find_q.get();
         let cs = case_s.get();
+        let active = ws_sync.active_id.get();
         if find_open.get()
-            && let Some(buf) = ws_sync.active_buffer()
+            && let Some(id) = active
+            && let Some(buf) = ws_sync.buffers.borrow().get(&id).cloned()
         {
             buf.editor.update_search(q, cs);
         }
