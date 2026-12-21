@@ -49,6 +49,7 @@ pub fn toast_banner(theme: Theme, current: Signal<Option<ToastItem>>) -> View {
         .px(14.0)
         .py(10.0)
         .gap(12.0)
+        .max_w(440.0)
         .rounded(12.0)
         .align_center()
         .justify_between()
@@ -74,6 +75,7 @@ pub fn toast_banner(theme: Theme, current: Signal<Option<ToastItem>>) -> View {
         .child(
             text_reactive(move || current.get().map_or_else(String::new, |item| item.message))
                 .flex_grow(1.0)
+                .min_w(0.0)
                 .font_size(13.0)
                 .bind_text_color(move || theme.get().text),
         )
@@ -288,5 +290,5 @@ pub fn toast_layer(base: View, toast: View) -> View {
         .align(Align::End)
         .justify(Justify::End)
         .child(base)
-        .child(row().margin(Edges::new(0.0, 20.0, 20.0, 20.0)).child(toast))
+        .child(toast.margin(Edges::new(0.0, 20.0, 20.0, 20.0)))
 }

@@ -531,3 +531,188 @@ fn dynamic_command_palette_clamps_selection_when_commands_shrink() {
     assert_eq!(ran.get(), 99);
     assert!(!open.get());
 }
+
+#[test]
+fn ui_review_regressions_toast_dialog_select_palette_and_slider() {
+    use iney_core::{HeadlessApp, Role, col, row, text};
+    use iney_math::{Color, Point};
+    use iney_platform::{Key, Modifiers, MouseButton};
+    use iney_reactive::{create_signal, reset_runtime};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    // 1. Toast must stay compact (never full-screen width) and consume 0px when hidden.
+    reset_runtime();
+    iney_core::reset_animations();
+    let theme = Theme::new(ThemeTokens::dark(false));
+    let toast_sig = create_signal(Some(ToastItem {
+        id: 1,
+        message: String::from("Saved to disk"),
+        tone: ToastTone::Success,
+    }));
+    let mut app = HeadlessApp::new(1280, 780, 1.0, Color::BLACK, move |_, _| {
+        toast_layer(col().w_full().h_full(), toast_banner(theme, toast_sig))
+    });
+    app.render_frame().expect("toast visible");
+    let toast_id = app
+        .scene()
+        .iter_nodes()
+        .find(|(_, n)| n.is_visible() && n.semantics.live != iney_core::LivePoliteness::Off)
+        .map(|(id, _)| id)
+        .expect("toast banner node");
+    let toast_rect = app.scene().node_rect(toast_id);
+    assert!(
+        toast_rect.width() > 80.0 && toast_rect.width() < 460.0,
+        "toast must be compact, not full-screen: got {}px",
+        toast_rect.width()
+    );
+    toast_sig.set(None);
+    app.render_frame().expect("toast hidden");
+    assert_eq!(app.scene().node_rect(toast_id).width(), 0.0);
+
+    // 2. Dialog with tall body (24 lines) in 600x360 must scroll body and keep footer full height!
+    reset_runtime();
+    iney_core::reset_animations();
+    let theme = Theme::new(ThemeTokens::dark(false));
+    let open = create_signal(true);
+    let mut app = HeadlessApp::new(600, 360, 1.0, Color::BLACK, move |_, _| {
+        let mut body = col().w_full().gap(6.0);
+        for i in 1..=24 {
+            body = body.child(text(format!("Long detail line #{i}")).font_size(14.0));
+        }
+        let footer = row()
+            .w_full()
+            .justify(iney_core::Justify::End)
+            .gap(8.0)
+            .child(
+                button(
+                    theme,
+                    "Apply Details",
+                    ButtonVariant::Primary,
+                    ButtonSize::Md,
+                    || {},
+                )
+                .aria_label("Apply Details"),
+            );
+        col()
+            .w_full()
+            .h_full()
+            .child(dialog(theme, open, "Details", body, footer))
+    });
+    app.render_frame().expect("dialog overflow");
+    let apply_id = app
+        .scene()
+        .iter_nodes()
+        .find(|(_, n)| n.is_visible() && n.semantics.label() == Some("Apply Details"))
+        .map(|(id, _)| id)
+        .expect("Apply Details button");
+    let apply_rect = app.scene().node_rect(apply_id);
+    assert!(
+        apply_rect.height() >= 30.0 && apply_rect.bottom() <= 360.0,
+        "dialog footer must stay full-height inside viewport, got {apply_rect:?}"
+    );
+
+    // 3. Select with 40 options in 600x480 must scroll via mouse wheel & keyboard to Preset 40!
+    reset_runtime();
+    iney_core::reset_animations();
+    let theme = Theme::new(ThemeTokens::dark(false));
+    let selected = create_signal(0_usize);
+    let opts: Vec<String> = (1..=40).map(|i| format!("Preset {i}")).collect();
+    let mut app = HeadlessApp::new(600, 480, 1.0, Color::BLACK, move |_, _| {
+        col()
+            .w_full()
+            .h_full()
+            .p(20.0)
+            .child(select(theme, "Preset", opts.clone(), selected))
+    });
+    app.render_frame().expect("select closed");
+    let trigger_id = app
+        .scene()
+        .iter_nodes()
+        .find(|(_, n)| n.semantics.label() == Some("Preset"))
+        .map(|(id, _)| id)
+        .expect("select trigger");
+    app.scene_mut().set_focus(Some(trigger_id), true);
+    app.press_key(Key::ArrowDown, Modifiers::default(), None); // opens dropdown
+    app.press_key(Key::End, Modifiers::default(), None); // jumps to Preset 40 & scrolls!
+    app.render_frame().expect("select end");
+    let last_item_y = app
+        .scene()
+        .iter_nodes()
+        .find(|(_, n)| {
+            n.is_visible()
+                && matches!(&n.content, iney_core::scene::NodeContent::Text(d) if d.text == "Preset 40")
+        })
+        .map(|(id, _)| app.scene().node_rect(id))
+        .expect("Preset 40 visible");
+    assert!(
+        last_item_y.top() >= 0.0 && last_item_y.bottom() <= 480.0,
+        "Select End navigation must scroll Preset 40 inside viewport, got {last_item_y:?}"
+    );
+    app.press_key(Key::Enter, Modifiers::default(), None);
+    assert_eq!(selected.get(), 39);
+
+    // 4. Command palette ArrowDown across 30 commands must scroll command #30 into visible viewport!
+    reset_runtime();
+    iney_core::reset_animations();
+    let theme = Theme::new(ThemeTokens::dark(false));
+    let open = create_signal(true);
+    let ran = Rc::new(Cell::new(0_usize));
+    let cmds: Vec<CommandItem> = (1..=30)
+        .map(|i| {
+            let r = Rc::clone(&ran);
+            CommandItem::new(format!("Command #{i}"), "Tools", None, move || r.set(i))
+        })
+        .collect();
+    let mut app = HeadlessApp::new(640, 540, 1.0, Color::BLACK, move |_, _| {
+        col()
+            .w_full()
+            .h_full()
+            .child(command_palette(theme, open, cmds.clone()))
+    });
+    app.render_frame().expect("palette 0");
+    for _ in 0..29 {
+        app.press_key(Key::ArrowDown, Modifiers::default(), None);
+    }
+    app.render_frame().expect("palette 29");
+    let cmd30_rect = app
+        .scene()
+        .iter_nodes()
+        .find(|(_, n)| n.is_visible() && n.semantics.label() == Some("Command #30"))
+        .map(|(id, _)| app.scene().node_rect(id))
+        .expect("Command #30 node");
+    assert!(
+        cmd30_rect.top() >= 0.0 && cmd30_rect.bottom() <= 540.0,
+        "ArrowDown must scroll Command #30 into visible viewport, got {cmd30_rect:?}"
+    );
+
+    // 5. Slider(0, 10, 3): clicking 1px from right edge must reach max (10.0) just like End key!
+    reset_runtime();
+    iney_core::reset_animations();
+    let theme = Theme::new(ThemeTokens::dark(false));
+    let sval = create_signal(0.0_f32);
+    let mut app = HeadlessApp::new(400, 160, 1.0, Color::BLACK, move |_, _| {
+        col()
+            .w_full()
+            .p(20.0)
+            .child(slider(theme, "Step3", 0.0, 10.0, 3.0, sval))
+    });
+    app.render_frame().expect("slider frame");
+    let slider_id = app
+        .scene()
+        .iter_nodes()
+        .find(|(_, n)| n.semantics.role == Role::Slider)
+        .map(|(id, _)| id)
+        .expect("slider node");
+    let srect = app.scene().node_rect(slider_id);
+    let right_pt = Point::new(srect.right() - 1.0, srect.top() + srect.height() * 0.5);
+    app.scene_mut()
+        .handle_pointer_button(MouseButton::Left, true, right_pt);
+    app.scene_mut()
+        .handle_pointer_button(MouseButton::Left, false, right_pt);
+    assert!(
+        (sval.get() - 10.0).abs() < 0.01,
+        "mouse click at right edge of slider(0, 10, 3) must reach max 10.0, got {}",
+        sval.get()
+    );
+}

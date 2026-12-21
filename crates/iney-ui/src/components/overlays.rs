@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use iney_core::{
     AnchorPlacement, Justify, NodeId, Role, SpringConfig, View, col, modal_dialog, popover, row,
-    text, text_reactive, use_entry_spring,
+    scroll_y, text, text_reactive, use_entry_spring,
 };
 use iney_math::{Color, Edges, Transform2D};
 use iney_reactive::{Signal, create_effect, create_signal};
@@ -60,7 +60,7 @@ pub fn dialog(
                 .text_wrap(TextWrap::Balance)
                 .bind_text_color(move || theme.get().text),
         )
-        .child(body)
+        .child(scroll_y().w_full().flex_grow(1.0).min_h(0.0).child(body))
         .child(footer)
 }
 

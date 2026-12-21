@@ -23,13 +23,16 @@ use iney_core::{
 };
 use iney_math::{Color, Point, Rect, Transform2D};
 use iney_platform::{ColorScheme, CursorShape, ImeEvent};
-use iney_reactive::create_effect;
+use iney_reactive::{create_effect, create_signal};
 use iney_text::{
     CodeDocument, Cursor, DiagnosticSeverity, RichTextPalette, SyntaxPalette, TextAlign, TextWrap,
     line_to_rich_text,
 };
 
-pub use state::{CodeEditorConfig, CodeEditorState};
+pub use state::{
+    CodeEditorConfig, CodeEditorState, DEFAULT_EDITOR_FONT_SIZE, EDITOR_FONT_ZOOM_STEP,
+    MAX_EDITOR_FONT_SIZE, MIN_EDITOR_FONT_SIZE, gutter_width_for_font, line_height_for_font,
+};
 
 use crate::theme::Theme;
 
@@ -225,9 +228,11 @@ fn build_line_row(
         .cursor(CursorShape::Text)
         .clip();
 
+    let scroll_x = st_item.scroll_x.get_untracked().max(0.0);
+
     // Continuous full-height selection rectangles behind syntax-highlighted text.
     for (start_col, end_col) in sel_char_spans {
-        let sel_x = (start_col as f32) * m.char_w;
+        let sel_x = (start_col as f32) * m.char_w - scroll_x;
         let sel_w = ((end_col - start_col) as f32 * m.char_w).max(m.char_w);
         code_cell = code_cell.child(
             row()
@@ -239,20 +244,22 @@ fn build_line_row(
         );
     }
 
-    code_cell = code_cell.child(
-        rich_text(rich)
-            .non_selectable()
-            .rich_palette(rich_pal)
-            .font_family("monospace")
-            .font_size(m.font_sz)
-            .line_height(1.25)
-            .text_wrap(TextWrap::NoWrap)
-            .trim_text_box(),
-    );
+    let mut rich_view = rich_text(rich)
+        .non_selectable()
+        .rich_palette(rich_pal)
+        .font_family("monospace")
+        .font_size(m.font_sz)
+        .line_height(1.25)
+        .text_wrap(TextWrap::NoWrap)
+        .trim_text_box();
+    if scroll_x > 0.25 {
+        rich_view = rich_view.transform(Transform2D::translate(-scroll_x, 0.0));
+    }
+    code_cell = code_cell.child(rich_view);
 
     // Paint crisp multi-cursor vertical carets directly on active lines!
     for col_chars in caret_cols {
-        let caret_x = (col_chars as f32) * m.char_w;
+        let caret_x = (col_chars as f32) * m.char_w - scroll_x;
         code_cell = code_cell.child(
             row()
                 .w(2.0)
@@ -331,25 +338,38 @@ pub fn code_editor(theme: Theme, state: &CodeEditorState, config: CodeEditorConf
     scoped_view(move |_| code_editor_inner(theme, &state, config))
 }
 
-fn code_editor_inner(theme: Theme, state: &CodeEditorState, config: CodeEditorConfig) -> View {
-    let line_h = config.line_height.max(16.0);
-    let font_sz = config.font_size.max(10.0);
-    let char_w = font_sz * 0.602;
-    let gutter_w = if config.show_line_numbers { 54.0 } else { 0.0 };
-    let gutter_total = if config.show_line_numbers {
-        gutter_w + 1.0
+fn metrics_for_font(font_sz: f32, config: CodeEditorConfig) -> LineMetrics {
+    let clamped = font_sz.clamp(MIN_EDITOR_FONT_SIZE, MAX_EDITOR_FONT_SIZE);
+    let line_h = if config.font_size_signal.is_none() && (clamped - config.font_size).abs() < 0.05 {
+        config.line_height.max(16.0)
+    } else {
+        line_height_for_font(clamped)
+    };
+    let char_w = clamped * 0.602;
+    let gutter_w = if config.show_line_numbers {
+        gutter_width_for_font(clamped)
     } else {
         0.0
     };
-    let code_pad_x = 12.0_f32;
-    let metrics = LineMetrics {
+    LineMetrics {
         line_h,
-        font_sz,
+        font_sz: clamped,
         char_w,
         gutter_w,
-        code_pad_x,
+        code_pad_x: 12.0,
         show_line_numbers: config.show_line_numbers,
+    }
+}
+
+fn code_editor_inner(theme: Theme, state: &CodeEditorState, config: CodeEditorConfig) -> View {
+    let font_size_sig = if let Some(shared) = config.font_size_signal {
+        shared
+    } else {
+        state.set_font_size(config.font_size);
+        state.font_size
     };
+    let init_metrics = metrics_for_font(font_size_sig.get_untracked(), config);
+    let line_h_sig = create_signal(init_metrics.line_h);
 
     let show_minimap_sig = if let Some(shared) = config.minimap_visible {
         shared
@@ -368,6 +388,47 @@ fn code_editor_inner(theme: Theme, state: &CodeEditorState, config: CodeEditorCo
         }
     });
 
+    // Update virtual list item height & re-materialize visible rows when editor font size zooms.
+    let version_zoom = state.version;
+    let zoom_init = Cell::new(false);
+    create_effect(move || {
+        let fsz = font_size_sig.get();
+        let next_lh = metrics_for_font(fsz, config).line_h;
+        line_h_sig.set(next_lh);
+        if zoom_init.replace(true) {
+            version_zoom.update(|v| *v = v.wrapping_add(1));
+        }
+    });
+
+    // Automatically keep the primary cursor horizontally scrolled into view on long lines!
+    let st_horiz = state.clone();
+    create_effect(move || {
+        let (_, col_1based) = st_horiz.cursor_line_col.get();
+        let fsz = font_size_sig.get();
+        let vp_w = st_horiz.viewport_width.get();
+        let m = metrics_for_font(fsz, config);
+        let gutter_total = if m.show_line_numbers {
+            m.gutter_w + 1.0
+        } else {
+            0.0
+        };
+        let code_view_w = (vp_w - gutter_total - m.code_pad_x * 2.0).max(40.0);
+        let caret_x = (col_1based.saturating_sub(1) as f32) * m.char_w;
+        let cur_sx = st_horiz.scroll_x.get_untracked();
+        let margin = (m.char_w * 4.0).min(code_view_w * 0.25);
+        let next_sx = if caret_x < cur_sx + margin {
+            (caret_x - margin).max(0.0)
+        } else if caret_x > cur_sx + code_view_w - margin {
+            (caret_x - code_view_w + margin).max(0.0)
+        } else {
+            cur_sx
+        };
+        if (next_sx - cur_sx).abs() > 0.5 {
+            st_horiz.scroll_x.set(next_sx);
+            st_horiz.version.update(|v| *v = v.wrapping_add(1));
+        }
+    });
+
     let initial_lines = state.line_count.get_untracked();
     let st_item = state.clone();
     let st_key = state.clone();
@@ -378,38 +439,51 @@ fn code_editor_inner(theme: Theme, state: &CodeEditorState, config: CodeEditorCo
     let st_down = state.clone();
     let st_move = state.clone();
 
-    let lines_view = virtual_list(initial_lines, line_h, false, move |line_idx| {
-        build_line_row(theme, &st_item, line_idx, metrics)
+    let lines_view = virtual_list(initial_lines, init_metrics.line_h, false, move |line_idx| {
+        let m = metrics_for_font(font_size_sig.get_untracked(), config);
+        build_line_row(theme, &st_item, line_idx, m)
     })
     .w_full()
     .h_full()
     .flex_grow(1.0)
     .gap(0.0)
     .bind_virtual_count(state.line_count.read_only())
+    .bind_virtual_item_height(line_h_sig)
     .bind_virtual_refresh(state.version)
     .bind_virtual_scroll_to(state.scroll_to_line)
+    .bind_virtual_scroll_offset(state.scroll_to_offset)
     .on_scroll_state(move |_, y| st_scroll.scroll_y.set(y))
     .on_layout_size(move |sz| {
         if sz.height > 1.0 {
             st_layout.viewport_height.set(sz.height);
         }
+        if sz.width > 1.0 {
+            st_layout.viewport_width.set(sz.width);
+        }
     });
 
     // Coordinate -> (line_idx, byte_offset, in_gutter) helper shared between pointer-down & drag.
-    let map_point = move |doc: &CodeDocument, scroll_y: f32, pos: Point, rect: Rect| {
-        let total = doc.line_count().max(1);
-        let rel_y = (pos.y - rect.top()) + scroll_y;
-        let line_idx = if rel_y <= 0.0 {
-            0
-        } else {
-            ((rel_y / line_h).floor() as usize).min(total - 1)
+    let map_point =
+        move |doc: &CodeDocument, scroll_x: f32, scroll_y: f32, pos: Point, rect: Rect| {
+            let m = metrics_for_font(font_size_sig.get_untracked(), config);
+            let gutter_total = if m.show_line_numbers {
+                m.gutter_w + 1.0
+            } else {
+                0.0
+            };
+            let total = doc.line_count().max(1);
+            let rel_y = (pos.y - rect.top()) + scroll_y;
+            let line_idx = if rel_y <= 0.0 {
+                0
+            } else {
+                ((rel_y / m.line_h).floor() as usize).min(total - 1)
+            };
+            let in_gutter = m.show_line_numbers && pos.x < rect.left() + gutter_total;
+            let rel_x = (pos.x - (rect.left() + gutter_total + m.code_pad_x) + scroll_x).max(0.0);
+            let col_chars = (rel_x / m.char_w).round() as usize;
+            let byte = doc.line_col_chars_to_byte(line_idx, col_chars);
+            (line_idx, byte, in_gutter, m.line_h)
         };
-        let in_gutter = config.show_line_numbers && pos.x < rect.left() + gutter_total;
-        let rel_x = (pos.x - (rect.left() + gutter_total + code_pad_x)).max(0.0);
-        let col_chars = (rel_x / char_w).round() as usize;
-        let byte = doc.line_col_chars_to_byte(line_idx, col_chars);
-        (line_idx, byte, in_gutter)
-    };
 
     let drag_mode = Rc::new(Cell::new(DragSelectMode::Char { anchor: 0 }));
     let drag_mode_down = Rc::clone(&drag_mode);
@@ -424,9 +498,11 @@ fn code_editor_inner(theme: Theme, state: &CodeEditorState, config: CodeEditorCo
         .cursor(CursorShape::Text)
         .clip()
         .on_pointer_event(move |ev: PointerDownEvent| {
+            let scroll_x = st_down.scroll_x.get_untracked();
             let scroll_y = st_down.scroll_y.get_untracked();
             st_down.with_doc_mut(|doc| {
-                let (line_idx, byte, in_gutter) = map_point(doc, scroll_y, ev.pos, ev.rect);
+                let (line_idx, byte, in_gutter, _) =
+                    map_point(doc, scroll_x, scroll_y, ev.pos, ev.rect);
                 if in_gutter || ev.click_count >= 3 {
                     if ev.modifiers.shift && in_gutter {
                         let anchor_line = doc.byte_to_line_col(doc.primary_cursor().anchor).0;
@@ -477,10 +553,11 @@ fn code_editor_inner(theme: Theme, state: &CodeEditorState, config: CodeEditorCo
             st_down.focus.focus();
         })
         .on_pointer_move(move |pos, rect| {
+            let scroll_x = st_move.scroll_x.get_untracked();
             let scroll_y = st_move.scroll_y.get_untracked();
             let (changed, auto_scroll_line) = st_move.with_doc_mut(|doc| {
                 let total = doc.line_count().max(1);
-                let (line_idx, byte, _) = map_point(doc, scroll_y, pos, rect);
+                let (line_idx, byte, _, cur_line_h) = map_point(doc, scroll_x, scroll_y, pos, rect);
                 let prev_cursors = doc.cursors().to_vec();
 
                 match drag_mode_move.get() {
@@ -520,9 +597,9 @@ fn code_editor_inner(theme: Theme, state: &CodeEditorState, config: CodeEditorCo
                     }
                 }
 
-                let auto_scroll = if pos.y < rect.top() + line_h * 0.35 && line_idx > 0 {
+                let auto_scroll = if pos.y < rect.top() + cur_line_h * 0.35 && line_idx > 0 {
                     Some(line_idx.saturating_sub(1))
-                } else if pos.y > rect.bottom() - line_h * 0.35 && line_idx + 1 < total {
+                } else if pos.y > rect.bottom() - cur_line_h * 0.35 && line_idx + 1 < total {
                     Some((line_idx + 1).min(total - 1))
                 } else {
                     None
@@ -540,7 +617,7 @@ fn code_editor_inner(theme: Theme, state: &CodeEditorState, config: CodeEditorCo
         })
         .child(lines_view);
 
-    let minimap_view = minimap::build_minimap(theme, state, show_minimap_sig, line_h);
+    let minimap_view = minimap::build_minimap(theme, state, show_minimap_sig, line_h_sig);
 
     row()
         .w_full()

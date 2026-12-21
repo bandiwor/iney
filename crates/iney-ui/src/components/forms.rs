@@ -9,7 +9,7 @@ use iney_core::{
 };
 use iney_math::{Color, Edges, Point, Rect, Transform2D};
 use iney_platform::{CursorShape, Key};
-use iney_reactive::{Signal, create_signal};
+use iney_reactive::{Signal, create_effect, create_signal};
 
 use crate::theme::Theme;
 
@@ -393,7 +393,12 @@ pub fn slider_with_format(
         let ratio = ((pos.x - (rect.left() + thumb_sz * 0.5)) / track_span).clamp(0.0, 1.0);
         let raw = min + ratio * span;
         let snapped = if step > 0.0 {
-            min + ((raw - min) / step).round() * step
+            let grid = (min + ((raw - min) / step).round() * step).clamp(min, max);
+            if ratio >= 1.0 - 1e-4 || (max - raw).abs() <= (raw - grid).abs() {
+                max
+            } else {
+                grid
+            }
         } else {
             raw
         };
@@ -507,7 +512,8 @@ pub fn slider_with_format(
         )
 }
 
-/// Accessible Select dropdown with an anchor-positioned auto-flipping popover menu.
+/// Accessible Select dropdown with an anchor-positioned auto-flipping, scrollable popover menu
+/// and full keyboard navigation (`ArrowUp`/`ArrowDown`/`Home`/`End`/`Enter`/`Escape`).
 pub fn select(
     theme: Theme,
     label: impl Into<String>,
@@ -516,6 +522,9 @@ pub fn select(
 ) -> View {
     let open = create_signal(false);
     let trigger_id: Signal<Option<NodeId>> = create_signal(None);
+    let count = options.len();
+    let highlighted = create_signal(selected.get_untracked().min(count.saturating_sub(1)));
+    let scroll_target: Signal<Option<usize>> = create_signal(None);
     let label_str = label.into();
     let opts_display = options.clone();
     let entry = use_entry_spring(
@@ -524,30 +533,21 @@ pub fn select(
         move || theme.get().reduced_motion,
     );
 
-    let mut menu_box = popover(None, AnchorPlacement::BottomStart, 6.0, true)
-        .visible_when(move || open.get())
-        .bind_anchor_node(trigger_id)
-        .on_dismiss(move || open.set(false))
-        .min_w(220.0)
-        .max_w(360.0)
-        .p(6.0)
+    create_effect(move || {
+        if open.get() {
+            let idx = highlighted.get();
+            scroll_target.set(Some(idx));
+        }
+    });
+
+    let mut options_scroll = iney_core::scroll_y()
+        .w_full()
+        .max_h(260.0)
         .gap(2.0)
-        .rounded(12.0)
-        .shadow(18.0, 6.0, Color::BLACK.with_alpha(0.35))
-        .bind_opacity(move || 0.88 + 0.12 * entry.get().clamp(0.0, 1.0))
-        .bind_transform(move || {
-            if theme.get().reduced_motion {
-                Transform2D::IDENTITY
-            } else {
-                let p = entry.get().clamp(0.0, 1.0);
-                Transform2D::translate(0.0, (1.0 - p) * -3.0)
-            }
-        })
-        .bind_bg(move || theme.get().surface_elevated)
-        .bind_border(1.0, move || theme.get().border);
+        .bind_scroll_child_into_view(scroll_target);
 
     for (idx, opt) in options.into_iter().enumerate() {
-        menu_box = menu_box.child(
+        options_scroll = options_scroll.child(
             row()
                 .w_full()
                 .px(10.0)
@@ -557,10 +557,24 @@ pub fn select(
                 .justify_between()
                 .align_center()
                 .role(Role::MenuItem)
+                .bind_bg(move || {
+                    let t = theme.get();
+                    if open.get() && highlighted.get() == idx {
+                        t.accent.with_alpha(0.14)
+                    } else {
+                        Color::TRANSPARENT
+                    }
+                })
                 .bind_hover_bg(move || theme.get().surface_hover)
                 .bind_active_bg(move || theme.get().surface_active)
+                .on_hover(move |h| {
+                    if h {
+                        highlighted.set(idx);
+                    }
+                })
                 .on_click(move || {
                     selected.set(idx);
+                    highlighted.set(idx);
                     open.set(false);
                 })
                 .child(
@@ -582,6 +596,28 @@ pub fn select(
                 ),
         );
     }
+
+    let menu_box = popover(None, AnchorPlacement::BottomStart, 6.0, true)
+        .visible_when(move || open.get())
+        .bind_anchor_node(trigger_id)
+        .on_dismiss(move || open.set(false))
+        .min_w(220.0)
+        .max_w(360.0)
+        .p(6.0)
+        .rounded(12.0)
+        .shadow(18.0, 6.0, Color::BLACK.with_alpha(0.35))
+        .bind_opacity(move || 0.88 + 0.12 * entry.get().clamp(0.0, 1.0))
+        .bind_transform(move || {
+            if theme.get().reduced_motion {
+                Transform2D::IDENTITY
+            } else {
+                let p = entry.get().clamp(0.0, 1.0);
+                Transform2D::translate(0.0, (1.0 - p) * -3.0)
+            }
+        })
+        .bind_bg(move || theme.get().surface_elevated)
+        .bind_border(1.0, move || theme.get().border)
+        .child(options_scroll);
 
     col()
         .w_full()
@@ -608,7 +644,61 @@ pub fn select(
                 .bind_bg(move || theme.get().surface_elevated)
                 .bind_border(1.0, move || theme.get().border_subtle)
                 .bind_focus_ring(move || theme.get().focus_ring)
-                .on_click(move || open.update(|v| *v = !*v))
+                .on_click(move || {
+                    let next = !open.get_untracked();
+                    if next && count > 0 {
+                        let cur = selected.get_untracked().min(count - 1);
+                        highlighted.set(cur);
+                    }
+                    open.set(next);
+                })
+                .on_key(move |key, _| {
+                    if count == 0 {
+                        return false;
+                    }
+                    let is_open = open.get_untracked();
+                    match key {
+                        Key::ArrowDown => {
+                            if is_open {
+                                highlighted.update(|i| *i = (*i + 1).min(count - 1));
+                            } else {
+                                let cur = selected.get_untracked().min(count - 1);
+                                highlighted.set(cur);
+                                open.set(true);
+                            }
+                            true
+                        }
+                        Key::ArrowUp => {
+                            if is_open {
+                                highlighted.update(|i| *i = i.saturating_sub(1));
+                            } else {
+                                let cur = selected.get_untracked().min(count - 1);
+                                highlighted.set(cur);
+                                open.set(true);
+                            }
+                            true
+                        }
+                        Key::Home if is_open => {
+                            highlighted.set(0);
+                            true
+                        }
+                        Key::End if is_open => {
+                            highlighted.set(count - 1);
+                            true
+                        }
+                        Key::Enter | Key::Space if is_open => {
+                            let idx = highlighted.get_untracked().min(count - 1);
+                            selected.set(idx);
+                            open.set(false);
+                            true
+                        }
+                        Key::Escape if is_open => {
+                            open.set(false);
+                            true
+                        }
+                        _ => false,
+                    }
+                })
                 .child(
                     text_reactive(move || {
                         opts_display

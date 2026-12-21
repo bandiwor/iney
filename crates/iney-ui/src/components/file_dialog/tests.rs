@@ -578,11 +578,17 @@ fn file_dialog_back_forward_clears_single_selection_checks_existence_and_scans_a
         "try_confirm must report missing path error"
     );
 
-    // 2. R1-Perf-1: rapid navigate_to_async calls cancel superseded scan and apply only latest dir.
+    // 2. R1-Perf-1 + Report #06: rapid navigate_to_async clears stale entries immediately while
+    // loading, cancels superseded scan, and applies only the latest directory cleanly.
     let assets = tree.path().join("assets_dir");
     state.navigate_to_async(tree.path().to_path_buf());
     state.navigate_to_async(assets.clone());
     assert!(state.is_loading.get_untracked());
+    assert_eq!(
+        state.filtered_count.get_untracked(),
+        0,
+        "stale directory entries must be cleared immediately while loading the new folder"
+    );
 
     let deadline = Instant::now() + Duration::from_secs(2);
     while state.is_loading.get_untracked() && Instant::now() < deadline {
@@ -601,5 +607,39 @@ fn file_dialog_back_forward_clears_single_selection_checks_existence_and_scans_a
         names,
         vec![String::from("banner.png")],
         "latest async directory scan must win cleanly without stale overwrite"
+    );
+}
+
+#[test]
+fn file_dialog_keeps_confirm_footer_full_height_in_short_680x480_window() {
+    let tree = TempTree::new("short_win");
+    reset_runtime();
+    iney_core::reset_animations();
+
+    let theme = Theme::new(ThemeTokens::dark(false));
+    let cfg = create_signal(
+        FileDialogConfig::new(FileSelectionMode::MultipleFiles)
+            .initial_dir(tree.path().to_path_buf()),
+    );
+    let open = create_signal(true);
+
+    let mut app = HeadlessApp::new(680, 480, 1.0, iney_math::Color::BLACK, move |_, _| {
+        iney_core::col()
+            .w_full()
+            .h_full()
+            .child(file_dialog(theme, cfg, open, |_| {}))
+    });
+    app.render_frame().expect("short window render");
+
+    let confirm_id = app
+        .scene()
+        .iter_nodes()
+        .find(|(_, n)| n.is_visible() && n.semantics.label() == Some("Confirm file selection"))
+        .map(|(id, _)| id)
+        .expect("Confirm file selection button");
+    let confirm_rect = app.scene().node_rect(confirm_id);
+    assert!(
+        confirm_rect.height() >= 30.0 && confirm_rect.bottom() <= 480.0,
+        "file_dialog confirm button must keep full height inside 680x480 window, got {confirm_rect:?}"
     );
 }

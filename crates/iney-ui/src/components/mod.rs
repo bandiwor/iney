@@ -24,9 +24,9 @@ pub use code_editor::{CodeEditorConfig, CodeEditorState, code_editor, syntax_pal
 pub use data_table::{ColumnSort, DataTableState, TableColumn, data_table, data_table_async};
 pub use dnd::file_drop_zone;
 pub use extras::{
-    AvatarStatus, CommandItem, alert_banner, avatar, breadcrumb, chip, command_palette,
-    command_palette_dynamic, divider, kbd, number_stepper, pagination, rating, search_input,
-    segmented_control, stat_card,
+    AvatarStatus, CommandItem, CommandPaletteLabels, alert_banner, avatar, breadcrumb, chip,
+    command_palette, command_palette_dynamic, command_palette_dynamic_localized, divider, kbd,
+    number_stepper, pagination, rating, search_input, segmented_control, stat_card,
 };
 pub use feedback::{
     ToastItem, ToastTone, progress, progress_ring, scroll_area, skeleton, skeleton_shimmer,

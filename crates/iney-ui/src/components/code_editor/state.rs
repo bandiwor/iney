@@ -9,6 +9,27 @@ use iney_platform::Key;
 use iney_reactive::{Signal, batch, create_signal};
 use iney_text::{CodeDocument, Diagnostic, DiagnosticSeverity, MoveDir, SyntaxLanguage};
 
+pub const DEFAULT_EDITOR_FONT_SIZE: f32 = 13.5;
+pub const MIN_EDITOR_FONT_SIZE: f32 = 9.0;
+pub const MAX_EDITOR_FONT_SIZE: f32 = 32.0;
+pub const EDITOR_FONT_ZOOM_STEP: f32 = 1.5;
+
+/// Computes a crisp monospace line height for `font_size`.
+#[must_use]
+pub fn line_height_for_font(font_size: f32) -> f32 {
+    (font_size.clamp(MIN_EDITOR_FONT_SIZE, MAX_EDITOR_FONT_SIZE) * 1.56)
+        .round()
+        .max(16.0)
+}
+
+/// Computes proportional gutter width for `font_size`.
+#[must_use]
+pub fn gutter_width_for_font(font_size: f32) -> f32 {
+    (font_size.clamp(MIN_EDITOR_FONT_SIZE, MAX_EDITOR_FONT_SIZE) * 4.0)
+        .round()
+        .max(48.0)
+}
+
 /// Visual and editing configuration for [`super::code_editor`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CodeEditorConfig {
@@ -19,18 +40,21 @@ pub struct CodeEditorConfig {
     pub show_minimap: bool,
     /// Optional shared workspace signal controlling minimap visibility across tabs/windows.
     pub minimap_visible: Option<Signal<bool>>,
+    /// Optional shared workspace signal controlling editor font size (`Ctrl+-`, `Ctrl+=`, `Ctrl+0`).
+    pub font_size_signal: Option<Signal<f32>>,
     pub read_only: bool,
 }
 
 impl Default for CodeEditorConfig {
     fn default() -> Self {
         Self {
-            font_size: 13.5,
+            font_size: DEFAULT_EDITOR_FONT_SIZE,
             line_height: 21.0,
             tab_spaces: 4,
             show_line_numbers: true,
             show_minimap: true,
             minimap_visible: None,
+            font_size_signal: None,
             read_only: false,
         }
     }
@@ -53,9 +77,13 @@ pub struct CodeEditorState {
     pub cursor_line_col: Signal<(usize, usize)>,
     pub cursor_count: Signal<usize>,
     pub dirty: Signal<bool>,
+    pub font_size: Signal<f32>,
+    pub scroll_x: Signal<f32>,
     pub scroll_y: Signal<f32>,
+    pub viewport_width: Signal<f32>,
     pub viewport_height: Signal<f32>,
     pub scroll_to_line: Signal<Option<usize>>,
+    pub scroll_to_offset: Signal<Option<f32>>,
     pub search_query: Signal<String>,
     pub search_case_sensitive: Signal<bool>,
     pub search_matches: Signal<Vec<Range<usize>>>,
@@ -92,9 +120,13 @@ impl CodeEditorState {
             cursor_line_col: create_signal((1, 1)),
             cursor_count: create_signal(1),
             dirty: create_signal(false),
+            font_size: create_signal(DEFAULT_EDITOR_FONT_SIZE),
+            scroll_x: create_signal(0.0_f32),
             scroll_y: create_signal(0.0_f32),
+            viewport_width: create_signal(640.0_f32),
             viewport_height: create_signal(400.0_f32),
             scroll_to_line: create_signal(None),
+            scroll_to_offset: create_signal(None),
             search_query: create_signal(String::new()),
             search_case_sensitive: create_signal(false),
             search_matches: create_signal(Vec::new()),
@@ -146,7 +178,9 @@ impl CodeEditorState {
             self.diagnostics_version.update(|v| *v = v.wrapping_add(1));
             self.search_matches.set(Vec::new());
             self.active_match.set(0);
+            self.scroll_x.set(0.0);
             self.scroll_to_line.set(Some(0));
+            self.scroll_to_offset.set(Some(0.0));
             self.content_version.update(|v| *v = v.wrapping_add(1));
             self.version.update(|v| *v = v.wrapping_add(1));
         });
@@ -159,6 +193,29 @@ impl CodeEditorState {
     /// Marks the buffer clean after saving to disk.
     pub fn mark_saved(&self) {
         self.dirty.set(false);
+    }
+
+    /// Increases the buffer's font size by one zoom step (clamped to `9.0..=32.0`).
+    pub fn zoom_in(&self) {
+        self.set_font_size(self.font_size.get_untracked() + EDITOR_FONT_ZOOM_STEP);
+    }
+
+    /// Decreases the buffer's font size by one zoom step (clamped to `9.0..=32.0`).
+    pub fn zoom_out(&self) {
+        self.set_font_size(self.font_size.get_untracked() - EDITOR_FONT_ZOOM_STEP);
+    }
+
+    /// Resets the buffer's font size to the default (`13.5` px).
+    pub fn zoom_reset(&self) {
+        self.set_font_size(DEFAULT_EDITOR_FONT_SIZE);
+    }
+
+    /// Sets the buffer's font size in logical pixels (`9.0..=32.0`).
+    pub fn set_font_size(&self, px: f32) {
+        let clamped = px.clamp(MIN_EDITOR_FONT_SIZE, MAX_EDITOR_FONT_SIZE);
+        if (self.font_size.get_untracked() - clamped).abs() > 0.05 {
+            self.font_size.set(clamped);
+        }
     }
 
     /// Replaces inline diagnostics on this buffer and updates error/warning counters reactively.
@@ -405,8 +462,11 @@ impl CodeEditorState {
                 true
             }
             Key::PageUp => {
-                let step = ((self.viewport_height.get_untracked() / cfg.line_height.max(1.0))
-                    as usize)
+                let lh = line_height_for_font(
+                    cfg.font_size_signal
+                        .map_or_else(|| self.font_size.get_untracked(), Signal::get_untracked),
+                );
+                let step = ((self.viewport_height.get_untracked() / lh.max(1.0)) as usize)
                     .saturating_sub(2)
                     .max(5);
                 self.doc
@@ -416,14 +476,36 @@ impl CodeEditorState {
                 true
             }
             Key::PageDown => {
-                let step = ((self.viewport_height.get_untracked() / cfg.line_height.max(1.0))
-                    as usize)
+                let lh = line_height_for_font(
+                    cfg.font_size_signal
+                        .map_or_else(|| self.font_size.get_untracked(), Signal::get_untracked),
+                );
+                let step = ((self.viewport_height.get_untracked() / lh.max(1.0)) as usize)
                     .saturating_sub(2)
                     .max(5);
                 self.doc
                     .borrow_mut()
                     .move_cursors(MoveDir::PageDown(step), mods.shift);
                 self.sync_cursor_only(true);
+                true
+            }
+            Key::Character('=' | '+') if mods.ctrl && !mods.alt => {
+                let target = cfg.font_size_signal.unwrap_or(self.font_size);
+                let next = (target.get_untracked() + EDITOR_FONT_ZOOM_STEP)
+                    .clamp(MIN_EDITOR_FONT_SIZE, MAX_EDITOR_FONT_SIZE);
+                target.set(next);
+                true
+            }
+            Key::Character('-' | '_') if mods.ctrl && !mods.alt => {
+                let target = cfg.font_size_signal.unwrap_or(self.font_size);
+                let next = (target.get_untracked() - EDITOR_FONT_ZOOM_STEP)
+                    .clamp(MIN_EDITOR_FONT_SIZE, MAX_EDITOR_FONT_SIZE);
+                target.set(next);
+                true
+            }
+            Key::Character('0') if mods.ctrl && !mods.alt => {
+                let target = cfg.font_size_signal.unwrap_or(self.font_size);
+                target.set(DEFAULT_EDITOR_FONT_SIZE);
                 true
             }
             Key::Character('a' | 'A') if mods.ctrl && !mods.alt => {

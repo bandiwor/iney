@@ -3,7 +3,9 @@
 
 use std::rc::Rc;
 
-use iney_core::{DisplayMode, Justify, Role, View, col, row, text, text_reactive, virtual_list};
+use iney_core::{
+    DisplayMode, Justify, Overflow, Role, View, col, row, text, text_reactive, virtual_list,
+};
 use iney_math::Color;
 use iney_platform::{ColorScheme, CursorShape, Key};
 use iney_text::TextWrap;
@@ -24,7 +26,10 @@ pub(super) fn build_body(
 
     row()
         .w_full()
-        .h(268.0)
+        .flex_grow(1.0)
+        .h_full()
+        .min_h(84.0)
+        .max_h(280.0)
         .gap(10.0)
         .child(sidebar)
         .child(file_pane)
@@ -34,6 +39,7 @@ fn build_places_sidebar(theme: Theme, state: &FileDialogState) -> View {
     let mut sidebar = col()
         .w(156.0)
         .h_full()
+        .overflow(Overflow::ScrollY)
         .p(8.0)
         .gap(3.0)
         .rounded(11.0)

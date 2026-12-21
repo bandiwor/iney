@@ -278,3 +278,123 @@ fn code_editor_read_only_ctrl_shift_d_and_set_text_diagnostics_version() {
     state.prev_match();
     assert_eq!(state.active_match.get_untracked(), 0);
 }
+
+#[test]
+fn code_editor_minimap_full_drag_tiny_height_zoom_and_long_line_horizontal_scroll() {
+    use iney_core::{HeadlessApp, col};
+    use iney_math::{Color, Point};
+    use iney_platform::{Key, Modifiers, MouseButton};
+    use iney_reactive::{create_signal, reset_runtime};
+    use iney_text::SyntaxLanguage;
+
+    use std::fmt::Write as _;
+
+    // 1. Minimap full-track dragging scrolls smoothly across the middle of the track AND zoom works!
+    reset_runtime();
+    iney_core::reset_animations();
+    let theme = Theme::new(ThemeTokens::dark(false));
+    let mut big_doc = String::new();
+    for i in 1..=200 {
+        let _ = writeln!(big_doc, "pub fn line_{i:03}() -> usize {{ {i} }}");
+    }
+    let state = CodeEditorState::new(big_doc, SyntaxLanguage::Rust);
+    let font_sig = create_signal(13.5_f32);
+    let st_view = state.clone();
+
+    let mut app = HeadlessApp::new(720, 420, 1.0, Color::BLACK, move |_, _| {
+        let cfg = CodeEditorConfig {
+            font_size_signal: Some(font_sig),
+            ..CodeEditorConfig::default()
+        };
+        col()
+            .w_full()
+            .h_full()
+            .child(code_editor(theme, &st_view, cfg))
+    });
+    app.render_frame().expect("initial big doc");
+    assert_eq!(state.scroll_y.get(), 0.0);
+
+    // Grab minimap thumb near the top (y = 20) and drag down slowly by 120px through the middle:
+    // scroll_y MUST update continuously right from the middle drag (not only at top/bottom edges)!
+    let mini_x = 720.0 - 40.0;
+    app.scene_mut()
+        .handle_pointer_button(MouseButton::Left, true, Point::new(mini_x, 16.0));
+    app.scene_mut()
+        .handle_pointer_move(Point::new(mini_x, 90.0));
+    app.render_frame().expect("mid drag 1");
+    let mid_scroll_1 = state.scroll_y.get();
+    app.scene_mut()
+        .handle_pointer_move(Point::new(mini_x, 180.0));
+    app.render_frame().expect("mid drag 2");
+    let mid_scroll_2 = state.scroll_y.get();
+    app.scene_mut()
+        .handle_pointer_button(MouseButton::Left, false, Point::new(mini_x, 180.0));
+    assert!(
+        mid_scroll_1 > 50.0 && mid_scroll_2 > mid_scroll_1 + 100.0,
+        "dragging minimap thumb across middle must scroll smoothly: y1={mid_scroll_1}, y2={mid_scroll_2}"
+    );
+
+    // Ctrl+= / Ctrl+- / Ctrl+0 zoom updates font_sig cleanly!
+    state.focus.focus();
+    app.render_frame().expect("focus editor");
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Modifiers::default()
+    };
+    app.press_key(Key::Character('='), ctrl, None);
+    app.render_frame().expect("zoom in");
+    assert!(font_sig.get() > 13.5);
+    app.press_key(Key::Character('-'), ctrl, None);
+    app.press_key(Key::Character('-'), ctrl, None);
+    app.render_frame().expect("zoom out");
+    assert!(font_sig.get() < 13.5);
+    app.press_key(Key::Character('0'), ctrl, None);
+    app.render_frame().expect("zoom reset");
+    assert!((font_sig.get() - 13.5).abs() < 0.01);
+
+    // 2. Tiny minimap height (10px < 18px) must render with zero clamp panic (Report #05)!
+    reset_runtime();
+    iney_core::reset_animations();
+    let theme = Theme::new(ThemeTokens::dark(false));
+    let tiny_state = CodeEditorState::new("line 1\nline 2\nline 3\n", SyntaxLanguage::Plain);
+    let mut tiny_app = HeadlessApp::new(320, 10, 1.0, Color::BLACK, move |_, _| {
+        col()
+            .w_full()
+            .h_full()
+            .child(code_editor(theme, &tiny_state, CodeEditorConfig::default()))
+    });
+    tiny_app.render_frame().expect("tiny height must not panic");
+
+    // 3. Long line horizontal scroll (Visual-Review V3): End moves caret to col 240+ and scrolls
+    // horizontally so distinct suffixes at the far right edge visibly change rendered pixels!
+    let render_end = |suffix: &str| -> (f32, Vec<u8>) {
+        reset_runtime();
+        iney_core::reset_animations();
+        let theme = Theme::new(ThemeTokens::dark(false));
+        let long_line = format!("let value = \"{}\"; // {suffix}", "a".repeat(220));
+        let st = CodeEditorState::new(long_line, SyntaxLanguage::Rust);
+        let st_v = st.clone();
+        let mut app = HeadlessApp::new(640, 240, 1.0, Color::BLACK, move |_, _| {
+            col()
+                .w_full()
+                .h_full()
+                .child(code_editor(theme, &st_v, CodeEditorConfig::default()))
+        });
+        app.render_frame().expect("frame 0");
+        st.focus.focus();
+        app.render_frame().expect("focus");
+        app.press_key(Key::End, Modifiers::default(), None);
+        app.render_frame().expect("after End");
+        (st.scroll_x.get(), app.renderer().pixels_rgba8().to_vec())
+    };
+    let (sx_a, px_a) = render_end("RIGHT_EDGE_ALPHA");
+    let (sx_b, px_b) = render_end("OTHER_EDGE_OMEGA");
+    assert!(
+        sx_a > 500.0 && sx_b > 500.0,
+        "End on 240+ char line must scroll horizontally, got sx_a={sx_a}, sx_b={sx_b}"
+    );
+    assert_ne!(
+        px_a, px_b,
+        "far-right line suffix must be visibly rendered after horizontal scroll to End"
+    );
+}

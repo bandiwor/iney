@@ -455,3 +455,76 @@ fn multi_window_child_and_modal_inherit_theme_i18n_and_dispose_independently() {
 
     assert_eq!(root_shutdowns.load(Ordering::SeqCst), 1);
 }
+
+#[cfg(feature = "ui")]
+#[test]
+fn toast_auto_dismisses_and_stays_isolated_per_window() {
+    use std::time::{Duration, Instant};
+
+    iney::reactive::reset_runtime();
+    reset_animations();
+
+    let mut app = App::new("dev.example.toast_iso")
+        .title("Main Window")
+        .theme(ThemeMode::Dark)
+        .shell(Shell::desktop())
+        .into_headless_view(800, 500, move |ctx| {
+            let theme = ctx.theme();
+            let ctx_open = ctx.clone();
+            let toasts = ctx.toasts().expect("desktop shell provides toasts");
+            col().w_full().h_full().p(16.0).gap(8.0).child(
+                button(
+                    theme,
+                    "Pop Child",
+                    ButtonVariant::Primary,
+                    ButtonSize::Md,
+                    move || {
+                        let _ = ctx_open.open_utility_window(
+                            "Child Window",
+                            Size::new(400.0, 300.0),
+                            |child_ctx| {
+                                let t = child_ctx.theme();
+                                Shell::desktop().wrap(
+                                    child_ctx,
+                                    col().w_full().h_full().child(
+                                        text("Child body").bind_text_color(move || t.get().text),
+                                    ),
+                                )
+                            },
+                        );
+                        toasts.push_with_duration(
+                            ToastTone::Info,
+                            "Parent-only transient toast",
+                            Some(Duration::from_millis(30)),
+                        );
+                    },
+                )
+                .aria_label("Pop Child"),
+            )
+        })
+        .expect("toast headless");
+
+    app.render_frame().expect("frame 0");
+    assert!(app.click_button("Pop Child"));
+    app.render_all_windows().expect("both windows");
+    assert_eq!(app.window_count(), 2);
+    let child_win = app.window_ids()[1];
+
+    // Toast appears ONLY in the primary window, never duplicated into the child window!
+    assert!(app.has_text("Parent-only transient toast"));
+    assert!(
+        !app.has_text_in(child_win, "Parent-only transient toast"),
+        "child window must own an isolated ToastController"
+    );
+
+    // Wait for the 30ms auto-dismiss timer to expire and verify the toast disappears cleanly!
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while app.has_text("Parent-only transient toast") && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        let _ = app.render_all_windows();
+    }
+    assert!(
+        !app.has_text("Parent-only transient toast"),
+        "transient toast must auto-dismiss once its timer expires"
+    );
+}

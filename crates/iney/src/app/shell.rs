@@ -1,6 +1,9 @@
 //! Native window chrome ([`Shell`]), reactive toast controller ([`ToastController`]), and
 //! scoped translation shorthand ([`t`]).
 
+#[cfg(feature = "ui")]
+use std::time::Duration;
+
 use iney_core::View;
 #[cfg(feature = "ui")]
 use iney_core::col;
@@ -9,7 +12,9 @@ use iney_i18n::I18n;
 #[cfg(feature = "i18n")]
 use iney_reactive::use_context;
 #[cfg(feature = "ui")]
-use iney_reactive::{Signal, create_signal};
+use iney_reactive::{Signal, create_signal, on_cleanup};
+#[cfg(feature = "ui")]
+use iney_runtime::{CancelHandle, sleep, spawn_local};
 #[cfg(feature = "ui")]
 use iney_ui::{ToastItem, ToastTone, titlebar, toast_banner, toast_layer};
 
@@ -26,20 +31,39 @@ pub fn t(key: &str) -> String {
     use_context::<I18n>().t(key)
 }
 
-/// Reactive toast notification controller automatically provided in context by [`Shell::desktop`].
+/// Default auto-dismiss duration for transient toast notifications (`3.5` seconds).
+#[cfg(feature = "ui")]
+pub const DEFAULT_TOAST_DURATION: Duration = Duration::from_millis(3500);
+
+/// Reactive toast notification controller automatically provided per window by [`Shell::desktop`].
+///
+/// Toasts pushed via [`Self::push`], [`Self::info`], [`Self::success`], [`Self::warning`], and
+/// [`Self::danger`] automatically dismiss after [`DEFAULT_TOAST_DURATION`] without polling
+/// (`0.0%` CPU once dismissed). Use [`Self::push_with_duration`] or [`Self::push_persistent`] for
+/// custom lifetimes.
 #[cfg(feature = "ui")]
 #[derive(Debug, Clone, Copy)]
 pub struct ToastController {
     current: Signal<Option<ToastItem>>,
     next_id: Signal<u64>,
+    dismiss_timer: Signal<Option<CancelHandle>>,
 }
 
 #[cfg(feature = "ui")]
 impl ToastController {
     pub fn new() -> Self {
+        let dismiss_timer: Signal<Option<CancelHandle>> = create_signal(None);
+        on_cleanup(move || {
+            let _ = dismiss_timer.try_update(|slot| {
+                if let Some(handle) = slot.take() {
+                    handle.cancel();
+                }
+            });
+        });
         Self {
             current: create_signal(None),
             next_id: create_signal(1),
+            dismiss_timer,
         }
     }
 
@@ -48,8 +72,29 @@ impl ToastController {
         self.current
     }
 
-    /// Displays a toast notification with the given `tone` and `message`.
+    /// Displays a toast notification with the given `tone` and `message`, auto-dismissing after
+    /// [`DEFAULT_TOAST_DURATION`].
     pub fn push(self, tone: ToastTone, message: impl Into<String>) {
+        self.push_with_duration(tone, message, Some(DEFAULT_TOAST_DURATION));
+    }
+
+    /// Displays a persistent toast notification that stays visible until dismissed explicitly.
+    pub fn push_persistent(self, tone: ToastTone, message: impl Into<String>) {
+        self.push_with_duration(tone, message, None);
+    }
+
+    /// Displays a toast notification with an optional auto-dismiss `duration` (`None` = persistent).
+    pub fn push_with_duration(
+        self,
+        tone: ToastTone,
+        message: impl Into<String>,
+        duration: Option<Duration>,
+    ) {
+        let _ = self.dismiss_timer.try_update(|slot| {
+            if let Some(prev) = slot.take() {
+                prev.cancel();
+            }
+        });
         let id = self.next_id.get_untracked();
         self.next_id.set(id.wrapping_add(1));
         self.current.set(Some(ToastItem {
@@ -57,6 +102,29 @@ impl ToastController {
             message: message.into(),
             tone,
         }));
+        if let Some(dur) = duration {
+            let current = self.current;
+            let dismiss_timer = self.dismiss_timer;
+            let handle = spawn_local(async move {
+                sleep(dur).await;
+                let cleared = current
+                    .try_update(|slot| {
+                        if slot.as_ref().is_some_and(|item| item.id == id) {
+                            *slot = None;
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if cleared {
+                    let _ = dismiss_timer.try_update(|slot| *slot = None);
+                }
+            });
+            let _ = self
+                .dismiss_timer
+                .try_update(|slot| *slot = Some(handle.cancel_handle()));
+        }
     }
 
     pub fn info(self, message: impl Into<String>) {
@@ -75,8 +143,13 @@ impl ToastController {
         self.push(ToastTone::Danger, message);
     }
 
-    /// Dismisses any visible toast banner immediately.
+    /// Dismisses any visible toast banner immediately and cancels any pending auto-dismiss timer.
     pub fn dismiss(self) {
+        let _ = self.dismiss_timer.try_update(|slot| {
+            if let Some(prev) = slot.take() {
+                prev.cancel();
+            }
+        });
         self.current.set(None);
     }
 }

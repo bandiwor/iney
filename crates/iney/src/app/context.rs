@@ -99,7 +99,7 @@ impl AppContext {
         #[cfg(not(feature = "ui"))]
         let clear_color = Color::from_hex(0x000F_121A);
         #[cfg(feature = "ui")]
-        let toasts = self.toasts;
+        let has_toasts = self.toasts.is_some();
         #[cfg(feature = "i18n")]
         let i18n = self.i18n.clone();
         #[cfg(feature = "storage")]
@@ -113,6 +113,14 @@ impl AppContext {
 
         self.windows
             .open_window(config, clear_color, move |child_id, telemetry, scene| {
+                // Give each secondary OS window its own isolated ToastController scoped to the
+                // child window so notifications in the parent never duplicate onto child windows.
+                #[cfg(feature = "ui")]
+                let toasts = has_toasts.then(|| {
+                    let ctrl = ToastController::new();
+                    provide_context(ctrl);
+                    ctrl
+                });
                 let child_ctx = Self {
                     window_id: child_id,
                     windows,

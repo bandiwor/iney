@@ -6,6 +6,9 @@ mod command_palette;
 mod controls;
 mod display;
 
-pub use command_palette::{CommandItem, command_palette, command_palette_dynamic};
+pub use command_palette::{
+    CommandItem, CommandPaletteLabels, command_palette, command_palette_dynamic,
+    command_palette_dynamic_localized,
+};
 pub use controls::{chip, number_stepper, pagination, rating, search_input, segmented_control};
 pub use display::{AvatarStatus, alert_banner, avatar, breadcrumb, divider, kbd, stat_card};

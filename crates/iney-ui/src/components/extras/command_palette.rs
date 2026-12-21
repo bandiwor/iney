@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use iney_core::{
     FocusHandle, Role, SpringConfig, View, col, modal_dialog, row, scoped_view, text, text_input,
-    use_entry_spring,
+    text_reactive, use_entry_spring,
 };
 use iney_math::{Color, Transform2D};
 use iney_platform::{CursorShape, Key};
@@ -77,6 +77,24 @@ pub fn command_palette(theme: Theme, open: Signal<bool>, commands: Vec<CommandIt
     command_palette_dynamic(theme, open, cmds)
 }
 
+/// Localized UI strings for [`command_palette_dynamic_localized`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandPaletteLabels {
+    pub title: String,
+    pub placeholder: String,
+    pub empty: String,
+}
+
+impl Default for CommandPaletteLabels {
+    fn default() -> Self {
+        Self {
+            title: String::from("Command Palette"),
+            placeholder: String::from("Type a command, file, or category..."),
+            empty: String::from("No matching commands"),
+        }
+    }
+}
+
 /// Dynamic reactive variant of [`command_palette`] whose command list can update live as open
 /// files, buffers, or workspace actions change.
 pub fn command_palette_dynamic(
@@ -84,9 +102,21 @@ pub fn command_palette_dynamic(
     open: Signal<bool>,
     commands: Signal<Vec<CommandItem>>,
 ) -> View {
+    command_palette_dynamic_localized(theme, open, commands, None)
+}
+
+/// Localized dynamic command palette whose heading, placeholder, and empty-state copy react to
+/// `labels` (e.g. live i18n locale switching).
+pub fn command_palette_dynamic_localized(
+    theme: Theme,
+    open: Signal<bool>,
+    commands: Signal<Vec<CommandItem>>,
+    labels: Option<Signal<CommandPaletteLabels>>,
+) -> View {
     scoped_view(move |_| {
         let query = create_signal(String::new());
         let selected = create_signal(0_usize);
+        let scroll_target: Signal<Option<usize>> = create_signal(None);
         let search_focus = FocusHandle::new();
         let mounted = Rc::new(Cell::new(false));
         let mounted_cap = Rc::clone(&mounted);
@@ -94,14 +124,17 @@ pub fn command_palette_dynamic(
         create_effect(move || {
             if open.get() {
                 selected.set(0);
+                scroll_target.set(Some(0));
             } else {
                 query.set(String::new());
                 selected.set(0);
+                scroll_target.set(Some(0));
             }
         });
         create_effect(move || {
             let _ = query.get();
             selected.set(0);
+            scroll_target.set(Some(0));
         });
         create_effect(move || {
             let count =
@@ -109,6 +142,12 @@ pub fn command_palette_dynamic(
             let max_idx = count.saturating_sub(1);
             if selected.get_untracked() > max_idx {
                 selected.set(max_idx);
+            }
+        });
+        create_effect(move || {
+            let idx = selected.get();
+            if open.get() {
+                scroll_target.set(Some(idx));
             }
         });
 
@@ -123,6 +162,7 @@ pub fn command_palette_dynamic(
             .max_h(340.0)
             .overflow(iney_core::Overflow::ScrollY)
             .gap(4.0)
+            .bind_scroll_child_into_view(scroll_target)
             .bind_children(
                 move || (commands.get(), query.get()),
                 move |(cmds, q)| {
@@ -130,9 +170,14 @@ pub fn command_palette_dynamic(
                     if matches.is_empty() {
                         return vec![
                             row().w_full().py(14.0).justify_center().child(
-                                text("No matching commands")
-                                    .font_size(13.0)
-                                    .bind_text_color(move || theme.get().text_muted),
+                                text_reactive(move || {
+                                    labels.map_or_else(
+                                        || String::from("No matching commands"),
+                                        |l| l.get().empty,
+                                    )
+                                })
+                                .font_size(13.0)
+                                .bind_text_color(move || theme.get().text_muted),
                             ),
                         ];
                     }
@@ -193,6 +238,10 @@ pub fn command_palette_dynamic(
                 },
             );
 
+        let initial_placeholder = labels.map_or_else(
+            || String::from("Type a command, file, or category..."),
+            |l| l.get_untracked().placeholder,
+        );
         let search_bar = row()
             .w_full()
             .px(11.0)
@@ -204,7 +253,7 @@ pub fn command_palette_dynamic(
             .bind_border(1.0, move || theme.get().border_subtle)
             .child(icon_muted(theme, Icon::Search, 15.0))
             .child(
-                text_input("Type a command, file, or category...")
+                text_input(initial_placeholder)
                     .focus_handle(search_focus)
                     .flex_grow(1.0)
                     .font_size(13.5)
@@ -293,11 +342,14 @@ pub fn command_palette_dynamic(
                     .align_center()
                     .justify_between()
                     .child(
-                        text("Command Palette")
-                            .font_size(15.0)
-                            .font_weight(700)
-                            .text_wrap(TextWrap::Balance)
-                            .bind_text_color(move || theme.get().text),
+                        text_reactive(move || {
+                            labels
+                                .map_or_else(|| String::from("Command Palette"), |l| l.get().title)
+                        })
+                        .font_size(15.0)
+                        .font_weight(700)
+                        .text_wrap(TextWrap::Balance)
+                        .bind_text_color(move || theme.get().text),
                     )
                     .child(
                         row()

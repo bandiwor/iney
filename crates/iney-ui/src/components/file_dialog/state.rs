@@ -182,7 +182,16 @@ impl FileDialogState {
     pub fn reload_current_dir_async(&self) {
         let gen_id = self.cancel_pending_scan();
         let dir = self.current_dir.get_untracked();
-        self.is_loading.set(true);
+        // Immediately hide stale rows from the previous directory while preserving any
+        // cross-folder multi-select items in `self.selected`.
+        batch(|| {
+            self.is_loading.set(true);
+            self.raw_entries.set(Vec::new());
+            self.filtered_entries.set(Vec::new());
+            self.filtered_count.set(0);
+            self.focused_index.set(None);
+            self.list_revision.update(|r| *r = r.wrapping_add(1));
+        });
 
         let st = self.clone();
         let expected_dir = dir.clone();

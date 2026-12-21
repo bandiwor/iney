@@ -39,13 +39,15 @@ pub use iney_text::{
 pub use crate::app::ToastController;
 #[cfg(feature = "ui")]
 pub use iney_ui::{
-    ButtonSize, ButtonVariant, CodeEditorConfig, CodeEditorState, CommandItem, Icon, SplitConfig,
-    SplitOrientation, TabDetachHandler, TabItem, Theme, ThemeMode, ThemeTokens, ToastItem,
-    ToastTone, TreeNode, TreeViewState, badge, breadcrumb, button, card, checkbox, code_editor,
-    command_palette, command_palette_dynamic, divider, icon, icon_button, icon_colored, icon_muted,
-    icon_reactive, kbd, progress, resizable_split, resizable_split_collapsible, search_input,
-    slider, switch, syntax_palette_for_theme, tab_bar, titlebar, tool_button, tool_button_toggle,
-    tree_view, tree_view_flat,
+    ButtonSize, ButtonVariant, CodeEditorConfig, CodeEditorState, CommandItem,
+    CommandPaletteLabels, FileDialogConfig, FileDialogResult, FileFilter, FileSelectionMode, Icon,
+    SplitConfig, SplitOrientation, TabDetachHandler, TabItem, Theme, ThemeMode, ThemeTokens,
+    ToastItem, ToastTone, TreeNode, TreeViewState, badge, breadcrumb, button, card, checkbox,
+    code_editor, command_palette, command_palette_dynamic, command_palette_dynamic_localized,
+    divider, file_dialog, icon, icon_button, icon_colored, icon_muted, icon_reactive, kbd,
+    progress, resizable_split, resizable_split_collapsible, search_input, slider, switch,
+    syntax_palette_for_theme, tab_bar, titlebar, tool_button, tool_button_toggle, tree_view,
+    tree_view_flat,
 };
 
 #[cfg(all(feature = "dsl", feature = "i18n"))]
