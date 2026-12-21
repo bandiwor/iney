@@ -132,6 +132,11 @@ impl HeadlessApp {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) const fn text_engine(&self) -> &TextEngine {
+        &self.text_engine
+    }
+
     /// Creates a multi-window headless host with explicit root-context setup (`setup_root` runs in
     /// the shared root reactive scope; `build_primary` runs in the primary window's child scope).
     pub fn new_with_setup<S>(

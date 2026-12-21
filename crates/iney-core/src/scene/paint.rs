@@ -123,72 +123,91 @@ impl Scene {
             self.needs_redraw = false;
             return;
         };
-        self.prepare_images(text_engine);
         let viewport_clip = Rect::from_origin_size(Point::ZERO, self.viewport);
-        let mut overlays = Vec::new();
-        self.paint_node(root, viewport_clip, text_engine, list, &mut overlays);
+        let clear_color = list.clear_color;
 
-        for overlay_id in overlays {
-            self.paint_overlay(overlay_id, viewport_clip, text_engine, list);
-        }
+        // Record the frame display list, re-recording once if a glyph or image shelf atlas grew
+        // or cleared mid-frame (e.g. rapid font-size zooming) so earlier quads never sample stale
+        // UV coordinates or blank pages on screen.
+        for attempt in 0..2 {
+            let epoch_before = text_engine.atlas_epoch();
+            let rgba_gen_before = text_engine.rgba_atlas_generation();
+            self.prepare_images(text_engine);
+            let mut overlays = Vec::new();
+            self.paint_node(root, viewport_clip, text_engine, list, &mut overlays);
 
-        // Paint active internal UI drag ghost pill floating above everything (including overlays).
-        if let Some(drag) = self.active_ui_drag.clone() {
-            let valid = drag.hovered_target.is_some();
-            let (bg, border, fg) = match self.preferences.color_scheme {
-                ColorScheme::Dark => (
-                    Color::oklch(0.24, 0.03, 255.0).with_alpha(0.94),
-                    if valid {
-                        Color::oklch(0.74, 0.17, 255.0)
-                    } else {
-                        Color::oklch(0.48, 0.02, 255.0)
-                    },
-                    Color::oklch(0.96, 0.01, 255.0),
-                ),
-                ColorScheme::Light => (
-                    Color::oklch(0.98, 0.01, 255.0).with_alpha(0.96),
-                    if valid {
-                        Color::oklch(0.48, 0.21, 255.0)
-                    } else {
-                        Color::oklch(0.72, 0.02, 255.0)
-                    },
-                    Color::oklch(0.18, 0.015, 255.0),
-                ),
-            };
-            let label = if drag.payload.label.is_empty() {
-                drag.payload.data.as_str()
-            } else {
-                drag.payload.label.as_str()
-            };
-            let style = iney_text::TextStyle {
-                size: 13.0,
-                weight: 600,
-                color: fg,
-                wrap: iney_text::TextWrap::NoWrap,
-                trim_vertical_box: true,
-                ..iney_text::TextStyle::default()
-            };
-            let shaped = text_engine.shape(label, &style, Some(240.0), self.scale_factor);
-            let pill_w = (shaped.logical_size.width + 22.0).clamp(64.0, 264.0);
-            let pill_h = (shaped.logical_size.height + 14.0).max(30.0);
-            let gx = (drag.pos.x + 14.0).clamp(4.0, (self.viewport.width - pill_w - 4.0).max(4.0));
-            let gy = (drag.pos.y + 14.0).clamp(4.0, (self.viewport.height - pill_h - 4.0).max(4.0));
-            let pill_rect = Rect::new(gx, gy, pill_w, pill_h);
-            list.push_shadow(BoxShadow {
-                bounds: pill_rect,
-                corners: Corners::all(9.0),
-                color: Color::BLACK.with_alpha(0.28),
-                blur_radius: 14.0,
-                spread: 0.0,
-                offset: Point::new(0.0, 6.0),
-            });
-            list.push_solid_quad(pill_rect, Corners::all(9.0), bg, border, 1.5);
-            text_engine.paint(
-                &shaped,
-                Point::new(gx + 11.0, gy + (pill_h - shaped.logical_size.height) * 0.5),
-                Some(fg),
-                list,
-            );
+            for overlay_id in overlays {
+                self.paint_overlay(overlay_id, viewport_clip, text_engine, list);
+            }
+
+            // Paint active internal UI drag ghost pill floating above everything (including overlays).
+            if let Some(drag) = self.active_ui_drag.clone() {
+                let valid = drag.hovered_target.is_some();
+                let (bg, border, fg) = match self.preferences.color_scheme {
+                    ColorScheme::Dark => (
+                        Color::oklch(0.24, 0.03, 255.0).with_alpha(0.94),
+                        if valid {
+                            Color::oklch(0.74, 0.17, 255.0)
+                        } else {
+                            Color::oklch(0.48, 0.02, 255.0)
+                        },
+                        Color::oklch(0.96, 0.01, 255.0),
+                    ),
+                    ColorScheme::Light => (
+                        Color::oklch(0.98, 0.01, 255.0).with_alpha(0.96),
+                        if valid {
+                            Color::oklch(0.48, 0.21, 255.0)
+                        } else {
+                            Color::oklch(0.72, 0.02, 255.0)
+                        },
+                        Color::oklch(0.18, 0.015, 255.0),
+                    ),
+                };
+                let label = if drag.payload.label.is_empty() {
+                    drag.payload.data.as_str()
+                } else {
+                    drag.payload.label.as_str()
+                };
+                let style = iney_text::TextStyle {
+                    size: 13.0,
+                    weight: 600,
+                    color: fg,
+                    wrap: iney_text::TextWrap::NoWrap,
+                    trim_vertical_box: true,
+                    ..iney_text::TextStyle::default()
+                };
+                let shaped = text_engine.shape(label, &style, Some(240.0), self.scale_factor);
+                let pill_w = (shaped.logical_size.width + 22.0).clamp(64.0, 264.0);
+                let pill_h = (shaped.logical_size.height + 14.0).max(30.0);
+                let gx =
+                    (drag.pos.x + 14.0).clamp(4.0, (self.viewport.width - pill_w - 4.0).max(4.0));
+                let gy =
+                    (drag.pos.y + 14.0).clamp(4.0, (self.viewport.height - pill_h - 4.0).max(4.0));
+                let pill_rect = Rect::new(gx, gy, pill_w, pill_h);
+                list.push_shadow(BoxShadow {
+                    bounds: pill_rect,
+                    corners: Corners::all(9.0),
+                    color: Color::BLACK.with_alpha(0.28),
+                    blur_radius: 14.0,
+                    spread: 0.0,
+                    offset: Point::new(0.0, 6.0),
+                });
+                list.push_solid_quad(pill_rect, Corners::all(9.0), bg, border, 1.5);
+                text_engine.paint(
+                    &shaped,
+                    Point::new(gx + 11.0, gy + (pill_h - shaped.logical_size.height) * 0.5),
+                    Some(fg),
+                    list,
+                );
+            }
+
+            if (text_engine.atlas_epoch() == epoch_before
+                && text_engine.rgba_atlas_generation() == rgba_gen_before)
+                || attempt == 1
+            {
+                break;
+            }
+            list.clear(clear_color);
         }
         // Current scene state has now been painted; only subsequent mutations/patches should request another frame.
         self.needs_redraw = false;

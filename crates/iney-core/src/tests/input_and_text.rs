@@ -797,3 +797,83 @@ fn wheel_event_delivers_modifiers_and_trimmed_single_line_input_centers_vertical
         shaped.logical_size.height
     );
 }
+
+#[test]
+fn rapid_font_zoom_atlas_growth_repaints_cleanly_without_blanking_earlier_text() {
+    reset_runtime();
+    crate::reset_animations();
+
+    let zoom_size = create_signal(14.0_f32);
+    let mut app = HeadlessApp::new(480, 260, 1.0, Color::BLACK, move |_, _| {
+        col()
+            .w_full()
+            .h_full()
+            .p(8.0)
+            .gap(8.0)
+            // Static header text painted FIRST in the frame: if the R8 glyph atlas grows or clears
+            // while painting the huge zoomed text below, `Scene::paint` MUST re-record the frame so
+            // this header NEVER flickers blank!
+            .child(
+                text("HEADER TITLE ALWAYS VISIBLE 0123456789")
+                    .font_size(14.0)
+                    .text_color(Color::WHITE),
+            )
+            .child(
+                col()
+                    .w_full()
+                    .flex_grow(1.0)
+                    .clip()
+                    .bind_children(
+                        move || zoom_size.get().to_bits(),
+                        move |bits| {
+                            let sz = f32::from_bits(bits);
+                            vec![
+                                text(
+                                    "ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz 0123456789 !@#$%^&*()_+=-[]{};:'\",.<>?/\\|~`",
+                                )
+                                .font_size(sz)
+                                .text_color(Color::WHITE),
+                            ]
+                        },
+                    ),
+            )
+    });
+
+    let count_header_lit_pixels = |pixels: &[u8]| -> usize {
+        // Header occupies top ~30px rows of the 480px-wide RGBA8 buffer.
+        pixels[..(480 * 30 * 4)]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[0] > 40 || px[1] > 40 || px[2] > 40)
+            .count()
+    };
+
+    app.render_frame().expect("baseline frame");
+    let baseline_header = count_header_lit_pixels(app.renderer().pixels_rgba8());
+    assert!(
+        baseline_header > 150,
+        "expected visible header glyphs, got {baseline_header}"
+    );
+
+    // Rapidly sweep font sizes up to 64px to force multiple R8 shelf-atlas growths!
+    let mut grew = false;
+    let initial_epoch = app.text_engine().atlas_epoch();
+    for step in 0..36 {
+        let next_sz = 14.0 + (step as f32) * 1.4;
+        zoom_size.set(next_sz);
+        app.render_frame().expect("zoom sweep frame");
+        if app.text_engine().atlas_epoch() > initial_epoch {
+            grew = true;
+        }
+        let header_lit = count_header_lit_pixels(app.renderer().pixels_rgba8());
+        assert!(
+            header_lit >= baseline_header / 2,
+            "header text flickered/blanked during zoom to {next_sz}px! lit={header_lit} vs baseline={baseline_header}"
+        );
+    }
+    assert!(
+        grew,
+        "expected rapid 14..64px full-ASCII sweep to grow the R8 glyph atlas at least once"
+    );
+}

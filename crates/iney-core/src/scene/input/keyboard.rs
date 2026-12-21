@@ -21,7 +21,9 @@ impl Scene {
         }
         self.needs_redraw = true;
 
-        // Escape cancels an active UI drag or dismisses topmost visible overlay.
+        // Escape cancels an active UI drag or dismisses topmost visible overlay (letting the
+        // overlay's own `on_shortcut` intercept Escape first, e.g. to clear selection or collapse
+        // an inline search input before closing the dialog).
         if key == Key::Escape {
             if self.active_ui_drag.is_some() {
                 self.cancel_ui_drag();
@@ -29,6 +31,13 @@ impl Scene {
             }
             let overlays = self.visible_overlays();
             if let Some(&top_ov) = overlays.last() {
+                let mut handlers = Vec::new();
+                self.collect_shortcut_handlers(top_ov, true, &mut handlers);
+                for (nid, cb) in handlers {
+                    if self.run_in_node_scope(nid, || cb(key, modifiers)) {
+                        return;
+                    }
+                }
                 self.dismiss_overlay(top_ov);
                 return;
             }
