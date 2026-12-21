@@ -25,7 +25,7 @@ pub use iney_platform::{WindowConfig, WindowId, WindowKind};
 use iney_reactive::create_effect;
 #[cfg(feature = "ui")]
 use iney_reactive::create_signal;
-use iney_reactive::{Signal, on_cleanup, provide_context, use_context};
+use iney_reactive::{ScopeId, Signal, current_scope, on_cleanup, provide_context, use_context};
 #[cfg(all(feature = "router", feature = "storage"))]
 use iney_router::RouterSnapshot;
 #[cfg(feature = "router")]
@@ -45,6 +45,8 @@ type ShutdownFn = Box<dyn FnOnce()>;
 type ViewBuilderFn = Box<dyn FnOnce(&AppContext) -> View>;
 #[cfg(feature = "ui")]
 type SlotBuilderFn = ViewBuilderFn;
+#[cfg(feature = "ui")]
+type ShortcutFn = Box<dyn Fn(iney_platform::Key, iney_platform::Modifiers) -> bool>;
 #[cfg(feature = "router")]
 type ScreenBuilderFn = ViewBuilderFn;
 #[cfg(feature = "router")]
@@ -137,8 +139,11 @@ enum ShellKind {
 struct DesktopShellConfig {
     show_titlebar: bool,
     subtitle: Option<String>,
+    titlebar_center: Option<SlotBuilderFn>,
+    titlebar_right: Option<SlotBuilderFn>,
     header: Option<SlotBuilderFn>,
     footer: Option<SlotBuilderFn>,
+    shortcuts: Option<ShortcutFn>,
 }
 
 impl std::fmt::Debug for Shell {
@@ -177,8 +182,11 @@ impl Shell {
             kind: ShellKind::Desktop(DesktopShellConfig {
                 show_titlebar: true,
                 subtitle: None,
+                titlebar_center: None,
+                titlebar_right: None,
                 header: None,
                 footer: None,
+                shortcuts: None,
             }),
         }
     }
@@ -188,6 +196,45 @@ impl Shell {
     pub fn with_subtitle(mut self, subtitle: impl Into<String>) -> Self {
         if let ShellKind::Desktop(cfg) = &mut self.kind {
             cfg.subtitle = Some(subtitle.into());
+        }
+        self
+    }
+
+    /// Inserts a custom view inside the center slot of the desktop CSD titlebar (e.g. a Quick Open
+    /// command palette trigger pill or workspace search bar).
+    #[cfg(feature = "ui")]
+    pub fn with_titlebar_center(
+        mut self,
+        build: impl FnOnce(&AppContext) -> View + 'static,
+    ) -> Self {
+        if let ShellKind::Desktop(cfg) = &mut self.kind {
+            cfg.titlebar_center = Some(Box::new(build));
+        }
+        self
+    }
+
+    /// Inserts custom controls on the right side of the desktop CSD titlebar (before window controls).
+    #[cfg(feature = "ui")]
+    pub fn with_titlebar_right(
+        mut self,
+        build: impl FnOnce(&AppContext) -> View + 'static,
+    ) -> Self {
+        if let ShellKind::Desktop(cfg) = &mut self.kind {
+            cfg.titlebar_right = Some(Box::new(build));
+        }
+        self
+    }
+
+    /// Registers a window-wide keyboard shortcut handler (`Ctrl+P`, `Ctrl+S`, `Ctrl+F`, etc.)
+    /// active even when no widget currently holds focus or when an unhandled combo bubbles out
+    /// of a text field.
+    #[cfg(feature = "ui")]
+    pub fn with_shortcuts(
+        mut self,
+        f: impl Fn(iney_platform::Key, iney_platform::Modifiers) -> bool + 'static,
+    ) -> Self {
+        if let ShellKind::Desktop(cfg) = &mut self.kind {
+            cfg.shortcuts = Some(Box::new(f));
         }
         self
     }
@@ -234,12 +281,14 @@ impl Shell {
                     let sub = cfg
                         .subtitle
                         .or_else(|| ctx.subtitle().map(ToOwned::to_owned));
+                    let center = cfg.titlebar_center.map(|f| f(ctx));
+                    let right = cfg.titlebar_right.map(|f| f(ctx));
                     root = root.child(titlebar(
                         theme,
                         ctx.title(),
                         sub,
-                        None,
-                        None,
+                        center,
+                        right,
                         ctx.decoration_mode(),
                         ctx.window_commands(),
                     ));
@@ -247,11 +296,22 @@ impl Shell {
                 if let Some(header_fn) = cfg.header {
                     root = root.child(header_fn(ctx));
                 }
-                root = root.child(col().w_full().flex_grow(1.0).child(content));
+                root = root.child(
+                    col()
+                        .w_full()
+                        .flex_grow(1.0)
+                        .min_h(0.0)
+                        .clip()
+                        .child(content),
+                );
                 if let Some(footer_fn) = cfg.footer {
                     root = root.child(footer_fn(ctx));
                 }
-                toast_layer(root, toast_banner(theme, toasts.signal()))
+                let mut shell_view = toast_layer(root, toast_banner(theme, toasts.signal()));
+                if let Some(sc) = cfg.shortcuts {
+                    shell_view = shell_view.on_shortcut(sc);
+                }
+                shell_view
             }
         }
     }
@@ -1215,6 +1275,8 @@ impl App {
         let handles = captured.into_inner().expect("setup_root_scope ran");
         Ok(TestApp::from_parts(
             headless,
+            handles.root_scope,
+            handles.windows,
             #[cfg(feature = "ui")]
             handles.theme,
             #[cfg(feature = "i18n")]
@@ -1380,6 +1442,8 @@ impl App {
         }
 
         let handles = CapturedHandles {
+            root_scope: current_scope(),
+            windows: ctx.windows(),
             #[cfg(feature = "ui")]
             theme: Some(theme),
             #[cfg(feature = "i18n")]
@@ -1478,6 +1542,8 @@ struct PrevalidatedSubsystems {
 }
 
 struct CapturedHandles {
+    root_scope: ScopeId,
+    windows: WindowManager,
     #[cfg(feature = "ui")]
     theme: Option<Theme>,
     #[cfg(feature = "i18n")]

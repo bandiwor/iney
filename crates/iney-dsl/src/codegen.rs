@@ -863,7 +863,11 @@ fn emit_custom_button(
                 format!("{}::text_reactive({closure})", paths.core)
             }
         };
-        let _ = write!(lbl, ".text_wrap({}::TextWrap::NoWrap)", paths.text);
+        let _ = write!(
+            lbl,
+            ".text_wrap({}::TextWrap::NoWrap).trim_text_box()",
+            paths.text
+        );
         if let Some(fs) = find_prop(elem, "font_size") {
             let f = emit_prop_f32(fs)?;
             let _ = write!(lbl, ".font_size({f})");

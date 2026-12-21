@@ -6,24 +6,28 @@
 
 pub mod chrome;
 pub mod components;
+pub mod icons;
 pub mod theme;
 
 pub use chrome::titlebar;
 pub use components::{
-    AvatarStatus, ButtonSize, ButtonVariant, ColumnSort, CommandItem, DataTableState,
-    FileDialogConfig, FileDialogResult, FileDialogState, FileEntry, FileFilter, FilePredicate,
-    FileSelectionMode, FileSortKey, FlatTreeRow, MenuEntry, QuickPlace, SortOrder, SplitConfig,
-    SplitOrientation, TableColumn, ToastItem, ToastTone, TreeDropHandler, TreeNode, TreeViewState,
-    accordion_item, action_button, adaptive_split, alert_banner, anchored_popover, async_button,
-    avatar, badge, breadcrumb, button, card, checkbox, chip, command_palette, confirm_dialog_async,
-    data_table, data_table_async, dialog, divider, field_input, file_dialog, file_drop_zone,
-    glob_matches, icon_button, kbd, markdown_view, markdown_view_with_limits, menu,
+    AvatarStatus, ButtonSize, ButtonVariant, CodeEditorConfig, CodeEditorState, ColumnSort,
+    CommandItem, DataTableState, FileDialogConfig, FileDialogResult, FileDialogState, FileEntry,
+    FileFilter, FilePredicate, FileSelectionMode, FileSortKey, FlatTreeRow, MenuEntry, QuickPlace,
+    SortOrder, SplitConfig, SplitOrientation, TabDetachHandler, TabItem, TableColumn, ToastItem,
+    ToastTone, TreeDropHandler, TreeNode, TreeViewState, accordion_item, action_button,
+    adaptive_split, alert_banner, anchored_popover, async_button, avatar, badge, breadcrumb,
+    button, card, checkbox, chip, code_editor, command_palette, command_palette_dynamic,
+    confirm_dialog_async, data_table, data_table_async, dialog, divider, field_input, file_dialog,
+    file_drop_zone, glob_matches, icon_button, kbd, markdown_view, markdown_view_with_limits, menu,
     navigation_drawer, number_stepper, pagination, progress, progress_ring, radio_group, rating,
-    resizable_split, rich_palette, rich_text_view, scroll_area, search_input, segmented_control,
-    select, skeleton, skeleton_shimmer, slider, slider_with_format, spinner, spinner_animated,
-    stat_card, switch, tabs, text_area, toast_banner, toast_layer, tree_view, with_hover_card,
-    with_tooltip,
+    resizable_split, resizable_split_collapsible, rich_palette, rich_text_view, scroll_area,
+    search_input, segmented_control, select, skeleton, skeleton_shimmer, slider,
+    slider_with_format, spinner, spinner_animated, stat_card, switch, syntax_palette_for_theme,
+    tab_bar, tabs, text_area, toast_banner, toast_layer, tool_button, tool_button_toggle,
+    tree_view, tree_view_flat, with_hover_card, with_tooltip,
 };
+pub use icons::{Icon, icon, icon_colored, icon_muted, icon_reactive};
 pub use theme::{Theme, ThemeMode, ThemeTokens};
 
 #[cfg(test)]
@@ -1295,5 +1299,233 @@ mod tests {
             !table_state_check.is_sorting.get()
         }));
         assert_eq!(table_state_check.raw_index_at(0), Some(4_999));
+    }
+
+    #[test]
+    fn code_editor_tab_bar_and_keyboard_command_palette_work_end_to_end() {
+        use iney_core::{HeadlessApp, Role, col};
+        use iney_math::Color;
+        use iney_platform::{Key, Modifiers, MouseButton};
+        use iney_reactive::{create_signal, reset_runtime};
+        use iney_text::{Diagnostic, DiagnosticSeverity, SyntaxLanguage};
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        reset_runtime();
+        let theme = Theme::new(ThemeTokens::dark(false));
+        let editor_state = CodeEditorState::new(
+            "fn hello() {\n    let msg = \"hi\";\n    println!(\"{msg}\");\n}",
+            SyntaxLanguage::Rust,
+        );
+        editor_state.set_diagnostics(vec![Diagnostic {
+            range: 17..20,
+            severity: DiagnosticSeverity::Warning,
+            message: String::from("unused warning demo"),
+        }]);
+        let tabs_sig = create_signal(vec![
+            TabItem::new("a.rs", "a.rs").with_dirty(true),
+            TabItem::new("b.iney", "b.iney"),
+        ]);
+        let active_tab = create_signal(Some(String::from("a.rs")));
+        let palette_open = create_signal(false);
+        let ran_cmd = Rc::new(Cell::new(0_u32));
+        let ran_cmd_1 = Rc::clone(&ran_cmd);
+        let ran_cmd_2 = Rc::clone(&ran_cmd);
+        let cmds_sig = create_signal(vec![
+            CommandItem::new("First Action", "General", Some("Ctrl+1"), move || {
+                ran_cmd_1.set(1);
+            }),
+            CommandItem::new("Second Action", "Editor", Some("Ctrl+2"), move || {
+                ran_cmd_2.set(2);
+            }),
+        ]);
+
+        let st_view = editor_state.clone();
+        let mut app = HeadlessApp::new(900, 600, 1.0, Color::from_hex(0x0010_141E), move |_, _| {
+            col()
+                .w_full()
+                .h_full()
+                .child(tab_bar(
+                    theme,
+                    tabs_sig,
+                    active_tab,
+                    move |id| active_tab.set(Some(id.to_owned())),
+                    move |id| {
+                        tabs_sig.update(|list| list.retain(|t| t.id != id));
+                    },
+                    None,
+                ))
+                .child(code_editor(theme, &st_view, CodeEditorConfig::default()))
+                .child(command_palette_dynamic(theme, palette_open, cmds_sig))
+        });
+
+        app.render_frame().expect("frame 1");
+        assert_eq!(editor_state.line_count.get(), 4);
+        assert_eq!(editor_state.warning_count.get(), 1);
+
+        // Focus editor, press Ctrl+D twice on `msg` to edit both occurrences simultaneously!
+        editor_state.jump_to_byte(21); // inside `msg` on line 1
+        app.render_frame().expect("frame 2");
+        app.press_key(
+            Key::Character('d'),
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+            None,
+        );
+        app.press_key(
+            Key::Character('d'),
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+            None,
+        );
+        assert_eq!(editor_state.cursor_count.get(), 2);
+        app.press_key(Key::Character('t'), Modifiers::default(), Some("txt"));
+        app.render_frame().expect("frame 3");
+        assert!(editor_state.text().contains("let txt = \"hi\";"));
+        assert!(editor_state.text().contains("println!(\"{txt}\");"));
+        assert!(editor_state.dirty.get());
+
+        // Tab indents rather than stealing focus!
+        app.press_key(Key::Escape, Modifiers::default(), None); // clear secondary cursor
+        assert_eq!(editor_state.cursor_count.get(), 1);
+        app.press_key(Key::Tab, Modifiers::default(), None);
+        assert!(editor_state.text().contains("txt    "));
+
+        // Middle-click second tab closes it dynamically!
+        let second_tab = app
+            .scene()
+            .iter_nodes()
+            .filter(|(_, n)| n.is_visible() && n.semantics.role == Role::Tab)
+            .nth(1)
+            .map(|(id, _)| id)
+            .expect("second tab");
+        let rect = app.scene().node_rect(second_tab);
+        app.scene_mut()
+            .handle_pointer_button(MouseButton::Middle, true, rect.center());
+        app.render_frame().expect("frame 4");
+        assert_eq!(tabs_sig.get().len(), 1);
+
+        // Open Command Palette -> ArrowDown -> Enter executes Second Action purely via keyboard!
+        palette_open.set(true);
+        app.render_frame().expect("frame 5");
+        app.press_key(Key::ArrowDown, Modifiers::default(), None);
+        app.press_key(Key::Enter, Modifiers::default(), None);
+        app.render_frame().expect("frame 6");
+        assert!(!palette_open.get());
+        assert_eq!(ran_cmd.get(), 2);
+    }
+
+    #[test]
+    fn code_editor_multiline_mouse_drag_word_triple_and_gutter_selection() {
+        use iney_core::{HeadlessApp, col};
+        use iney_math::{Color, Point};
+        use iney_platform::{CursorShape, Key, Modifiers, MouseButton};
+        use iney_reactive::reset_runtime;
+        use iney_text::SyntaxLanguage;
+
+        reset_runtime();
+        let theme = Theme::new(ThemeTokens::dark(false));
+        let source = "alpha beta gamma\n\nsecond_line here\nthird line end\nfourth final";
+        let state = CodeEditorState::new(source, SyntaxLanguage::Rust);
+        let st_view = state.clone();
+        let cfg = CodeEditorConfig::default();
+        let line_h = cfg.line_height;
+        let char_w = cfg.font_size * 0.602;
+        let code_x0 = 54.0 + 1.0 + 12.0; // gutter + hairline + code_pad_x
+
+        let mut app = HeadlessApp::new(720, 420, 1.0, Color::BLACK, move |_, _| {
+            col()
+                .w_full()
+                .h_full()
+                .child(code_editor(theme, &st_view, cfg))
+        });
+        app.render_frame().expect("frame 1");
+
+        // 1. Downward multi-line mouse-drag across blank line (line 0 col 6 -> line 2 col 11).
+        let p_start = Point::new(code_x0 + 6.0 * char_w, line_h * 0.5);
+        let p_mid = Point::new(code_x0 + 2.0 * char_w, line_h * 1.5);
+        let p_end = Point::new(code_x0 + 11.0 * char_w, line_h * 2.5);
+
+        app.scene_mut()
+            .handle_pointer_button(MouseButton::Left, true, p_start);
+        app.render_frame().expect("after press");
+        // Dragging text must keep the I-beam Text cursor (never Grabbing!).
+        assert_eq!(app.scene().cursor_shape(), CursorShape::Text);
+
+        app.scene_mut().handle_pointer_move(p_mid);
+        app.render_frame().expect("after mid drag");
+        assert_eq!(app.scene().cursor_shape(), CursorShape::Text);
+
+        app.scene_mut().handle_pointer_move(p_end);
+        app.render_frame().expect("after end drag");
+        app.scene_mut()
+            .handle_pointer_button(MouseButton::Left, false, p_end);
+        app.render_frame().expect("after release");
+
+        assert_eq!(
+            state.selected_text(),
+            "beta gamma\n\nsecond_line",
+            "downward mouse drag must select continuously across blank and multi-line text"
+        );
+
+        // Ctrl+C copies the multi-line dragged selection to the OS clipboard buffer!
+        app.press_key(
+            Key::Character('c'),
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+            None,
+        );
+        assert_eq!(
+            app.scene_mut().take_clipboard_write().as_deref(),
+            Some("beta gamma\n\nsecond_line")
+        );
+
+        // 2. Upward multi-line mouse-drag (line 3 col 10 -> line 2 col 0).
+        let up_start = Point::new(code_x0 + 10.0 * char_w, line_h * 3.5);
+        let up_end = Point::new(code_x0, line_h * 2.5);
+        app.scene_mut()
+            .handle_pointer_button(MouseButton::Left, true, up_start);
+        app.render_frame().expect("up press");
+        app.scene_mut().handle_pointer_move(up_end);
+        app.render_frame().expect("up drag");
+        app.scene_mut()
+            .handle_pointer_button(MouseButton::Left, false, up_end);
+        app.render_frame().expect("up release");
+
+        assert_eq!(
+            state.selected_text(),
+            "second_line here\nthird line",
+            "upward mouse drag must select cleanly from lower line to upper line"
+        );
+
+        // 3. Double-click selects word; triple-click selects entire line (including newline)!
+        let word_pt = Point::new(code_x0 + 2.0 * char_w, line_h * 0.5);
+        app.click(word_pt);
+        app.render_frame().expect("click 1");
+        app.click(word_pt);
+        app.render_frame().expect("click 2");
+        assert_eq!(state.selected_text(), "alpha");
+        app.click(word_pt);
+        app.render_frame().expect("click 3");
+        assert_eq!(state.selected_text(), "alpha beta gamma\n");
+
+        // 4. Gutter click & drag selects whole lines cleanly!
+        let g0 = Point::new(20.0, line_h * 2.5);
+        let g1 = Point::new(20.0, line_h * 3.5);
+        app.scene_mut()
+            .handle_pointer_button(MouseButton::Left, true, g0);
+        app.render_frame().expect("gutter down");
+        app.scene_mut().handle_pointer_move(g1);
+        app.render_frame().expect("gutter drag");
+        app.scene_mut()
+            .handle_pointer_button(MouseButton::Left, false, g1);
+        app.render_frame().expect("gutter up");
+        assert_eq!(state.selected_text(), "second_line here\nthird line end\n");
     }
 }

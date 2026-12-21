@@ -54,20 +54,20 @@ impl ThemeTokens {
     /// Generates a dark theme tinted by a custom OKLCH accent hue (`0.0..360.0` degrees)
     /// while preserving WCAG AA contrast on all text and UI controls.
     pub fn dark_with_hue(hue: f32, high_contrast: bool) -> Self {
-        let bg = Color::oklch(0.155, 0.011, 255.0);
-        let surface = Color::oklch(0.205, 0.013, 255.0);
-        let surface_elevated = Color::oklch(0.255, 0.015, 255.0);
-        let surface_hover = Color::oklch(0.295, 0.016, 255.0);
-        let surface_active = Color::oklch(0.23, 0.014, 255.0);
+        let bg = Color::oklch(0.148, 0.011, 258.0);
+        let surface = Color::oklch(0.184, 0.013, 258.0);
+        let surface_elevated = Color::oklch(0.228, 0.015, 258.0);
+        let surface_hover = Color::oklch(0.268, 0.016, 258.0);
+        let surface_active = Color::oklch(0.206, 0.014, 258.0);
         let border = if high_contrast {
-            Color::oklch(0.82, 0.01, 255.0)
+            Color::oklch(0.82, 0.01, 258.0)
         } else {
-            Color::oklch(0.58, 0.015, 255.0)
+            Color::oklch(0.56, 0.014, 258.0)
         };
         let border_subtle = if high_contrast {
             border
         } else {
-            border.with_alpha(0.38)
+            border.with_alpha(0.26)
         };
         let accent = Color::oklch(0.70, 0.16, hue);
         let accent_hover = Color::oklch(0.76, 0.16, hue);
@@ -87,8 +87,8 @@ impl ThemeTokens {
             surface_active,
             border,
             border_subtle,
-            text: Color::oklch(0.955, 0.008, 255.0),
-            text_muted: Color::oklch(0.75, 0.015, 255.0),
+            text: Color::oklch(0.955, 0.008, 258.0),
+            text_muted: Color::oklch(0.73, 0.015, 258.0),
             accent,
             accent_hover,
             accent_fg,
@@ -100,8 +100,8 @@ impl ThemeTokens {
             warning: Color::oklch(0.78, 0.15, 78.0),
             scrim: Color::BLACK.with_alpha(0.58),
             radius_sm: 6.0,
-            radius_md: 10.0,
-            radius_lg: 14.0,
+            radius_md: 8.0,
+            radius_lg: 12.0,
         }
     }
 
@@ -113,20 +113,20 @@ impl ThemeTokens {
     /// Generates a light theme tinted by a custom OKLCH accent hue (`0.0..360.0` degrees)
     /// while preserving WCAG AA contrast on all text and UI controls.
     pub fn light_with_hue(hue: f32, high_contrast: bool) -> Self {
-        let bg = Color::oklch(0.985, 0.004, 255.0);
-        let surface = Color::oklch(0.955, 0.007, 255.0);
+        let bg = Color::oklch(0.992, 0.002, 258.0);
+        let surface = Color::oklch(0.956, 0.006, 258.0);
         let surface_elevated = Color::WHITE;
-        let surface_hover = Color::oklch(0.92, 0.01, 255.0);
-        let surface_active = Color::oklch(0.885, 0.012, 255.0);
+        let surface_hover = Color::oklch(0.922, 0.009, 258.0);
+        let surface_active = Color::oklch(0.888, 0.012, 258.0);
         let border = if high_contrast {
-            Color::oklch(0.28, 0.015, 255.0)
+            Color::oklch(0.28, 0.015, 258.0)
         } else {
-            Color::oklch(0.54, 0.015, 255.0)
+            Color::oklch(0.52, 0.014, 258.0)
         };
         let border_subtle = if high_contrast {
             border
         } else {
-            border.with_alpha(0.38)
+            border.with_alpha(0.25)
         };
         // Keep lightness safely <= 0.47 on light mode so white `accent_fg` passes >= 4.5:1 across hues.
         let accent = Color::oklch(0.47, 0.17, hue);
@@ -147,8 +147,8 @@ impl ThemeTokens {
             surface_active,
             border,
             border_subtle,
-            text: Color::oklch(0.18, 0.015, 255.0),
-            text_muted: Color::oklch(0.42, 0.018, 255.0),
+            text: Color::oklch(0.18, 0.015, 258.0),
+            text_muted: Color::oklch(0.43, 0.016, 258.0),
             accent,
             accent_hover,
             accent_fg,
@@ -160,8 +160,8 @@ impl ThemeTokens {
             warning: Color::oklch(0.52, 0.15, 72.0),
             scrim: Color::BLACK.with_alpha(0.38),
             radius_sm: 6.0,
-            radius_md: 10.0,
-            radius_lg: 14.0,
+            radius_md: 8.0,
+            radius_lg: 12.0,
         }
     }
 

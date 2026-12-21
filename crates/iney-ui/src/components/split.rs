@@ -20,7 +20,7 @@ pub enum SplitOrientation {
     Vertical,
 }
 
-/// Sizing constraints and interaction policy for [`resizable_split`].
+/// Sizing constraints and interaction policy for [`resizable_split`] and [`resizable_split_collapsible`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SplitConfig {
     pub min_first: f32,
@@ -28,6 +28,9 @@ pub struct SplitConfig {
     pub min_second: f32,
     pub default_first: f32,
     pub handle_size: f32,
+    /// When `true`, the controlled pixel `Signal<f32>` sizes the **second** pane (e.g. a bottom
+    /// terminal/problems panel or right inspector) while the first pane grows to fill remaining space.
+    pub size_second: bool,
 }
 
 impl Default for SplitConfig {
@@ -38,6 +41,7 @@ impl Default for SplitConfig {
             min_second: 200.0,
             default_first: 240.0,
             handle_size: 8.0,
+            size_second: false,
         }
     }
 }
@@ -53,9 +57,37 @@ pub fn resizable_split(
     first: View,
     second: View,
 ) -> View {
+    let always_open = create_signal(true);
+    resizable_split_collapsible(
+        theme,
+        orientation,
+        first_size,
+        always_open,
+        always_open,
+        config,
+        first,
+        second,
+    )
+}
+
+/// Like [`resizable_split`], with reactive collapse signals for each pane (preserving pane size
+/// and DOM state without rebuilding subtrees when toggling IDE sidebars or bottom panels).
+#[allow(clippy::too_many_arguments)]
+pub fn resizable_split_collapsible(
+    theme: Theme,
+    orientation: SplitOrientation,
+    pane_size: Signal<f32>,
+    first_visible: Signal<bool>,
+    second_visible: Signal<bool>,
+    config: SplitConfig,
+    first: View,
+    second: View,
+) -> View {
     let container_extent = Rc::new(Cell::new(0.0_f32));
     let drag_start = Rc::new(Cell::new((0.0_f32, config.default_first)));
     let hovered = create_signal(false);
+    let size_second = config.size_second;
+    let first_size = pane_size;
 
     let clamp_size = {
         let ext = Rc::clone(&container_extent);
@@ -91,46 +123,66 @@ pub fn resizable_split(
     let ds_down = Rc::clone(&drag_start);
     let ds_move = Rc::clone(&drag_start);
 
-    let grip = match orientation {
-        SplitOrientation::Horizontal => col().w(2.0).h(32.0).rounded(1.0).bind_bg(move || {
-            let t = theme.get();
-            if hovered.get() { t.accent } else { t.border }
-        }),
-        SplitOrientation::Vertical => col().w(32.0).h(2.0).rounded(1.0).bind_bg(move || {
-            let t = theme.get();
-            if hovered.get() { t.accent } else { t.border }
-        }),
+    let hairline = match orientation {
+        SplitOrientation::Horizontal => col()
+            .h_full()
+            .bind_width(move || {
+                if hovered.get() {
+                    Length::Px(2.0)
+                } else {
+                    Length::Px(1.0)
+                }
+            })
+            .bind_bg(move || {
+                let t = theme.get();
+                if hovered.get() {
+                    t.accent
+                } else {
+                    t.border_subtle
+                }
+            }),
+        SplitOrientation::Vertical => row()
+            .w_full()
+            .bind_height(move || {
+                if hovered.get() {
+                    Length::Px(2.0)
+                } else {
+                    Length::Px(1.0)
+                }
+            })
+            .bind_bg(move || {
+                let t = theme.get();
+                if hovered.get() {
+                    t.accent
+                } else {
+                    t.border_subtle
+                }
+            }),
     };
 
     let mut handle = match orientation {
         SplitOrientation::Horizontal => col()
-            .w(config.handle_size)
+            .w(config.handle_size.max(1.0))
             .h_full()
             .align_center()
             .justify_center()
             .cursor(CursorShape::EwResize)
-            .hit_slop(Edges::symmetric(4.0, 0.0)),
+            .hit_slop(Edges::symmetric(5.0, 0.0)),
         SplitOrientation::Vertical => row()
             .w_full()
-            .h(config.handle_size)
+            .h(config.handle_size.max(1.0))
             .align_center()
             .justify_center()
             .cursor(CursorShape::NsResize)
-            .hit_slop(Edges::symmetric(0.0, 4.0)),
+            .hit_slop(Edges::symmetric(0.0, 5.0)),
     };
 
     handle = handle
         .role(Role::Separator)
         .aria_label("Resize split pane")
         .focusable(true)
-        .bind_bg(move || {
-            let t = theme.get();
-            if hovered.get() {
-                t.accent.with_alpha(0.16)
-            } else {
-                t.border_subtle.with_alpha(0.25)
-            }
-        })
+        .visible_when(move || first_visible.get() && second_visible.get())
+        .bind_bg(move || iney_math::Color::TRANSPARENT)
         .on_hover(move |h| hovered.set(h))
         .on_pointer_down(move |pos, _| {
             let axis = match orientation {
@@ -146,7 +198,12 @@ pub fn resizable_split(
                 SplitOrientation::Vertical => pos.y,
             };
             let (start_axis, start_size) = ds_move.get();
-            first_size.set(clamp_move(start_size + (axis - start_axis)));
+            let delta = if size_second {
+                start_axis - axis
+            } else {
+                axis - start_axis
+            };
+            first_size.set(clamp_move(start_size + delta));
         })
         .on_double_click(move || {
             first_size.set(clamp_dbl(config.default_first));
@@ -154,15 +211,16 @@ pub fn resizable_split(
         .on_key(move |key, mods| {
             let step = if mods.shift { 48.0 } else { 16.0 };
             let cur = first_size.get_untracked();
+            let sign = if size_second { -1.0 } else { 1.0 };
             match (orientation, key) {
                 (SplitOrientation::Horizontal, Key::ArrowLeft)
                 | (SplitOrientation::Vertical, Key::ArrowUp) => {
-                    first_size.set(clamp_key(cur - step));
+                    first_size.set(clamp_key(cur - step * sign));
                     true
                 }
                 (SplitOrientation::Horizontal, Key::ArrowRight)
                 | (SplitOrientation::Vertical, Key::ArrowDown) => {
-                    first_size.set(clamp_key(cur + step));
+                    first_size.set(clamp_key(cur + step * sign));
                     true
                 }
                 (_, Key::Home) => {
@@ -176,7 +234,7 @@ pub fn resizable_split(
                 _ => false,
             }
         })
-        .child(grip);
+        .child(hairline);
 
     let ext_layout = Rc::clone(&container_extent);
     let update_extent = move |size: iney_math::Size| {
@@ -186,56 +244,124 @@ pub fn resizable_split(
         };
         if extent.is_finite() && extent > 0.0 {
             ext_layout.set(extent);
-            let cur = first_size.get_untracked();
-            let clamped = clamp_layout(cur);
-            if (clamped - cur).abs() > 0.25 {
-                first_size.set(clamped);
+            if first_visible.get_untracked() && second_visible.get_untracked() {
+                let cur = first_size.get_untracked();
+                let clamped = clamp_layout(cur);
+                if (clamped - cur).abs() > 0.25 {
+                    first_size.set(clamped);
+                }
             }
         }
     };
 
     match orientation {
-        SplitOrientation::Horizontal => row()
-            .w_full()
-            .h_full()
-            .clip()
-            .on_layout_size(update_extent)
-            .child(
-                col()
-                    .h_full()
-                    .bind_width(move || Length::Px(first_size.get().max(0.0)))
-                    .clip()
-                    .child(first),
-            )
-            .child(handle)
-            .child(
+        SplitOrientation::Horizontal => {
+            let first_pane = if size_second {
                 col()
                     .flex_grow(1.0)
                     .min_w(0.0)
                     .h_full()
+                    .visible_when(move || first_visible.get())
                     .clip()
-                    .child(second),
-            ),
-        SplitOrientation::Vertical => col()
-            .w_full()
-            .h_full()
-            .clip()
-            .on_layout_size(update_extent)
-            .child(
+                    .child(first)
+            } else {
                 col()
-                    .w_full()
-                    .bind_height(move || Length::Px(first_size.get().max(0.0)))
+                    .h_full()
+                    .visible_when(move || first_visible.get())
+                    .bind_width(move || {
+                        if second_visible.get() {
+                            Length::Px(first_size.get().max(0.0))
+                        } else {
+                            Length::Fill
+                        }
+                    })
                     .clip()
-                    .child(first),
-            )
-            .child(handle)
-            .child(
+                    .child(first)
+            };
+            let second_pane = if size_second {
+                col()
+                    .h_full()
+                    .visible_when(move || second_visible.get())
+                    .bind_width(move || {
+                        if first_visible.get() {
+                            Length::Px(first_size.get().max(0.0))
+                        } else {
+                            Length::Fill
+                        }
+                    })
+                    .clip()
+                    .child(second)
+            } else {
+                col()
+                    .flex_grow(1.0)
+                    .min_w(0.0)
+                    .h_full()
+                    .visible_when(move || second_visible.get())
+                    .clip()
+                    .child(second)
+            };
+            row()
+                .w_full()
+                .h_full()
+                .clip()
+                .on_layout_size(update_extent)
+                .child(first_pane)
+                .child(handle)
+                .child(second_pane)
+        }
+        SplitOrientation::Vertical => {
+            let first_pane = if size_second {
                 col()
                     .w_full()
                     .flex_grow(1.0)
                     .min_h(0.0)
+                    .visible_when(move || first_visible.get())
                     .clip()
-                    .child(second),
-            ),
+                    .child(first)
+            } else {
+                col()
+                    .w_full()
+                    .visible_when(move || first_visible.get())
+                    .bind_height(move || {
+                        if second_visible.get() {
+                            Length::Px(first_size.get().max(0.0))
+                        } else {
+                            Length::Fill
+                        }
+                    })
+                    .clip()
+                    .child(first)
+            };
+            let second_pane = if size_second {
+                col()
+                    .w_full()
+                    .visible_when(move || second_visible.get())
+                    .bind_height(move || {
+                        if first_visible.get() {
+                            Length::Px(first_size.get().max(0.0))
+                        } else {
+                            Length::Fill
+                        }
+                    })
+                    .clip()
+                    .child(second)
+            } else {
+                col()
+                    .w_full()
+                    .flex_grow(1.0)
+                    .min_h(0.0)
+                    .visible_when(move || second_visible.get())
+                    .clip()
+                    .child(second)
+            };
+            col()
+                .w_full()
+                .h_full()
+                .clip()
+                .on_layout_size(update_extent)
+                .child(first_pane)
+                .child(handle)
+                .child(second_pane)
+        }
     }
 }

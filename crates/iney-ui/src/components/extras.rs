@@ -5,8 +5,9 @@
 use std::rc::Rc;
 
 use iney_core::{
-    Align, Justify, ReducedMotionBehavior, Role, SpringConfig, View, col, modal_dialog, row, stack,
-    text, text_input, text_reactive, use_entry_spring, use_spring_with_reduced_motion,
+    Align, FocusHandle, Justify, ReducedMotionBehavior, Role, SpringConfig, View, col,
+    modal_dialog, row, stack, text, text_input, text_reactive, use_entry_spring,
+    use_spring_with_reduced_motion,
 };
 use iney_math::{Color, Edges, Transform2D};
 use iney_platform::{ColorScheme, CursorShape, Key};
@@ -15,6 +16,7 @@ use iney_text::TextWrap;
 
 use crate::components::buttons::icon_button;
 use crate::components::feedback::ToastTone;
+use crate::icons::{Icon, icon_muted};
 use crate::theme::Theme;
 
 /// Compact segmented control with spring-blended active pill and keyboard `ArrowLeft`/`ArrowRight`.
@@ -214,43 +216,23 @@ pub fn chip(
     pill
 }
 
-/// Compact search input with crisp pure-SDF lens icon, controlled reactive value, and clear (`×`).
+/// Compact search input with crisp pure-vector search icon, controlled reactive value, and clear.
 pub fn search_input(theme: Theme, placeholder: impl Into<String>, query: Signal<String>) -> View {
     let ph = placeholder.into();
-    let lens_icon = stack()
-        .w(15.0)
-        .h(15.0)
-        .align(Align::Start)
-        .justify(Justify::Start)
-        .child(
-            row()
-                .w(11.0)
-                .h(11.0)
-                .rounded(5.5)
-                .bind_border(1.6, move || theme.get().text_muted),
-        )
-        .child(
-            row()
-                .w(4.5)
-                .h(2.0)
-                .rounded(1.0)
-                .bind_bg(move || theme.get().text_muted)
-                .transform(Transform2D::translate(9.5, 10.5)),
-        );
     row()
         .w_full()
-        .px(11.0)
-        .py(8.0)
-        .gap(9.0)
-        .rounded(10.0)
+        .px(10.0)
+        .py(6.5)
+        .gap(8.0)
+        .rounded(8.0)
         .align_center()
         .bind_bg(move || theme.get().surface_elevated)
         .bind_border(1.0, move || theme.get().border_subtle)
-        .child(lens_icon)
+        .child(icon_muted(theme, Icon::Search, 14.0))
         .child(
             text_input(ph)
                 .flex_grow(1.0)
-                .font_size(13.5)
+                .font_size(13.0)
                 .aria_label("Search")
                 .bind_text(move || query.get())
                 .bind_text_color(move || theme.get().text)
@@ -271,13 +253,7 @@ pub fn search_input(theme: Theme, placeholder: impl Into<String>, query: Signal<
                 .bind_hover_bg(move || theme.get().surface_hover)
                 .bind_active_bg(move || theme.get().surface_active)
                 .on_click(move || query.set(String::new()))
-                .child(
-                    text("×")
-                        .font_size(12.5)
-                        .font_weight(700)
-                        .trim_text_box()
-                        .bind_text_color(move || theme.get().text_muted),
-                ),
+                .child(icon_muted(theme, Icon::Close, 11.5)),
         )
 }
 
@@ -581,28 +557,29 @@ pub fn alert_banner(
     banner
 }
 
-/// Clickable breadcrumb navigation trail separated by `›`.
+/// Clickable breadcrumb navigation trail separated by crisp vector chevrons.
 pub fn breadcrumb(theme: Theme, items: Vec<(String, Rc<dyn Fn()>)>) -> View {
     let last_idx = items.len().saturating_sub(1);
-    let mut trail = row().gap(4.0).align_center().flex_wrap();
+    let mut trail = row().gap(3.0).align_center().flex_wrap();
     for (idx, (label, on_click)) in items.into_iter().enumerate() {
         let is_current = idx == last_idx;
         if is_current {
             trail = trail.child(
                 text(label)
-                    .font_size(13.0)
-                    .font_weight(650)
-                    .px(6.0)
-                    .py(3.0)
+                    .font_size(12.0)
+                    .font_weight(600)
+                    .px(5.0)
+                    .py(2.0)
+                    .trim_text_box()
                     .bind_text_color(move || theme.get().text),
             );
         } else {
             trail = trail
                 .child(
                     row()
-                        .px(7.0)
-                        .py(3.0)
-                        .rounded(6.0)
+                        .px(5.0)
+                        .py(2.0)
+                        .rounded(5.0)
                         .cursor(CursorShape::Pointer)
                         .role(Role::Link)
                         .aria_label(label.clone())
@@ -612,15 +589,12 @@ pub fn breadcrumb(theme: Theme, items: Vec<(String, Rc<dyn Fn()>)>) -> View {
                         .on_click(move || on_click())
                         .child(
                             text(label)
-                                .font_size(13.0)
+                                .font_size(12.0)
+                                .trim_text_box()
                                 .bind_text_color(move || theme.get().text_muted),
                         ),
                 )
-                .child(
-                    text("›")
-                        .font_size(13.0)
-                        .bind_text_color(move || theme.get().border),
-                );
+                .child(icon_muted(theme, Icon::ChevronRight, 11.0));
         }
     }
     trail
@@ -855,21 +829,21 @@ pub fn divider(theme: Theme, label: Option<&str>) -> View {
 /// Tactile keyboard shortcut keycap (`Ctrl+K`, `Esc`, etc.).
 pub fn kbd(theme: Theme, keys: impl Into<String>) -> View {
     row()
-        .px(7.0)
-        .py(3.0)
-        .rounded(6.0)
+        .px(5.5)
+        .py(2.0)
+        .rounded(5.0)
         .align_center()
         .justify_center()
         .bind_bg(move || theme.get().surface)
-        .bind_border(1.0, move || theme.get().border)
+        .bind_border(1.0, move || theme.get().border_subtle)
         .child(
             text(keys)
-                .font_size(11.0)
-                .font_weight(650)
+                .font_size(10.5)
+                .font_weight(600)
                 .font_family("monospace")
                 .text_wrap(TextWrap::NoWrap)
                 .trim_text_box()
-                .bind_text_color(move || theme.get().text),
+                .bind_text_color(move || theme.get().text_muted),
         )
 }
 
@@ -937,12 +911,30 @@ pub fn stat_card(
         .child(footer)
 }
 
-/// Action entry displayed inside a [`command_palette`].
+/// Action entry displayed inside a [`command_palette`] or [`command_palette_dynamic`].
+#[derive(Clone)]
 pub struct CommandItem {
     pub title: String,
     pub category: String,
     pub shortcut: Option<String>,
     pub on_run: Rc<dyn Fn()>,
+}
+
+impl CommandItem {
+    #[must_use]
+    pub fn new(
+        title: impl Into<String>,
+        category: impl Into<String>,
+        shortcut: Option<&str>,
+        on_run: impl Fn() + 'static,
+    ) -> Self {
+        Self {
+            title: title.into(),
+            category: category.into(),
+            shortcut: shortcut.map(str::to_owned),
+            on_run: Rc::new(on_run),
+        }
+    }
 }
 
 impl std::fmt::Debug for CommandItem {
@@ -955,94 +947,191 @@ impl std::fmt::Debug for CommandItem {
     }
 }
 
+fn filter_command_indices(commands: &[CommandItem], raw_query: &str) -> Vec<usize> {
+    let q = raw_query.trim().to_lowercase();
+    if q.is_empty() {
+        return (0..commands.len()).collect();
+    }
+    commands
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, c)| {
+            let t = c.title.to_lowercase();
+            let cat = c.category.to_lowercase();
+            (t.contains(&q) || cat.contains(&q)).then_some(idx)
+        })
+        .collect()
+}
+
 /// Top-layer `Ctrl+K`-style command palette with spring entry motion, live filtering,
-/// keyboard shortcut keycaps, and automatic light-dismiss (`Escape` or backdrop click).
+/// keyboard `ArrowUp`/`ArrowDown`/`Enter` execution, auto-focusing search input,
+/// shortcut keycaps, and automatic light-dismiss (`Escape` or backdrop click).
 pub fn command_palette(theme: Theme, open: Signal<bool>, commands: Vec<CommandItem>) -> View {
+    let cmds = create_signal(commands);
+    command_palette_dynamic(theme, open, cmds)
+}
+
+/// Dynamic reactive variant of [`command_palette`] whose command list can update live as open
+/// files, buffers, or workspace actions change.
+pub fn command_palette_dynamic(
+    theme: Theme,
+    open: Signal<bool>,
+    commands: Signal<Vec<CommandItem>>,
+) -> View {
     let query = create_signal(String::new());
+    let selected = create_signal(0_usize);
+    let search_focus = FocusHandle::new();
+
     create_effect(move || {
-        if !open.get() {
+        if open.get() {
+            selected.set(0);
+            search_focus.focus();
+        } else {
             query.set(String::new());
+            selected.set(0);
         }
     });
+    create_effect(move || {
+        let _ = query.get();
+        selected.set(0);
+    });
+
     let entry = use_entry_spring(
         SpringConfig::POPOVER,
         move || open.get(),
         move || theme.get().reduced_motion,
     );
 
-    let searchable: Vec<(String, String)> = commands
-        .iter()
-        .map(|c| (c.title.to_lowercase(), c.category.to_lowercase()))
-        .collect();
+    let list = col()
+        .w_full()
+        .max_h(340.0)
+        .overflow(iney_core::Overflow::ScrollY)
+        .gap(4.0)
+        .bind_children(
+            move || (commands.get(), query.get()),
+            move |(cmds, q)| {
+                let matches = filter_command_indices(&cmds, &q);
+                if matches.is_empty() {
+                    return vec![
+                        row().w_full().py(14.0).justify_center().child(
+                            text("No matching commands")
+                                .font_size(13.0)
+                                .bind_text_color(move || theme.get().text_muted),
+                        ),
+                    ];
+                }
+                matches
+                    .into_iter()
+                    .enumerate()
+                    .map(|(vis_idx, cmd_idx)| {
+                        let item = cmds[cmd_idx].clone();
+                        let on_run = Rc::clone(&item.on_run);
+                        let mut row_view = row()
+                            .w_full()
+                            .px(11.0)
+                            .py(8.0)
+                            .gap(12.0)
+                            .rounded(9.0)
+                            .align_center()
+                            .justify_between()
+                            .cursor(CursorShape::Pointer)
+                            .role(Role::MenuItem)
+                            .aria_label(item.title.clone())
+                            .bind_bg(move || {
+                                let t = theme.get();
+                                if selected.get() == vis_idx {
+                                    t.accent.with_alpha(0.18)
+                                } else {
+                                    Color::TRANSPARENT
+                                }
+                            })
+                            .bind_hover_bg(move || theme.get().surface_hover)
+                            .bind_active_bg(move || theme.get().surface_active)
+                            .bind_focus_ring(move || theme.get().focus_ring)
+                            .on_click(move || {
+                                open.set(false);
+                                on_run();
+                            })
+                            .child(
+                                row()
+                                    .gap(8.0)
+                                    .align_center()
+                                    .child(
+                                        text(item.title)
+                                            .font_size(13.5)
+                                            .font_weight(600)
+                                            .bind_text_color(move || theme.get().text),
+                                    )
+                                    .child(
+                                        text(item.category)
+                                            .font_size(11.5)
+                                            .bind_text_color(move || theme.get().text_muted),
+                                    ),
+                            );
+                        if let Some(sc) = item.shortcut {
+                            row_view = row_view.child(kbd(theme, sc));
+                        }
+                        row_view
+                    })
+                    .collect()
+            },
+        );
 
-    let mut list = col().w_full().gap(4.0);
-    for item in commands {
-        let title_lc = item.title.to_lowercase();
-        let cat_lc = item.category.to_lowercase();
-        let on_run = item.on_run;
-
-        let mut row_view = row()
-            .w_full()
-            .px(11.0)
-            .py(8.0)
-            .gap(12.0)
-            .rounded(9.0)
-            .align_center()
-            .justify_between()
-            .cursor(CursorShape::Pointer)
-            .role(Role::MenuItem)
-            .aria_label(item.title.clone())
-            .visible_when(move || {
-                let q = query.get().trim().to_lowercase();
-                q.is_empty() || title_lc.contains(&q) || cat_lc.contains(&q)
-            })
-            .bind_hover_bg(move || theme.get().surface_hover)
-            .bind_active_bg(move || theme.get().surface_active)
-            .bind_focus_ring(move || theme.get().focus_ring)
-            .on_click(move || {
-                open.set(false);
-                on_run();
-            })
-            .child(
-                row()
-                    .gap(8.0)
-                    .align_center()
-                    .child(
-                        text(item.title)
-                            .font_size(13.5)
-                            .font_weight(600)
-                            .bind_text_color(move || theme.get().text),
-                    )
-                    .child(
-                        text(item.category)
-                            .font_size(11.5)
-                            .bind_text_color(move || theme.get().text_muted),
-                    ),
-            );
-        if let Some(sc) = item.shortcut {
-            row_view = row_view.child(kbd(theme, sc));
-        }
-        list = list.child(row_view);
-    }
-
-    list = list.child(
-        row()
-            .w_full()
-            .py(14.0)
-            .justify_center()
-            .visible_when(move || {
-                let q = query.get().trim().to_lowercase();
-                !q.is_empty()
-                    && !searchable
-                        .iter()
-                        .any(|(t, c)| t.contains(&q) || c.contains(&q))
-            })
-            .child(
-                text("No matching commands")
-                    .font_size(13.0)
-                    .bind_text_color(move || theme.get().text_muted),
-            ),
-    );
+    let search_bar = row()
+        .w_full()
+        .px(11.0)
+        .py(8.0)
+        .gap(9.0)
+        .rounded(8.0)
+        .align_center()
+        .bind_bg(move || theme.get().surface)
+        .bind_border(1.0, move || theme.get().border_subtle)
+        .child(icon_muted(theme, Icon::Search, 15.0))
+        .child(
+            text_input("Type a command, file, or category...")
+                .focus_handle(search_focus)
+                .flex_grow(1.0)
+                .font_size(13.5)
+                .aria_label("Command palette search")
+                .bind_text(move || query.get())
+                .bind_text_color(move || theme.get().text)
+                .bind_focus_ring(move || theme.get().focus_ring)
+                .on_text_change(move |txt| query.set(txt.to_owned()))
+                .on_key(move |key, _| match key {
+                    Key::ArrowDown => {
+                        let count = commands.with_untracked(|cmds| {
+                            filter_command_indices(cmds, &query.get_untracked()).len()
+                        });
+                        if count > 0 {
+                            selected.update(|s| *s = (*s + 1) % count);
+                        }
+                        true
+                    }
+                    Key::ArrowUp => {
+                        let count = commands.with_untracked(|cmds| {
+                            filter_command_indices(cmds, &query.get_untracked()).len()
+                        });
+                        if count > 0 {
+                            selected.update(|s| *s = (*s + count - 1) % count);
+                        }
+                        true
+                    }
+                    _ => false,
+                })
+                .on_submit(move |_| {
+                    let runner = commands.with_untracked(|cmds| {
+                        let matches = filter_command_indices(cmds, &query.get_untracked());
+                        let idx = selected
+                            .get_untracked()
+                            .min(matches.len().saturating_sub(1));
+                        matches.get(idx).map(|&ci| Rc::clone(&cmds[ci].on_run))
+                    });
+                    if let Some(cb) = runner {
+                        open.set(false);
+                        cb();
+                    }
+                }),
+        );
 
     modal_dialog(true, theme.get_untracked().scrim)
         .visible_when(move || open.get())
@@ -1061,14 +1150,14 @@ pub fn command_palette(theme: Theme, open: Signal<bool>, commands: Vec<CommandIt
             }
         })
         .on_dismiss(move || open.set(false))
-        .w(500.0)
-        .max_w(560.0)
-        .p(16.0)
-        .gap(12.0)
-        .rounded(16.0)
-        .shadow(28.0, 10.0, Color::BLACK.with_alpha(0.45))
+        .w(520.0)
+        .max_w(580.0)
+        .p(14.0)
+        .gap(10.0)
+        .rounded(12.0)
+        .shadow(30.0, 12.0, Color::BLACK.with_alpha(0.45))
         .bind_bg(move || theme.get().surface_elevated)
-        .bind_border(1.0, move || theme.get().border)
+        .bind_border(1.0, move || theme.get().border_subtle)
         .child(
             row()
                 .w_full()
@@ -1081,9 +1170,16 @@ pub fn command_palette(theme: Theme, open: Signal<bool>, commands: Vec<CommandIt
                         .text_wrap(TextWrap::Balance)
                         .bind_text_color(move || theme.get().text),
                 )
-                .child(kbd(theme, "Esc")),
+                .child(
+                    row()
+                        .gap(6.0)
+                        .align_center()
+                        .child(kbd(theme, "↑↓"))
+                        .child(kbd(theme, "Enter"))
+                        .child(kbd(theme, "Esc")),
+                ),
         )
-        .child(search_input(theme, "Type a command or category...", query))
+        .child(search_bar)
         .child(divider(theme, None))
         .child(list)
 }

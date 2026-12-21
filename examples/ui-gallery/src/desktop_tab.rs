@@ -248,6 +248,7 @@ pub fn build_desktop_and_rich_tab(theme: Theme, push_toast: &ToastFn) -> View {
                     min_second: 260.0,
                     default_first: 240.0,
                     handle_size: 8.0,
+                    ..SplitConfig::default()
                 },
                 left_tree,
                 right_table,

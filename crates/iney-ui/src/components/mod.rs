@@ -2,6 +2,7 @@
 //! into fast, accessible, reactive Rust UI primitives.
 
 pub mod buttons;
+pub mod code_editor;
 pub mod data_table;
 pub mod dnd;
 pub mod extras;
@@ -12,16 +13,20 @@ pub mod markdown;
 pub mod navigation;
 pub mod overlays;
 pub mod split;
+pub mod tab_bar;
 pub mod tree_view;
 
 pub use buttons::{
     ButtonSize, ButtonVariant, action_button, async_button, badge, button, icon_button,
+    tool_button, tool_button_toggle,
 };
+pub use code_editor::{CodeEditorConfig, CodeEditorState, code_editor, syntax_palette_for_theme};
 pub use data_table::{ColumnSort, DataTableState, TableColumn, data_table, data_table_async};
 pub use dnd::file_drop_zone;
 pub use extras::{
-    AvatarStatus, CommandItem, alert_banner, avatar, breadcrumb, chip, command_palette, divider,
-    kbd, number_stepper, pagination, rating, search_input, segmented_control, stat_card,
+    AvatarStatus, CommandItem, alert_banner, avatar, breadcrumb, chip, command_palette,
+    command_palette_dynamic, divider, kbd, number_stepper, pagination, rating, search_input,
+    segmented_control, stat_card,
 };
 pub use feedback::{
     ToastItem, ToastTone, progress, progress_ring, scroll_area, skeleton, skeleton_shimmer,
@@ -39,5 +44,8 @@ pub use navigation::{accordion_item, adaptive_split, card, navigation_drawer, ta
 pub use overlays::{
     MenuEntry, anchored_popover, confirm_dialog_async, dialog, menu, with_hover_card, with_tooltip,
 };
-pub use split::{SplitConfig, SplitOrientation, resizable_split};
-pub use tree_view::{FlatTreeRow, TreeDropHandler, TreeNode, TreeViewState, tree_view};
+pub use split::{SplitConfig, SplitOrientation, resizable_split, resizable_split_collapsible};
+pub use tab_bar::{TabDetachHandler, TabItem, tab_bar};
+pub use tree_view::{
+    FlatTreeRow, TreeDropHandler, TreeNode, TreeViewState, tree_view, tree_view_flat,
+};

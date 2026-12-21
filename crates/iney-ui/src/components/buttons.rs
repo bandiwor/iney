@@ -11,6 +11,7 @@ use iney_reactive::{AsyncAction, Signal, create_signal};
 use iney_runtime::{CancelHandle, spawn_local};
 use iney_text::TextWrap;
 
+use crate::icons::{Icon, icon_colored};
 use crate::theme::{Theme, ThemeTokens};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -143,6 +144,7 @@ pub fn button(
                 .font_size(font_sz)
                 .font_weight(600)
                 .text_wrap(TextWrap::NoWrap)
+                .trim_text_box()
                 .bind_text_color(move || variant.text_color(&theme.get())),
         )
 }
@@ -213,6 +215,7 @@ pub(crate) fn build_loading_button(
             .font_size(font_sz)
             .font_weight(600)
             .text_wrap(TextWrap::NoWrap)
+            .trim_text_box()
             .bind_text_color(move || variant.text_color(&theme.get())),
         )
 }
@@ -365,34 +368,148 @@ pub fn icon_button(
         )
 }
 
+/// Compact borderless ghost toolbar button rendering a crisp pure-vector [`Icon`].
+///
+/// Designed for titlebars, toolbars, and panel headers (no heavy borders at rest; border appears
+/// automatically in High Contrast mode; `28×28` visual target + `4px` `hit_slop` for ergonomic hits).
+pub fn tool_button(
+    theme: Theme,
+    kind: Icon,
+    accessible_label: impl Into<String>,
+    on_click: impl Fn() + 'static,
+) -> View {
+    let hovered = create_signal(false);
+    row()
+        .w(28.0)
+        .h(28.0)
+        .rounded(6.0)
+        .align_center()
+        .justify_center()
+        .hit_slop(Edges::all(4.0))
+        .cursor(CursorShape::Pointer)
+        .role(Role::Button)
+        .aria_label(accessible_label)
+        .bind_bg(move || Color::TRANSPARENT)
+        .bind_hover_bg(move || theme.get().surface_hover)
+        .bind_active_bg(move || theme.get().surface_active)
+        .bind_style_from(
+            move || {
+                let t = theme.get();
+                if t.high_contrast {
+                    (1.0, t.border)
+                } else {
+                    (0.0, Color::TRANSPARENT)
+                }
+            },
+            |(w, c), s| {
+                s.border_width = w;
+                s.border_color = c;
+            },
+        )
+        .bind_focus_ring(move || theme.get().focus_ring)
+        .on_hover(move |h| hovered.set(h))
+        .on_click(on_click)
+        .child(icon_colored(kind, 15.0, move || {
+            let t = theme.get();
+            if hovered.get() { t.text } else { t.text_muted }
+        }))
+}
+
+/// Toggleable ghost toolbar button rendering a pure-vector [`Icon`] with subtle active tint.
+pub fn tool_button_toggle(
+    theme: Theme,
+    kind: Icon,
+    accessible_label: impl Into<String>,
+    active: impl Fn() -> bool + 'static,
+    on_click: impl Fn() + 'static,
+) -> View {
+    let active_rc: Rc<dyn Fn() -> bool> = Rc::new(active);
+    let act_bg = Rc::clone(&active_rc);
+    let act_icon = active_rc;
+    let hovered = create_signal(false);
+    row()
+        .w(28.0)
+        .h(28.0)
+        .rounded(6.0)
+        .align_center()
+        .justify_center()
+        .hit_slop(Edges::all(4.0))
+        .cursor(CursorShape::Pointer)
+        .role(Role::Button)
+        .aria_label(accessible_label)
+        .bind_bg(move || {
+            let t = theme.get();
+            if act_bg() {
+                t.surface_elevated
+            } else {
+                Color::TRANSPARENT
+            }
+        })
+        .bind_hover_bg(move || theme.get().surface_hover)
+        .bind_active_bg(move || theme.get().surface_active)
+        .bind_style_from(
+            move || {
+                let t = theme.get();
+                if t.high_contrast {
+                    (1.0, t.border)
+                } else {
+                    (0.0, Color::TRANSPARENT)
+                }
+            },
+            |(w, c), s| {
+                s.border_width = w;
+                s.border_color = c;
+            },
+        )
+        .bind_focus_ring(move || theme.get().focus_ring)
+        .on_hover(move |h| hovered.set(h))
+        .on_click(on_click)
+        .child(icon_colored(kind, 15.0, move || {
+            let t = theme.get();
+            if act_icon() || hovered.get() {
+                t.text
+            } else {
+                t.text_muted.with_alpha(0.75)
+            }
+        }))
+}
+
 /// Compact semantic status pill / badge.
 pub fn badge(theme: Theme, label: impl Into<String>, accent: bool) -> View {
     row()
-        .px(8.0)
-        .py(3.0)
+        .px(7.0)
+        .py(2.5)
         .rounded(999.0)
         .align_center()
+        .justify_center()
         .bind_bg(move || {
             let t = theme.get();
             if accent {
-                t.accent.mix_oklab(t.surface_elevated, 0.72)
+                t.accent.mix_oklab(t.surface_elevated, 0.80)
             } else {
                 t.surface_elevated
             }
         })
-        .bind_border(1.0, move || {
-            let t = theme.get();
-            if accent {
-                t.accent.with_alpha(0.5)
-            } else {
-                t.border_subtle
-            }
-        })
+        .bind_style_from(
+            move || {
+                let t = theme.get();
+                if t.high_contrast {
+                    (1.0, if accent { t.accent } else { t.border })
+                } else {
+                    (0.0, Color::TRANSPARENT)
+                }
+            },
+            |(w, c), s| {
+                s.border_width = w;
+                s.border_color = c;
+            },
+        )
         .child(
             text(label)
                 .font_size(11.0)
                 .font_weight(600)
                 .text_wrap(TextWrap::NoWrap)
+                .trim_text_box()
                 .bind_text_color(move || {
                     let t = theme.get();
                     if accent { t.accent } else { t.text_muted }

@@ -14,11 +14,12 @@ pub use iney_core::headless::{
     SelectionState,
 };
 pub use iney_core::{
-    A11yAction, A11yTree, Align, AnchorPlacement, CanvasContext, Component, DisplayMode, DockNode,
-    DockTab, DockTree, DropZone, GridTrack, ImageFrame, Justify, Length, NodeId, Overflow, PaneId,
-    Role, Scene, SplitAxis, SplitId, View, canvas, col, context_provider, grid, image_canvas,
-    modal_dialog, popover, render_component, rich_text, row, scoped_view, scroll_x, scroll_y,
-    stack, text, text_input, text_reactive, virtual_list,
+    A11yAction, A11yTree, Align, AnchorPlacement, Brush, CanvasContext, Component, DisplayMode,
+    DockNode, DockTab, DockTree, DropZone, FocusHandle, GridTrack, ImageFrame, Justify, KeyContext,
+    KeyEvent, Length, LineCap, NodeId, Overflow, PaneId, PointerDownEvent, Role, Scene, SplitAxis,
+    SplitId, StrokeStyle, VectorPath, View, canvas, col, context_provider, dynamic_view, grid,
+    image_canvas, modal_dialog, popover, render_component, rich_text, row, scoped_view, scroll_x,
+    scroll_y, stack, text, text_input, text_reactive, virtual_list,
 };
 
 pub use iney_math::{Color, Corners, Edges, Point, Rect, Size, Transform2D, Vec2};
@@ -29,13 +30,22 @@ pub use iney_reactive::{
     current_scope, dispose_scope, on_cleanup, provide_context, try_use_context, untrack,
     use_context, with_scope,
 };
+pub use iney_text::{
+    CodeDocument, Cursor, Diagnostic, DiagnosticSeverity, MoveDir, SyntaxKind, SyntaxLanguage,
+    SyntaxPalette,
+};
 
 #[cfg(feature = "ui")]
 pub use crate::app::ToastController;
 #[cfg(feature = "ui")]
 pub use iney_ui::{
-    ButtonSize, ButtonVariant, Theme, ThemeMode, ThemeTokens, ToastItem, ToastTone, badge, button,
-    card, checkbox, divider, icon_button, kbd, progress, slider, switch, titlebar,
+    ButtonSize, ButtonVariant, CodeEditorConfig, CodeEditorState, CommandItem, Icon, SplitConfig,
+    SplitOrientation, TabDetachHandler, TabItem, Theme, ThemeMode, ThemeTokens, ToastItem,
+    ToastTone, TreeNode, TreeViewState, badge, breadcrumb, button, card, checkbox, code_editor,
+    command_palette, command_palette_dynamic, divider, icon, icon_button, icon_colored, icon_muted,
+    icon_reactive, kbd, progress, resizable_split, resizable_split_collapsible, search_input,
+    slider, switch, syntax_palette_for_theme, tab_bar, titlebar, tool_button, tool_button_toggle,
+    tree_view, tree_view_flat,
 };
 
 #[cfg(all(feature = "dsl", feature = "i18n"))]

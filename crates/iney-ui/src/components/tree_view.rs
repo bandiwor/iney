@@ -12,6 +12,7 @@ use iney_platform::{CursorShape, Key};
 use iney_reactive::{Signal, batch, create_effect, create_signal};
 use iney_text::TextWrap;
 
+use crate::icons::{Icon, icon_colored, icon_muted};
 use crate::theme::Theme;
 
 /// Hierarchical node displayed inside a [`tree_view`].
@@ -20,6 +21,7 @@ pub struct TreeNode {
     pub id: String,
     pub label: String,
     pub icon: Option<String>,
+    pub vector_icon: Option<Icon>,
     pub badge: Option<String>,
     pub children: Vec<Self>,
 }
@@ -30,6 +32,7 @@ impl TreeNode {
             id: id.into(),
             label: label.into(),
             icon: None,
+            vector_icon: None,
             badge: None,
             children: Vec::new(),
         }
@@ -40,6 +43,7 @@ impl TreeNode {
             id: id.into(),
             label: label.into(),
             icon: None,
+            vector_icon: None,
             badge: None,
             children,
         }
@@ -47,6 +51,11 @@ impl TreeNode {
 
     pub fn icon(mut self, icon: impl Into<String>) -> Self {
         self.icon = Some(icon.into());
+        self
+    }
+
+    pub const fn vector_icon(mut self, icon: Icon) -> Self {
+        self.vector_icon = Some(icon);
         self
     }
 
@@ -63,6 +72,7 @@ pub struct FlatTreeRow {
     pub parent_id: Option<String>,
     pub label: String,
     pub icon: Option<String>,
+    pub vector_icon: Option<Icon>,
     pub badge: Option<String>,
     pub depth: usize,
     pub has_children: bool,
@@ -157,6 +167,7 @@ fn flatten_rec(
             parent_id: parent_id.map(str::to_owned),
             label: n.label.clone(),
             icon: n.icon.clone(),
+            vector_icon: n.vector_icon,
             badge: n.badge.clone(),
             depth,
             has_children,
@@ -180,6 +191,30 @@ pub fn tree_view(
     state: TreeViewState,
     on_select: impl Fn(&str) + 'static,
     on_drop_into: Option<TreeDropHandler>,
+) -> View {
+    build_tree_view(theme, roots, state, on_select, on_drop_into, true)
+}
+
+/// Borderless docked variant of [`tree_view`] designed for IDE sidebars and navigation rails
+/// without nested card outlines.
+pub fn tree_view_flat(
+    theme: Theme,
+    roots: Signal<Vec<TreeNode>>,
+    state: TreeViewState,
+    on_select: impl Fn(&str) + 'static,
+    on_drop_into: Option<TreeDropHandler>,
+) -> View {
+    build_tree_view(theme, roots, state, on_select, on_drop_into, false)
+}
+
+#[allow(clippy::too_many_lines)]
+fn build_tree_view(
+    theme: Theme,
+    roots: Signal<Vec<TreeNode>>,
+    state: TreeViewState,
+    on_select: impl Fn(&str) + 'static,
+    on_drop_into: Option<TreeDropHandler>,
+    framed: bool,
 ) -> View {
     let flat_rows = create_signal(Arc::new(Vec::<FlatTreeRow>::new()));
     let flat_count = create_signal(0_usize);
@@ -208,19 +243,20 @@ pub fn tree_view(
     let st_item = state.clone();
     let sel_item_cb = Rc::clone(&on_sel_rc);
 
-    let list = virtual_list(initial_len, 30.0, false, move |idx| {
+    let list = virtual_list(initial_len, 28.0, false, move |idx| {
         let rows = flat_rows.get_untracked();
         let Some(entry) = rows.get(idx).cloned() else {
-            return row().w_full().h(30.0);
+            return row().w_full().h(28.0);
         };
         let row_id = entry.id.clone();
         let row_id_sel = entry.id.clone();
+        let row_id_bar = entry.id.clone();
+        let row_id_ico = entry.id.clone();
         let row_id_click = entry.id.clone();
         let row_id_chev = entry.id.clone();
         let label = entry.label.clone();
         let has_children = entry.has_children;
         let is_expanded = entry.is_expanded;
-        let indent = 8.0 + (entry.depth as f32) * 16.0;
 
         let st_click = st_item.clone();
         let st_chev = st_item.clone();
@@ -228,10 +264,14 @@ pub fn tree_view(
         let sel_sig = st_item.selected;
 
         let chevron = if has_children {
-            let glyph = if is_expanded { "▾" } else { "▸" };
+            let chev_kind = if is_expanded {
+                Icon::ChevronDown
+            } else {
+                Icon::ChevronRight
+            };
             row()
-                .w(20.0)
-                .h(20.0)
+                .w(18.0)
+                .h(18.0)
                 .rounded(4.0)
                 .align_center()
                 .justify_center()
@@ -239,21 +279,26 @@ pub fn tree_view(
                 .aria_label(if is_expanded { "Collapse" } else { "Expand" })
                 .bind_hover_bg(move || theme.get().surface_active)
                 .on_click(move || st_chev.toggle(&row_id_chev))
-                .child(
-                    text(glyph)
-                        .font_size(12.0)
-                        .trim_text_box()
-                        .bind_text_color(move || theme.get().text_muted),
-                )
+                .child(icon_muted(theme, chev_kind, 11.5))
         } else {
-            row().w(20.0).h(20.0)
+            row().w(18.0).h(18.0)
         };
+
+        let depth_indent = (entry.depth as f32) * 14.0;
+        let active_bar = row().w(2.0).h(14.0).rounded(1.0).bind_bg(move || {
+            let t = theme.get();
+            if sel_sig.get().as_deref() == Some(row_id_bar.as_str()) {
+                t.accent
+            } else {
+                Color::TRANSPARENT
+            }
+        });
 
         let mut item = row()
             .w_full()
-            .h(30.0)
-            .padding(Edges::new(0.0, 8.0, 0.0, indent))
-            .gap(6.0)
+            .h(28.0)
+            .padding(Edges::new(0.0, 8.0, 0.0, 4.0))
+            .gap(5.0)
             .align_center()
             .rounded(6.0)
             .cursor(CursorShape::Pointer)
@@ -262,7 +307,12 @@ pub fn tree_view(
             .bind_bg(move || {
                 let t = theme.get();
                 if sel_sig.get().as_deref() == Some(row_id_sel.as_str()) {
-                    t.accent.with_alpha(0.20)
+                    t.accent
+                        .with_alpha(if t.scheme == iney_platform::ColorScheme::Dark {
+                            0.13
+                        } else {
+                            0.10
+                        })
                 } else {
                     Color::TRANSPARENT
                 }
@@ -273,12 +323,31 @@ pub fn tree_view(
                 sel_cb(&row_id_click);
             })
             .focusable(false)
-            .child(chevron);
+            .child(active_bar);
+        if depth_indent > 0.5 {
+            item = item.child(row().w(depth_indent).h(1.0));
+        }
+        item = item.child(chevron);
 
-        if let Some(icon) = entry.icon {
+        if let Some(vico) = entry.vector_icon {
+            let resolved_icon = match (vico, has_children, is_expanded) {
+                (Icon::Folder, true, true) => Icon::FolderOpen,
+                _ => vico,
+            };
+            item = item.child(icon_colored(resolved_icon, 14.0, move || {
+                let t = theme.get();
+                if sel_sig.get().as_deref() == Some(row_id_ico.as_str()) {
+                    t.accent
+                } else if has_children {
+                    t.text_muted
+                } else {
+                    t.accent.mix_oklab(t.text_muted, 0.35)
+                }
+            }));
+        } else if let Some(icon) = entry.icon {
             item = item.child(
                 text(icon)
-                    .font_size(13.0)
+                    .font_size(12.5)
                     .text_wrap(TextWrap::NoWrap)
                     .trim_text_box()
                     .bind_text_color(move || theme.get().accent),
@@ -290,35 +359,28 @@ pub fn tree_view(
             text(label.clone())
                 .flex_grow(1.0)
                 .min_w(0.0)
-                .font_size(13.0)
-                .font_weight(if has_children { 600 } else { 450 })
+                .font_size(12.5)
+                .font_weight(if has_children { 580 } else { 450 })
                 .text_wrap(TextWrap::NoWrap)
                 .trim_text_box()
                 .bind_text_color(move || {
                     let t = theme.get();
-                    if sel_sig.get().as_deref() == Some(id_text_col.as_str()) {
-                        t.accent
-                    } else {
+                    if has_children || sel_sig.get().as_deref() == Some(id_text_col.as_str()) {
                         t.text
+                    } else {
+                        t.text.mix_oklab(t.text_muted, 0.18)
                     }
                 }),
         );
 
         if let Some(badge_txt) = entry.badge {
             item = item.child(
-                row()
-                    .px(6.0)
-                    .py(2.0)
-                    .rounded(6.0)
-                    .bind_bg(move || theme.get().surface_elevated)
-                    .child(
-                        text(badge_txt)
-                            .font_size(10.5)
-                            .font_weight(600)
-                            .text_wrap(TextWrap::NoWrap)
-                            .trim_text_box()
-                            .bind_text_color(move || theme.get().text_muted),
-                    ),
+                text(badge_txt)
+                    .font_size(10.5)
+                    .font_family("monospace")
+                    .text_wrap(TextWrap::NoWrap)
+                    .trim_text_box()
+                    .bind_text_color(move || theme.get().text_muted.with_alpha(0.68)),
             );
         }
 
@@ -340,23 +402,32 @@ pub fn tree_view(
     })
     .w_full()
     .flex_grow(1.0)
+    .gap(1.0)
     .bind_virtual_count(flat_count.read_only())
     .bind_virtual_refresh(version)
     .bind_virtual_scroll_to(scroll_target);
 
     let st_key = state;
     let cb_key = on_sel_rc;
-    col()
+    let mut container = col()
         .w_full()
         .h_full()
-        .p(6.0)
+        .padding(if framed {
+            Edges::all(6.0)
+        } else {
+            Edges::new(4.0, 6.0, 6.0, 4.0)
+        })
         .role(Role::Tree)
         .aria_label("Tree view")
         .focusable(true)
-        .rounded(theme.get_untracked().radius_md)
         .bind_bg(move || theme.get().surface)
-        .bind_border(1.0, move || theme.get().border_subtle)
-        .clip()
+        .clip();
+    if framed {
+        container = container
+            .rounded(theme.get_untracked().radius_md)
+            .bind_border(1.0, move || theme.get().border_subtle);
+    }
+    container
         .on_key(move |key, _| {
             let rows = flat_rows.get_untracked();
             if rows.is_empty() {

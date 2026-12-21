@@ -4,6 +4,7 @@
 
 use std::ops::{Deref, DerefMut};
 
+use iney_core::app::WindowManager;
 use iney_core::scene::NodeContent;
 pub use iney_core::{HeadlessApp, has_active_animations, reset_animations};
 use iney_core::{NodeId, Role};
@@ -11,6 +12,7 @@ use iney_core::{NodeId, Role};
 use iney_i18n::{AuditReport, I18n, LocaleId};
 use iney_math::Point;
 use iney_platform::WindowId;
+use iney_reactive::{ScopeId, try_use_context, use_context, with_scope};
 #[cfg(feature = "router")]
 use iney_router::Router;
 #[cfg(feature = "storage")]
@@ -25,6 +27,8 @@ use iney_ui::Theme;
 /// the application's configured subsystems (`theme`, `i18n`, `router`, `storage`).
 pub struct TestApp {
     inner: HeadlessApp,
+    root_scope: ScopeId,
+    windows: WindowManager,
     #[cfg(feature = "ui")]
     theme: Option<Theme>,
     #[cfg(feature = "i18n")]
@@ -60,8 +64,11 @@ impl DerefMut for TestApp {
 }
 
 impl TestApp {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) const fn from_parts(
         inner: HeadlessApp,
+        root_scope: ScopeId,
+        windows: WindowManager,
         #[cfg(feature = "ui")] theme: Option<Theme>,
         #[cfg(feature = "i18n")] i18n: Option<I18n>,
         #[cfg(feature = "router")] router: Option<Router>,
@@ -69,6 +76,8 @@ impl TestApp {
     ) -> Self {
         Self {
             inner,
+            root_scope,
+            windows,
             #[cfg(feature = "ui")]
             theme,
             #[cfg(feature = "i18n")]
@@ -83,6 +92,22 @@ impl TestApp {
     /// Consumes this wrapper and returns the underlying [`HeadlessApp`].
     pub fn into_inner(self) -> HeadlessApp {
         self.inner
+    }
+
+    /// Returns the shared [`WindowManager`] for inspecting/driving multi-window commands.
+    pub fn windows(&self) -> WindowManager {
+        self.windows.clone()
+    }
+
+    /// Looks up a typed service provided via `.provide(...)` or `.provide_with(...)` in the app's
+    /// root reactive scope.
+    pub fn use_context<T: Clone + 'static>(&self) -> T {
+        with_scope(self.root_scope, use_context::<T>)
+    }
+
+    /// Fallible lookup for a typed service provided in the app's root reactive scope.
+    pub fn try_use_context<T: Clone + 'static>(&self) -> Option<T> {
+        with_scope(self.root_scope, try_use_context::<T>)
     }
 
     #[cfg(feature = "ui")]
