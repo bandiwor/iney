@@ -18,11 +18,11 @@ mod tests;
 use std::cell::Cell;
 use std::rc::Rc;
 
-use iney_core::{SpringConfig, View, modal_dialog, scoped_view, use_entry_spring};
+use iney_core::{SpringConfig, View, modal_dialog, row, scoped_view, use_entry_spring};
 use iney_math::{Color, Transform2D};
+use iney_platform::Key;
 use iney_reactive::{Signal, create_effect};
 
-use crate::components::extras::divider;
 use crate::theme::Theme;
 
 pub use model::{
@@ -32,7 +32,7 @@ pub use model::{
 };
 pub use state::FileDialogState;
 
-/// Flexible top-layer File & Folder Picker modal dialog.
+/// Flexible top-layer File & Folder Picker modal dialog styled in a modern IDE aesthetic.
 ///
 /// Pass a reactive `Signal<FileDialogConfig>` so a single mounted dialog can dynamically switch
 /// modes (Single/Multiple Files, Single/Multiple Folders, Mixed, Save) and filters each time `open`
@@ -102,9 +102,7 @@ pub fn file_dialog(
             })
         };
 
-        let header = chrome::build_header(theme, &state, Rc::clone(&emit_cancel));
-        let nav_bar = chrome::build_nav_bar(theme, &state);
-        let breadcrumb_bar = chrome::build_breadcrumb_bar(theme, &state);
+        let top_bar = chrome::build_top_bar(theme, &state, Rc::clone(&emit_result));
         let new_folder_bar = chrome::build_new_folder_bar(theme, &state);
         let error_bar = chrome::build_error_bar(theme, &state);
         let body = list::build_body(theme, &state, Rc::clone(&emit_result));
@@ -116,6 +114,9 @@ pub fn file_dialog(
             Rc::clone(&emit_cancel),
             Rc::clone(&emit_result),
         );
+
+        let st_sc = state.clone();
+        let emit_sc = Rc::clone(&emit_result);
 
         modal_dialog(true, theme.get_untracked().scrim)
             .visible_when(move || open.get())
@@ -134,23 +135,72 @@ pub fn file_dialog(
                 }
             })
             .on_dismiss(move || emit_cancel())
-            .w(820.0)
-            .max_w(900.0)
-            .p(16.0)
+            .on_shortcut(move |key, mods| match key {
+                Key::Escape => {
+                    if st_sc.new_folder_open.get_untracked() {
+                        st_sc.new_folder_open.set(false);
+                        st_sc.new_folder_name.set(String::new());
+                        true
+                    } else if !st_sc.selected.with_untracked(Vec::is_empty) {
+                        st_sc.clear_selection();
+                        true
+                    } else if st_sc.search_open.get_untracked() {
+                        st_sc.close_search();
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Key::Character('a' | 'A') if mods.ctrl && !mods.alt => {
+                    if st_sc.config.get_untracked().mode.allows_multiple() {
+                        st_sc.select_all_visible();
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Key::Character('f' | 'F') if mods.ctrl && !mods.alt => {
+                    st_sc.open_search();
+                    true
+                }
+                Key::Character('h' | 'H') if mods.ctrl && !mods.alt => {
+                    st_sc.toggle_hidden();
+                    true
+                }
+                Key::Enter if !mods.ctrl && !mods.alt => {
+                    if let Some(res) = st_sc.try_confirm() {
+                        emit_sc(res);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Key::Backspace if !mods.ctrl && !mods.alt => {
+                    st_sc.go_up_async();
+                    true
+                }
+                _ => false,
+            })
+            .w(840.0)
+            .max_w(920.0)
+            .p(12.0)
             .gap(10.0)
-            .rounded(16.0)
-            .shadow(28.0, 10.0, Color::BLACK.with_alpha(0.45))
-            .bind_bg(move || theme.get().surface_elevated)
+            .rounded(12.0)
+            .shadow(32.0, 12.0, Color::BLACK.with_alpha(0.50))
+            .bind_bg(move || theme.get().surface)
             .bind_border(1.0, move || theme.get().border)
-            .child(header)
-            .child(nav_bar)
-            .child(breadcrumb_bar)
+            .child(top_bar)
             .child(new_folder_bar)
             .child(error_bar)
             .child(body)
             .child(save_bar)
             .child(filter_bar)
-            .child(divider(theme, None))
+            .child(
+                row()
+                    .w_full()
+                    .h(1.0)
+                    .bind_bg(move || theme.get().border_subtle.with_alpha(0.75)),
+            )
             .child(footer_bar)
     })
 }

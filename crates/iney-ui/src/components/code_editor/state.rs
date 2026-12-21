@@ -631,9 +631,16 @@ impl CodeEditorState {
             }
             Key::Backspace if !mods.alt && !cfg.read_only => {
                 if mods.ctrl {
-                    self.doc.borrow_mut().move_cursors(MoveDir::WordLeft, true);
+                    let mut doc = self.doc.borrow_mut();
+                    doc.move_cursors(MoveDir::WordLeft, true);
+                    doc.backspace_all();
+                } else if self.language.get_untracked().uses_smart_indent_backspace()
+                    && cfg.tab_spaces > 1
+                {
+                    self.doc.borrow_mut().backspace_indent_aware(cfg.tab_spaces);
+                } else {
+                    self.doc.borrow_mut().backspace_all();
                 }
-                self.doc.borrow_mut().backspace_all();
                 self.after_content_mutation(true);
                 true
             }

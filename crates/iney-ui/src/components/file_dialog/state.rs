@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use iney_core::FocusHandle;
 use iney_reactive::{Signal, batch, create_signal, on_cleanup};
 use iney_runtime::{CancelHandle, spawn_blocking, spawn_local};
 
@@ -29,12 +30,15 @@ pub struct FileDialogState {
     pub focused_index: Signal<Option<usize>>,
     pub active_filter_idx: Signal<usize>,
     pub search_query: Signal<String>,
+    pub search_open: Signal<bool>,
+    pub search_focus: FocusHandle,
     pub show_hidden: Signal<bool>,
     pub sort_key: Signal<FileSortKey>,
     pub sort_order: Signal<SortOrder>,
     pub save_filename: Signal<String>,
     pub new_folder_open: Signal<bool>,
     pub new_folder_name: Signal<String>,
+    pub new_folder_focus: FocusHandle,
     pub error_message: Signal<Option<String>>,
     pub quick_places: Signal<Vec<QuickPlace>>,
     pub history_back_len: Signal<usize>,
@@ -97,12 +101,15 @@ impl FileDialogState {
             focused_index: create_signal(None),
             active_filter_idx: create_signal(init_filter),
             search_query: create_signal(String::new()),
+            search_open: create_signal(false),
+            search_focus: FocusHandle::new(),
             show_hidden: create_signal(cfg.show_hidden),
             sort_key: create_signal(FileSortKey::Name),
             sort_order: create_signal(SortOrder::Asc),
             save_filename: create_signal(cfg.default_file_name),
             new_folder_open: create_signal(false),
             new_folder_name: create_signal(String::new()),
+            new_folder_focus: FocusHandle::new(),
             error_message: create_signal(None),
             quick_places: create_signal(places),
             history_back_len: create_signal(0_usize),
@@ -136,6 +143,7 @@ impl FileDialogState {
             self.focused_index.set(None);
             self.active_filter_idx.set(init_filter);
             self.search_query.set(String::new());
+            self.search_open.set(false);
             self.show_hidden.set(cfg.show_hidden);
             self.save_filename.set(cfg.default_file_name.clone());
             self.new_folder_open.set(false);
@@ -299,6 +307,7 @@ impl FileDialogState {
             }
             self.error_message.set(None);
             self.search_query.set(String::new());
+            self.search_open.set(false);
             self.new_folder_open.set(false);
             self.current_dir.set(target_dir);
         });
@@ -432,6 +441,20 @@ impl FileDialogState {
     pub fn toggle_hidden(&self) {
         self.show_hidden.update(|v| *v = !*v);
         self.recompute_filtered();
+    }
+
+    /// Expands the inline search box and moves keyboard focus directly into it (`Ctrl+F`).
+    pub fn open_search(&self) {
+        self.search_open.set(true);
+        self.search_focus.focus();
+    }
+
+    /// Clears the live filter query and collapses the search box back to an icon button.
+    pub fn close_search(&self) {
+        batch(|| {
+            self.search_query.set(String::new());
+            self.search_open.set(false);
+        });
     }
 
     /// Returns whether `entry` is eligible to be selected in the active `FileSelectionMode`.
@@ -612,20 +635,23 @@ impl FileDialogState {
 
     /// Returns `true` if confirming right now produces a valid non-empty selection.
     pub fn can_confirm(&self) -> bool {
-        let mode = self.config.get().mode;
-        match mode {
+        let cfg = self.config.get();
+        match cfg.mode {
             FileSelectionMode::SaveFile => self.resolved_save_path().is_some(),
             FileSelectionMode::SingleFolder => true, // picks selected folder OR current directory
             FileSelectionMode::SingleFile
             | FileSelectionMode::MultipleFiles
             | FileSelectionMode::MultipleFolders
-            | FileSelectionMode::FilesAndFolders => !self.selected.get().is_empty(),
+            | FileSelectionMode::FilesAndFolders => {
+                cfg.allow_empty_dir_confirm || !self.selected.get().is_empty()
+            }
         }
     }
 
     /// Validates and builds [`FileDialogResult::Selected`] if current selection is valid.
     pub fn try_confirm(&self) -> Option<FileDialogResult> {
-        let mode = self.config.get_untracked().mode;
+        let cfg = self.config.get_untracked();
+        let mode = cfg.mode;
         match mode {
             FileSelectionMode::SaveFile => {
                 let target = self.resolved_save_path()?;
@@ -654,6 +680,17 @@ impl FileDialogState {
             FileSelectionMode::SingleFile | FileSelectionMode::MultipleFiles => {
                 let sel = self.selected.get_untracked();
                 if sel.is_empty() {
+                    if cfg.allow_empty_dir_confirm {
+                        let dir = self.current_dir.get_untracked();
+                        if !dir.is_dir() {
+                            self.error_message.set(Some(format!(
+                                "Folder is no longer accessible: {}",
+                                dir.display()
+                            )));
+                            return None;
+                        }
+                        return Some(FileDialogResult::Selected(vec![dir]));
+                    }
                     return None;
                 }
                 if let Some(missing) = sel.iter().find(|p| !p.is_file()) {
@@ -668,6 +705,17 @@ impl FileDialogState {
             FileSelectionMode::MultipleFolders => {
                 let sel = self.selected.get_untracked();
                 if sel.is_empty() {
+                    if cfg.allow_empty_dir_confirm {
+                        let dir = self.current_dir.get_untracked();
+                        if !dir.is_dir() {
+                            self.error_message.set(Some(format!(
+                                "Folder is no longer accessible: {}",
+                                dir.display()
+                            )));
+                            return None;
+                        }
+                        return Some(FileDialogResult::Selected(vec![dir]));
+                    }
                     return None;
                 }
                 if let Some(missing) = sel.iter().find(|p| !p.is_dir()) {
@@ -682,6 +730,17 @@ impl FileDialogState {
             FileSelectionMode::FilesAndFolders => {
                 let sel = self.selected.get_untracked();
                 if sel.is_empty() {
+                    if cfg.allow_empty_dir_confirm {
+                        let dir = self.current_dir.get_untracked();
+                        if !dir.is_dir() {
+                            self.error_message.set(Some(format!(
+                                "Folder is no longer accessible: {}",
+                                dir.display()
+                            )));
+                            return None;
+                        }
+                        return Some(FileDialogResult::Selected(vec![dir]));
+                    }
                     return None;
                 }
                 if let Some(missing) = sel.iter().find(|p| !p.exists()) {

@@ -643,3 +643,183 @@ fn file_dialog_keeps_confirm_footer_full_height_in_short_680x480_window() {
         "file_dialog confirm button must keep full height inside 680x480 window, got {confirm_rect:?}"
     );
 }
+
+#[test]
+fn file_dialog_modern_ide_shortcuts_collapsible_search_hidden_toggle_and_empty_dir_confirm() {
+    use iney_platform::{Key, Modifiers};
+
+    let tree = TempTree::new("modern-ide-dialog");
+    reset_runtime();
+    reset_animations();
+
+    let captured: Rc<RefCell<Option<FileDialogResult>>> = Rc::new(RefCell::new(None));
+    let captured_cb = Rc::clone(&captured);
+    let dir = tree.path().to_path_buf();
+    let open = create_signal(true);
+    let cfg = create_signal(
+        FileDialogConfig::new(FileSelectionMode::MultipleFiles)
+            .initial_dir(dir.clone())
+            .place("Workspace", dir.clone())
+            .allow_empty_dir_confirm(true),
+    );
+
+    let mut app = HeadlessApp::new(980, 620, 1.0, ThemeTokens::dark(false).bg, move |_, _| {
+        let theme = Theme::new(ThemeTokens::dark_with_hue(255.0, false));
+        let cb = Rc::clone(&captured_cb);
+        col()
+            .w_full()
+            .h_full()
+            .bind_bg(move || theme.get().bg)
+            .child(file_dialog(theme, cfg, open, move |res| {
+                *cb.borrow_mut() = Some(res);
+            }))
+    });
+
+    for _ in 0..30 {
+        app.step_animations(1.0 / 60.0);
+    }
+    app.render_frame().expect("initial modern dialog frame");
+
+    // 1. No title header close button, no Select All / Clear buttons, no single-filter clutter,
+    //    and search input starts collapsed into its icon button.
+    let visible_button_labels: Vec<String> = app
+        .scene()
+        .iter_nodes()
+        .filter(|(id, n)| {
+            n.is_visible()
+                && n.semantics.role == Role::Button
+                && !app.scene().node_rect(*id).is_empty()
+        })
+        .filter_map(|(_, n)| n.semantics.label().map(str::to_owned))
+        .collect();
+    assert!(
+        !visible_button_labels
+            .iter()
+            .any(|l| l == "Cancel file dialog")
+    );
+    assert!(!visible_button_labels.iter().any(|l| l == "Select All"));
+    assert!(!visible_button_labels.iter().any(|l| l == "Clear"));
+    assert!(visible_button_labels.iter().any(|l| l == "Open search"));
+
+    // Confirm button is ACTIVE (opacity == 1.0) even with empty selection because current_dir is valid!
+    let confirm_id = app
+        .scene()
+        .iter_nodes()
+        .find(|(_, n)| n.is_visible() && n.semantics.label() == Some("Confirm file selection"))
+        .map(|(id, _)| id)
+        .expect("confirm button");
+    assert!(
+        (app.scene()
+            .node(confirm_id)
+            .expect("confirm node")
+            .style
+            .opacity
+            - 1.0)
+            .abs()
+            < 0.01,
+        "Open button must be active when empty selection confirms current folder"
+    );
+
+    // 2. Ctrl+H toggles hidden files on (showing `.hidden_env`), Ctrl+F opens & focuses search!
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Modifiers::default()
+    };
+    app.press_key(Key::Character('h'), ctrl, None);
+    app.render_frame().expect("after Ctrl+H");
+    assert!(
+        app.scene().iter_nodes().any(|(_, n)| {
+            n.is_visible()
+                && n.semantics.role == Role::ListItem
+                && n.semantics.label() == Some("File .hidden_env")
+        }),
+        "Ctrl+H must reveal hidden dotfiles"
+    );
+
+    app.press_key(Key::Character('f'), ctrl, None);
+    app.render_frame().expect("after Ctrl+F");
+    let focused_label = app
+        .scene()
+        .focused_node()
+        .and_then(|fid| app.scene().node(fid)?.semantics.label().map(str::to_owned));
+    assert_eq!(
+        focused_label.as_deref(),
+        Some("Search"),
+        "Ctrl+F must expand and focus the search input"
+    );
+
+    if let Ok(preview_dir) = std::env::var("INEY_PREVIEW_DIR") {
+        let _ = fs::create_dir_all(&preview_dir);
+        let _ = app.save_png(format!("{preview_dir}/file_dialog_search_expanded.png"));
+    }
+
+    // First Esc collapses the expanded search box without closing the dialog!
+    app.press_key(Key::Escape, Modifiers::default(), None);
+    app.render_frame().expect("Esc collapses search");
+    assert!(
+        open.get_untracked(),
+        "Esc with search open must not close dialog"
+    );
+
+    // 3. Ctrl+A selects all visible files; Esc clears selection WITHOUT closing; next Esc closes!
+    app.scene_mut().set_focus(None, false);
+    app.press_key(Key::Character('a'), ctrl, None);
+    app.render_frame().expect("after Ctrl+A");
+    assert!(
+        app.scene().iter_nodes().any(|(_, n)| {
+            n.is_visible()
+                && matches!(
+                    &n.content,
+                    iney_core::scene::NodeContent::Text(t) if t.text.starts_with("Open (")
+                )
+        }),
+        "Ctrl+A must select all visible files"
+    );
+
+    app.press_key(Key::Escape, Modifiers::default(), None);
+    app.render_frame().expect("first Esc clears selection");
+    assert!(
+        open.get_untracked(),
+        "Esc with active selection must clear selection rather than closing dialog"
+    );
+    assert!(
+        !app.scene().iter_nodes().any(|(_, n)| {
+            n.is_visible()
+                && matches!(
+                    &n.content,
+                    iney_core::scene::NodeContent::Text(t) if t.text.starts_with("Open (")
+                )
+        }),
+        "selection count must be cleared after first Esc"
+    );
+
+    // 4. Enter with nothing selected opens the current directory directly!
+    app.press_key(Key::Enter, Modifiers::default(), None);
+    app.render_frame().expect("Enter opens current dir");
+    assert!(!open.get_untracked());
+    assert_eq!(
+        *captured.borrow(),
+        Some(FileDialogResult::Selected(vec![dir.clone()]))
+    );
+
+    // 5. Reopen in SingleFolder (Open Workspace) mode: NO `Open ▸` row buttons on folders,
+    //    and Esc with empty selection closes immediately!
+    *captured.borrow_mut() = None;
+    cfg.set(FileDialogConfig::new(FileSelectionMode::SingleFolder).initial_dir(dir));
+    open.set(true);
+    app.render_frame().expect("reopen SingleFolder");
+    assert!(
+        !app.scene().iter_nodes().any(|(_, n)| {
+            n.is_visible()
+                && n.semantics
+                    .label()
+                    .is_some_and(|l| l.starts_with("Open folder "))
+        }),
+        "SingleFolder (Open Workspace) dialog must not render per-row Open buttons"
+    );
+
+    app.press_key(Key::Escape, Modifiers::default(), None);
+    app.render_frame().expect("Esc closes when empty");
+    assert!(!open.get_untracked());
+    assert_eq!(*captured.borrow(), Some(FileDialogResult::Cancelled));
+}

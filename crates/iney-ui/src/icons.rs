@@ -28,8 +28,13 @@ pub enum Icon {
     ChevronRight,
     ChevronDown,
     ChevronLeft,
+    ArrowLeft,
+    ArrowRight,
     ArrowUp,
     ArrowDown,
+    Refresh,
+    Eye,
+    EyeOff,
     Replace,
     Sun,
     Moon,
@@ -41,6 +46,11 @@ pub enum Icon {
     Check,
     Folder,
     FolderOpen,
+    FolderPlus,
+    Home,
+    Download,
+    Image,
+    File,
     FileCode,
     FileRust,
     FileDiamond,
@@ -239,6 +249,16 @@ fn paint_icon(ctx: &mut CanvasContext<'_>, kind: Icon, color: Color) {
             path.add_polyline(&[pt(10.0, 4.0), pt(6.0, 8.0), pt(10.0, 12.0)]);
             ctx.stroke_path(&path, color, stroke);
         }
+        Icon::ArrowLeft => {
+            ctx.draw_line(pt(12.6, 8.0), pt(3.6, 8.0), stroke.width, color);
+            path.add_polyline(&[pt(7.0, 4.4), pt(3.4, 8.0), pt(7.0, 11.6)]);
+            ctx.stroke_path(&path, color, stroke);
+        }
+        Icon::ArrowRight => {
+            ctx.draw_line(pt(3.4, 8.0), pt(12.4, 8.0), stroke.width, color);
+            path.add_polyline(&[pt(9.0, 4.4), pt(12.6, 8.0), pt(9.0, 11.6)]);
+            ctx.stroke_path(&path, color, stroke);
+        }
         Icon::ArrowUp => {
             ctx.draw_line(pt(8.0, 12.6), pt(8.0, 3.6), stroke.width, color);
             path.add_polyline(&[pt(4.4, 7.0), pt(8.0, 3.4), pt(11.6, 7.0)]);
@@ -248,6 +268,67 @@ fn paint_icon(ctx: &mut CanvasContext<'_>, kind: Icon, color: Color) {
             ctx.draw_line(pt(8.0, 3.4), pt(8.0, 12.4), stroke.width, color);
             path.add_polyline(&[pt(4.4, 9.0), pt(8.0, 12.6), pt(11.6, 9.0)]);
             ctx.stroke_path(&path, color, stroke);
+        }
+        Icon::Refresh => {
+            // 290° clockwise arc + arrowhead on top-right.
+            let steps = 18;
+            let start_ang = -0.35_f32;
+            let sweep = 4.95_f32;
+            for i in 0..=steps {
+                let ang = start_ang + sweep * (i as f32 / steps as f32);
+                let (sn, cs) = ang.sin_cos();
+                let p = pt(8.0 + cs * 4.8, 8.0 + sn * 4.8);
+                if i == 0 {
+                    path.move_to(p.x, p.y);
+                } else {
+                    path.line_to(p.x, p.y);
+                }
+            }
+            ctx.stroke_path(&path, color, stroke);
+            let mut head = VectorPath::new();
+            head.add_polyline(&[pt(10.6, 2.8), pt(12.8, 5.4), pt(9.8, 6.2)]);
+            ctx.stroke_path(&head, color, stroke);
+        }
+        Icon::Eye => {
+            path.move_to(pt(2.0, 8.0).x, pt(2.0, 8.0).y)
+                .quad_to(
+                    pt(8.0, 2.6).x,
+                    pt(8.0, 2.6).y,
+                    pt(14.0, 8.0).x,
+                    pt(14.0, 8.0).y,
+                )
+                .quad_to(
+                    pt(8.0, 13.4).x,
+                    pt(8.0, 13.4).y,
+                    pt(2.0, 8.0).x,
+                    pt(2.0, 8.0).y,
+                )
+                .close();
+            ctx.stroke_path(&path, color, stroke);
+            let mut pupil = VectorPath::new();
+            pupil.add_circle(pt(8.0, 8.0).x, pt(8.0, 8.0).y, 1.9 * s);
+            ctx.fill_path(&pupil, color);
+        }
+        Icon::EyeOff => {
+            path.move_to(pt(2.2, 8.0).x, pt(2.2, 8.0).y)
+                .quad_to(
+                    pt(8.0, 3.0).x,
+                    pt(8.0, 3.0).y,
+                    pt(13.8, 8.0).x,
+                    pt(13.8, 8.0).y,
+                )
+                .quad_to(
+                    pt(8.0, 13.0).x,
+                    pt(8.0, 13.0).y,
+                    pt(2.2, 8.0).x,
+                    pt(2.2, 8.0).y,
+                )
+                .close();
+            ctx.stroke_path(&path, color, thin);
+            let mut pupil = VectorPath::new();
+            pupil.add_circle(pt(8.0, 8.0).x, pt(8.0, 8.0).y, 1.5 * s);
+            ctx.stroke_path(&pupil, color, thin);
+            ctx.draw_line(pt(2.8, 2.8), pt(13.2, 13.2), stroke.width, color);
         }
         Icon::Replace => {
             ctx.draw_line(pt(3.2, 5.5), pt(12.6, 5.5), stroke.width, color);
@@ -488,6 +569,61 @@ fn paint_icon(ctx: &mut CanvasContext<'_>, kind: Icon, color: Color) {
             let mut dot = VectorPath::new();
             dot.add_circle(pt(8.0, 10.9).x, pt(8.0, 10.9).y, 0.85 * s);
             ctx.fill_path(&dot, color);
+        }
+        Icon::FolderPlus => {
+            path.move_to(pt(2.4, 4.4).x, pt(2.4, 4.4).y)
+                .line_to(pt(6.2, 4.4).x, pt(6.2, 4.4).y)
+                .line_to(pt(7.6, 6.0).x, pt(7.6, 6.0).y)
+                .line_to(pt(13.6, 6.0).x, pt(13.6, 6.0).y)
+                .line_to(pt(13.6, 12.6).x, pt(13.6, 12.6).y)
+                .line_to(pt(2.4, 12.6).x, pt(2.4, 12.6).y)
+                .close();
+            ctx.stroke_path(&path, color, stroke);
+            ctx.draw_line(pt(8.0, 7.6), pt(8.0, 11.0), thin.width, color);
+            ctx.draw_line(pt(6.3, 9.3), pt(9.7, 9.3), thin.width, color);
+        }
+        Icon::Home => {
+            path.add_polyline(&[pt(2.5, 7.6), pt(8.0, 2.8), pt(13.5, 7.6)]);
+            ctx.stroke_path(&path, color, stroke);
+            let mut body = VectorPath::new();
+            body.add_polyline(&[pt(4.2, 6.8), pt(4.2, 13.0), pt(11.8, 13.0), pt(11.8, 6.8)]);
+            ctx.stroke_path(&body, color, stroke);
+        }
+        Icon::Download => {
+            ctx.draw_line(pt(8.0, 2.8), pt(8.0, 10.2), stroke.width, color);
+            path.add_polyline(&[pt(5.0, 7.4), pt(8.0, 10.4), pt(11.0, 7.4)]);
+            ctx.stroke_path(&path, color, stroke);
+            let mut tray = VectorPath::new();
+            tray.add_polyline(&[pt(3.0, 10.8), pt(3.0, 13.0), pt(13.0, 13.0), pt(13.0, 10.8)]);
+            ctx.stroke_path(&tray, color, stroke);
+        }
+        Icon::Image => {
+            path.add_rounded_rect(rect(2.4, 3.0, 11.2, 10.0), 1.6 * s);
+            ctx.stroke_path(&path, color, stroke);
+            let mut sun = VectorPath::new();
+            sun.add_circle(pt(5.6, 6.2).x, pt(5.6, 6.2).y, 1.1 * s);
+            ctx.fill_path(&sun, color);
+            let mut hills = VectorPath::new();
+            hills.add_polyline(&[
+                pt(3.0, 11.6),
+                pt(6.6, 8.2),
+                pt(9.2, 10.4),
+                pt(11.0, 8.8),
+                pt(13.0, 11.4),
+            ]);
+            ctx.stroke_path(&hills, color, thin);
+        }
+        Icon::File => {
+            path.move_to(pt(3.6, 2.4).x, pt(3.6, 2.4).y)
+                .line_to(pt(9.6, 2.4).x, pt(9.6, 2.4).y)
+                .line_to(pt(12.4, 5.2).x, pt(12.4, 5.2).y)
+                .line_to(pt(12.4, 13.6).x, pt(12.4, 13.6).y)
+                .line_to(pt(3.6, 13.6).x, pt(3.6, 13.6).y)
+                .close();
+            ctx.stroke_path(&path, color, stroke);
+            let mut fold = VectorPath::new();
+            fold.add_polyline(&[pt(9.4, 2.6), pt(9.4, 5.4), pt(12.2, 5.4)]);
+            ctx.stroke_path(&fold, color, thin);
         }
         Icon::InfoCircle => {
             path.add_circle(pt(8.0, 8.0).x, pt(8.0, 8.0).y, 5.5 * s);

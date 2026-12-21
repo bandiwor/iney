@@ -386,6 +386,9 @@ pub struct FileDialogConfig {
     pub initial_filter_index: usize,
     pub show_hidden: bool,
     pub allow_create_folder: bool,
+    /// When `true`, confirming with an empty selection picks `current_dir` (always enabled for
+    /// folder-picker & mixed modes; opt-in for file pickers like IDE open dialogs).
+    pub allow_empty_dir_confirm: bool,
     pub custom_places: Vec<QuickPlace>,
 }
 
@@ -411,6 +414,12 @@ impl FileDialogConfig {
                 FileSelectionMode::SaveFile
                     | FileSelectionMode::SingleFolder
                     | FileSelectionMode::MultipleFolders
+            ),
+            allow_empty_dir_confirm: matches!(
+                mode,
+                FileSelectionMode::SingleFolder
+                    | FileSelectionMode::MultipleFolders
+                    | FileSelectionMode::FilesAndFolders
             ),
             custom_places: Vec::new(),
         }
@@ -458,6 +467,11 @@ impl FileDialogConfig {
 
     pub const fn allow_create_folder(mut self, allow: bool) -> Self {
         self.allow_create_folder = allow;
+        self
+    }
+
+    pub const fn allow_empty_dir_confirm(mut self, allow: bool) -> Self {
+        self.allow_empty_dir_confirm = allow;
         self
     }
 

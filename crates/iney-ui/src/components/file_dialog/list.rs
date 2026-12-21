@@ -1,20 +1,56 @@
-//! Body pane for [`super::file_dialog`]: quick-access Places sidebar, sortable column header,
-//! and `O(visible)` virtualized directory entry rows.
+//! Modern IDE body pane for [`super::file_dialog`]: icon-annotated Places sidebar,
+//! clean sortable column header, and `O(visible)` virtualized directory entry rows.
 
 use std::rc::Rc;
 
 use iney_core::{
     DisplayMode, Justify, Overflow, Role, View, col, row, text, text_reactive, virtual_list,
 };
-use iney_math::Color;
+use iney_math::{Color, Edges};
 use iney_platform::{ColorScheme, CursorShape, Key};
 use iney_text::TextWrap;
 
-use super::model::{FileDialogResult, FileSelectionMode, FileSortKey, SortOrder};
+use super::model::{FileDialogResult, FileEntry, FileSelectionMode, FileSortKey, SortOrder};
 use super::state::FileDialogState;
+use crate::icons::{Icon, icon_colored, icon_reactive};
 use crate::theme::Theme;
 
 const MAX_QUICK_PLACES: usize = 9;
+
+fn place_icon(label: &str) -> Icon {
+    match label {
+        "Workspace" => Icon::FolderOpen,
+        "Home" => Icon::Home,
+        "Downloads" => Icon::Download,
+        "Pictures" => Icon::Image,
+        "Root /" => Icon::HardDrive,
+        _ => Icon::Folder,
+    }
+}
+
+fn entry_icon(entry: &FileEntry) -> Icon {
+    if entry.is_dir {
+        return Icon::Folder;
+    }
+    match entry
+        .extension
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("rs") => Icon::FileRust,
+        Some("iney") => Icon::FileDiamond,
+        Some("json" | "jsonc") => Icon::FileBraces,
+        Some("toml" | "yaml" | "yml" | "ini" | "cfg") => Icon::FileSliders,
+        Some("png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "ico" | "bmp") => Icon::Image,
+        Some(
+            "ts" | "tsx" | "js" | "jsx" | "py" | "c" | "cc" | "cpp" | "h" | "hpp" | "go" | "java"
+            | "kt" | "swift" | "sh" | "bash" | "zsh" | "md" | "html" | "css" | "sql" | "xml"
+            | "dsl",
+        ) => Icon::FileCode,
+        _ => Icon::File,
+    }
+}
 
 pub(super) fn build_body(
     theme: Theme,
@@ -28,8 +64,8 @@ pub(super) fn build_body(
         .w_full()
         .flex_grow(1.0)
         .h_full()
-        .min_h(84.0)
-        .max_h(280.0)
+        .min_h(100.0)
+        .max_h(340.0)
         .gap(10.0)
         .child(sidebar)
         .child(file_pane)
@@ -37,12 +73,12 @@ pub(super) fn build_body(
 
 fn build_places_sidebar(theme: Theme, state: &FileDialogState) -> View {
     let mut sidebar = col()
-        .w(156.0)
+        .w(162.0)
         .h_full()
         .overflow(Overflow::ScrollY)
-        .p(8.0)
-        .gap(3.0)
-        .rounded(11.0)
+        .p(6.0)
+        .gap(2.0)
+        .rounded(10.0)
         .container_query(|avail_w, s| {
             s.display = if avail_w < 560.0 {
                 DisplayMode::None
@@ -50,15 +86,15 @@ fn build_places_sidebar(theme: Theme, state: &FileDialogState) -> View {
                 DisplayMode::FlexColumn
             };
         })
-        .bind_bg(move || theme.get().surface)
+        .bind_bg(move || theme.get().bg)
         .bind_border(1.0, move || theme.get().border_subtle)
         .child(
-            text("Places")
-                .font_size(11.0)
-                .font_weight(700)
-                .px(8.0)
-                .py(3.0)
-                .bind_text_color(move || theme.get().text_muted),
+            text("PLACES")
+                .font_size(10.5)
+                .font_weight(650)
+                .padding(Edges::new(4.0, 8.0, 5.0, 8.0))
+                .trim_text_box()
+                .bind_text_color(move || theme.get().text_muted.with_alpha(0.75)),
         );
 
     let places_sig = state.quick_places;
@@ -69,9 +105,10 @@ fn build_places_sidebar(theme: Theme, state: &FileDialogState) -> View {
         sidebar = sidebar.child(
             row()
                 .w_full()
-                .px(8.0)
-                .py(6.0)
-                .rounded(7.0)
+                .h(30.0)
+                .padding(Edges::new(0.0, 8.0, 0.0, 4.0))
+                .gap(7.0)
+                .rounded(6.0)
                 .align_center()
                 .cursor(CursorShape::Pointer)
                 .role(Role::Button)
@@ -85,7 +122,11 @@ fn build_places_sidebar(theme: Theme, state: &FileDialogState) -> View {
                         .get(slot)
                         .is_some_and(|p| p.path == cur_dir.get());
                     if active {
-                        t.accent.mix_oklab(t.surface_elevated, 0.78)
+                        t.accent.with_alpha(if t.scheme == ColorScheme::Dark {
+                            0.14
+                        } else {
+                            0.11
+                        })
                     } else {
                         Color::TRANSPARENT
                     }
@@ -96,32 +137,64 @@ fn build_places_sidebar(theme: Theme, state: &FileDialogState) -> View {
                         st_click.navigate_to_async(place.path.clone());
                     }
                 })
-                .child(
-                    text_reactive(move || {
+                .child(row().w(2.0).h(14.0).rounded(1.0).bind_bg(move || {
+                    let t = theme.get();
+                    let active = places_sig
+                        .get()
+                        .get(slot)
+                        .is_some_and(|p| p.path == cur_dir.get());
+                    if active { t.accent } else { Color::TRANSPARENT }
+                }))
+                .child(icon_reactive(
+                    14.5,
+                    move || {
                         places_sig
                             .get()
                             .get(slot)
-                            .map_or_else(String::new, |p| p.label.clone())
-                    })
-                    .font_size(12.5)
-                    .font_weight(550)
-                    .text_wrap(TextWrap::NoWrap)
-                    .bind_text_color(move || {
+                            .map_or(Icon::Folder, |p| place_icon(&p.label))
+                    },
+                    move || {
                         let t = theme.get();
                         let active = places_sig
                             .get()
                             .get(slot)
                             .is_some_and(|p| p.path == cur_dir.get());
-                        if active {
-                            if t.scheme == ColorScheme::Light {
-                                t.accent
-                            } else {
-                                t.text
-                            }
-                        } else {
-                            t.text
-                        }
-                    }),
+                        if active { t.accent } else { t.text_muted }
+                    },
+                ))
+                .child(
+                    row()
+                        .flex_grow(1.0)
+                        .min_w(0.0)
+                        .h_full()
+                        .align_center()
+                        .clip()
+                        .child(
+                            text_reactive(move || {
+                                places_sig
+                                    .get()
+                                    .get(slot)
+                                    .map_or_else(String::new, |p| p.label.clone())
+                            })
+                            .flex_grow(1.0)
+                            .min_w(0.0)
+                            .font_size(12.5)
+                            .font_weight(520)
+                            .text_wrap(TextWrap::Ellipsis)
+                            .trim_text_box()
+                            .bind_text_color(move || {
+                                let t = theme.get();
+                                let active = places_sig
+                                    .get()
+                                    .get(slot)
+                                    .is_some_and(|p| p.path == cur_dir.get());
+                                if active {
+                                    t.text
+                                } else {
+                                    t.text.mix_oklab(t.text_muted, 0.14)
+                                }
+                            }),
+                        ),
                 ),
         );
     }
@@ -139,13 +212,13 @@ fn build_file_list_pane(
     let rev_sig = state.list_revision;
     let st_rows = state.clone();
 
-    let vlist = virtual_list(count_sig.get_untracked(), 34.0, false, move |idx| {
+    let vlist = virtual_list(count_sig.get_untracked(), 32.0, false, move |idx| {
         build_entry_row(theme, &st_rows, idx, Rc::clone(&on_confirm))
     })
     .w_full()
     .flex_grow(1.0)
-    .px(4.0)
-    .py(4.0)
+    .padding(Edges::new(4.0, 6.0, 6.0, 6.0))
+    .gap(1.0)
     .visible_when(move || count_sig.get() > 0)
     .bind_virtual_count(count_sig.read_only())
     .bind_virtual_rebuild(rev_sig);
@@ -165,18 +238,26 @@ fn build_file_list_pane(
                     String::from("No matching items in this folder")
                 }
             })
-            .font_size(13.0)
+            .font_size(12.5)
+            .trim_text_box()
             .bind_text_color(move || theme.get().text_muted),
         );
 
     col()
         .flex_grow(1.0)
+        .min_w(0.0)
         .h_full()
-        .rounded(11.0)
+        .rounded(10.0)
         .clip()
-        .bind_bg(move || theme.get().surface)
+        .bind_bg(move || theme.get().bg)
         .bind_border(1.0, move || theme.get().border_subtle)
         .child(sort_header)
+        .child(
+            row()
+                .w_full()
+                .h(1.0)
+                .bind_bg(move || theme.get().border_subtle.with_alpha(0.75)),
+        )
         .child(vlist)
         .child(empty_state)
 }
@@ -188,9 +269,10 @@ fn build_sort_header(theme: Theme, state: &FileDialogState) -> View {
         let sk = state.sort_key;
         let so = state.sort_order;
         let mut cell = row()
+            .h(22.0)
             .px(4.0)
-            .py(5.0)
-            .rounded(6.0)
+            .rounded(5.0)
+            .align_center()
             .cursor(CursorShape::Pointer)
             .role(Role::Button)
             .aria_label(format!("Sort by {label}"))
@@ -208,9 +290,10 @@ fn build_sort_header(theme: Theme, state: &FileDialogState) -> View {
                         label.to_owned()
                     }
                 })
-                .font_size(11.0)
-                .font_weight(700)
+                .font_size(10.5)
+                .font_weight(650)
                 .text_wrap(TextWrap::NoWrap)
+                .trim_text_box()
                 .bind_text_color(move || {
                     let t = theme.get();
                     if sk.get() == key {
@@ -226,29 +309,29 @@ fn build_sort_header(theme: Theme, state: &FileDialogState) -> View {
         if let Some(w) = width {
             cell = cell.w(w);
         } else {
-            cell = cell.flex_grow(1.0);
+            cell = cell.flex_grow(1.0).min_w(0.0);
         }
         cell
     };
 
     row()
         .w_full()
-        .px(12.0)
-        .py(3.0)
+        .h(30.0)
+        .padding(Edges::new(0.0, 12.0, 0.0, 12.0))
         .gap(8.0)
         .align_center()
-        .bind_bg(move || theme.get().surface_elevated)
-        .bind_border(1.0, move || theme.get().border_subtle)
+        .bind_bg(move || theme.get().surface_elevated.with_alpha(0.55))
         .child(
             row()
-                .w(16.0)
-                .h(16.0)
+                .w(15.0)
+                .h(15.0)
                 .visible_when(move || cfg_sig.get().mode.allows_multiple()),
         )
-        .child(make_col("Type", FileSortKey::Kind, Some(52.0), false))
-        .child(make_col("Name", FileSortKey::Name, None, false))
+        .child(row().w(15.0).h(15.0))
+        .child(make_col("Name", FileSortKey::Name, None, false).padding(Edges::ZERO))
+        .child(make_col("Type", FileSortKey::Kind, Some(44.0), true))
         .child(
-            make_col("Size", FileSortKey::Size, Some(72.0), true).container_query(|avail_w, s| {
+            make_col("Size", FileSortKey::Size, Some(68.0), true).container_query(|avail_w, s| {
                 s.display = if avail_w < 280.0 {
                     DisplayMode::None
                 } else {
@@ -257,7 +340,7 @@ fn build_sort_header(theme: Theme, state: &FileDialogState) -> View {
             }),
         )
         .child(
-            make_col("Modified", FileSortKey::Modified, Some(84.0), true).container_query(
+            make_col("Modified", FileSortKey::Modified, Some(80.0), true).container_query(
                 |avail_w, s| {
                     s.display = if avail_w < 360.0 {
                         DisplayMode::None
@@ -269,6 +352,7 @@ fn build_sort_header(theme: Theme, state: &FileDialogState) -> View {
         )
 }
 
+#[allow(clippy::too_many_lines)]
 fn build_entry_row(
     theme: Theme,
     state: &FileDialogState,
@@ -288,12 +372,22 @@ fn build_entry_row(
     let is_dir = entry.is_dir;
     let path_sel = entry.path.clone();
     let path_bg = entry.path.clone();
-    let path_border = entry.path.clone();
+    let path_ico = entry.path.clone();
+    let path_txt = entry.path.clone();
     let path_chk_bg = entry.path.clone();
-    let path_chk_txt = entry.path.clone();
-    let path_open = entry.path.clone();
-    let badge_text = entry.kind_badge();
-    let size_text = entry.formatted_size();
+    let path_chk_border = entry.path.clone();
+    let path_chk_ico = entry.path.clone();
+    let ico_kind = entry_icon(&entry);
+    let type_tag = if is_dir {
+        String::new()
+    } else {
+        entry.kind_badge()
+    };
+    let size_text = if is_dir {
+        String::from("—")
+    } else {
+        entry.formatted_size()
+    };
     let date_text = entry.formatted_date();
     let name_text = entry.name.clone();
     let aria_name = if is_dir {
@@ -305,29 +399,28 @@ fn build_entry_row(
     let sel_sig = state.selected;
     let st_click = state.clone();
     let st_key = state.clone();
-    let st_open = state.clone();
     let cb_click = Rc::clone(&on_confirm);
     let cb_key = on_confirm;
 
     let mut row_view = row()
         .w_full()
-        .px(8.0)
-        .py(5.0)
+        .h(32.0)
+        .px(6.0)
         .gap(8.0)
-        .rounded(8.0)
+        .rounded(6.0)
         .align_center()
         .cursor(CursorShape::Pointer)
         .role(Role::ListItem)
         .aria_label(aria_name)
+        .clip()
         .bind_hover_bg(move || {
             let t = theme.get();
             if sel_sig.get().iter().any(|p| p == &path_sel) {
-                let mix = if t.scheme == ColorScheme::Light {
-                    0.82
+                t.accent.with_alpha(if t.scheme == ColorScheme::Dark {
+                    0.20
                 } else {
-                    0.70
-                };
-                t.accent.mix_oklab(t.surface_hover, mix)
+                    0.16
+                })
             } else {
                 t.surface_hover
             }
@@ -336,20 +429,11 @@ fn build_entry_row(
         .bind_bg(move || {
             let t = theme.get();
             if sel_sig.get().iter().any(|p| p == &path_bg) {
-                let mix = if t.scheme == ColorScheme::Light {
-                    0.86
+                t.accent.with_alpha(if t.scheme == ColorScheme::Dark {
+                    0.14
                 } else {
-                    0.78
-                };
-                t.accent.mix_oklab(t.surface_elevated, mix)
-            } else {
-                Color::TRANSPARENT
-            }
-        })
-        .bind_border(1.0, move || {
-            let t = theme.get();
-            if sel_sig.get().iter().any(|p| p == &path_border) {
-                t.accent.with_alpha(0.55)
+                    0.11
+                })
             } else {
                 Color::TRANSPARENT
             }
@@ -375,6 +459,12 @@ fn build_entry_row(
                 true
             }
             Key::Enter => {
+                if !st_key.selected.with_untracked(Vec::is_empty) {
+                    if let Some(res) = st_key.try_confirm() {
+                        cb_key(res);
+                    }
+                    return true;
+                }
                 if let Some(ent) = st_key
                     .filtered_entries
                     .with_untracked(|v| v.get(index).cloned())
@@ -399,13 +489,13 @@ fn build_entry_row(
             _ => false,
         });
 
-    // Multi-select checkbox column.
+    // Multi-select checkbox column using crisp vector Check icon.
     if is_multi {
         if selectable {
             row_view = row_view.child(
                 row()
-                    .w(16.0)
-                    .h(16.0)
+                    .w(15.0)
+                    .h(15.0)
                     .rounded(4.0)
                     .align_center()
                     .justify_center()
@@ -414,144 +504,116 @@ fn build_entry_row(
                         if sel_sig.get().iter().any(|p| p == &path_chk_bg) {
                             t.accent
                         } else {
-                            t.surface_elevated
+                            Color::TRANSPARENT
                         }
                     })
-                    .bind_border(1.0, move || theme.get().border)
-                    .child(
-                        text_reactive(move || {
-                            if sel_sig.get().iter().any(|p| p == &path_chk_txt) {
-                                String::from("✓")
-                            } else {
-                                String::new()
-                            }
-                        })
-                        .font_size(10.5)
-                        .font_weight(700)
-                        .trim_text_box()
-                        .bind_text_color(move || theme.get().accent_fg),
-                    ),
+                    .bind_border(1.0, move || {
+                        let t = theme.get();
+                        if sel_sig.get().iter().any(|p| p == &path_chk_border) {
+                            t.accent
+                        } else {
+                            t.border
+                        }
+                    })
+                    .child(icon_colored(Icon::Check, 10.5, move || {
+                        let t = theme.get();
+                        if sel_sig.get().iter().any(|p| p == &path_chk_ico) {
+                            t.accent_fg
+                        } else {
+                            Color::TRANSPARENT
+                        }
+                    })),
             );
         } else {
-            row_view = row_view.child(row().w(16.0).h(16.0));
+            row_view = row_view.child(row().w(15.0).h(15.0));
         }
     }
 
-    // Type badge (`DIR`, `RS`, `PNG`, `FILE`).
-    row_view = row_view
+    // Semantic pure-vector file/folder icon + ellipsized name + subtle monospace metadata.
+    row_view
+        .child(icon_colored(ico_kind, 15.0, move || {
+            let t = theme.get();
+            if sel_sig.get().iter().any(|p| p == &path_ico) {
+                t.accent
+            } else if is_dir {
+                t.text_muted
+            } else {
+                t.accent.mix_oklab(t.text_muted, 0.35)
+            }
+        }))
         .child(
             row()
-                .w(52.0)
-                .py(2.0)
-                .rounded(5.0)
+                .flex_grow(1.0)
+                .min_w(0.0)
+                .h_full()
                 .align_center()
-                .justify_center()
-                .bind_bg(move || {
-                    let t = theme.get();
-                    if is_dir {
-                        t.accent.mix_oklab(t.surface_elevated, 0.72)
-                    } else {
-                        t.surface_elevated
-                    }
-                })
-                .bind_border(1.0, move || {
-                    let t = theme.get();
-                    if is_dir {
-                        t.accent.with_alpha(0.45)
-                    } else {
-                        t.border_subtle
-                    }
-                })
+                .clip()
                 .child(
-                    text(badge_text)
-                        .font_size(9.5)
-                        .font_weight(700)
-                        .font_family("monospace")
-                        .text_wrap(TextWrap::NoWrap)
+                    text(name_text)
+                        .flex_grow(1.0)
+                        .min_w(0.0)
+                        .font_size(13.0)
+                        .font_weight(if is_dir { 580 } else { 450 })
+                        .text_wrap(TextWrap::Ellipsis)
                         .trim_text_box()
                         .bind_text_color(move || {
                             let t = theme.get();
-                            if is_dir { t.accent } else { t.text_muted }
+                            if is_dir || sel_sig.get().iter().any(|p| p == &path_txt) {
+                                t.text
+                            } else {
+                                t.text.mix_oklab(t.text_muted, 0.14)
+                            }
                         }),
                 ),
         )
         .child(
-            row().flex_grow(1.0).clip().align_center().child(
-                text(name_text)
-                    .font_size(13.0)
-                    .font_weight(if is_dir { 650 } else { 450 })
+            row().w(44.0).justify(Justify::End).child(
+                text(type_tag)
+                    .font_size(10.5)
+                    .font_family("monospace")
                     .text_wrap(TextWrap::NoWrap)
-                    .bind_text_color(move || theme.get().text),
+                    .trim_text_box()
+                    .bind_text_color(move || theme.get().text_muted.with_alpha(0.68)),
             ),
-        );
-
-    // Explicit "Open ▸" button on folders when folders are also selectable (so selecting a folder
-    // and entering a subfolder never conflict!).
-    if is_dir && mode.allows_folders() {
-        row_view = row_view.child(
+        )
+        .child(
             row()
-                .px(7.0)
-                .py(3.0)
-                .rounded(6.0)
-                .align_center()
-                .cursor(CursorShape::Pointer)
-                .role(Role::Button)
-                .aria_label(format!("Open folder {}", entry.name))
-                .bind_bg(move || theme.get().surface_elevated)
-                .bind_hover_bg(move || theme.get().surface_hover)
-                .bind_active_bg(move || theme.get().surface_active)
-                .bind_border(1.0, move || theme.get().border_subtle)
-                .on_click(move || st_open.navigate_to_async(path_open.clone()))
+                .w(68.0)
+                .justify(Justify::End)
+                .container_query(|avail_w, s| {
+                    s.display = if avail_w < 280.0 {
+                        DisplayMode::None
+                    } else {
+                        DisplayMode::FlexRow
+                    };
+                })
                 .child(
-                    text("Open ▸")
-                        .font_size(11.0)
-                        .font_weight(600)
+                    text(size_text)
+                        .font_size(11.5)
+                        .font_family("monospace")
                         .text_wrap(TextWrap::NoWrap)
                         .trim_text_box()
-                        .bind_text_color(move || theme.get().text_muted),
+                        .bind_text_color(move || theme.get().text_muted.with_alpha(0.78)),
                 ),
-        );
-    }
-
-    row().w_full().py(1.0).child(
-        row_view
-            .child(
-                row()
-                    .w(72.0)
-                    .justify(Justify::End)
-                    .container_query(|avail_w, s| {
-                        s.display = if avail_w < 280.0 {
-                            DisplayMode::None
-                        } else {
-                            DisplayMode::FlexRow
-                        };
-                    })
-                    .child(
-                        text(size_text)
-                            .font_size(11.5)
-                            .font_family("monospace")
-                            .text_wrap(TextWrap::NoWrap)
-                            .bind_text_color(move || theme.get().text_muted),
-                    ),
-            )
-            .child(
-                row()
-                    .w(84.0)
-                    .justify(Justify::End)
-                    .container_query(|avail_w, s| {
-                        s.display = if avail_w < 360.0 {
-                            DisplayMode::None
-                        } else {
-                            DisplayMode::FlexRow
-                        };
-                    })
-                    .child(
-                        text(date_text)
-                            .font_size(11.5)
-                            .font_family("monospace")
-                            .text_wrap(TextWrap::NoWrap)
-                            .bind_text_color(move || theme.get().text_muted),
-                    ),
-            ),
-    )
+        )
+        .child(
+            row()
+                .w(80.0)
+                .justify(Justify::End)
+                .container_query(|avail_w, s| {
+                    s.display = if avail_w < 360.0 {
+                        DisplayMode::None
+                    } else {
+                        DisplayMode::FlexRow
+                    };
+                })
+                .child(
+                    text(date_text)
+                        .font_size(11.5)
+                        .font_family("monospace")
+                        .text_wrap(TextWrap::NoWrap)
+                        .trim_text_box()
+                        .bind_text_color(move || theme.get().text_muted.with_alpha(0.72)),
+                ),
+        )
 }
