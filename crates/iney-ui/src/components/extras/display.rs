@@ -215,28 +215,34 @@ pub fn alert_banner(
 }
 
 /// Clickable breadcrumb navigation trail separated by crisp vector chevrons.
+///
+/// Every segment and chevron shares a uniform `24px` centered row height so links,
+/// separators, and the active leaf sit level on the exact same horizontal midline.
 pub fn breadcrumb(theme: Theme, items: Vec<(String, Rc<dyn Fn()>)>) -> View {
     let last_idx = items.len().saturating_sub(1);
-    let mut trail = row().gap(3.0).align_center().flex_wrap();
+    let mut trail = row().gap(2.0).align_center();
     for (idx, (label, on_click)) in items.into_iter().enumerate() {
         let is_current = idx == last_idx;
         if is_current {
             trail = trail.child(
-                text(label)
-                    .font_size(12.0)
-                    .font_weight(600)
-                    .px(5.0)
-                    .py(2.0)
-                    .trim_text_box()
-                    .bind_text_color(move || theme.get().text),
+                row().h(24.0).px(6.0).align_center().justify_center().child(
+                    text(label)
+                        .font_size(12.0)
+                        .font_weight(600)
+                        .text_wrap(TextWrap::NoWrap)
+                        .trim_text_box()
+                        .bind_text_color(move || theme.get().text),
+                ),
             );
         } else {
             trail = trail
                 .child(
                     row()
-                        .px(5.0)
-                        .py(2.0)
+                        .h(24.0)
+                        .px(6.0)
                         .rounded(5.0)
+                        .align_center()
+                        .justify_center()
                         .cursor(CursorShape::Pointer)
                         .role(Role::Link)
                         .aria_label(label.clone())
@@ -247,11 +253,18 @@ pub fn breadcrumb(theme: Theme, items: Vec<(String, Rc<dyn Fn()>)>) -> View {
                         .child(
                             text(label)
                                 .font_size(12.0)
+                                .text_wrap(TextWrap::NoWrap)
                                 .trim_text_box()
                                 .bind_text_color(move || theme.get().text_muted),
                         ),
                 )
-                .child(icon_muted(theme, Icon::ChevronRight, 11.0));
+                .child(
+                    row()
+                        .h(24.0)
+                        .align_center()
+                        .justify_center()
+                        .child(icon_muted(theme, Icon::ChevronRight, 11.5)),
+                );
         }
     }
     trail

@@ -3,18 +3,20 @@
 use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use iney_core::{
     AnchorPlacement, Justify, NodeId, Role, SpringConfig, View, col, modal_dialog, popover, row,
     scroll_y, text, text_reactive, use_entry_spring,
 };
 use iney_math::{Color, Edges, Transform2D};
+use iney_platform::ColorScheme;
 use iney_reactive::{Signal, create_effect, create_signal};
-use iney_runtime::{CancelHandle, spawn_local};
+use iney_runtime::{CancelHandle, sleep, spawn_local};
 use iney_text::TextWrap;
 
 use crate::components::buttons::{ButtonSize, ButtonVariant, build_loading_button, button};
-use crate::theme::Theme;
+use crate::theme::{Theme, ThemeTokens};
 
 pub fn dialog(
     theme: Theme,
@@ -286,39 +288,577 @@ pub fn anchored_popover(
         .child(content)
 }
 
-/// Lightweight hover tooltip anchored above the trigger element.
+/// Configuration for accessible, viewport-aware hover & focus tooltips (`popover="hint"` semantics).
+#[derive(Debug, Clone)]
+pub struct TooltipConfig {
+    /// Preferred side relative to the trigger (auto-flips at viewport edges).
+    pub placement: AnchorPlacement,
+    /// Optional keyboard shortcut badge displayed inline beside the tooltip text (e.g. `"Ctrl+S"`).
+    pub shortcut: Option<String>,
+    /// Hover open delay in milliseconds (`0` opens immediately; warm-group transitions always open in `0ms`).
+    pub delay_ms: u64,
+    /// Gap in logical pixels between the trigger edge and the tooltip pill.
+    pub offset: f32,
+    /// Maximum width in logical pixels before wrapping longer descriptions.
+    pub max_width: f32,
+}
+
+impl Default for TooltipConfig {
+    fn default() -> Self {
+        Self {
+            placement: AnchorPlacement::Top,
+            shortcut: None,
+            delay_ms: 380,
+            offset: 7.0,
+            max_width: 260.0,
+        }
+    }
+}
+
+impl TooltipConfig {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub const fn placement(mut self, placement: AnchorPlacement) -> Self {
+        self.placement = placement;
+        self
+    }
+
+    #[must_use]
+    pub const fn top(mut self) -> Self {
+        self.placement = AnchorPlacement::Top;
+        self
+    }
+
+    #[must_use]
+    pub const fn bottom(mut self) -> Self {
+        self.placement = AnchorPlacement::Bottom;
+        self
+    }
+
+    #[must_use]
+    pub const fn right(mut self) -> Self {
+        self.placement = AnchorPlacement::Right;
+        self
+    }
+
+    #[must_use]
+    pub const fn left(mut self) -> Self {
+        self.placement = AnchorPlacement::Left;
+        self
+    }
+
+    #[must_use]
+    pub fn shortcut(mut self, shortcut: impl Into<String>) -> Self {
+        let s = shortcut.into();
+        self.shortcut = if s.is_empty() { None } else { Some(s) };
+        self
+    }
+
+    #[must_use]
+    pub const fn delay_ms(mut self, delay_ms: u64) -> Self {
+        self.delay_ms = delay_ms;
+        self
+    }
+
+    #[must_use]
+    pub const fn offset(mut self, offset: f32) -> Self {
+        self.offset = offset;
+        self
+    }
+
+    #[must_use]
+    pub const fn max_width(mut self, max_width: f32) -> Self {
+        self.max_width = max_width;
+        self
+    }
+}
+
+struct TooltipGroupState {
+    active: Option<(u64, Rc<dyn Fn()>)>,
+    last_closed_at: Option<Instant>,
+    next_id: u64,
+}
+
+impl TooltipGroupState {
+    const fn new() -> Self {
+        Self {
+            active: None,
+            last_closed_at: None,
+            next_id: 1,
+        }
+    }
+}
+
+thread_local! {
+    #[allow(clippy::missing_const_for_thread_local)]
+    static TOOLTIP_GROUP: RefCell<TooltipGroupState> = const { RefCell::new(TooltipGroupState::new()) };
+}
+
+fn next_tooltip_id() -> u64 {
+    TOOLTIP_GROUP.with(|g| {
+        let mut st = g.borrow_mut();
+        let id = st.next_id;
+        st.next_id = st.next_id.wrapping_add(1).max(1);
+        id
+    })
+}
+
+fn tooltip_group_is_warm() -> bool {
+    TOOLTIP_GROUP.with(|g| {
+        let st = g.borrow();
+        st.active.is_some()
+            || st
+                .last_closed_at
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(350))
+    })
+}
+
+fn tooltip_group_activate(id: u64, close_fn: Rc<dyn Fn()>) {
+    let prev_close = TOOLTIP_GROUP.with(|g| {
+        let mut st = g.borrow_mut();
+        let prev = match st.active.take() {
+            Some((prev_id, prev_fn)) if prev_id != id => Some(prev_fn),
+            _ => None,
+        };
+        st.active = Some((id, close_fn));
+        prev
+    });
+    if let Some(prev) = prev_close {
+        prev();
+    }
+}
+
+fn tooltip_group_deactivate(id: u64, record_warm: bool) {
+    TOOLTIP_GROUP.with(|g| {
+        let mut st = g.borrow_mut();
+        if st.active.as_ref().is_some_and(|(cur, _)| *cur == id) {
+            st.active = None;
+            if record_warm {
+                st.last_closed_at = Some(Instant::now());
+            }
+        }
+    });
+}
+
+fn tooltip_palette(t: &ThemeTokens) -> (Color, Color, Color, Color, Color, Color) {
+    if t.high_contrast {
+        return (
+            t.surface_elevated,
+            t.border,
+            t.text,
+            t.surface,
+            t.border,
+            t.text,
+        );
+    }
+    if t.scheme == ColorScheme::Light {
+        (
+            Color::oklch(0.20, 0.014, 255.0),
+            Color::oklch(0.32, 0.016, 255.0),
+            Color::oklch(0.97, 0.004, 255.0),
+            Color::WHITE.with_alpha(0.12),
+            Color::WHITE.with_alpha(0.20),
+            Color::oklch(0.84, 0.008, 255.0),
+        )
+    } else {
+        (
+            t.surface_elevated.mix_oklab(Color::WHITE, 0.05),
+            t.border,
+            t.text,
+            Color::WHITE.with_alpha(0.08),
+            Color::WHITE.with_alpha(0.16),
+            t.text_muted.mix_oklab(t.text, 0.35),
+        )
+    }
+}
+
+fn tooltip_entry_offset(placement: AnchorPlacement, remain: f32) -> (f32, f32) {
+    let shift = remain * 3.0;
+    match placement {
+        AnchorPlacement::Top | AnchorPlacement::TopStart | AnchorPlacement::TopEnd => (0.0, shift),
+        AnchorPlacement::Bottom | AnchorPlacement::BottomStart | AnchorPlacement::BottomEnd => {
+            (0.0, -shift)
+        }
+        AnchorPlacement::Right | AnchorPlacement::RightStart => (-shift, 0.0),
+        AnchorPlacement::Left | AnchorPlacement::LeftStart => (shift, 0.0),
+    }
+}
+
+/// Lightweight, WCAG 1.4.13 accessible hover & keyboard-focus tooltip anchored cleanly to `trigger`.
+///
+/// Implements Modern Web Guidance `popover="hint"` semantics:
+/// - Single active tooltip globally (opening a new tooltip dismisses any previous tooltip without
+///   closing unrelated menus/dialogs).
+/// - Cold hover delay (`380ms`) with instant (`0ms`) warm transitions when moving across toolbar controls.
+/// - Hoverable (`110ms` grace period when moving pointer onto tooltip content), dismissible via `Escape`
+///   or click, and immediately shown on keyboard `Tab` focus without stealing focus.
+/// - Preserves all existing event handlers and layout properties (`flex_grow`, sizing) on `trigger`.
 pub fn with_tooltip(theme: Theme, trigger: View, tip_text: impl Into<String>) -> View {
-    let hovered = create_signal(false);
+    with_tooltip_config(theme, trigger, tip_text, TooltipConfig::default())
+}
+
+/// Hover & focus tooltip displaying an action label alongside an inline monospace shortcut badge.
+pub fn with_tooltip_shortcut(
+    theme: Theme,
+    trigger: View,
+    tip_text: impl Into<String>,
+    shortcut: impl Into<String>,
+) -> View {
+    with_tooltip_config(
+        theme,
+        trigger,
+        tip_text,
+        TooltipConfig::default().shortcut(shortcut),
+    )
+}
+
+/// Configurable hover & focus tooltip with custom placement, shortcut badge, delay, or max width.
+pub fn with_tooltip_config(
+    theme: Theme,
+    trigger: View,
+    tip_text: impl Into<String>,
+    config: TooltipConfig,
+) -> View {
+    let label = tip_text.into();
+    build_tooltip_view(
+        theme,
+        trigger,
+        text(label)
+            .font_size(12.0)
+            .font_weight(520)
+            .text_wrap(TextWrap::Normal)
+            .trim_text_box()
+            .bind_text_color(move || tooltip_palette(&theme.get()).2),
+        config,
+    )
+}
+
+/// Reactive hover & focus tooltip (ideal for live-localized `@t(...)` labels).
+pub fn with_tooltip_reactive(
+    theme: Theme,
+    trigger: View,
+    tip_fn: impl Fn() -> String + 'static,
+    config: TooltipConfig,
+) -> View {
+    build_tooltip_view(
+        theme,
+        trigger,
+        text_reactive(tip_fn)
+            .font_size(12.0)
+            .font_weight(520)
+            .text_wrap(TextWrap::Normal)
+            .trim_text_box()
+            .bind_text_color(move || tooltip_palette(&theme.get()).2),
+        config,
+    )
+}
+
+#[allow(clippy::too_many_lines)]
+fn build_tooltip_view(
+    theme: Theme,
+    trigger: View,
+    label_view: View,
+    config: TooltipConfig,
+) -> View {
+    let tip_id = next_tooltip_id();
+    let open = create_signal(false);
     let anchor_id: Signal<Option<NodeId>> = create_signal(None);
+    let alive = Rc::new(Cell::new(true));
+    let trigger_hovered = Rc::new(Cell::new(false));
+    let tip_hovered = Rc::new(Cell::new(false));
+    let kb_focused = Rc::new(Cell::new(false));
+    let show_timer: Rc<RefCell<Option<CancelHandle>>> = Rc::new(RefCell::new(None));
+    let hide_timer: Rc<RefCell<Option<CancelHandle>>> = Rc::new(RefCell::new(None));
+
+    let cancel_timers = {
+        let st = Rc::clone(&show_timer);
+        let ht = Rc::clone(&hide_timer);
+        move || {
+            if let Some(h) = st.borrow_mut().take() {
+                h.cancel();
+            }
+            if let Some(h) = ht.borrow_mut().take() {
+                h.cancel();
+            }
+        }
+    };
+
+    let close_now: Rc<dyn Fn()> = {
+        let alive = Rc::clone(&alive);
+        let st = Rc::clone(&show_timer);
+        let ht = Rc::clone(&hide_timer);
+        Rc::new(move || {
+            if let Some(h) = st.borrow_mut().take() {
+                h.cancel();
+            }
+            if let Some(h) = ht.borrow_mut().take() {
+                h.cancel();
+            }
+            if alive.get() && open.get_untracked() {
+                open.set(false);
+                tooltip_group_deactivate(tip_id, true);
+            } else {
+                tooltip_group_deactivate(tip_id, false);
+            }
+        })
+    };
+
+    let open_now: Rc<dyn Fn()> = {
+        let alive = Rc::clone(&alive);
+        let close_ref = Rc::clone(&close_now);
+        let st = Rc::clone(&show_timer);
+        let ht = Rc::clone(&hide_timer);
+        Rc::new(move || {
+            if !alive.get() {
+                return;
+            }
+            if let Some(h) = st.borrow_mut().take() {
+                h.cancel();
+            }
+            if let Some(h) = ht.borrow_mut().take() {
+                h.cancel();
+            }
+            if !open.get_untracked() {
+                tooltip_group_activate(tip_id, Rc::clone(&close_ref));
+                open.set(true);
+            }
+        })
+    };
+
+    let delay_ms = config.delay_ms;
+    let schedule_hide: Rc<dyn Fn()> = {
+        let alive = Rc::clone(&alive);
+        let trig_h = Rc::clone(&trigger_hovered);
+        let tip_h = Rc::clone(&tip_hovered);
+        let kb_f = Rc::clone(&kb_focused);
+        let ht = Rc::clone(&hide_timer);
+        let close_ref = Rc::clone(&close_now);
+        Rc::new(move || {
+            if !alive.get() || !open.get_untracked() {
+                return;
+            }
+            if trig_h.get() || tip_h.get() || kb_f.get() {
+                return;
+            }
+            if delay_ms == 0 {
+                close_ref();
+                return;
+            }
+            if let Some(prev) = ht.borrow_mut().take() {
+                prev.cancel();
+            }
+            let alive_t = Rc::clone(&alive);
+            let trig_t = Rc::clone(&trig_h);
+            let tip_t = Rc::clone(&tip_h);
+            let kb_t = Rc::clone(&kb_f);
+            let close_t = Rc::clone(&close_ref);
+            let ht_clear = Rc::clone(&ht);
+            let handle = spawn_local(async move {
+                sleep(Duration::from_millis(110)).await;
+                let _ = ht_clear.borrow_mut().take();
+                if alive_t.get() && !trig_t.get() && !tip_t.get() && !kb_t.get() {
+                    close_t();
+                }
+            });
+            *ht.borrow_mut() = Some(handle.cancel_handle());
+        })
+    };
+
     let entry = use_entry_spring(
         SpringConfig::SNAPPY,
-        move || hovered.get(),
+        move || open.get(),
         move || theme.get().reduced_motion,
     );
-    row()
-        .child(
-            trigger
-                .capture_id(move |id| anchor_id.set(Some(id)))
-                .on_hover(move |h| hovered.set(h)),
+
+    let placement = config.placement;
+    let tip_h_cb = Rc::clone(&tip_hovered);
+    let ht_tip = Rc::clone(&hide_timer);
+    let sched_hide_tip = Rc::clone(&schedule_hide);
+    let close_dismiss = Rc::clone(&close_now);
+
+    let mut tip_pop = popover(None, placement, config.offset, false)
+        .visible_when(move || open.get())
+        .bind_anchor_node(anchor_id)
+        .bind_opacity(move || {
+            if open.get() {
+                if theme.get().reduced_motion {
+                    1.0
+                } else {
+                    0.95 + 0.05 * entry.get().clamp(0.0, 1.0)
+                }
+            } else {
+                0.0
+            }
+        })
+        .bind_transform(move || {
+            if theme.get().reduced_motion {
+                Transform2D::IDENTITY
+            } else {
+                let remain = 1.0 - entry.get().clamp(0.0, 1.0);
+                let (dx, dy) = tooltip_entry_offset(placement, remain);
+                Transform2D::translate(dx, dy)
+            }
+        })
+        .on_hover(move |h| {
+            tip_h_cb.set(h);
+            if h {
+                if let Some(prev) = ht_tip.borrow_mut().take() {
+                    prev.cancel();
+                }
+            } else {
+                sched_hide_tip();
+            }
+        })
+        .on_dismiss(move || close_dismiss())
+        .px(10.0)
+        .py(6.0)
+        .gap(8.0)
+        .max_w(config.max_width)
+        .align_center()
+        .rounded(7.0)
+        .role(Role::Tooltip)
+        .shadow(16.0, 6.0, Color::BLACK.with_alpha(0.34))
+        .bind_bg(move || tooltip_palette(&theme.get()).0)
+        .bind_style_from(
+            move || {
+                let t = theme.get();
+                let (_, border, ..) = tooltip_palette(&t);
+                (if t.high_contrast { 1.5 } else { 1.0 }, border)
+            },
+            |(w, c), s| {
+                s.border_width = w;
+                s.border_color = c;
+            },
         )
-        .child(
-            popover(None, AnchorPlacement::TopStart, 6.0, false)
-                .visible_when(move || hovered.get())
-                .bind_anchor_node(anchor_id)
-                .bind_opacity(move || 0.88 + 0.12 * entry.get().clamp(0.0, 1.0))
-                .px(10.0)
-                .py(6.0)
-                .rounded(8.0)
-                .role(Role::Tooltip)
-                .shadow(12.0, 4.0, Color::BLACK.with_alpha(0.3))
-                .bind_bg(move || theme.get().surface_elevated)
-                .bind_border(1.0, move || theme.get().border)
+        .child(label_view);
+
+    if let Some(shortcut) = config.shortcut {
+        tip_pop = tip_pop.child(
+            row()
+                .px(5.0)
+                .py(2.0)
+                .rounded(4.0)
+                .align_center()
+                .justify_center()
+                .bind_bg(move || tooltip_palette(&theme.get()).3)
+                .bind_border(1.0, move || tooltip_palette(&theme.get()).4)
                 .child(
-                    text(tip_text)
-                        .font_size(12.0)
-                        .bind_text_color(move || theme.get().text),
+                    text(shortcut)
+                        .font_size(10.5)
+                        .font_weight(600)
+                        .font_family("monospace")
+                        .text_wrap(TextWrap::NoWrap)
+                        .trim_text_box()
+                        .bind_text_color(move || tooltip_palette(&theme.get()).5),
                 ),
-        )
+        );
+    }
+
+    let trig_hover_cb = {
+        let alive = Rc::clone(&alive);
+        let trig_h = Rc::clone(&trigger_hovered);
+        let tip_h = Rc::clone(&tip_hovered);
+        let kb_f = Rc::clone(&kb_focused);
+        let st = Rc::clone(&show_timer);
+        let ht = Rc::clone(&hide_timer);
+        let open_ref = Rc::clone(&open_now);
+        let hide_ref = Rc::clone(&schedule_hide);
+        move |hovered: bool| {
+            trig_h.set(hovered);
+            if hovered {
+                if let Some(h) = ht.borrow_mut().take() {
+                    h.cancel();
+                }
+                if open.get_untracked() {
+                    return;
+                }
+                if delay_ms == 0 || tooltip_group_is_warm() {
+                    open_ref();
+                } else {
+                    if let Some(prev) = st.borrow_mut().take() {
+                        prev.cancel();
+                    }
+                    let alive_s = Rc::clone(&alive);
+                    let trig_s = Rc::clone(&trig_h);
+                    let tip_s = Rc::clone(&tip_h);
+                    let kb_s = Rc::clone(&kb_f);
+                    let open_s = Rc::clone(&open_ref);
+                    let st_clear = Rc::clone(&st);
+                    let handle = spawn_local(async move {
+                        sleep(Duration::from_millis(delay_ms)).await;
+                        let _ = st_clear.borrow_mut().take();
+                        if alive_s.get() && (trig_s.get() || tip_s.get() || kb_s.get()) {
+                            open_s();
+                        }
+                    });
+                    *st.borrow_mut() = Some(handle.cancel_handle());
+                }
+            } else {
+                if let Some(prev) = st.borrow_mut().take() {
+                    prev.cancel();
+                }
+                hide_ref();
+            }
+        }
+    };
+
+    let kb_focus_cb = {
+        let kb_f = Rc::clone(&kb_focused);
+        let open_ref = Rc::clone(&open_now);
+        move |focus_visible: bool| {
+            if focus_visible {
+                kb_f.set(true);
+                open_ref();
+            }
+        }
+    };
+
+    let kb_blur_cb = {
+        let kb_f = Rc::clone(&kb_focused);
+        let trig_h = Rc::clone(&trigger_hovered);
+        let tip_h = Rc::clone(&tip_hovered);
+        let close_ref = Rc::clone(&close_now);
+        move || {
+            kb_f.set(false);
+            if !trig_h.get() && !tip_h.get() {
+                close_ref();
+            }
+        }
+    };
+
+    let press_dismiss_cb = {
+        let close_ref = Rc::clone(&close_now);
+        move |_, _| {
+            close_ref();
+        }
+    };
+
+    let unmount_cb = {
+        let alive = Rc::clone(&alive);
+        move || {
+            alive.set(false);
+            cancel_timers();
+            tooltip_group_deactivate(tip_id, false);
+        }
+    };
+
+    let wired = trigger
+        .capture_id(move |id| anchor_id.set(Some(id)))
+        .also_on_hover(trig_hover_cb)
+        .also_on_focus(kb_focus_cb)
+        .also_on_blur(kb_blur_cb)
+        .also_on_pointer_down(press_dismiss_cb)
+        .on_unmount(unmount_cb);
+
+    if wired.is_container() {
+        wired.child(tip_pop)
+    } else {
+        row().align_center().child(wired).child(tip_pop)
+    }
 }
 
 /// Rich preview card revealed on hover, anchored cleanly beside/below the trigger.

@@ -42,7 +42,9 @@ pub use forms::{
 pub use markdown::{markdown_view, markdown_view_with_limits, rich_palette, rich_text_view};
 pub use navigation::{accordion_item, adaptive_split, card, navigation_drawer, tabs};
 pub use overlays::{
-    MenuEntry, anchored_popover, confirm_dialog_async, dialog, menu, with_hover_card, with_tooltip,
+    MenuEntry, TooltipConfig, anchored_popover, confirm_dialog_async, dialog, menu,
+    with_hover_card, with_tooltip, with_tooltip_config, with_tooltip_reactive,
+    with_tooltip_shortcut,
 };
 pub use split::{SplitConfig, SplitOrientation, resizable_split, resizable_split_collapsible};
 pub use tab_bar::{TabDetachHandler, TabItem, tab_bar};

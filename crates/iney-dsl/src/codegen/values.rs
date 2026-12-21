@@ -408,18 +408,22 @@ pub(super) fn emit_anchor_placement(prop: &Prop, paths: &CratePaths) -> Result<S
     match &prop.kind {
         PropKind::Static(Value::Ident(s)) => {
             let variant = match s.as_str() {
-                "bottom" | "bottom_start" => "BottomStart",
+                "bottom" => "Bottom",
+                "bottom_start" => "BottomStart",
                 "bottom_end" => "BottomEnd",
-                "top" | "top_start" => "TopStart",
+                "top" => "Top",
+                "top_start" => "TopStart",
                 "top_end" => "TopEnd",
-                "right" | "right_start" => "RightStart",
-                "left" | "left_start" => "LeftStart",
+                "right" => "Right",
+                "right_start" => "RightStart",
+                "left" => "Left",
+                "left_start" => "LeftStart",
                 other => {
                     return Err(DslError::new(
                         prop.span.line,
                         prop.span.col,
                         format!(
-                            "unknown popover placement `{other}` (expected bottom_start, bottom_end, top_start, top_end, right_start, left_start)"
+                            "unknown popover placement `{other}` (expected top, bottom, left, right, bottom_start, bottom_end, top_start, top_end, right_start, left_start)"
                         ),
                     ));
                 }

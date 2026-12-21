@@ -334,6 +334,25 @@ fn code_editor_minimap_full_drag_tiny_height_zoom_and_long_line_horizontal_scrol
         "dragging minimap thumb across middle must scroll smoothly: y1={mid_scroll_1}, y2={mid_scroll_2}"
     );
 
+    // Mouse-wheel scrolling while hovering over the minimap scrolls the editor smoothly up & down!
+    app.scene_mut()
+        .handle_pointer_move(Point::new(mini_x, 120.0));
+    let before_wheel = state.scroll_y.get();
+    app.scene_mut().handle_scroll(0.0, 40.0);
+    app.render_frame().expect("minimap wheel down");
+    let after_wheel_down = state.scroll_y.get();
+    assert!(
+        after_wheel_down > before_wheel + 60.0,
+        "scrolling mouse wheel down over minimap must scroll editor down: before={before_wheel}, after={after_wheel_down}"
+    );
+    app.scene_mut().handle_scroll(0.0, -40.0);
+    app.render_frame().expect("minimap wheel up");
+    let after_wheel_up = state.scroll_y.get();
+    assert!(
+        after_wheel_up < after_wheel_down - 60.0,
+        "scrolling mouse wheel up over minimap must scroll editor up: down={after_wheel_down}, up={after_wheel_up}"
+    );
+
     // Ctrl+= / Ctrl+- / Ctrl+0 zoom updates font_sig cleanly!
     state.focus.focus();
     app.render_frame().expect("focus editor");

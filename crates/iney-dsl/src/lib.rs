@@ -919,4 +919,20 @@ pub component PanelBox(
         assert!(rust.contains("border_subtle"));
         assert!(rust.contains(".children(children)"));
     }
+
+    #[test]
+    fn lowers_declarative_tooltips_with_shortcuts_and_centered_placements() {
+        let src = r#"
+row(gap = 8px)
+    tool_button(Save, aria_label = "Save", tooltip = @t("actions.save"), tooltip_shortcut = "Ctrl+S", tooltip_placement = right, @click = {})
+    button("Run", tooltip = "Execute task", tooltip_placement = bottom, @click = {})
+"#;
+        let ast = parser::parse_dsl(src).expect("parse tooltip dsl");
+        let rust = codegen::generate_file(&ast, None, &CratePaths::direct()).expect("codegen");
+        assert!(rust.contains("::iney_ui::with_tooltip_reactive("));
+        assert!(rust.contains("::iney_ui::with_tooltip_config("));
+        assert!(rust.contains("::iney_core::AnchorPlacement::Right"));
+        assert!(rust.contains("::iney_core::AnchorPlacement::Bottom"));
+        assert!(rust.contains(".shortcut(\"Ctrl+S\")"));
+    }
 }

@@ -456,17 +456,42 @@ fn phase2_ui_bound_forms_decimal_slider_table_tree_keyboard_and_async_sort() {
     app2.render_frame().expect("after ArrowUp from End");
     assert_eq!(table_state_check.selected_visual_row.get(), Some(4_998));
 
-    // Click the first visible tree_view row (Role::TreeItem) -> then press ArrowDown!
-    let first_tree_row = app2
-        .scene()
-        .iter_nodes()
-        .find(|(_, n)| n.is_visible() && n.semantics.role == Role::TreeItem)
-        .map(|(id, _)| id)
-        .expect("visible tree row");
-    let tree_row_rect = app2.scene().node_rect(first_tree_row);
-    app2.click(tree_row_rect.center());
-    app2.render_frame().expect("after tree row click");
+    // Click the first visible tree_view folder row ("root") anywhere on its label:
+    // clicking an expanded folder toggles it collapsed, clicking again expands it,
+    // and ArrowDown immediately advances selection to "child-a"!
+    let find_first_tree_row = |app: &HeadlessApp| {
+        app.scene()
+            .iter_nodes()
+            .find(|(_, n)| n.is_visible() && n.semantics.role == Role::TreeItem)
+            .map(|(id, _)| app.scene().node_rect(id))
+            .expect("visible tree row")
+    };
+    let tree_row_rect = find_first_tree_row(&app2);
+    assert!(
+        tree_row_rect.height() >= 31.5,
+        "tree_view rows should be comfortably sized (>= 32px), got {}px",
+        tree_row_rect.height()
+    );
+    // Click near the right half (far away from chevron) -> collapses expanded "root".
+    let right_half_pt = iney_math::Point::new(
+        tree_row_rect.left() + tree_row_rect.width() * 0.65,
+        tree_row_rect.center().y,
+    );
+    app2.click(right_half_pt);
+    app2.render_frame().expect("after tree row collapse click");
     assert_eq!(selected_tree.get(), "root");
+    assert!(
+        !app2.scene().iter_nodes().any(|(_, n)| {
+            n.is_visible()
+                && matches!(&n.content, iney_core::scene::NodeContent::Text(t) if t.text == "child-a")
+        }),
+        "clicking anywhere on an expanded folder row must collapse it"
+    );
+
+    // Click again -> expands "root", then ArrowDown immediately advances to "child-a"!
+    let tree_row_rect2 = find_first_tree_row(&app2);
+    app2.click(tree_row_rect2.center());
+    app2.render_frame().expect("after tree row expand click");
     app2.press_key(Key::ArrowDown, Modifiers::default(), None);
     app2.render_frame().expect("after tree ArrowDown");
     assert_eq!(

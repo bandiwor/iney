@@ -33,19 +33,14 @@ pub fn titlebar(
     let max_cmds = commands.clone();
     let close_cmds = commands;
 
-    let mut left = row()
-        .flex_grow(1.0)
-        .min_w(0.0)
-        .gap(8.0)
-        .align_center()
-        .child(
-            text(title)
-                .font_size(13.0)
-                .font_weight(650)
-                .text_wrap(TextWrap::NoWrap)
-                .trim_text_box()
-                .bind_text_color(move || theme.get().text),
-        );
+    let mut left = row().gap(8.0).align_center().child(
+        text(title)
+            .font_size(13.0)
+            .font_weight(650)
+            .text_wrap(TextWrap::NoWrap)
+            .trim_text_box()
+            .bind_text_color(move || theme.get().text),
+    );
     if let Some(sub) = subtitle {
         left = left.child(
             text(sub)
@@ -71,12 +66,15 @@ pub fn titlebar(
         .align_center()
         .on_pointer_down(move |_, _| {
             drag_cmds.push(WindowCommand::StartDrag);
-        })
-        .child(left);
+        });
     if let Some(center) = center_slot {
         drag_region = drag_region
+            .child(left)
+            .child(row().flex_grow(1.0).min_w(10.0).h_full())
             .child(center)
-            .child(row().flex_grow(1.0).min_w(8.0).h_full());
+            .child(row().flex_grow(1.0).min_w(10.0).h_full());
+    } else {
+        drag_region = drag_region.child(left.flex_grow(1.0).min_w(0.0));
     }
 
     let has_right = right_slot.is_some();

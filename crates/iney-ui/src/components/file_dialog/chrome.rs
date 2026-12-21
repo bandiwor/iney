@@ -214,9 +214,11 @@ pub(super) fn build_breadcrumb_bar(theme: Theme, state: &FileDialogState) -> Vie
         trail = trail
             .child(
                 row()
+                    .h(24.0)
                     .px(6.0)
-                    .py(3.0)
                     .rounded(6.0)
+                    .align_center()
+                    .justify_center()
                     .cursor(CursorShape::Pointer)
                     .role(Role::Link)
                     .visible_when(move || slot < st_vis.breadcrumb_segments().len())
@@ -236,6 +238,7 @@ pub(super) fn build_breadcrumb_bar(theme: Theme, state: &FileDialogState) -> Vie
                         .font_size(12.0)
                         .font_weight(600)
                         .text_wrap(TextWrap::NoWrap)
+                        .trim_text_box()
                         .bind_text_color(move || {
                             let t = theme.get();
                             let len = st_bold.breadcrumb_segments().len();
@@ -248,10 +251,17 @@ pub(super) fn build_breadcrumb_bar(theme: Theme, state: &FileDialogState) -> Vie
                     ),
             )
             .child(
-                text("›")
-                    .font_size(12.0)
+                row()
+                    .h(24.0)
+                    .align_center()
+                    .justify_center()
                     .visible_when(move || slot + 1 < st_sep.breadcrumb_segments().len())
-                    .bind_text_color(move || theme.get().border),
+                    .child(
+                        text("›")
+                            .font_size(12.0)
+                            .trim_text_box()
+                            .bind_text_color(move || theme.get().border),
+                    ),
             );
     }
 

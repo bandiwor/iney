@@ -716,3 +716,171 @@ fn ui_review_regressions_toast_dialog_select_palette_and_slider() {
         sval.get()
     );
 }
+
+#[test]
+fn tooltips_wcag_hover_focus_escape_single_active_and_breadcrumb_alignment() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use iney_core::{AnchorPlacement, HeadlessApp, Role, col, row};
+    use iney_math::{Color, Point};
+    use iney_platform::{Key, Modifiers, MouseButton};
+    use iney_reactive::reset_runtime;
+
+    reset_runtime();
+    iney_core::reset_animations();
+    let theme = Theme::new(ThemeTokens::dark(false));
+    let btn1_hover_preserved = Rc::new(Cell::new(false));
+    let h1 = Rc::clone(&btn1_hover_preserved);
+    let btn1_clicked = Rc::new(Cell::new(0_u32));
+    let c1 = Rc::clone(&btn1_clicked);
+
+    let mut app = HeadlessApp::new(720, 400, 1.0, Color::BLACK, move |_, _| {
+        let t1 = with_tooltip_config(
+            theme,
+            tool_button(theme, Icon::Save, "Save", move || c1.set(c1.get() + 1))
+                .also_on_hover(move |h| h1.set(h)),
+            "Save file",
+            TooltipConfig::new().bottom().shortcut("Ctrl+S").delay_ms(0),
+        );
+        let t2 = with_tooltip_config(
+            theme,
+            tool_button(theme, Icon::Folder, "Open folder", || {}),
+            "Open folder",
+            TooltipConfig::new().right().delay_ms(0),
+        );
+        let crumbs = breadcrumb(
+            theme,
+            vec![
+                (String::from("crates"), Rc::new(|| {})),
+                (String::from("iney-ui"), Rc::new(|| {})),
+                (String::from("overlays.rs"), Rc::new(|| {})),
+            ],
+        );
+        col()
+            .w_full()
+            .h_full()
+            .p(28.0)
+            .gap(20.0)
+            .child(row().gap(24.0).align_center().child(t1).child(t2))
+            .child(crumbs)
+    });
+    app.render_frame().expect("tooltip + breadcrumb frame");
+
+    // 1. Breadcrumbs: every link, chevron wrapper, and leaf sits on the exact same vertical midline!
+    let link_ys: Vec<f32> = app
+        .scene()
+        .iter_nodes()
+        .filter(|(_, n)| n.is_visible() && n.semantics.role == Role::Link)
+        .map(|(id, _)| app.scene().node_rect(id).center().y)
+        .collect();
+    assert_eq!(link_ys.len(), 2);
+    let leaf_y = app
+        .scene()
+        .iter_nodes()
+        .find(|(_, n)| {
+            n.is_visible()
+                && matches!(&n.content, iney_core::scene::NodeContent::Text(t) if t.text == "overlays.rs")
+        })
+        .map(|(id, _)| app.scene().node_rect(id).center().y)
+        .expect("leaf breadcrumb text");
+    for y in link_ys {
+        assert!(
+            (y - leaf_y).abs() <= 1.0,
+            "breadcrumb link center y={y} must align vertically with leaf y={leaf_y}"
+        );
+    }
+
+    // 2. Hovering trigger 1 opens its tooltip AND preserves its own hover handler!
+    let save_btn = app
+        .scene()
+        .iter_nodes()
+        .find(|(_, n)| n.semantics.role == Role::Button && n.semantics.label() == Some("Save"))
+        .map(|(id, _)| id)
+        .expect("Save button");
+    let open_btn = app
+        .scene()
+        .iter_nodes()
+        .find(|(_, n)| {
+            n.semantics.role == Role::Button && n.semantics.label() == Some("Open folder")
+        })
+        .map(|(id, _)| id)
+        .expect("Open folder button");
+    let save_rect = app.scene().node_rect(save_btn);
+    let open_rect = app.scene().node_rect(open_btn);
+
+    let visible_tooltips = |app: &HeadlessApp| -> Vec<iney_core::NodeId> {
+        app.scene()
+            .iter_nodes()
+            .filter(|(_, n)| n.is_visible() && n.semantics.role == Role::Tooltip)
+            .map(|(id, _)| id)
+            .collect()
+    };
+    assert_eq!(visible_tooltips(&app).len(), 0);
+
+    app.scene_mut().handle_pointer_move(save_rect.center());
+    app.render_frame().expect("hover save");
+    assert!(
+        btn1_hover_preserved.get(),
+        "trigger hover must not be clobbered"
+    );
+    let tips1 = visible_tooltips(&app);
+    assert_eq!(tips1.len(), 1);
+    let tip1_rect = app.scene().node_rect(tips1[0]);
+    assert!(
+        tip1_rect.top() >= save_rect.bottom(),
+        "Bottom tooltip must sit below trigger: tip={tip1_rect:?}, btn={save_rect:?}"
+    );
+
+    // 3. Moving pointer onto the tooltip itself keeps it open (WCAG 1.4.13 Hoverable)
+    //    and clicking the tooltip does NOT accidentally click the underlying Save button!
+    app.scene_mut().handle_pointer_move(tip1_rect.center());
+    app.render_frame().expect("hover tooltip content");
+    assert_eq!(visible_tooltips(&app).len(), 1);
+    app.click(tip1_rect.center());
+    app.render_frame().expect("click tooltip");
+    assert_eq!(
+        btn1_clicked.get(),
+        0,
+        "clicking tooltip must not click trigger"
+    );
+
+    // 4. Escape dismisses the tooltip immediately without moving pointer (WCAG 1.4.13 Dismissible).
+    app.scene_mut().handle_pointer_move(save_rect.center());
+    app.render_frame().expect("re-hover save");
+    assert_eq!(visible_tooltips(&app).len(), 1);
+    app.press_key(Key::Escape, Modifiers::default(), None);
+    app.render_frame().expect("after escape");
+    assert_eq!(visible_tooltips(&app).len(), 0);
+
+    // 5. Moving to trigger 2 opens tooltip 2 to the Right, and popover="hint" ensures <= 1 visible.
+    app.scene_mut().handle_pointer_move(open_rect.center());
+    app.render_frame().expect("hover open");
+    let tips2 = visible_tooltips(&app);
+    assert_eq!(tips2.len(), 1);
+    let tip2_rect = app.scene().node_rect(tips2[0]);
+    assert!(
+        tip2_rect.left() >= open_rect.right(),
+        "Right tooltip must sit to the right of trigger: tip={tip2_rect:?}, btn={open_rect:?}"
+    );
+
+    // 6. Clicking trigger 1 dismisses tooltip cleanly and invokes Save action.
+    app.scene_mut().handle_pointer_move(save_rect.center());
+    app.render_frame().expect("hover save again");
+    assert_eq!(visible_tooltips(&app).len(), 1);
+    app.scene_mut()
+        .handle_pointer_button(MouseButton::Left, true, save_rect.center());
+    app.scene_mut()
+        .handle_pointer_button(MouseButton::Left, false, save_rect.center());
+    app.render_frame().expect("after click save");
+    assert_eq!(btn1_clicked.get(), 1);
+    assert_eq!(visible_tooltips(&app).len(), 0);
+
+    // 7. Pointer leave + Keyboard Tab opens tooltip on focus_visible!
+    app.scene_mut().handle_pointer_move(Point::new(1.0, 1.0));
+    app.render_frame().expect("pointer away");
+    app.press_key(Key::Tab, Modifiers::default(), None);
+    app.render_frame().expect("tab focus");
+    assert_eq!(visible_tooltips(&app).len(), 1);
+    let _ = AnchorPlacement::Top;
+}

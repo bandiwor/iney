@@ -243,26 +243,25 @@ fn build_tree_view(
     let st_item = state.clone();
     let sel_item_cb = Rc::clone(&on_sel_rc);
 
-    let list = virtual_list(initial_len, 28.0, false, move |idx| {
+    let list = virtual_list(initial_len, 32.0, false, move |idx| {
         let rows = flat_rows.get_untracked();
         let Some(entry) = rows.get(idx).cloned() else {
-            return row().w_full().h(28.0);
+            return row().w_full().h(32.0);
         };
         let row_id = entry.id.clone();
         let row_id_sel = entry.id.clone();
         let row_id_bar = entry.id.clone();
         let row_id_ico = entry.id.clone();
         let row_id_click = entry.id.clone();
-        let row_id_chev = entry.id.clone();
         let label = entry.label.clone();
         let has_children = entry.has_children;
         let is_expanded = entry.is_expanded;
 
         let st_click = st_item.clone();
-        let st_chev = st_item.clone();
         let sel_cb = Rc::clone(&sel_item_cb);
         let sel_sig = st_item.selected;
 
+        // Purely visual expansion chevron — clicking anywhere on a folder row expands/collapses it.
         let chevron = if has_children {
             let chev_kind = if is_expanded {
                 Icon::ChevronDown
@@ -272,20 +271,15 @@ fn build_tree_view(
             row()
                 .w(18.0)
                 .h(18.0)
-                .rounded(4.0)
                 .align_center()
                 .justify_center()
-                .cursor(CursorShape::Pointer)
-                .aria_label(if is_expanded { "Collapse" } else { "Expand" })
-                .bind_hover_bg(move || theme.get().surface_active)
-                .on_click(move || st_chev.toggle(&row_id_chev))
-                .child(icon_muted(theme, chev_kind, 11.5))
+                .child(icon_muted(theme, chev_kind, 13.0))
         } else {
             row().w(18.0).h(18.0)
         };
 
-        let depth_indent = (entry.depth as f32) * 14.0;
-        let active_bar = row().w(2.0).h(14.0).rounded(1.0).bind_bg(move || {
+        let depth_indent = (entry.depth as f32) * 16.0;
+        let active_bar = row().w(2.5).h(16.0).rounded(1.25).bind_bg(move || {
             let t = theme.get();
             if sel_sig.get().as_deref() == Some(row_id_bar.as_str()) {
                 t.accent
@@ -296,9 +290,9 @@ fn build_tree_view(
 
         let mut item = row()
             .w_full()
-            .h(28.0)
-            .padding(Edges::new(0.0, 8.0, 0.0, 4.0))
-            .gap(5.0)
+            .h(32.0)
+            .padding(Edges::new(0.0, 10.0, 0.0, 6.0))
+            .gap(6.0)
             .align_center()
             .rounded(6.0)
             .cursor(CursorShape::Pointer)
@@ -309,9 +303,9 @@ fn build_tree_view(
                 if sel_sig.get().as_deref() == Some(row_id_sel.as_str()) {
                     t.accent
                         .with_alpha(if t.scheme == iney_platform::ColorScheme::Dark {
-                            0.13
+                            0.14
                         } else {
-                            0.10
+                            0.11
                         })
                 } else {
                     Color::TRANSPARENT
@@ -320,6 +314,9 @@ fn build_tree_view(
             .bind_hover_bg(move || theme.get().surface_hover)
             .on_click(move || {
                 st_click.selected.set(Some(row_id_click.clone()));
+                if has_children {
+                    st_click.toggle(&row_id_click);
+                }
                 sel_cb(&row_id_click);
             })
             .focusable(false)
@@ -334,7 +331,7 @@ fn build_tree_view(
                 (Icon::Folder, true, true) => Icon::FolderOpen,
                 _ => vico,
             };
-            item = item.child(icon_colored(resolved_icon, 14.0, move || {
+            item = item.child(icon_colored(resolved_icon, 16.0, move || {
                 let t = theme.get();
                 if sel_sig.get().as_deref() == Some(row_id_ico.as_str()) {
                     t.accent
@@ -347,7 +344,7 @@ fn build_tree_view(
         } else if let Some(icon) = entry.icon {
             item = item.child(
                 text(icon)
-                    .font_size(12.5)
+                    .font_size(14.0)
                     .text_wrap(TextWrap::NoWrap)
                     .trim_text_box()
                     .bind_text_color(move || theme.get().accent),
@@ -359,8 +356,8 @@ fn build_tree_view(
             text(label.clone())
                 .flex_grow(1.0)
                 .min_w(0.0)
-                .font_size(12.5)
-                .font_weight(if has_children { 580 } else { 450 })
+                .font_size(13.5)
+                .font_weight(if has_children { 580 } else { 460 })
                 .text_wrap(TextWrap::NoWrap)
                 .trim_text_box()
                 .bind_text_color(move || {
@@ -368,7 +365,7 @@ fn build_tree_view(
                     if has_children || sel_sig.get().as_deref() == Some(id_text_col.as_str()) {
                         t.text
                     } else {
-                        t.text.mix_oklab(t.text_muted, 0.18)
+                        t.text.mix_oklab(t.text_muted, 0.16)
                     }
                 }),
         );
@@ -376,7 +373,7 @@ fn build_tree_view(
         if let Some(badge_txt) = entry.badge {
             item = item.child(
                 text(badge_txt)
-                    .font_size(10.5)
+                    .font_size(11.0)
                     .font_family("monospace")
                     .text_wrap(TextWrap::NoWrap)
                     .trim_text_box()

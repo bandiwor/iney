@@ -51,6 +51,7 @@ pub(super) fn build_minimap(
     let st_mini_track = state.clone();
     let st_mini_down = state.clone();
     let st_mini_move = state.clone();
+    let st_mini_wheel = state.clone();
     let grab_offset = Rc::new(Cell::new(0.0_f32));
     let grab_down = Rc::clone(&grab_offset);
     let grab_move = grab_offset;
@@ -106,6 +107,18 @@ pub(super) fn build_minimap(
                     st_mini_move
                         .scroll_to_offset
                         .set(Some((desired_y / track_h) * max_scroll));
+                })
+                .on_wheel(move |_dx, dy| {
+                    if dy.abs() <= 0.01 {
+                        return false;
+                    }
+                    let lh = line_h_sig.get_untracked().max(16.0);
+                    let view_h = st_mini_wheel.viewport_height.get_untracked().max(lh);
+                    let (_, _, max_scroll, _) = minimap_slider_metrics(&st_mini_wheel, lh, view_h);
+                    let cur = st_mini_wheel.scroll_y.get_untracked();
+                    let next = (cur + dy * 3.0).clamp(0.0, max_scroll);
+                    st_mini_wheel.scroll_to_offset.set(Some(next));
+                    true
                 })
                 .child(
                     canvas(move |ctx| {

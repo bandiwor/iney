@@ -6,7 +6,9 @@ use std::fmt::Write as _;
 use crate::ast::{ArgExpr, DslError, ElementNode, PropKind, Value};
 use crate::color::emit_color_expr;
 
-use super::props::{emit_props_only, emit_with_props_and_children};
+use super::props::{
+    emit_props_inner, emit_props_only, emit_with_props_and_children, wrap_tooltip_if_present,
+};
 use super::values::{
     emit_arg_static, emit_button_size, emit_button_variant, emit_f32, emit_icon_arg, emit_prop_f32,
     emit_prop_static_expr, emit_prop_u16, emit_reactive_closure, emit_value_as_rust,
@@ -321,7 +323,7 @@ fn emit_custom_button(
         let _ = write!(base, ".on_click({click_closure})");
     }
 
-    let container_with_props = emit_props_only(
+    let container_with_props = emit_props_inner(
         &base,
         elem,
         &[
@@ -413,7 +415,7 @@ fn emit_custom_button(
 
     emit_child_stmts(&elem.children, "__v", &mut out, paths)?;
     out.push_str("__v }");
-    Ok(out)
+    wrap_tooltip_if_present(&out, elem, paths)
 }
 
 pub(super) fn emit_icon_button(elem: &ElementNode, paths: &CratePaths) -> Result<String, DslError> {

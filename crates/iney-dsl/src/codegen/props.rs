@@ -6,10 +6,12 @@ use crate::ast::{DslError, ElementNode, Prop, PropKind, SpanInfo, Value};
 use crate::color::emit_color_expr;
 
 use super::values::{
-    emit_f32, emit_reactive_closure, emit_router_nav_closure, emit_u16, emit_unit_block,
-    emit_value_as_rust, split_reactive_border,
+    emit_anchor_placement, emit_f32, emit_reactive_closure, emit_router_nav_closure, emit_u16,
+    emit_unit_block, emit_value_as_rust, extract_theme_expr, find_prop, split_reactive_border,
 };
 use super::{CratePaths, emit_child_stmts};
+
+const TOOLTIP_PROPS: &[&str] = &["tooltip", "tooltip_shortcut", "tooltip_placement"];
 
 pub(super) fn emit_with_props_and_children(
     base: &str,
@@ -17,14 +19,16 @@ pub(super) fn emit_with_props_and_children(
     consumed: &[&str],
     paths: &CratePaths,
 ) -> Result<String, DslError> {
-    let styled = emit_props_only(base, elem, consumed, paths)?;
-    if elem.children.is_empty() {
-        return Ok(styled);
-    }
-    let mut out = format!("{{ let mut __v = {styled}; ");
-    emit_child_stmts(&elem.children, "__v", &mut out, paths)?;
-    out.push_str("__v }");
-    Ok(out)
+    let styled = emit_props_inner(base, elem, consumed, paths)?;
+    let built = if elem.children.is_empty() {
+        styled
+    } else {
+        let mut out = format!("{{ let mut __v = {styled}; ");
+        emit_child_stmts(&elem.children, "__v", &mut out, paths)?;
+        out.push_str("__v }");
+        out
+    };
+    wrap_tooltip_if_present(&built, elem, paths)
 }
 
 pub(super) fn emit_props_only(
@@ -33,14 +37,93 @@ pub(super) fn emit_props_only(
     consumed: &[&str],
     paths: &CratePaths,
 ) -> Result<String, DslError> {
+    let styled = emit_props_inner(base, elem, consumed, paths)?;
+    wrap_tooltip_if_present(&styled, elem, paths)
+}
+
+pub(super) fn emit_props_inner(
+    base: &str,
+    elem: &ElementNode,
+    consumed: &[&str],
+    paths: &CratePaths,
+) -> Result<String, DslError> {
     let mut out = base.to_owned();
     for prop in &elem.props {
-        if consumed.contains(&prop.name.as_str()) {
+        let name = prop.name.as_str();
+        if consumed.contains(&name) || TOOLTIP_PROPS.contains(&name) {
             continue;
         }
         apply_prop(&mut out, prop, paths)?;
     }
     Ok(out)
+}
+
+/// Wraps `expr` in `iney_ui::with_tooltip_config` or `with_tooltip_reactive` when `tooltip = ...`
+/// is present on `elem` (supporting optional `tooltip_shortcut` and `tooltip_placement`).
+pub(super) fn wrap_tooltip_if_present(
+    expr: &str,
+    elem: &ElementNode,
+    paths: &CratePaths,
+) -> Result<String, DslError> {
+    let Some(tip_prop) = find_prop(elem, "tooltip") else {
+        if let Some(p) =
+            find_prop(elem, "tooltip_shortcut").or_else(|| find_prop(elem, "tooltip_placement"))
+        {
+            return Err(DslError::new(
+                p.span.line,
+                p.span.col,
+                format!(
+                    "`{}` requires a `tooltip = ...` property on the same element",
+                    p.name
+                ),
+            ));
+        }
+        return Ok(expr.to_owned());
+    };
+
+    let theme_expr = extract_theme_expr(elem, paths)?;
+    let mut cfg = format!("{}::TooltipConfig::new()", paths.ui);
+    if let Some(pl) = find_prop(elem, "tooltip_placement") {
+        let pl_expr = emit_anchor_placement(pl, paths)?;
+        let _ = write!(cfg, ".placement({pl_expr})");
+    }
+    if let Some(sc) = find_prop(elem, "tooltip_shortcut") {
+        match &sc.kind {
+            PropKind::Static(val) => {
+                let sc_expr = emit_value_as_rust(val, sc.span, paths)?;
+                let _ = write!(cfg, ".shortcut({sc_expr})");
+            }
+            _ => {
+                return Err(DslError::new(
+                    sc.span.line,
+                    sc.span.col,
+                    "`tooltip_shortcut` expects a string literal or expression",
+                ));
+            }
+        }
+    }
+
+    match &tip_prop.kind {
+        PropKind::Static(val) => {
+            let tip_expr = emit_value_as_rust(val, tip_prop.span, paths)?;
+            Ok(format!(
+                "{}::with_tooltip_config({theme_expr}, {expr}, {tip_expr}, {cfg})",
+                paths.ui
+            ))
+        }
+        PropKind::Reactive(re_expr) => {
+            let closure = emit_reactive_closure(re_expr, tip_prop.span, paths)?;
+            Ok(format!(
+                "{}::with_tooltip_reactive({theme_expr}, {expr}, {closure}, {cfg})",
+                paths.ui
+            ))
+        }
+        PropKind::EventShort { .. } => Err(DslError::new(
+            tip_prop.span.line,
+            tip_prop.span.col,
+            "`tooltip` cannot be an event handler",
+        )),
+    }
 }
 
 fn apply_prop(out: &mut String, prop: &Prop, paths: &CratePaths) -> Result<(), DslError> {
