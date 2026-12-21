@@ -10,7 +10,7 @@
 - **Fine-Grained Reactivity** — сигналы, мемо, эффекты, асинхронные ресурсы/экшены и Scoped Context DI обновляют только затронутые свойства конкретных узлов (`NodePatch`) без перестроения дерева.
 - **Compile-Time First** — Sass-подобный DSL (`.iney` и инлайн `ui!`), статический `#[component]` и `include_locales!` (валидация JSON/KV, ICU-шаблонов, плейсхолдеров и полноты переводов на этапе `cargo check`) имеют **0 внешних зависимостей** и компилируются напрямую в статический Rust-код.
 
-Подробнее о принципах — в [PHILOSOPHY.md](PHILOSOPHY.md), о плане развития — в [ROADMAP.md](ROADMAP.md).
+Подробнее о принципах — в [PHILOSOPHY.md](PHILOSOPHY.md).
 
 ---
 
@@ -241,8 +241,8 @@ cargo run --release -p iney-media-demo
 ## Статус платформ
 
 - **Linux (Wayland + Vulkan 1.3+ DMA-BUF / CPU `wl_shm` + `io_uring` + `PipeWire`):** основной сквозной путь, работает полностью и покрыт тестами (включая живые Vulkan-тесты).
-- **Windows (Win32):** платформенный бэкенд в `iney-platform` реализован; интеграция в единый desktop-runner, `VK_KHR_win32_surface` и WASAPI запланированы на Фазу 5.
-- **macOS / Android / Multi-Window / GPU Canvas / AT-SPI:** см. подробный план в [ROADMAP.md](ROADMAP.md).
+- **Windows (Win32):** платформенный бэкенд, единый desktop-runner, `VK_KHR_win32_surface` и WASAPI реализованы; кросс-сборка `x86_64-pc-windows-gnu` проверяется на CI.
+- **macOS / Android:** платформенные бэкенды (`AppKit` / `Android` lifecycle + `SurfaceView`) и кросс-сборка `aarch64-linux-android` интегрированы в воркспейс.
 
 ## Лицензия
 
