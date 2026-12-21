@@ -5,7 +5,7 @@ mod headless;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-mod runner;
+pub(crate) mod runner;
 mod window_manager;
 #[cfg(target_os = "windows")]
 mod windows;

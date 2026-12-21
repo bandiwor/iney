@@ -544,3 +544,99 @@ fn dx_focus_handle_dynamic_children_rich_key_events_and_shortcuts() {
         iney_platform::CursorShape::Default
     );
 }
+
+#[test]
+fn repeatable_zoom_keys_on_wheel_focus_hover_chaining_and_centered_anchors() {
+    use crate::AnchorPlacement;
+    use crate::app::runner::is_repeatable_key;
+    use crate::popover;
+
+    // 1. Holding Ctrl+= / Ctrl++ / Ctrl+- / Ctrl+_ is repeatable; Ctrl+S / Alt+= are not.
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Modifiers::default()
+    };
+    let alt = Modifiers {
+        alt: true,
+        ..Modifiers::default()
+    };
+    assert!(is_repeatable_key(Key::Character('='), ctrl));
+    assert!(is_repeatable_key(Key::Character('+'), ctrl));
+    assert!(is_repeatable_key(Key::Character('-'), ctrl));
+    assert!(is_repeatable_key(Key::Character('_'), ctrl));
+    assert!(!is_repeatable_key(Key::Character('s'), ctrl));
+    assert!(!is_repeatable_key(Key::Character('='), alt));
+
+    // 2. `on_wheel`, `also_on_hover`, `on_focus`, and centered `AnchorPlacement::{Top, Right}`.
+    reset_runtime();
+    let wheel_sum = Rc::new(Cell::new(0.0_f32));
+    let wheel_cb = Rc::clone(&wheel_sum);
+    let hover_a = Rc::new(Cell::new(0_u32));
+    let hover_b = Rc::new(Cell::new(0_u32));
+    let ha = Rc::clone(&hover_a);
+    let hb = Rc::clone(&hover_b);
+    let kb_focused = Rc::new(Cell::new(false));
+    let kf = Rc::clone(&kb_focused);
+    let anchor_sig = create_signal(None);
+
+    let mut app = HeadlessApp::new(480, 320, 1.0, Color::BLACK, move |_, _| {
+        let btn = row()
+            .capture_id(move |id| anchor_sig.set(Some(id)))
+            .w(80.0)
+            .h(32.0)
+            .role(Role::Button)
+            .focusable(true)
+            .on_hover(move |h| {
+                if h {
+                    ha.set(ha.get() + 1);
+                }
+            })
+            .also_on_hover(move |h| {
+                if h {
+                    hb.set(hb.get() + 1);
+                }
+            })
+            .on_focus(move |vis| kf.set(vis))
+            .on_wheel(move |_dx, dy| {
+                wheel_cb.set(wheel_cb.get() + dy);
+                true
+            });
+        col().w_full().h_full().p(80.0).child(btn).child(
+            popover(None, AnchorPlacement::Top, 6.0, false)
+                .bind_anchor_node(anchor_sig)
+                .w(120.0)
+                .h(28.0)
+                .role(Role::Tooltip),
+        )
+    });
+    app.render_frame().expect("anchor + wheel frame");
+
+    // Centered `AnchorPlacement::Top` aligns horizontally with anchor center and sits above it.
+    let btn_rect = app.scene().node_rect(anchor_sig.get().expect("anchor"));
+    let tip_id = app
+        .scene()
+        .iter_nodes()
+        .find(|(_, n)| n.semantics.role == Role::Tooltip)
+        .map(|(id, _)| id)
+        .expect("tooltip popover");
+    let tip_rect = app.scene().node_rect(tip_id);
+    assert!(
+        (tip_rect.center().x - btn_rect.center().x).abs() < 1.0,
+        "AnchorPlacement::Top must center horizontally: tip={tip_rect:?}, anchor={btn_rect:?}"
+    );
+    assert!(
+        tip_rect.bottom() <= btn_rect.top() - 5.0,
+        "AnchorPlacement::Top must sit above anchor: tip={tip_rect:?}, anchor={btn_rect:?}"
+    );
+
+    // Chained `also_on_hover` fires BOTH handlers, and `on_wheel` receives deltas.
+    app.scene_mut().handle_pointer_move(btn_rect.center());
+    assert_eq!(hover_a.get(), 1);
+    assert_eq!(hover_b.get(), 1);
+    app.scene_mut().handle_scroll(0.0, 24.0);
+    assert!((wheel_sum.get() - 24.0).abs() < 0.01);
+
+    // Keyboard Tab triggers `on_focus(true)`.
+    app.press_key(Key::Tab, Modifiers::default(), None);
+    assert!(kb_focused.get());
+}

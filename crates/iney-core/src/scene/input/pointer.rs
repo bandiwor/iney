@@ -274,6 +274,16 @@ impl Scene {
         };
 
         loop {
+            let wheel_cb = self
+                .node(cur)
+                .and_then(|n| n.rare.as_deref().and_then(|r| r.on_wheel.clone()));
+            if let Some(cb) = wheel_cb
+                && self.run_in_node_scope(cur, || cb(delta_x, delta_y))
+            {
+                self.needs_redraw = true;
+                return;
+            }
+
             let cur_rect = self.rect_unchecked(cur);
             let mut handled = false;
             let mut scroll_cb = None;

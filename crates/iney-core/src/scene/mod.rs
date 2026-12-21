@@ -28,11 +28,11 @@ pub use content::{
 pub use patch::{NodePatch, PatchQueue};
 pub use types::{
     A11yText, ClickCallback, ContainerStyleFn, DirtyFlags, DragPayload, DragPayloadFn,
-    DropCallback, FileDropCallback, HoverCallback, ImeCallback, InteractionState, KeyCallback,
-    KeyContext, KeyEvent, KeyEventCallback, LayoutSizeCallback, LiveAnnouncement, PasteCallback,
-    PointCallback, PointerDownEvent, PointerDownEventCallback, PointerModsCallback,
+    DropCallback, FileDropCallback, FocusCallback, HoverCallback, ImeCallback, InteractionState,
+    KeyCallback, KeyContext, KeyEvent, KeyEventCallback, LayoutSizeCallback, LiveAnnouncement,
+    PasteCallback, PointCallback, PointerDownEvent, PointerDownEventCallback, PointerModsCallback,
     PointerRectCallback, ScrollStateCallback, Semantics, TextCallback, VirtualItemBuilder,
-    WindowCommand, WindowCommandQueue,
+    WheelCallback, WindowCommand, WindowCommandQueue,
 };
 
 use types::{ActiveTouch, ActiveUiDrag};

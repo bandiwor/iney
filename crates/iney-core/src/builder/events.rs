@@ -123,13 +123,45 @@ impl View {
         self
     }
 
+    /// Returns `true` if this view is a container node that accepts child views cleanly.
+    #[must_use]
+    pub const fn is_container(&self) -> bool {
+        matches!(self.content, NodeContent::Container)
+    }
+
     pub fn on_hover(mut self, f: impl Fn(bool) + 'static) -> Self {
         self.rare_mut().on_hover = Some(Rc::new(f));
         self
     }
 
+    /// Appends a hover callback without replacing any existing `on_hover` handler on this view.
+    pub fn also_on_hover(mut self, f: impl Fn(bool) + 'static) -> Self {
+        let prev = self.rare_mut().on_hover.take();
+        self.rare_mut().on_hover = Some(match prev {
+            Some(prev_cb) => Rc::new(move |hovered| {
+                prev_cb(hovered);
+                f(hovered);
+            }),
+            None => Rc::new(f),
+        });
+        self
+    }
+
     pub fn on_pointer_down(mut self, f: impl Fn(Point, Rect) + 'static) -> Self {
         self.rare_mut().on_pointer_down = Some(Rc::new(f));
+        self
+    }
+
+    /// Appends a pointer-down callback without replacing any existing `on_pointer_down` handler.
+    pub fn also_on_pointer_down(mut self, f: impl Fn(Point, Rect) + 'static) -> Self {
+        let prev = self.rare_mut().on_pointer_down.take();
+        self.rare_mut().on_pointer_down = Some(match prev {
+            Some(prev_cb) => Rc::new(move |pos, rect| {
+                prev_cb(pos, rect);
+                f(pos, rect);
+            }),
+            None => Rc::new(f),
+        });
         self
     }
 
@@ -161,8 +193,47 @@ impl View {
         self
     }
 
+    /// Fires when this node receives focus, passing `focus_visible` (`true` for keyboard focus).
+    pub fn on_focus(mut self, f: impl Fn(bool) + 'static) -> Self {
+        self.rare_mut().on_focus = Some(Rc::new(f));
+        self
+    }
+
+    /// Appends a focus callback without replacing any existing `on_focus` handler on this view.
+    pub fn also_on_focus(mut self, f: impl Fn(bool) + 'static) -> Self {
+        let prev = self.rare_mut().on_focus.take();
+        self.rare_mut().on_focus = Some(match prev {
+            Some(prev_cb) => Rc::new(move |vis| {
+                prev_cb(vis);
+                f(vis);
+            }),
+            None => Rc::new(f),
+        });
+        self
+    }
+
     pub fn on_blur(mut self, f: impl Fn() + 'static) -> Self {
         self.rare_mut().on_blur = Some(Rc::new(f));
+        self
+    }
+
+    /// Appends a blur callback without replacing any existing `on_blur` handler on this view.
+    pub fn also_on_blur(mut self, f: impl Fn() + 'static) -> Self {
+        let prev = self.rare_mut().on_blur.take();
+        self.rare_mut().on_blur = Some(match prev {
+            Some(prev_cb) => Rc::new(move || {
+                prev_cb();
+                f();
+            }),
+            None => Rc::new(f),
+        });
+        self
+    }
+
+    /// Handles mouse-wheel / trackpad scroll deltas `(delta_x, delta_y)` before container scrolling.
+    /// Return `true` to consume the wheel event and stop bubbling.
+    pub fn on_wheel(mut self, f: impl Fn(f32, f32) -> bool + 'static) -> Self {
+        self.rare_mut().on_wheel = Some(Rc::new(f));
         self
     }
 

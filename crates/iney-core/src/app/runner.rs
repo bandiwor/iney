@@ -96,8 +96,9 @@ struct HeldKey {
     next_repeat: Instant,
 }
 
-fn is_repeatable_key(key: Key, modifiers: Modifiers) -> bool {
+pub(crate) fn is_repeatable_key(key: Key, modifiers: Modifiers) -> bool {
     match key {
+        // Allow navigation/editing keys AND `Ctrl+=`/`Ctrl+-` zoom combos to repeat when held.
         Key::Backspace
         | Key::Delete
         | Key::ArrowLeft
@@ -109,7 +110,8 @@ fn is_repeatable_key(key: Key, modifiers: Modifiers) -> bool {
         | Key::PageUp
         | Key::PageDown
         | Key::Space
-        | Key::Enter => !modifiers.alt && !modifiers.super_key,
+        | Key::Enter
+        | Key::Character('=' | '+' | '-' | '_') => !modifiers.alt && !modifiers.super_key,
         Key::Character(_) => !modifiers.ctrl && !modifiers.alt && !modifiers.super_key,
         Key::Escape | Key::Tab | Key::F(_) | Key::Unknown(_) => false,
     }
@@ -385,7 +387,14 @@ pub(crate) fn run_desktop_loop<H: DesktopHost, S>(
                                 }
                             } else if let Some(held) = &held_key
                                 && held.window == window
-                                && keys_match_for_release(held.key, key)
+                                && (keys_match_for_release(held.key, key)
+                                    || ((held.modifiers.ctrl
+                                        || held.modifiers.alt
+                                        || held.modifiers.super_key)
+                                        && (matches!(key, Key::Unknown(_))
+                                            || (held.modifiers.ctrl && !modifiers.ctrl)
+                                            || (held.modifiers.alt && !modifiers.alt)
+                                            || (held.modifiers.super_key && !modifiers.super_key))))
                             {
                                 held_key = None;
                             }

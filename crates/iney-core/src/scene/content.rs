@@ -12,10 +12,10 @@ use iney_text::{RichText, RichTextPalette, ShapedText, TextEditor, TextStyle};
 
 use super::canvas::CanvasNodeData;
 use super::types::{
-    ClickCallback, ContainerStyleFn, DragPayloadFn, DropCallback, FileDropCallback, HoverCallback,
-    ImeCallback, KeyCallback, KeyEventCallback, LayoutSizeCallback, PasteCallback, PointCallback,
-    PointerDownEventCallback, PointerModsCallback, PointerRectCallback, ScrollStateCallback,
-    TextCallback, VirtualItemBuilder,
+    ClickCallback, ContainerStyleFn, DragPayloadFn, DropCallback, FileDropCallback, FocusCallback,
+    HoverCallback, ImeCallback, KeyCallback, KeyEventCallback, LayoutSizeCallback, PasteCallback,
+    PointCallback, PointerDownEventCallback, PointerModsCallback, PointerRectCallback,
+    ScrollStateCallback, TextCallback, VirtualItemBuilder, WheelCallback,
 };
 use crate::NodeId;
 use crate::style::ScrollDirection;
@@ -251,7 +251,9 @@ pub struct NodeRare {
     pub on_pointer_down_mods: Option<PointerModsCallback>,
     pub on_pointer_down_event: Option<PointerDownEventCallback>,
     pub on_pointer_move: Option<PointerRectCallback>,
+    pub on_focus: Option<FocusCallback>,
     pub on_blur: Option<ClickCallback>,
+    pub on_wheel: Option<WheelCallback>,
     pub on_right_click: Option<PointCallback>,
     pub on_dismiss: Option<ClickCallback>,
     pub on_text_change: Option<TextCallback>,

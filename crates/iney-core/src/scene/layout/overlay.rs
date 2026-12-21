@@ -70,8 +70,9 @@ impl Scene {
     }
 }
 
-/// Computes viewport-aware anchor position with automatic axis flipping so dropdowns and
-/// context menus never clip past window edges (Modern Web Guidance `viewport-aware-dropdowns`).
+/// Computes viewport-aware anchor position with automatic axis flipping so dropdowns,
+/// tooltips, and context menus never clip past window edges (Modern Web Guidance
+/// `viewport-aware-dropdowns` & `position-aware-tooltips`).
 fn compute_anchor_position(
     anchor: Rect,
     popup_size: Size,
@@ -80,25 +81,35 @@ fn compute_anchor_position(
     viewport: Size,
 ) -> Point {
     let margin = 8.0_f32;
+    let center_x = anchor.left() + (anchor.width() - popup_size.width) * 0.5;
+    let center_y = anchor.top() + (anchor.height() - popup_size.height) * 0.5;
     let mut x = match placement {
+        AnchorPlacement::Bottom | AnchorPlacement::Top => center_x,
         AnchorPlacement::BottomStart | AnchorPlacement::TopStart => anchor.left(),
         AnchorPlacement::BottomEnd | AnchorPlacement::TopEnd => anchor.right() - popup_size.width,
-        AnchorPlacement::RightStart => anchor.right() + offset,
-        AnchorPlacement::LeftStart => anchor.left() - popup_size.width - offset,
+        AnchorPlacement::Right | AnchorPlacement::RightStart => anchor.right() + offset,
+        AnchorPlacement::Left | AnchorPlacement::LeftStart => {
+            anchor.left() - popup_size.width - offset
+        }
     };
     let mut y = match placement {
-        AnchorPlacement::BottomStart | AnchorPlacement::BottomEnd => anchor.bottom() + offset,
-        AnchorPlacement::TopStart | AnchorPlacement::TopEnd => {
+        AnchorPlacement::Bottom | AnchorPlacement::BottomStart | AnchorPlacement::BottomEnd => {
+            anchor.bottom() + offset
+        }
+        AnchorPlacement::Top | AnchorPlacement::TopStart | AnchorPlacement::TopEnd => {
             anchor.top() - popup_size.height - offset
         }
+        AnchorPlacement::Right | AnchorPlacement::Left => center_y,
         AnchorPlacement::RightStart | AnchorPlacement::LeftStart => anchor.top(),
     };
 
-    // Flip vertically only for vertical placements (Bottom*/Top*); side menus clamp cleanly.
+    // Flip vertically only for vertical placements (Bottom*/Top*); side popups clamp cleanly.
     if matches!(
         placement,
-        AnchorPlacement::BottomStart
+        AnchorPlacement::Bottom
+            | AnchorPlacement::BottomStart
             | AnchorPlacement::BottomEnd
+            | AnchorPlacement::Top
             | AnchorPlacement::TopStart
             | AnchorPlacement::TopEnd
     ) {
@@ -118,7 +129,12 @@ fn compute_anchor_position(
     // Flip horizontally if overflowing right/left.
     if x + popup_size.width + margin > viewport.width {
         let flipped = match placement {
-            AnchorPlacement::RightStart => anchor.left() - popup_size.width - offset,
+            AnchorPlacement::Right | AnchorPlacement::RightStart => {
+                anchor.left() - popup_size.width - offset
+            }
+            AnchorPlacement::Top | AnchorPlacement::Bottom => {
+                viewport.width - popup_size.width - margin
+            }
             _ => anchor.right() - popup_size.width,
         };
         if flipped >= margin {
@@ -126,7 +142,8 @@ fn compute_anchor_position(
         }
     } else if x < margin {
         let flipped = match placement {
-            AnchorPlacement::LeftStart => anchor.right() + offset,
+            AnchorPlacement::Left | AnchorPlacement::LeftStart => anchor.right() + offset,
+            AnchorPlacement::Top | AnchorPlacement::Bottom => margin,
             _ => anchor.left(),
         };
         if flipped + popup_size.width + margin <= viewport.width {

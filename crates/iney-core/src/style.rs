@@ -80,12 +80,20 @@ pub enum ScrollDirection {
 /// Preferred placement of a tethered popover/menu/tooltip relative to its anchor node.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum AnchorPlacement {
+    /// Centered horizontally below the anchor (auto-flips to `Top` near bottom edge).
+    Bottom,
     #[default]
     BottomStart,
     BottomEnd,
+    /// Centered horizontally above the anchor (auto-flips to `Bottom` near top edge).
+    Top,
     TopStart,
     TopEnd,
+    /// Centered vertically to the right of the anchor (auto-flips to `Left` near right edge).
+    Right,
     RightStart,
+    /// Centered vertically to the left of the anchor (auto-flips to `Right` near left edge).
+    Left,
     LeftStart,
 }
 

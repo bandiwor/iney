@@ -283,6 +283,8 @@ pub struct PointerDownEvent {
 /// Callback signatures stored on interactive nodes (cloned out before invoking to prevent re-entrancy).
 pub type ClickCallback = Rc<dyn Fn()>;
 pub type HoverCallback = Rc<dyn Fn(bool)>;
+pub type FocusCallback = Rc<dyn Fn(bool)>;
+pub type WheelCallback = Rc<dyn Fn(f32, f32) -> bool>;
 pub type PointCallback = Rc<dyn Fn(Point)>;
 pub type PointerRectCallback = Rc<dyn Fn(Point, Rect)>;
 pub type PointerModsCallback = Rc<dyn Fn(Point, Rect, Modifiers)>;

@@ -47,17 +47,27 @@ impl Scene {
             self.layout_dirty = true;
         }
         self.focused_node = target;
-        if let Some(next) = target
+        let focus_cb = if let Some(next) = target
             && let Some(n) = self.node_mut(next)
         {
             n.interaction.set_focused(true);
             n.interaction.set_focus_visible(focus_visible);
-        }
+            n.rare.as_deref().and_then(|r| r.on_focus.clone())
+        } else {
+            None
+        };
         if let Some(cb) = blur_cb {
             if let Some(prev) = prev_focused {
                 self.run_in_node_scope(prev, || cb());
             } else {
                 cb();
+            }
+        }
+        if let Some(cb) = focus_cb {
+            if let Some(next) = target {
+                self.run_in_node_scope(next, || cb(focus_visible));
+            } else {
+                cb(focus_visible);
             }
         }
         self.needs_redraw = true;
@@ -68,6 +78,9 @@ impl Scene {
             let n = self.node(id)?;
             if n.semantics.focusable() && !n.semantics.disabled() {
                 return Some(id);
+            }
+            if !matches!(n.style.overlay(), OverlayKind::None) {
+                return None;
             }
             id = n.parent?;
         }

@@ -21,6 +21,9 @@ impl Scene {
             {
                 return Some(id);
             }
+            if !matches!(n.style.overlay(), OverlayKind::None) {
+                break;
+            }
             cur = n.parent;
         }
         None
@@ -35,6 +38,9 @@ impl Scene {
                 }
                 if n.has_click() {
                     return Some(id);
+                }
+                if !matches!(n.style.overlay(), OverlayKind::None) {
+                    return None;
                 }
                 cur = n.parent;
             } else {
@@ -132,6 +138,12 @@ impl Scene {
                     self.needs_redraw = true;
                     return;
                 }
+                if self
+                    .node(cur)
+                    .is_some_and(|n| !matches!(n.style.overlay(), OverlayKind::None))
+                {
+                    break;
+                }
                 match self.node(cur).and_then(|n| n.parent) {
                     Some(p) => cur = p,
                     None => break,
@@ -150,6 +162,12 @@ impl Scene {
                     self.run_in_node_scope(cur, || cb());
                     self.needs_redraw = true;
                     return;
+                }
+                if self
+                    .node(cur)
+                    .is_some_and(|n| !matches!(n.style.overlay(), OverlayKind::None))
+                {
+                    break;
                 }
                 match self.node(cur).and_then(|n| n.parent) {
                     Some(p) => cur = p,
@@ -224,6 +242,12 @@ impl Scene {
                     self.click_streak = 0;
                     self.needs_redraw = true;
                     return;
+                }
+                if self
+                    .node(did)
+                    .is_some_and(|n| !matches!(n.style.overlay(), OverlayKind::None))
+                {
+                    break;
                 }
                 dcur = self.node(did).and_then(|n| n.parent);
             }
@@ -487,7 +511,11 @@ impl Scene {
                 self.pending_ui_drag = Some((cur, pos, payload));
                 break;
             }
-            if interactive {
+            if interactive
+                || self
+                    .node(cur)
+                    .is_some_and(|n| !matches!(n.style.overlay(), OverlayKind::None))
+            {
                 break;
             }
             match parent {
