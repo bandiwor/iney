@@ -10,6 +10,211 @@ use super::{
 };
 
 impl CodeDocument {
+    /// Inserts an auto-closing `(open, close)` pair at every collapsed cursor (placing the caret
+    /// between them) and wraps every non-empty selection with `open`..`close` (preserving the
+    /// inner selection) in one atomic multi-cursor undo step.
+    pub fn insert_pair_all(&mut self, open: char, close: char) {
+        self.normalize_cursors();
+        let before_cursors = self.cursors.clone();
+        let first_edit_byte = self.cursors.first().map_or(0, |c| c.start());
+        let first_line = self.byte_to_line_col(first_edit_byte).0;
+        let open_len = open.len_utf8();
+
+        let mut edits: Vec<TextEdit> = Vec::with_capacity(self.cursors.len());
+        let mut shapes: Vec<(usize, bool, bool, usize)> = Vec::with_capacity(self.cursors.len());
+        for c in &self.cursors {
+            let start = c.start();
+            let end = c.end();
+            let selected = &self.text[start..end];
+            let mut inserted = String::with_capacity(open_len + selected.len() + close.len_utf8());
+            inserted.push(open);
+            inserted.push_str(selected);
+            inserted.push(close);
+            shapes.push((start, c.is_collapsed(), c.head >= c.anchor, selected.len()));
+            edits.push(TextEdit {
+                start,
+                removed: selected.to_owned(),
+                inserted,
+            });
+        }
+
+        let mut deltas: Vec<isize> = Vec::with_capacity(edits.len());
+        for e in edits.iter().rev() {
+            self.text
+                .replace_range(e.start..(e.start + e.removed.len()), &e.inserted);
+            deltas.push((e.inserted.len() as isize) - (e.removed.len() as isize));
+        }
+        deltas.reverse();
+
+        let mut cumulative: isize = 0;
+        for ((cursor, (orig_start, was_collapsed, forward, sel_len)), delta) in
+            self.cursors.iter_mut().zip(shapes).zip(deltas)
+        {
+            let inner_start = ((orig_start as isize) + cumulative) as usize + open_len;
+            *cursor = if was_collapsed {
+                Cursor::caret(inner_start)
+            } else if forward {
+                Cursor::new(inner_start, inner_start + sel_len)
+            } else {
+                Cursor::new(inner_start + sel_len, inner_start)
+            };
+            cumulative += delta;
+        }
+        self.finish_edits(&edits, first_line, false);
+        let after_cursors = self.cursors.clone();
+        self.push_undo_entry(edits, before_cursors, after_cursors);
+    }
+
+    /// If every cursor is collapsed and sits immediately between a matching `(open, close)` pair
+    /// from `pairs`, removes both characters around every cursor in one atomic undo step.
+    pub fn delete_surrounding_pair_all(&mut self, pairs: &[(char, char)]) -> bool {
+        self.normalize_cursors();
+        if self.cursors.is_empty() || !self.cursors.iter().all(|c| c.is_collapsed()) {
+            return false;
+        }
+        let mut ranges: Vec<Range<usize>> = Vec::with_capacity(self.cursors.len());
+        for c in &self.cursors {
+            let pos = c.head;
+            if pos == 0 || pos >= self.text.len() {
+                return false;
+            }
+            let prev_start = prev_char_boundary(&self.text, pos);
+            let next_end = next_char_boundary(&self.text, pos);
+            let Some(prev_ch) = self.text[prev_start..pos].chars().next() else {
+                return false;
+            };
+            let Some(next_ch) = self.text[pos..next_end].chars().next() else {
+                return false;
+            };
+            if !pairs.contains(&(prev_ch, next_ch)) {
+                return false;
+            }
+            ranges.push(prev_start..next_end);
+        }
+
+        // Guard against overlapping deletion ranges when adjacent cursors sit inside `""`.
+        if ranges.windows(2).any(|w| w[0].end > w[1].start) {
+            return false;
+        }
+
+        let before_cursors = self.cursors.clone();
+        let first_line = self.byte_to_line_col(ranges[0].start).0;
+        let edits: Vec<TextEdit> = ranges
+            .iter()
+            .map(|r| TextEdit {
+                start: r.start,
+                removed: self.text[r.clone()].to_owned(),
+                inserted: String::new(),
+            })
+            .collect();
+
+        for e in edits.iter().rev() {
+            self.text
+                .replace_range(e.start..(e.start + e.removed.len()), "");
+        }
+
+        let mut cumulative_removed = 0_usize;
+        for (cursor, e) in self.cursors.iter_mut().zip(&edits) {
+            let new_pos = e.start.saturating_sub(cumulative_removed);
+            *cursor = Cursor::caret(new_pos);
+            cumulative_removed += e.removed.len();
+        }
+        self.finish_edits(&edits, first_line, false);
+        let after_cursors = self.cursors.clone();
+        self.push_undo_entry(edits, before_cursors, after_cursors);
+        true
+    }
+
+    /// If every cursor is collapsed and sits immediately between a matching bracket pair from
+    /// `pairs` (e.g. `{|}`, `[|]`, `(|)`), expands into an indented middle line plus an aligned
+    /// closing line (`\n{indent}{tab}\n{indent}`) in one atomic undo step.
+    pub fn expand_bracket_newline_all(
+        &mut self,
+        pairs: &[(char, char)],
+        tab_spaces: usize,
+    ) -> bool {
+        self.normalize_cursors();
+        if self.cursors.is_empty() || !self.cursors.iter().all(|c| c.is_collapsed()) {
+            return false;
+        }
+        for c in &self.cursors {
+            let pos = c.head;
+            if pos == 0 || pos >= self.text.len() {
+                return false;
+            }
+            let prev_start = prev_char_boundary(&self.text, pos);
+            let next_end = next_char_boundary(&self.text, pos);
+            let prev_ch = self.text[prev_start..pos].chars().next();
+            let next_ch = self.text[pos..next_end].chars().next();
+            if !matches!((prev_ch, next_ch), (Some(o), Some(cl)) if pairs.contains(&(o, cl))) {
+                return false;
+            }
+        }
+
+        let before_cursors = self.cursors.clone();
+        let first_line = self.byte_to_line_col(self.cursors[0].head).0;
+        let extra = " ".repeat(tab_spaces.max(1));
+
+        let mut edits: Vec<TextEdit> = Vec::with_capacity(self.cursors.len());
+        let mut caret_offsets: Vec<usize> = Vec::with_capacity(self.cursors.len());
+        for c in &self.cursors {
+            let pos = c.head;
+            let (line, _) = self.byte_to_line_col(pos);
+            let line_slice = self.line_str(line).unwrap_or("");
+            let prefix_len = pos
+                .saturating_sub(self.line_starts[line])
+                .min(line_slice.len());
+            let before_caret = &line_slice[..clamp_boundary(line_slice, prefix_len)];
+            let indent: String = before_caret
+                .chars()
+                .take_while(|ch| *ch == ' ' || *ch == '\t')
+                .collect();
+            let middle = format!("\n{indent}{extra}");
+            let caret_rel = middle.len();
+            let inserted = format!("{middle}\n{indent}");
+            caret_offsets.push(caret_rel);
+            edits.push(TextEdit {
+                start: pos,
+                removed: String::new(),
+                inserted,
+            });
+        }
+
+        for e in edits.iter().rev() {
+            self.text.insert_str(e.start, &e.inserted);
+        }
+
+        let mut cumulative = 0_usize;
+        for ((cursor, e), caret_rel) in self.cursors.iter_mut().zip(&edits).zip(caret_offsets) {
+            *cursor = Cursor::caret(e.start + cumulative + caret_rel);
+            cumulative += e.inserted.len();
+        }
+        self.finish_edits(&edits, first_line, false);
+        let after_cursors = self.cursors.clone();
+        self.push_undo_entry(edits, before_cursors, after_cursors);
+        true
+    }
+
+    /// If every cursor is collapsed and immediately precedes `ch`, advances every cursor past `ch`
+    /// without mutating text (closing-delimiter overtype).
+    pub fn skip_over_char_all(&mut self, ch: char) -> bool {
+        self.normalize_cursors();
+        if self.cursors.is_empty() || !self.cursors.iter().all(|c| c.is_collapsed()) {
+            return false;
+        }
+        let step = ch.len_utf8();
+        for c in &self.cursors {
+            if !self.text[c.head..].starts_with(ch) {
+                return false;
+            }
+        }
+        for c in &mut self.cursors {
+            *c = Cursor::caret(c.head + step);
+        }
+        self.break_undo_group();
+        true
+    }
+
     /// Cuts all non-empty cursor selections atomically and returns the removed text.
     pub fn cut_selected(&mut self) -> String {
         let copied = self.selected_text();
