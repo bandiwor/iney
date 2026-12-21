@@ -103,6 +103,12 @@ impl Default for DockTree {
 }
 
 impl DockTree {
+    /// Creates a workspace initialized with a single empty tabbed pane (`PaneId(1)`).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::single_pane(Vec::new())
+    }
+
     /// Creates a workspace initialized with a single tabbed pane.
     #[must_use]
     pub fn single_pane(tabs: Vec<DockTab>) -> Self {
@@ -115,6 +121,65 @@ impl DockTree {
             next_pane_id: 2,
             next_split_id: 1,
         }
+    }
+
+    /// Returns all pane IDs currently present in this workspace in left-to-right order.
+    #[must_use]
+    pub fn all_pane_ids(&self) -> Vec<PaneId> {
+        let mut out = Vec::new();
+        if let Some(root) = &self.root {
+            collect_pane_ids(root, &mut out);
+        }
+        out
+    }
+
+    /// Inserts `tab` into `pane` (activating it if a tab with the same `id` already exists),
+    /// recreating a root pane automatically if the workspace was empty.
+    pub fn add_tab(&mut self, pane: PaneId, tab: DockTab) -> bool {
+        if self.root.is_none() {
+            self.root = Some(DockNode::Tabs {
+                id: pane,
+                tabs: vec![tab],
+                active: 0,
+            });
+            self.next_pane_id = self.next_pane_id.max(pane.0.saturating_add(1));
+            return true;
+        }
+        if let Some(root) = &mut self.root {
+            if activate_tab(root, pane, &tab.id) {
+                return true;
+            }
+            return insert_tab_into_pane(root, pane, tab);
+        }
+        false
+    }
+
+    /// Returns the slice of tabs inside `pane` (empty if `pane` does not exist).
+    #[must_use]
+    pub fn tabs_in(&self, pane: PaneId) -> &[DockTab] {
+        match self.pane(pane) {
+            Some(DockNode::Tabs { tabs, .. }) => tabs.as_slice(),
+            _ => &[],
+        }
+    }
+
+    /// Returns the currently active tab inside `pane`, if any.
+    #[must_use]
+    pub fn active_tab_in(&self, pane: PaneId) -> Option<&DockTab> {
+        match self.pane(pane) {
+            Some(DockNode::Tabs { tabs, active, .. }) => tabs.get(*active).or_else(|| tabs.first()),
+            _ => None,
+        }
+    }
+
+    /// Detaches and returns `tab_id` from this docking workspace (collapsing empty splits),
+    /// enabling high-level callers (such as `iney::AppContext::open_utility_window`) to host
+    /// the detached tab in a separate OS window.
+    pub fn detach_tab(&mut self, tab_id: &str) -> Option<DockTab> {
+        let root = self.root.take()?;
+        let (removed, remaining) = remove_tab(root, tab_id, false);
+        self.root = remaining;
+        removed
     }
 
     #[must_use]
@@ -514,6 +579,16 @@ fn find_pane(node: &DockNode, target: PaneId) -> Option<&DockNode> {
         DockNode::Tabs { .. } => None,
         DockNode::Split { first, second, .. } => {
             find_pane(first, target).or_else(|| find_pane(second, target))
+        }
+    }
+}
+
+fn collect_pane_ids(node: &DockNode, out: &mut Vec<PaneId>) {
+    match node {
+        DockNode::Tabs { id, .. } => out.push(*id),
+        DockNode::Split { first, second, .. } => {
+            collect_pane_ids(first, out);
+            collect_pane_ids(second, out);
         }
     }
 }

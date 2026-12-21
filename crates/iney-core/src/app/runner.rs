@@ -192,6 +192,7 @@ pub(crate) fn run_desktop_loop<H: DesktopHost, S>(
         (telemetry, state, primary_scope)
     });
     let primary_scope_guard = AppScopeGuard::new(primary_scope);
+    primary_scene.set_event_scope(primary_scope);
     with_scope(primary_scope, || {
         let view = build_primary(root_state, &primary_scene);
         let root = view.mount(&mut primary_scene);
@@ -479,6 +480,7 @@ pub(crate) fn run_desktop_loop<H: DesktopHost, S>(
                         child_scene.set_preferences(host.preferences());
                         let (child_scope, ()) = with_scope(root_scope, || create_scope(|_| {}));
                         let child_guard = AppScopeGuard::new(child_scope);
+                        child_scene.set_event_scope(child_scope);
                         with_scope(child_scope, || {
                             let view = (request.build)(child_id, telemetry, &child_scene);
                             let root = view.mount(&mut child_scene);

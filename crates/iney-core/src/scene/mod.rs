@@ -14,8 +14,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use iney_math::{Color, Corners, Edges, Point, Rect, Size, Transform2D, Vec2};
-use iney_platform::{CursorShape, DecorationMode, Key, Modifiers, SystemPreferences};
-use iney_reactive::{ScopeId, Signal, create_signal, dispose_scope};
+use iney_platform::{CursorShape, DecorationMode, ImeEvent, Key, Modifiers, SystemPreferences};
+use iney_reactive::{ScopeId, Signal, create_signal, dispose_scope, with_scope};
 use iney_render::{
     AtlasAlloc, BackdropBlur, BoxShadow, Brush, CanvasBuffer, CustomShaderPass, DisplayList, Quad,
     StrokeStyle, TextureId, VectorPath,
@@ -256,13 +256,58 @@ impl DragPayload {
     }
 }
 
+/// Rich keyboard input event delivered to [`crate::View::on_key_event`] handlers (including
+/// OS-composed UTF-8 text and synchronous clipboard paste payloads for custom editors).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyEvent<'a> {
+    pub key: Key,
+    pub modifiers: Modifiers,
+    pub text: Option<&'a str>,
+    pub clipboard_in: Option<&'a str>,
+}
+
+/// Mutable side-effect context passed alongside [`KeyEvent`] so custom editable widgets (such as
+/// code editors or terminals) can write directly to the OS clipboard without touching `Scene`.
+#[derive(Debug, Default)]
+pub struct KeyContext {
+    pending_clipboard: Option<String>,
+}
+
+impl KeyContext {
+    #[inline]
+    pub fn set_clipboard(&mut self, text: impl Into<String>) {
+        self.pending_clipboard = Some(text.into());
+    }
+
+    #[inline]
+    pub(super) fn take_clipboard(&mut self) -> Option<String> {
+        self.pending_clipboard.take()
+    }
+}
+
+/// Rich pointer-down event delivered to [`crate::View::on_pointer_event`] handlers,
+/// carrying cursor position, target bounds, live modifiers, and single/double/triple click count.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PointerDownEvent {
+    pub pos: Point,
+    pub rect: Rect,
+    pub modifiers: Modifiers,
+    /// Consecutive click count (`1` = single, `2` = double, `3` = triple) within 400ms / 8px.
+    pub click_count: u8,
+}
+
 /// Callback signatures stored on interactive nodes (cloned out before invoking to prevent re-entrancy).
 pub type ClickCallback = Rc<dyn Fn()>;
 pub type HoverCallback = Rc<dyn Fn(bool)>;
 pub type PointCallback = Rc<dyn Fn(Point)>;
 pub type PointerRectCallback = Rc<dyn Fn(Point, Rect)>;
+pub type PointerModsCallback = Rc<dyn Fn(Point, Rect, Modifiers)>;
+pub type PointerDownEventCallback = Rc<dyn Fn(PointerDownEvent)>;
 pub type TextCallback = Rc<dyn Fn(&str)>;
 pub type KeyCallback = Rc<dyn Fn(Key, Modifiers) -> bool>;
+pub type KeyEventCallback = Rc<dyn Fn(&KeyEvent<'_>, &mut KeyContext) -> bool>;
+pub type PasteCallback = Rc<dyn Fn(&str) -> bool>;
+pub type ImeCallback = Rc<dyn Fn(&ImeEvent)>;
 pub type ScrollStateCallback = Rc<dyn Fn(ScrollDirection, f32)>;
 pub type ContainerStyleFn = Rc<dyn Fn(f32, &mut Style)>;
 pub type LayoutSizeCallback = Rc<dyn Fn(Size)>;
@@ -532,6 +577,11 @@ impl<'a> CanvasContext<'a> {
         });
     }
 
+    /// Convenience helper for drawing a solid-color GPU SDF rounded rectangle in canvas-local coordinates.
+    pub fn fill_solid_rect(&mut self, local_rect: Rect, corners: Corners, color: Color) {
+        self.fill_rect(local_rect, corners, Brush::Solid(color));
+    }
+
     /// Draws a GPU-accelerated stroked rounded rectangle border in canvas-local coordinates.
     pub fn stroke_rect(
         &mut self,
@@ -692,14 +742,18 @@ pub struct ScrollState {
 #[derive(Default)]
 pub struct NodeRare {
     pub scope: Option<ScopeId>,
+    pub dynamic_children_scope: Option<ScopeId>,
     pub hover_bg: Option<Brush>,
     pub active_bg: Option<Brush>,
     pub drop_bg: Option<Brush>,
     pub scroll: Option<ScrollState>,
     pub on_click: Option<ClickCallback>,
+    pub on_middle_click: Option<ClickCallback>,
     pub on_double_click: Option<ClickCallback>,
     pub on_hover: Option<HoverCallback>,
     pub on_pointer_down: Option<PointerRectCallback>,
+    pub on_pointer_down_mods: Option<PointerModsCallback>,
+    pub on_pointer_down_event: Option<PointerDownEventCallback>,
     pub on_pointer_move: Option<PointerRectCallback>,
     pub on_blur: Option<ClickCallback>,
     pub on_right_click: Option<PointCallback>,
@@ -707,6 +761,10 @@ pub struct NodeRare {
     pub on_text_change: Option<TextCallback>,
     pub on_submit: Option<TextCallback>,
     pub on_key: Option<KeyCallback>,
+    pub on_key_event: Option<KeyEventCallback>,
+    pub on_shortcut: Option<KeyCallback>,
+    pub on_paste: Option<PasteCallback>,
+    pub on_ime: Option<ImeCallback>,
     pub on_scroll_state: Option<ScrollStateCallback>,
     pub container_query: Option<ContainerStyleFn>,
     pub on_layout_size: Option<LayoutSizeCallback>,
@@ -870,6 +928,9 @@ pub enum NodePatch {
     SetInvalid(NodeId, bool),
     SetDisabled(NodeId, bool),
     SetCursor(NodeId, CursorShape),
+    Focus(NodeId),
+    Blur(NodeId),
+    ReplaceChildren(NodeId, ScopeId, Vec<crate::builder::View>),
 }
 
 impl std::fmt::Debug for NodePatch {
@@ -941,6 +1002,13 @@ impl std::fmt::Debug for NodePatch {
                 f.debug_tuple("SetDisabled").field(id).field(dis).finish()
             }
             Self::SetCursor(id, cur) => f.debug_tuple("SetCursor").field(id).field(cur).finish(),
+            Self::Focus(id) => f.debug_tuple("Focus").field(id).finish(),
+            Self::Blur(id) => f.debug_tuple("Blur").field(id).finish(),
+            Self::ReplaceChildren(id, _, children) => f
+                .debug_struct("ReplaceChildren")
+                .field("id", id)
+                .field("children", &children.len())
+                .finish(),
         }
     }
 }
@@ -1015,6 +1083,7 @@ pub struct Scene {
     preferences: SystemPreferences,
     preferences_sig: Cell<Option<Signal<SystemPreferences>>>,
     decoration_mode: DecorationMode,
+    event_scope: Option<ScopeId>,
     patches: PatchQueue,
     window_commands: WindowCommandQueue,
 
@@ -1031,6 +1100,7 @@ pub struct Scene {
     focused_node: Option<NodeId>,
     focus_return_stack: Vec<NodeId>,
     keyboard_navigation: bool,
+    modifiers: Modifiers,
     pointer_pos: Point,
     cursor_shape: CursorShape,
     dirty_node_count: u32,
@@ -1063,6 +1133,7 @@ impl Scene {
             preferences: SystemPreferences::default(),
             preferences_sig: Cell::new(None),
             decoration_mode: DecorationMode::ClientSide,
+            event_scope: None,
             patches: PatchQueue::new(),
             window_commands: WindowCommandQueue::new(),
             hovered_chain: Vec::new(),
@@ -1078,6 +1149,7 @@ impl Scene {
             focused_node: None,
             focus_return_stack: Vec::new(),
             keyboard_navigation: false,
+            modifiers: Modifiers::default(),
             pointer_pos: Point::ZERO,
             cursor_shape: CursorShape::Default,
             dirty_node_count: 0,
@@ -1109,6 +1181,34 @@ impl Scene {
         if self.decoration_mode != mode {
             self.decoration_mode = mode;
             self.needs_redraw = true;
+        }
+    }
+
+    /// Associates a fallback reactive [`ScopeId`] with this `Scene` so UI event callbacks
+    /// (`on_click`, `on_key`, `on_shortcut`, etc.) always execute inside the window's scope
+    /// (inheriting `use_context`, `t(...)`, and leak-free signal/effect ownership).
+    pub fn set_event_scope(&mut self, scope: ScopeId) {
+        self.event_scope = Some(scope);
+    }
+
+    pub(super) fn node_scope(&self, id: NodeId) -> Option<ScopeId> {
+        let mut cur = Some(id);
+        while let Some(cid) = cur {
+            let n = self.node(cid)?;
+            if let Some(sc) = n.rare.as_deref().and_then(|r| r.scope) {
+                return Some(sc);
+            }
+            cur = n.parent;
+        }
+        self.event_scope
+    }
+
+    #[inline]
+    pub(super) fn run_in_node_scope<R>(&self, id: NodeId, f: impl FnOnce() -> R) -> R {
+        if let Some(sc) = self.node_scope(id) {
+            with_scope(sc, f)
+        } else {
+            f()
         }
     }
 
@@ -1213,10 +1313,23 @@ impl Scene {
         self.focused_node
     }
 
+    pub fn modifiers(&self) -> Modifiers {
+        self.modifiers
+    }
+
+    pub fn set_modifiers(&mut self, modifiers: Modifiers) {
+        self.modifiers = modifiers;
+    }
+
     pub fn is_text_input_focused(&self) -> bool {
         self.focused_node
             .and_then(|id| self.node(id))
-            .is_some_and(|n| matches!(n.content, NodeContent::TextInput(_)))
+            .is_some_and(|n| {
+                matches!(n.content, NodeContent::TextInput(_))
+                    || n.rare.as_deref().is_some_and(|r| {
+                        r.on_key_event.is_some() || r.on_paste.is_some() || r.on_ime.is_some()
+                    })
+            })
     }
 
     /// Returns the computed layout rectangle for `id` from the dense `SoA` `rects` array.
@@ -1395,20 +1508,24 @@ impl Scene {
 
     fn remove_subtree_detached(&mut self, id: NodeId) {
         self.layout_dirty = true;
-        let (children, virtual_slots, scope) = {
+        let (children, virtual_slots, scope, dyn_scope) = {
             let Some(n) = self.node_mut(id) else {
                 return;
             };
             n.set_alive(false);
             n.generation = next_generation(n.generation);
             let scope = n.rare.as_mut().and_then(|r| r.scope.take());
+            let dyn_scope = n
+                .rare
+                .as_mut()
+                .and_then(|r| r.dynamic_children_scope.take());
             let ch = std::mem::take(&mut n.children);
             let vslots = if let NodeContent::VirtualList(vl) = &mut n.content {
                 vl.visible_slots.drain().map(|(_, cid)| cid).collect()
             } else {
                 Vec::new()
             };
-            (ch, vslots, scope)
+            (ch, vslots, scope, dyn_scope)
         };
         self.rects[id.index as usize] = Rect::ZERO;
         self.free_list.push(id.index);
@@ -1449,6 +1566,9 @@ impl Scene {
         }
         for vc in virtual_slots {
             self.remove_subtree_detached(vc);
+        }
+        if let Some(sc) = dyn_scope {
+            dispose_scope(sc);
         }
         if let Some(sc) = scope {
             dispose_scope(sc);
@@ -1676,9 +1796,13 @@ impl Scene {
                 NodePatch::ScrollVirtualToBottom(id) => {
                     let rect_h = self.node_rect(id).height();
                     let vh = if rect_h > 1.0 { rect_h } else { 400.0 };
+                    let mut scroll_cb = None;
+                    let mut scroll_y_val = 0.0_f32;
                     if let Some(n) = self.node_mut(id) {
                         if let NodeContent::VirtualList(vl) = &mut n.content {
                             vl.state.scroll_to_bottom(vh);
+                            scroll_y_val = vl.state.estimated_scroll_y();
+                            scroll_cb = n.rare.as_deref().and_then(|r| r.on_scroll_state.clone());
                             if let Some(cb) = vl.on_scroll_bottom_distance.clone() {
                                 cb(0.0);
                             }
@@ -1686,19 +1810,29 @@ impl Scene {
                         n.dirty = DirtyFlags::ALL;
                         self.layout_dirty = true;
                     }
+                    if let Some(cb) = scroll_cb {
+                        cb(ScrollDirection::Down, scroll_y_val);
+                    }
                 }
                 NodePatch::ScrollVirtualToIndex(id, index) => {
                     let rect_h = self.node_rect(id).height();
                     let vh = if rect_h > 1.0 { rect_h } else { 400.0 };
+                    let mut scroll_cb = None;
+                    let mut scroll_y_val = 0.0_f32;
                     if let Some(n) = self.node_mut(id) {
                         if let NodeContent::VirtualList(vl) = &mut n.content {
                             vl.state.scroll_to_index(index, vh);
+                            scroll_y_val = vl.state.estimated_scroll_y();
+                            scroll_cb = n.rare.as_deref().and_then(|r| r.on_scroll_state.clone());
                             if let Some(cb) = vl.on_scroll_bottom_distance.clone() {
                                 cb(vl.state.distance_from_bottom(vh));
                             }
                         }
                         n.dirty = DirtyFlags::ALL;
                         self.layout_dirty = true;
+                    }
+                    if let Some(cb) = scroll_cb {
+                        cb(ScrollDirection::Idle, scroll_y_val);
                     }
                 }
                 NodePatch::ClearTextInput(id) => {
@@ -1836,6 +1970,41 @@ impl Scene {
                         n.cursor = cursor;
                     }
                 }
+                NodePatch::Focus(id) => {
+                    if self.is_node_interactive_in_tree(id) {
+                        self.set_focus(Some(id), false);
+                    }
+                }
+                NodePatch::Blur(id) => {
+                    if self.focused_node == Some(id) {
+                        self.set_focus(None, false);
+                    }
+                }
+                NodePatch::ReplaceChildren(id, next_scope, views) => {
+                    let existing = self.node_mut(id).map(|n| {
+                        let old_children = std::mem::take(&mut n.children);
+                        let old_scope = n.rare_mut().dynamic_children_scope.replace(next_scope);
+                        n.dirty = DirtyFlags::ALL;
+                        (old_children, old_scope)
+                    });
+                    if let Some((old_children, old_scope)) = existing {
+                        for cid in old_children {
+                            self.remove_subtree_detached(cid);
+                        }
+                        if let Some(prev_sc) = old_scope {
+                            dispose_scope(prev_sc);
+                        }
+                        with_scope(next_scope, || {
+                            for view in views {
+                                let cid = view.mount(self);
+                                self.add_child(id, cid);
+                            }
+                        });
+                        self.layout_dirty = true;
+                    } else {
+                        dispose_scope(next_scope);
+                    }
+                }
             }
         }
         self.dirty_node_count = count;
@@ -1850,10 +2019,17 @@ impl Drop for Scene {
     fn drop(&mut self) {
         let mut scopes = Vec::new();
         for n in &mut self.nodes {
-            if n.is_alive()
-                && let Some(sc) = n.rare.as_mut().and_then(|r| r.scope.take())
-            {
-                scopes.push(sc);
+            if n.is_alive() {
+                if let Some(sc) = n
+                    .rare
+                    .as_mut()
+                    .and_then(|r| r.dynamic_children_scope.take())
+                {
+                    scopes.push(sc);
+                }
+                if let Some(sc) = n.rare.as_mut().and_then(|r| r.scope.take()) {
+                    scopes.push(sc);
+                }
             }
         }
         for sc in scopes {

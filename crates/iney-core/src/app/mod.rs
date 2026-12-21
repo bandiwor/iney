@@ -567,6 +567,7 @@ impl HeadlessApp {
             (telemetry, state, primary_scope)
         });
         let primary_guard = AppScopeGuard::new(primary_scope);
+        scene.set_event_scope(primary_scope);
         with_scope(primary_scope, || {
             let view = build_primary(state, &scene);
             let root = view.mount(&mut scene);
@@ -681,6 +682,7 @@ impl HeadlessApp {
 
         let (child_scope, ()) = with_scope(self.root_scope, || create_scope(|_| {}));
         let child_guard = AppScopeGuard::new(child_scope);
+        scene.set_event_scope(child_scope);
         let telemetry = self.telemetry;
         with_scope(child_scope, || {
             let view = (req.build)(id, telemetry, &scene);

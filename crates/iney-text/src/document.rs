@@ -7,7 +7,211 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use crate::{ShapedText, TextEngine, TextStyle};
+use iney_math::Color;
+
+use crate::{RichSpan, RichText, ShapedText, TextEngine, TextStyle, word_bounds_at};
+
+/// Cursor navigation direction for [`CodeDocument::move_cursors`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveDir {
+    Left,
+    Right,
+    Up,
+    Down,
+    WordLeft,
+    WordRight,
+    LineStart,
+    LineEnd,
+    DocStart,
+    DocEnd,
+    PageUp(usize),
+    PageDown(usize),
+}
+
+/// Built-in syntax highlighting language modes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum SyntaxLanguage {
+    Rust,
+    Iney,
+    Json,
+    Toml,
+    #[default]
+    Plain,
+}
+
+impl SyntaxLanguage {
+    /// Detects the syntax language from a file extension (case-insensitive, with or without `.`).
+    #[must_use]
+    pub fn from_extension(ext: &str) -> Self {
+        let e = ext.trim_start_matches('.').to_ascii_lowercase();
+        match e.as_str() {
+            "rs" => Self::Rust,
+            "iney" => Self::Iney,
+            "json" => Self::Json,
+            "toml" => Self::Toml,
+            _ => Self::Plain,
+        }
+    }
+
+    /// Detects the syntax language from a file name or path.
+    #[must_use]
+    pub fn from_path(path: &str) -> Self {
+        path.rsplit_once('.')
+            .map_or(Self::Plain, |(_, ext)| Self::from_extension(ext))
+    }
+
+    /// Default single-line comment prefix for `Ctrl+/` toggling.
+    #[must_use]
+    pub const fn comment_prefix(self) -> &'static str {
+        match self {
+            Self::Toml => "#",
+            Self::Rust | Self::Iney | Self::Json | Self::Plain => "//",
+        }
+    }
+
+    /// Human-readable display label (e.g. for IDE status bars).
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Rust => "Rust",
+            Self::Iney => "Iney DSL",
+            Self::Json => "JSON",
+            Self::Toml => "TOML",
+            Self::Plain => "Plain Text",
+        }
+    }
+}
+
+/// Perceptual `OKLCH` syntax highlighting and editor decoration color palette.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SyntaxPalette {
+    pub text: Color,
+    pub keyword: Color,
+    pub ty: Color,
+    pub string: Color,
+    pub comment: Color,
+    pub number: Color,
+    pub attribute: Color,
+    pub tag: Color,
+    pub property: Color,
+    pub operator: Color,
+    pub macro_call: Color,
+    pub selection_bg: Color,
+    pub search_match_bg: Color,
+    pub active_match_bg: Color,
+    pub error_underline: Color,
+    pub warning_underline: Color,
+    pub info_underline: Color,
+}
+
+impl SyntaxPalette {
+    #[must_use]
+    pub fn dark() -> Self {
+        Self {
+            text: Color::oklch(0.91, 0.012, 255.0),
+            keyword: Color::oklch(0.76, 0.16, 315.0),
+            ty: Color::oklch(0.80, 0.14, 195.0),
+            string: Color::oklch(0.79, 0.14, 145.0),
+            comment: Color::oklch(0.58, 0.02, 255.0),
+            number: Color::oklch(0.80, 0.15, 65.0),
+            attribute: Color::oklch(0.77, 0.14, 85.0),
+            tag: Color::oklch(0.76, 0.16, 240.0),
+            property: Color::oklch(0.82, 0.11, 210.0),
+            operator: Color::oklch(0.76, 0.04, 255.0),
+            macro_call: Color::oklch(0.78, 0.16, 35.0),
+            selection_bg: Color::oklch(0.54, 0.17, 255.0).with_alpha(0.38),
+            search_match_bg: Color::oklch(0.76, 0.16, 85.0).with_alpha(0.28),
+            active_match_bg: Color::oklch(0.74, 0.19, 55.0).with_alpha(0.52),
+            error_underline: Color::oklch(0.66, 0.22, 25.0),
+            warning_underline: Color::oklch(0.78, 0.17, 80.0),
+            info_underline: Color::oklch(0.72, 0.16, 240.0),
+        }
+    }
+
+    #[must_use]
+    pub fn light() -> Self {
+        Self {
+            text: Color::oklch(0.20, 0.015, 255.0),
+            keyword: Color::oklch(0.46, 0.20, 315.0),
+            ty: Color::oklch(0.44, 0.14, 210.0),
+            string: Color::oklch(0.43, 0.15, 145.0),
+            comment: Color::oklch(0.52, 0.02, 255.0),
+            number: Color::oklch(0.48, 0.16, 55.0),
+            attribute: Color::oklch(0.48, 0.15, 85.0),
+            tag: Color::oklch(0.44, 0.20, 245.0),
+            property: Color::oklch(0.40, 0.15, 215.0),
+            operator: Color::oklch(0.36, 0.03, 255.0),
+            macro_call: Color::oklch(0.48, 0.18, 30.0),
+            selection_bg: Color::oklch(0.58, 0.18, 255.0).with_alpha(0.24),
+            search_match_bg: Color::oklch(0.78, 0.17, 85.0).with_alpha(0.36),
+            active_match_bg: Color::oklch(0.72, 0.20, 55.0).with_alpha(0.52),
+            error_underline: Color::oklch(0.52, 0.23, 25.0),
+            warning_underline: Color::oklch(0.58, 0.17, 75.0),
+            info_underline: Color::oklch(0.48, 0.19, 245.0),
+        }
+    }
+
+    #[must_use]
+    pub fn high_contrast(dark: bool) -> Self {
+        if dark {
+            Self {
+                text: Color::WHITE,
+                keyword: Color::oklch(0.84, 0.20, 315.0),
+                ty: Color::oklch(0.88, 0.17, 195.0),
+                string: Color::oklch(0.88, 0.18, 145.0),
+                comment: Color::oklch(0.74, 0.02, 255.0),
+                number: Color::oklch(0.88, 0.18, 70.0),
+                attribute: Color::oklch(0.86, 0.17, 88.0),
+                tag: Color::oklch(0.84, 0.19, 240.0),
+                property: Color::oklch(0.90, 0.14, 210.0),
+                operator: Color::oklch(0.90, 0.03, 255.0),
+                macro_call: Color::oklch(0.86, 0.19, 35.0),
+                selection_bg: Color::oklch(0.62, 0.20, 255.0).with_alpha(0.48),
+                search_match_bg: Color::oklch(0.82, 0.19, 85.0).with_alpha(0.38),
+                active_match_bg: Color::oklch(0.78, 0.21, 50.0).with_alpha(0.62),
+                error_underline: Color::oklch(0.74, 0.24, 25.0),
+                warning_underline: Color::oklch(0.86, 0.19, 82.0),
+                info_underline: Color::oklch(0.82, 0.19, 240.0),
+            }
+        } else {
+            Self {
+                text: Color::BLACK,
+                keyword: Color::oklch(0.36, 0.22, 315.0),
+                ty: Color::oklch(0.34, 0.16, 210.0),
+                string: Color::oklch(0.34, 0.17, 145.0),
+                comment: Color::oklch(0.42, 0.02, 255.0),
+                number: Color::oklch(0.38, 0.18, 55.0),
+                attribute: Color::oklch(0.38, 0.17, 85.0),
+                tag: Color::oklch(0.34, 0.22, 245.0),
+                property: Color::oklch(0.32, 0.17, 215.0),
+                operator: Color::oklch(0.24, 0.03, 255.0),
+                macro_call: Color::oklch(0.38, 0.20, 30.0),
+                selection_bg: Color::oklch(0.50, 0.22, 255.0).with_alpha(0.30),
+                search_match_bg: Color::oklch(0.74, 0.19, 85.0).with_alpha(0.44),
+                active_match_bg: Color::oklch(0.66, 0.22, 50.0).with_alpha(0.58),
+                error_underline: Color::oklch(0.44, 0.25, 25.0),
+                warning_underline: Color::oklch(0.48, 0.19, 75.0),
+                info_underline: Color::oklch(0.40, 0.21, 245.0),
+            }
+        }
+    }
+
+    #[must_use]
+    pub const fn color_for(&self, kind: SyntaxKind) -> Color {
+        match kind {
+            SyntaxKind::Keyword => self.keyword,
+            SyntaxKind::Type => self.ty,
+            SyntaxKind::String => self.string,
+            SyntaxKind::Comment => self.comment,
+            SyntaxKind::Number => self.number,
+            SyntaxKind::Attribute => self.attribute,
+            SyntaxKind::Tag => self.tag,
+            SyntaxKind::Property => self.property,
+            SyntaxKind::Operator => self.operator,
+            SyntaxKind::Macro => self.macro_call,
+        }
+    }
+}
 
 /// A single text cursor or selection (`anchor == head` means collapsed caret).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,6 +392,18 @@ impl CodeDocument {
         Some(start..end)
     }
 
+    /// Returns the byte range of `line` including its trailing `\n` / `\r\n` if present.
+    #[must_use]
+    pub fn line_full_range(&self, line: usize) -> Option<Range<usize>> {
+        let start = *self.line_starts.get(line)?;
+        let end = self
+            .line_starts
+            .get(line + 1)
+            .copied()
+            .unwrap_or(self.text.len());
+        Some(start..end)
+    }
+
     /// Returns the slice of `line` (without trailing line ending) in `O(1)`.
     #[must_use]
     pub fn line_str(&self, line: usize) -> Option<&str> {
@@ -240,11 +456,572 @@ impl CodeDocument {
         &self.cursors
     }
 
+    /// Returns the primary cursor (first active cursor; always present).
+    #[must_use]
+    pub fn primary_cursor(&self) -> Cursor {
+        self.cursors.first().copied().unwrap_or(Cursor::caret(0))
+    }
+
+    /// Returns the primary caret's `(line_index, col_bytes)` (0-based).
+    #[must_use]
+    pub fn primary_line_col(&self) -> (usize, usize) {
+        self.byte_to_line_col(self.primary_cursor().head)
+    }
+
+    /// Returns the primary caret's `(line_index, col_chars)` (0-based UTF-8 scalar count).
+    #[must_use]
+    pub fn primary_line_col_chars(&self) -> (usize, usize) {
+        let (line, col_bytes) = self.primary_line_col();
+        let line_text = self.line_str(line).unwrap_or("");
+        let clamped = clamp_boundary(line_text, col_bytes);
+        (line, line_text[..clamped].chars().count())
+    }
+
+    /// Converts a `(line, col_chars)` UTF-8 character column into a document byte offset.
+    #[must_use]
+    pub fn line_col_chars_to_byte(&self, line: usize, col_chars: usize) -> usize {
+        let line_idx = line.min(self.line_starts.len().saturating_sub(1));
+        let Some(range) = self.line_range(line_idx) else {
+            return 0;
+        };
+        let slice = &self.text[range.clone()];
+        let col_bytes = slice
+            .char_indices()
+            .nth(col_chars)
+            .map_or(slice.len(), |(idx, _)| idx);
+        range.start + col_bytes
+    }
+
+    #[must_use]
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    #[must_use]
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
     /// Resets selection to a single caret at `byte_pos`.
     pub fn set_cursor(&mut self, byte_pos: usize) {
         let pos = self.clamp_char_boundary(byte_pos);
         self.cursors.clear();
         self.cursors.push(Cursor::caret(pos));
+    }
+
+    /// Resets selection to a single anchor..head cursor range.
+    pub fn set_selection(&mut self, anchor: usize, head: usize) {
+        let a = self.clamp_char_boundary(anchor);
+        let h = self.clamp_char_boundary(head);
+        self.cursors.clear();
+        self.cursors.push(Cursor::new(a, h));
+    }
+
+    /// Selects the entire document with a single cursor.
+    pub fn select_all(&mut self) {
+        self.cursors.clear();
+        self.cursors.push(Cursor::new(0, self.text.len()));
+    }
+
+    /// Returns the word byte range around `byte_pos` without mutating cursor state.
+    #[must_use]
+    pub fn word_range_at(&self, byte_pos: usize) -> Range<usize> {
+        let pos = self.clamp_char_boundary(byte_pos);
+        let (a, b) = word_bounds_at(&self.text, pos);
+        a..b
+    }
+
+    /// Selects the word (identifier, whitespace, or punctuation run) around `byte_pos`.
+    pub fn select_word_at(&mut self, byte_pos: usize) {
+        let r = self.word_range_at(byte_pos);
+        self.set_selection(r.start, r.end);
+    }
+
+    /// Updates the head of the most recently added cursor (preserving multi-cursor sets during `Alt+Drag`).
+    pub fn set_last_cursor_head(&mut self, head: usize) {
+        let h = self.clamp_char_boundary(head);
+        if let Some(last) = self.cursors.last_mut() {
+            last.head = h;
+        } else {
+            self.cursors.push(Cursor::caret(h));
+        }
+    }
+
+    /// Selects the entire content of `line` (without trailing newline).
+    pub fn select_line(&mut self, line: usize) {
+        if let Some(range) = self.line_range(line) {
+            self.set_selection(range.start, range.end);
+        }
+    }
+
+    /// Moves every active cursor in `dir`, either extending or collapsing selections, and merges overlaps.
+    pub fn move_cursors(&mut self, dir: MoveDir, extend_selection: bool) {
+        let text_len = self.text.len();
+        let line_count = self.line_count();
+        let mut next = Vec::with_capacity(self.cursors.len());
+
+        for c in &self.cursors {
+            let new_head = match dir {
+                MoveDir::Left => {
+                    if !extend_selection && !c.is_collapsed() {
+                        c.start()
+                    } else if c.head > 0 {
+                        prev_char_boundary(&self.text, c.head)
+                    } else {
+                        0
+                    }
+                }
+                MoveDir::Right => {
+                    if !extend_selection && !c.is_collapsed() {
+                        c.end()
+                    } else if c.head < text_len {
+                        next_char_boundary(&self.text, c.head)
+                    } else {
+                        text_len
+                    }
+                }
+                MoveDir::WordLeft => prev_word_boundary(&self.text, c.head),
+                MoveDir::WordRight => next_word_boundary(&self.text, c.head),
+                MoveDir::LineStart => {
+                    let (line, _) = self.byte_to_line_col(c.head);
+                    let range = self.line_range(line).unwrap_or(0..0);
+                    let line_str = &self.text[range.clone()];
+                    let indent = line_str.len() - line_str.trim_start_matches([' ', '\t']).len();
+                    let first_non_ws = range.start + indent;
+                    if c.head == first_non_ws || indent == line_str.len() {
+                        range.start
+                    } else {
+                        first_non_ws
+                    }
+                }
+                MoveDir::LineEnd => {
+                    let (line, _) = self.byte_to_line_col(c.head);
+                    self.line_range(line).map_or(text_len, |r| r.end)
+                }
+                MoveDir::DocStart => 0,
+                MoveDir::DocEnd => text_len,
+                MoveDir::Up => {
+                    let (line, col_bytes) = self.byte_to_line_col(c.head);
+                    if line == 0 {
+                        0
+                    } else {
+                        let col_chars = self
+                            .line_str(line)
+                            .map_or(0, |s| s[..clamp_boundary(s, col_bytes)].chars().count());
+                        self.line_col_chars_to_byte(line - 1, col_chars)
+                    }
+                }
+                MoveDir::Down => {
+                    let (line, col_bytes) = self.byte_to_line_col(c.head);
+                    if line + 1 >= line_count {
+                        text_len
+                    } else {
+                        let col_chars = self
+                            .line_str(line)
+                            .map_or(0, |s| s[..clamp_boundary(s, col_bytes)].chars().count());
+                        self.line_col_chars_to_byte(line + 1, col_chars)
+                    }
+                }
+                MoveDir::PageUp(step) => {
+                    let (line, col_bytes) = self.byte_to_line_col(c.head);
+                    let col_chars = self
+                        .line_str(line)
+                        .map_or(0, |s| s[..clamp_boundary(s, col_bytes)].chars().count());
+                    self.line_col_chars_to_byte(line.saturating_sub(step.max(1)), col_chars)
+                }
+                MoveDir::PageDown(step) => {
+                    let (line, col_bytes) = self.byte_to_line_col(c.head);
+                    let col_chars = self
+                        .line_str(line)
+                        .map_or(0, |s| s[..clamp_boundary(s, col_bytes)].chars().count());
+                    let target = line
+                        .saturating_add(step.max(1))
+                        .min(line_count.saturating_sub(1));
+                    self.line_col_chars_to_byte(target, col_chars)
+                }
+            };
+            let new_anchor = if extend_selection { c.anchor } else { new_head };
+            next.push(Cursor::new(new_anchor, new_head));
+        }
+
+        self.cursors = next;
+        self.normalize_cursors();
+    }
+
+    /// Concatenates the selected text across all active cursors (joined with `\n`).
+    #[must_use]
+    pub fn selected_text(&self) -> String {
+        let mut parts: Vec<&str> = Vec::new();
+        for c in &self.cursors {
+            if !c.is_collapsed()
+                && let Some(slice) = self.text.get(c.start()..c.end())
+            {
+                parts.push(slice);
+            }
+        }
+        parts.join("\n")
+    }
+
+    /// Cuts all non-empty cursor selections atomically and returns the removed text.
+    pub fn cut_selected(&mut self) -> String {
+        let copied = self.selected_text();
+        if copied.is_empty() {
+            return copied;
+        }
+        self.insert_all("");
+        copied
+    }
+
+    /// VS Code-style `Ctrl+D`: if the primary cursor is collapsed, selects the word under it;
+    /// otherwise locates the next matching occurrence in the document and adds a cursor there.
+    pub fn add_cursor_next_occurrence(&mut self) -> bool {
+        let primary = self.primary_cursor();
+        if primary.is_collapsed() {
+            let (a, b) = word_bounds_at(&self.text, primary.head);
+            if a < b {
+                self.set_selection(a, b);
+                return true;
+            }
+            return false;
+        }
+        let Some(needle) = self.text.get(primary.start()..primary.end()) else {
+            return false;
+        };
+        if needle.is_empty() {
+            return false;
+        }
+        let needle_owned = needle.to_owned();
+        let search_from = self
+            .cursors
+            .last()
+            .map_or(primary.end(), |c| c.end())
+            .min(self.text.len());
+
+        let found_start = self.text[search_from..]
+            .find(&needle_owned)
+            .map(|rel| search_from + rel)
+            .or_else(|| {
+                self.text[..search_from].find(&needle_owned).filter(|&pos| {
+                    let end = pos + needle_owned.len();
+                    !self
+                        .cursors
+                        .iter()
+                        .any(|c| c.start() == pos && c.end() == end)
+                })
+            });
+
+        if let Some(pos) = found_start {
+            let end = pos + needle_owned.len();
+            if self
+                .cursors
+                .iter()
+                .any(|c| c.start() == pos && c.end() == end)
+            {
+                return false;
+            }
+            self.add_cursor(Cursor::new(pos, end));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Inserts a newline at every cursor while preserving each line's leading indentation
+    /// (adding an extra 4-space indent after `{`, `[`, or `(`).
+    pub fn insert_newline_auto_indent(&mut self) {
+        self.push_undo();
+        self.normalize_cursors();
+        let first_edit_byte = self.cursors.first().map_or(0, |c| c.start());
+        let first_line = self.byte_to_line_col(first_edit_byte).0;
+
+        let mut insertions: Vec<(usize, usize, String)> = Vec::with_capacity(self.cursors.len());
+        for c in &self.cursors {
+            let start = c.start();
+            let end = c.end();
+            let (line, _) = self.byte_to_line_col(start);
+            let line_slice = self.line_str(line).unwrap_or("");
+            let prefix_len = start
+                .saturating_sub(self.line_starts[line])
+                .min(line_slice.len());
+            let before_caret = &line_slice[..clamp_boundary(line_slice, prefix_len)];
+            let indent: String = before_caret
+                .chars()
+                .take_while(|ch| *ch == ' ' || *ch == '\t')
+                .collect();
+            let extra = if matches!(
+                before_caret.trim_end().as_bytes().last(),
+                Some(b'{' | b'[' | b'(')
+            ) {
+                "    "
+            } else {
+                ""
+            };
+            insertions.push((start, end, format!("\n{indent}{extra}")));
+        }
+
+        let mut deltas: Vec<(usize, usize, isize)> = Vec::with_capacity(insertions.len());
+        for (start, end, ins) in insertions.iter().rev() {
+            self.text.replace_range(*start..*end, ins);
+            let removed = end - start;
+            let delta = (ins.len() as isize) - (removed as isize);
+            deltas.push((*start, ins.len(), delta));
+        }
+        deltas.reverse();
+
+        let mut cumulative: isize = 0;
+        for (cursor, (orig_start, ins_len, delta)) in self.cursors.iter_mut().zip(deltas) {
+            let new_pos = ((orig_start as isize) + cumulative + (ins_len as isize)) as usize;
+            *cursor = Cursor::caret(new_pos);
+            cumulative += delta;
+        }
+        self.after_text_mutation(first_line);
+    }
+
+    /// Indents every line touched by any active cursor by `spaces` spaces (or inserts spaces
+    /// inline when a single collapsed cursor is mid-line).
+    pub fn indent_lines(&mut self, spaces: usize) {
+        let indent = " ".repeat(spaces.max(1));
+        if self.cursors.len() == 1 && self.cursors[0].is_collapsed() {
+            self.insert_all(&indent);
+            return;
+        }
+        let lines = self.touched_lines();
+        if lines.is_empty() {
+            return;
+        }
+        self.push_undo();
+        let first_line = lines[0];
+        let mut shifts: Vec<(usize, usize)> = Vec::with_capacity(lines.len());
+        for &line in lines.iter().rev() {
+            let start = self.line_starts[line];
+            self.text.insert_str(start, &indent);
+            shifts.push((start, indent.len()));
+        }
+        shifts.reverse();
+        for c in &mut self.cursors {
+            c.anchor += shift_offset_for_insertions(c.anchor, &shifts);
+            c.head += shift_offset_for_insertions(c.head, &shifts);
+        }
+        self.after_text_mutation(first_line);
+    }
+
+    /// Removes up to `spaces` leading spaces (or one leading `\t`) from every touched line.
+    pub fn outdent_lines(&mut self, spaces: usize) {
+        let lines = self.touched_lines();
+        if lines.is_empty() {
+            return;
+        }
+        let mut removals: Vec<(usize, usize)> = Vec::new();
+        for &line in &lines {
+            let start = self.line_starts[line];
+            let s = self.line_str(line).unwrap_or("");
+            let remove_len = if s.starts_with('\t') {
+                1
+            } else {
+                s.bytes()
+                    .take(spaces.max(1))
+                    .take_while(|&b| b == b' ')
+                    .count()
+            };
+            if remove_len > 0 {
+                removals.push((start, remove_len));
+            }
+        }
+        if removals.is_empty() {
+            return;
+        }
+        self.push_undo();
+        let first_line = lines[0];
+        for &(start, len) in removals.iter().rev() {
+            self.text.replace_range(start..(start + len), "");
+        }
+        for c in &mut self.cursors {
+            c.anchor = shift_offset_for_removals(c.anchor, &removals);
+            c.head = shift_offset_for_removals(c.head, &removals);
+        }
+        self.after_text_mutation(first_line);
+    }
+
+    /// Toggles `prefix` (e.g. `"//"` or `"#"`) line comments across all lines touched by cursors.
+    pub fn toggle_line_comment(&mut self, prefix: &str) {
+        if prefix.is_empty() {
+            return;
+        }
+        let lines = self.touched_lines();
+        if lines.is_empty() {
+            return;
+        }
+        let all_commented = lines.iter().all(|&line| {
+            let trimmed = self.line_str(line).unwrap_or("").trim_start();
+            trimmed.is_empty() || trimmed.starts_with(prefix)
+        });
+        let first_line = lines[0];
+        self.push_undo();
+
+        if all_commented {
+            let mut removals = Vec::new();
+            for &line in &lines {
+                let s = self.line_str(line).unwrap_or("");
+                let ws = s.len() - s.trim_start().len();
+                let rest = &s[ws..];
+                if let Some(after) = rest.strip_prefix(prefix) {
+                    let extra_space = usize::from(after.starts_with(' '));
+                    removals.push((self.line_starts[line] + ws, prefix.len() + extra_space));
+                }
+            }
+            for &(start, len) in removals.iter().rev() {
+                self.text.replace_range(start..(start + len), "");
+            }
+            for c in &mut self.cursors {
+                c.anchor = shift_offset_for_removals(c.anchor, &removals);
+                c.head = shift_offset_for_removals(c.head, &removals);
+            }
+        } else {
+            let insert_token = format!("{prefix} ");
+            let mut insertions = Vec::new();
+            for &line in &lines {
+                let s = self.line_str(line).unwrap_or("");
+                let ws = s.len() - s.trim_start().len();
+                insertions.push((self.line_starts[line] + ws, insert_token.len()));
+            }
+            for &(start, _) in insertions.iter().rev() {
+                self.text.insert_str(start, &insert_token);
+            }
+            for c in &mut self.cursors {
+                c.anchor += shift_offset_for_insertions(c.anchor, &insertions);
+                c.head += shift_offset_for_insertions(c.head, &insertions);
+            }
+        }
+        self.after_text_mutation(first_line);
+    }
+
+    /// Duplicates every line touched by active cursors directly underneath itself atomically.
+    pub fn duplicate_lines(&mut self) {
+        let lines = self.touched_lines();
+        if lines.is_empty() {
+            return;
+        }
+        let first_line = lines[0];
+        self.push_undo();
+        let mut insertions = Vec::new();
+        for &line in &lines {
+            if let Some(range) = self.line_range(line) {
+                let copy = format!("\n{}", &self.text[range.clone()]);
+                insertions.push((range.end, copy));
+            }
+        }
+        let mut shifts = Vec::with_capacity(insertions.len());
+        for (pos, copy) in insertions.iter().rev() {
+            self.text.insert_str(*pos, copy);
+            shifts.push((*pos, copy.len()));
+        }
+        shifts.reverse();
+        for c in &mut self.cursors {
+            c.anchor += shift_offset_for_insertions(c.anchor, &shifts);
+            c.head += shift_offset_for_insertions(c.head, &shifts);
+        }
+        self.after_text_mutation(first_line);
+    }
+
+    /// Finds all non-overlapping byte ranges matching `query` in the document.
+    #[must_use]
+    pub fn find_all(&self, query: &str, case_sensitive: bool) -> Vec<Range<usize>> {
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let mut matches = Vec::new();
+        if case_sensitive {
+            let mut offset = 0;
+            while let Some(rel) = self.text[offset..].find(query) {
+                let start = offset + rel;
+                let end = start + query.len();
+                matches.push(start..end);
+                offset = end;
+            }
+        } else {
+            let q_chars: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+            if q_chars.is_empty() {
+                return Vec::new();
+            }
+            let text_chars: Vec<(usize, char)> = self
+                .text
+                .char_indices()
+                .flat_map(|(i, c)| c.to_lowercase().map(move |lc| (i, lc)))
+                .collect();
+            let qlen = q_chars.len();
+            let mut i = 0;
+            while i + qlen <= text_chars.len() {
+                let mut found = true;
+                for j in 0..qlen {
+                    if text_chars[i + j].1 != q_chars[j] {
+                        found = false;
+                        break;
+                    }
+                }
+                if found {
+                    let start = text_chars[i].0;
+                    let end = if i + qlen < text_chars.len() {
+                        text_chars[i + qlen].0
+                    } else {
+                        self.text.len()
+                    };
+                    if start < end {
+                        matches.push(start..end);
+                    }
+                    i += qlen;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        matches
+    }
+
+    /// Replaces a single byte range atomically and places the cursor at the end of `replacement`.
+    pub fn replace_range(&mut self, range: Range<usize>, replacement: &str) {
+        let start = self.clamp_char_boundary(range.start);
+        let end = self.clamp_char_boundary(range.end).max(start);
+        let first_line = self.byte_to_line_col(start).0;
+        self.push_undo();
+        self.text.replace_range(start..end, replacement);
+        self.cursors.clear();
+        self.cursors.push(Cursor::caret(start + replacement.len()));
+        self.after_text_mutation(first_line);
+    }
+
+    /// Replaces all occurrences of `query` with `replacement` in one atomic undo entry.
+    /// Returns the number of replaced occurrences.
+    pub fn replace_all(&mut self, query: &str, replacement: &str, case_sensitive: bool) -> usize {
+        let matches = self.find_all(query, case_sensitive);
+        if matches.is_empty() {
+            return 0;
+        }
+        let count = matches.len();
+        let first_line = self.byte_to_line_col(matches[0].start).0;
+        self.push_undo();
+        for r in matches.iter().rev() {
+            self.text.replace_range(r.clone(), replacement);
+        }
+        let end_pos = matches[0].start + replacement.len();
+        self.cursors.clear();
+        self.cursors
+            .push(Cursor::caret(end_pos.min(self.text.len())));
+        self.after_text_mutation(first_line);
+        count
+    }
+
+    fn touched_lines(&self) -> Vec<usize> {
+        let mut lines = Vec::new();
+        for c in &self.cursors {
+            let start_line = self.byte_to_line_col(c.start()).0;
+            let end_line = self.byte_to_line_col(c.end()).0;
+            for line in start_line..=end_line {
+                lines.push(line);
+            }
+        }
+        lines.sort_unstable();
+        lines.dedup();
+        lines
     }
 
     /// Adds a secondary cursor/selection and merges overlapping cursors automatically.
@@ -695,6 +1472,302 @@ pub fn highlight_iney_line(line: &str, base_offset: usize) -> Vec<HighlightSpan>
     spans
 }
 
+/// Zero-dependency lexical syntax highlighter for a single line of **JSON**.
+#[must_use]
+pub fn highlight_json_line(line: &str, base_offset: usize) -> Vec<HighlightSpan> {
+    let bytes = line.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            let after = line[i..].trim_start();
+            let kind = if after.starts_with(':') {
+                SyntaxKind::Property
+            } else {
+                SyntaxKind::String
+            };
+            spans.push(HighlightSpan {
+                range: (base_offset + start)..(base_offset + i),
+                kind,
+            });
+            continue;
+        }
+        if b.is_ascii_digit() || (b == b'-' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)) {
+            let start = i;
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_digit()
+                    || matches!(bytes[i], b'.' | b'e' | b'E' | b'+' | b'-'))
+            {
+                i += 1;
+            }
+            spans.push(HighlightSpan {
+                range: (base_offset + start)..(base_offset + i),
+                kind: SyntaxKind::Number,
+            });
+            continue;
+        }
+        if b.is_ascii_alphabetic() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            if matches!(&line[start..i], "true" | "false" | "null") {
+                spans.push(HighlightSpan {
+                    range: (base_offset + start)..(base_offset + i),
+                    kind: SyntaxKind::Keyword,
+                });
+            }
+            continue;
+        }
+        i += 1;
+    }
+    spans
+}
+
+/// Zero-dependency lexical syntax highlighter for a single line of **TOML**.
+#[must_use]
+pub fn highlight_toml_line(line: &str, base_offset: usize) -> Vec<HighlightSpan> {
+    let trimmed_start = line.len() - line.trim_start().len();
+    let trimmed = &line[trimmed_start..];
+    let mut spans = Vec::new();
+    if trimmed.is_empty() {
+        return spans;
+    }
+    if trimmed.starts_with('#') {
+        spans.push(HighlightSpan {
+            range: (base_offset + trimmed_start)..(base_offset + line.len()),
+            kind: SyntaxKind::Comment,
+        });
+        return spans;
+    }
+    if trimmed.starts_with('[') {
+        let end = trimmed.find(']').map_or(trimmed.len(), |idx| idx + 1);
+        spans.push(HighlightSpan {
+            range: (base_offset + trimmed_start)..(base_offset + trimmed_start + end),
+            kind: SyntaxKind::Tag,
+        });
+        return spans;
+    }
+    if let Some(eq_rel) = trimmed.find('=') {
+        let key_end = trimmed[..eq_rel].trim_end().len();
+        if key_end > 0 {
+            spans.push(HighlightSpan {
+                range: (base_offset + trimmed_start)..(base_offset + trimmed_start + key_end),
+                kind: SyntaxKind::Property,
+            });
+        }
+        let val_start = trimmed_start + eq_rel + 1;
+        let val_str = &line[val_start..];
+        let comment_rel = val_str.find('#');
+        let code_part = comment_rel.map_or(val_str, |c| &val_str[..c]);
+        spans.extend(highlight_json_line(code_part, base_offset + val_start));
+        if let Some(c_rel) = comment_rel {
+            spans.push(HighlightSpan {
+                range: (base_offset + val_start + c_rel)..(base_offset + line.len()),
+                kind: SyntaxKind::Comment,
+            });
+        }
+        return spans;
+    }
+    spans
+}
+
+/// Dispatches line syntax highlighting for any supported [`SyntaxLanguage`].
+#[must_use]
+pub fn highlight_line(lang: SyntaxLanguage, line: &str, base_offset: usize) -> Vec<HighlightSpan> {
+    match lang {
+        SyntaxLanguage::Rust => highlight_rust_line(line, base_offset),
+        SyntaxLanguage::Iney => highlight_iney_line(line, base_offset),
+        SyntaxLanguage::Json => highlight_json_line(line, base_offset),
+        SyntaxLanguage::Toml => highlight_toml_line(line, base_offset),
+        SyntaxLanguage::Plain => Vec::new(),
+    }
+}
+
+/// Converts one source line plus syntax tokens, selection ranges, search hits, and inline
+/// diagnostics (all in line-local byte offsets) into a ready-to-render [`RichText`].
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn line_to_rich_text(
+    line: &str,
+    lang: SyntaxLanguage,
+    palette: &SyntaxPalette,
+    selections: &[Range<usize>],
+    search_hits: &[Range<usize>],
+    active_search_hit: Option<&Range<usize>>,
+    diagnostics: &[(Range<usize>, DiagnosticSeverity)],
+) -> RichText {
+    let mut rich = RichText::plain(line);
+    let len = line.len();
+    if len == 0 {
+        return rich;
+    }
+
+    for span in highlight_line(lang, line, 0) {
+        let start = clamp_boundary(line, span.range.start);
+        let end = clamp_boundary(line, span.range.end);
+        if start < end {
+            let mut rs = RichSpan::new(start..end);
+            rs.color = Some(palette.color_for(span.kind));
+            if span.kind == SyntaxKind::Comment {
+                rs.italic = true;
+            } else if matches!(span.kind, SyntaxKind::Keyword | SyntaxKind::Tag) {
+                rs.weight = Some(600);
+            }
+            rich.spans.push(rs);
+        }
+    }
+
+    for hit in search_hits {
+        let start = clamp_boundary(line, hit.start);
+        let end = clamp_boundary(line, hit.end);
+        if start < end {
+            let is_active = active_search_hit
+                .as_ref()
+                .is_some_and(|a| a.start == hit.start && a.end == hit.end);
+            let mut rs = RichSpan::new(start..end);
+            rs.bg_color = Some(if is_active {
+                palette.active_match_bg
+            } else {
+                palette.search_match_bg
+            });
+            rich.spans.push(rs);
+        }
+    }
+
+    for sel in selections {
+        let start = clamp_boundary(line, sel.start);
+        let end = clamp_boundary(line, sel.end);
+        if start < end {
+            let mut rs = RichSpan::new(start..end);
+            rs.bg_color = Some(palette.selection_bg);
+            rich.spans.push(rs);
+        }
+    }
+
+    for (range, severity) in diagnostics {
+        let start = clamp_boundary(line, range.start);
+        let end = clamp_boundary(line, range.end).max(next_char_boundary(line, start).min(len));
+        if start < end {
+            let mut rs = RichSpan::new(start..end);
+            rs.underline_color = Some(match severity {
+                DiagnosticSeverity::Error => palette.error_underline,
+                DiagnosticSeverity::Warning => palette.warning_underline,
+                DiagnosticSeverity::Info | DiagnosticSeverity::Hint => palette.info_underline,
+            });
+            rich.spans.push(rs);
+        }
+    }
+
+    rich
+}
+
+fn prev_word_boundary(s: &str, idx: usize) -> usize {
+    let mut i = clamp_boundary(s, idx);
+    while i > 0 {
+        let prev = prev_char_boundary(s, i);
+        let ch = s[prev..i].chars().next().unwrap_or(' ');
+        if ch.is_whitespace() {
+            i = prev;
+        } else {
+            break;
+        }
+    }
+    if i == 0 {
+        return 0;
+    }
+    let prev = prev_char_boundary(s, i);
+    let first = s[prev..i].chars().next().unwrap_or(' ');
+    let is_word = first.is_alphanumeric() || first == '_';
+    i = prev;
+    while i > 0 {
+        let p = prev_char_boundary(s, i);
+        let ch = s[p..i].chars().next().unwrap_or(' ');
+        let same = if is_word {
+            ch.is_alphanumeric() || ch == '_'
+        } else {
+            !ch.is_alphanumeric() && ch != '_' && !ch.is_whitespace()
+        };
+        if same {
+            i = p;
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn next_word_boundary(s: &str, idx: usize) -> usize {
+    let mut i = clamp_boundary(s, idx);
+    let len = s.len();
+    while i < len {
+        let ch = s[i..].chars().next().unwrap_or(' ');
+        if ch.is_whitespace() {
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if i >= len {
+        return len;
+    }
+    let first = s[i..].chars().next().unwrap_or(' ');
+    let is_word = first.is_alphanumeric() || first == '_';
+    i += first.len_utf8();
+    while i < len {
+        let ch = s[i..].chars().next().unwrap_or(' ');
+        let same = if is_word {
+            ch.is_alphanumeric() || ch == '_'
+        } else {
+            !ch.is_alphanumeric() && ch != '_' && !ch.is_whitespace()
+        };
+        if same {
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn shift_offset_for_insertions(pos: usize, insertions: &[(usize, usize)]) -> usize {
+    let mut delta = 0_usize;
+    for &(ins_pos, ins_len) in insertions {
+        if ins_pos <= pos {
+            delta += ins_len;
+        }
+    }
+    delta
+}
+
+fn shift_offset_for_removals(pos: usize, removals: &[(usize, usize)]) -> usize {
+    let mut out = pos;
+    for &(rem_pos, rem_len) in removals {
+        if rem_pos + rem_len <= pos {
+            out = out.saturating_sub(rem_len);
+        } else if rem_pos < pos {
+            out = out.saturating_sub(pos - rem_pos);
+        }
+    }
+    out
+}
+
 fn compute_line_starts(text: &str) -> Vec<usize> {
     let mut starts = vec![0_usize];
     for (idx, b) in text.bytes().enumerate() {
@@ -845,5 +1918,68 @@ mod tests {
         }]);
         assert_eq!(doc.diagnostics_for_line(0).len(), 0);
         assert_eq!(doc.diagnostics_for_line(1).len(), 1);
+    }
+
+    #[test]
+    fn ide_navigation_ctrl_d_indent_comment_and_find_replace() {
+        let mut doc =
+            CodeDocument::new("fn main() {\n    let foo = 1;\n    let bar = foo + foo;\n}");
+        // Jump to `foo` on line 1 (`col = 8`), select word & add next 2 occurrences with Ctrl+D!
+        let foo_pos = doc.line_col_to_byte(1, 8);
+        doc.set_cursor(foo_pos);
+        assert!(doc.add_cursor_next_occurrence()); // selects first `foo`
+        assert_eq!(doc.selected_text(), "foo");
+        assert!(doc.add_cursor_next_occurrence()); // adds second `foo`
+        assert!(doc.add_cursor_next_occurrence()); // adds third `foo`
+        assert_eq!(doc.cursors().len(), 3);
+
+        doc.insert_all("value");
+        assert!(doc.text().contains("let value = 1;"));
+        assert!(doc.text().contains("let bar = value + value;"));
+
+        // Toggle line comment on line 1 & undo cleanly.
+        doc.set_cursor(doc.line_col_to_byte(1, 4));
+        doc.toggle_line_comment("//");
+        assert_eq!(doc.line_str(1), Some("    // let value = 1;"));
+        doc.toggle_line_comment("//");
+        assert_eq!(doc.line_str(1), Some("    let value = 1;"));
+
+        // Case-insensitive search & replace_all.
+        let hits = doc.find_all("VALUE", false);
+        assert_eq!(hits.len(), 3);
+        assert_eq!(doc.replace_all("value", "num", true), 3);
+        assert!(doc.text().contains("let bar = num + num;"));
+
+        // Auto-indent after `{`
+        let brace_end = doc.line_range(0).unwrap().end;
+        doc.set_cursor(brace_end);
+        doc.insert_newline_auto_indent();
+        assert_eq!(doc.line_str(1), Some("    "));
+
+        // JSON & TOML highlighters + line_to_rich_text
+        let json_spans = highlight_json_line("  \"theme\": \"dark\", \"size\": 14", 0);
+        assert!(json_spans.iter().any(|s| s.kind == SyntaxKind::Property));
+        assert!(json_spans.iter().any(|s| s.kind == SyntaxKind::String));
+        assert!(json_spans.iter().any(|s| s.kind == SyntaxKind::Number));
+
+        let toml_spans = highlight_toml_line("edition = \"2024\" # latest", 0);
+        assert!(toml_spans.iter().any(|s| s.kind == SyntaxKind::Property));
+        assert!(toml_spans.iter().any(|s| s.kind == SyntaxKind::String));
+        assert!(toml_spans.iter().any(|s| s.kind == SyntaxKind::Comment));
+
+        let palette = SyntaxPalette::dark();
+        let sel_range = 0..3;
+        let search_range = 7..11;
+        let rich = line_to_rich_text(
+            "pub fn test() {}",
+            SyntaxLanguage::Rust,
+            &palette,
+            std::slice::from_ref(&sel_range),
+            std::slice::from_ref(&search_range),
+            Some(&search_range),
+            &[(7..11, DiagnosticSeverity::Warning)],
+        );
+        assert!(rich.spans.iter().any(|s| s.bg_color.is_some()));
+        assert!(rich.spans.iter().any(|s| s.underline_color.is_some()));
     }
 }

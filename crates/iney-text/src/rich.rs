@@ -56,6 +56,8 @@ pub struct RichSpan {
     pub underline: bool,
     pub strikethrough: bool,
     pub color: Option<Color>,
+    pub bg_color: Option<Color>,
+    pub underline_color: Option<Color>,
     pub font_size: Option<f32>,
     pub link: Option<String>,
     pub spoiler_id: Option<u32>,
@@ -72,6 +74,8 @@ impl RichSpan {
             underline: false,
             strikethrough: false,
             color: None,
+            bg_color: None,
+            underline_color: None,
             font_size: None,
             link: None,
             spoiler_id: None,
@@ -416,6 +420,7 @@ impl TextEngine {
         // Pre-classify active decoration categories in a single O(spans) scan so the
         // glyph pass and decoration passes do zero redundant work when categories are absent.
         let mut code_pill_indices: Vec<usize> = Vec::new();
+        let mut bg_indices: Vec<usize> = Vec::new();
         let mut deco_indices: Vec<usize> = Vec::new();
         let mut unrevealed_spoilers: Vec<Range<usize>> = Vec::new();
         let mut hovered_link_ranges: Vec<Range<usize>> = Vec::new();
@@ -427,6 +432,9 @@ impl TextEngine {
             if span.code_pill {
                 code_pill_indices.push(idx);
             }
+            if span.bg_color.is_some() {
+                bg_indices.push(idx);
+            }
             let is_unrevealed_spoiler = span
                 .spoiler_id
                 .is_some_and(|id| !revealed_spoilers.contains(&id));
@@ -434,7 +442,11 @@ impl TextEngine {
                 unrevealed_spoilers.push(span.range.clone());
                 deco_indices.push(idx);
             } else {
-                if span.underline || span.link.is_some() || span.strikethrough {
+                if span.underline
+                    || span.underline_color.is_some()
+                    || span.link.is_some()
+                    || span.strikethrough
+                {
                     deco_indices.push(idx);
                 }
                 if let Some(hl) = hovered_link
@@ -445,7 +457,7 @@ impl TextEngine {
             }
         }
 
-        // 1. Inline-code background pills (single O(lines + runs + pills) pass, drawn beneath selection & glyphs).
+        // 1. Inline-code background pills & per-span highlight backgrounds (drawn beneath selection & glyphs).
         if !code_pill_indices.is_empty() {
             sort_span_indices_if_needed(&mut code_pill_indices, &rich.spans);
             for_each_span_rect(
@@ -468,6 +480,20 @@ impl TextEngine {
                     );
                 },
             );
+        }
+        if !bg_indices.is_empty() {
+            sort_span_indices_if_needed(&mut bg_indices, &rich.spans);
+            for_each_span_rect(shaped, rich, &bg_indices, fallback_line_h, |span_idx, r| {
+                if let Some(bg) = rich.spans[span_idx].bg_color {
+                    display_list.push_solid_quad(
+                        Rect::new(origin.x + r.x(), origin.y + r.y(), r.width(), r.height()),
+                        Corners::all(2.5),
+                        bg,
+                        Color::TRANSPARENT,
+                        0.0,
+                    );
+                }
+            });
         }
 
         // 2. Active text selection highlight rectangles.
@@ -653,8 +679,10 @@ impl TextEngine {
                     }
                     let is_hovered_link =
                         span.link.as_deref().is_some() && span.link.as_deref() == hovered_link;
-                    if span.underline || span.link.is_some() {
-                        let color = if span.link.is_some() {
+                    if span.underline || span.underline_color.is_some() || span.link.is_some() {
+                        let color = if let Some(uc) = span.underline_color {
+                            uc
+                        } else if span.link.is_some() {
                             if is_hovered_link {
                                 palette.link_hover
                             } else {
@@ -663,11 +691,17 @@ impl TextEngine {
                         } else {
                             span.color.unwrap_or(palette.text)
                         };
-                        let thickness = if is_hovered_link { 1.5 } else { 1.0 };
+                        let thickness = if span.underline_color.is_some() {
+                            1.75
+                        } else if is_hovered_link {
+                            1.5
+                        } else {
+                            1.0
+                        };
                         display_list.push_solid_quad(
                             Rect::new(
                                 origin.x + r.x(),
-                                origin.y + r.bottom() - 2.5,
+                                origin.y + r.bottom() - 2.0,
                                 r.width(),
                                 thickness,
                             ),

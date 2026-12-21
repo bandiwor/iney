@@ -9,19 +9,19 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use iney_math::{Color, Corners, Edges, Point, Rect, Size, Transform2D};
-use iney_platform::{CursorShape, Key, Modifiers};
+use iney_platform::{CursorShape, ImeEvent, Key, Modifiers};
 use iney_reactive::{
-    ReadSignal, ScopeId, Signal, create_effect, create_scope, on_cleanup, provide_context,
-    with_scope,
+    ReadSignal, ScopeId, Signal, create_effect, create_scope, create_signal, current_scope,
+    on_cleanup, provide_context, untrack, with_scope,
 };
 use iney_render::Brush;
 use iney_runtime::{CancelHandle, spawn_local};
 use iney_text::{RichText, RichTextPalette, TextAlign, TextEditor, TextStyle, TextWrap};
 
 use crate::scene::{
-    CanvasContext, CanvasNodeData, DragPayload, ImageFrame, ImageNodeData, NodeContent, NodePatch,
-    NodeRare, PatchQueue, RichTextNodeData, Scene, Semantics, TextInputData, TextNodeData,
-    VirtualItemBuilder, VirtualListData,
+    CanvasContext, CanvasNodeData, DragPayload, ImageFrame, ImageNodeData, KeyContext, KeyEvent,
+    NodeContent, NodePatch, NodeRare, PatchQueue, RichTextNodeData, Scene, Semantics,
+    TextInputData, TextNodeData, VirtualItemBuilder, VirtualListData,
 };
 use crate::style::{
     Align, AnchorPlacement, BackdropBlurStyle, DisplayMode, GridTrack, Justify, Length, Overflow,
@@ -70,6 +70,45 @@ pub fn context_provider<T: 'static>(value: T, build: impl FnOnce() -> View) -> V
         provide_context(value);
         build()
     })
+}
+
+/// Copyable declarative handle for programmatically focusing or blurring a mounted [`View`]
+/// (e.g. focusing a Find input on `Ctrl+F` or returning focus to a code editor on `Escape`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FocusHandle {
+    req: Signal<(u64, bool)>,
+}
+
+impl FocusHandle {
+    /// Creates a new unbound focus handle. Attach it to a widget via [`View::focus_handle`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            req: create_signal((0, false)),
+        }
+    }
+
+    /// Requests keyboard focus for the bound node on the next patch flush.
+    pub fn focus(self) {
+        self.req.update(|(seq, want)| {
+            *seq = seq.wrapping_add(1).max(1);
+            *want = true;
+        });
+    }
+
+    /// Releases keyboard focus if the bound node is currently focused.
+    pub fn blur(self) {
+        self.req.update(|(seq, want)| {
+            *seq = seq.wrapping_add(1).max(1);
+            *want = false;
+        });
+    }
+}
+
+impl Default for FocusHandle {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Declarative fluent UI element blueprint mounted into a `Scene`.
@@ -268,6 +307,9 @@ impl View {
 
     pub fn gap(mut self, px: f32) -> Self {
         self.style.gap = px;
+        if let NodeContent::VirtualList(vl) = &mut self.content {
+            vl.state.item_gap = px.max(0.0);
+        }
         self
     }
 
@@ -535,6 +577,17 @@ impl View {
         self
     }
 
+    /// Disables built-in text selection & drag-capture on `text(...)` / `rich_text(...)` nodes so
+    /// clicks cleanly bubble to an enclosing custom editor or interactive row.
+    pub fn non_selectable(mut self) -> Self {
+        match &mut self.content {
+            NodeContent::Text(d) => d.selectable = false,
+            NodeContent::RichText(d) => d.selectable = false,
+            _ => {}
+        }
+        self
+    }
+
     pub fn selection_color(mut self, color: Color) -> Self {
         match &mut self.content {
             NodeContent::Text(d) => d.selection_color = color,
@@ -731,8 +784,34 @@ impl View {
         self
     }
 
+    /// Like [`Self::on_pointer_down`], additionally receiving live keyboard [`Modifiers`]
+    /// (enabling `Alt+Click` multi-cursor, `Shift+Click` range selection, and `Ctrl+Click`).
+    pub fn on_pointer_down_with_mods(
+        mut self,
+        f: impl Fn(Point, Rect, Modifiers) + 'static,
+    ) -> Self {
+        self.rare_mut().on_pointer_down_mods = Some(Rc::new(f));
+        self
+    }
+
+    /// Rich pointer-down handler delivering [`crate::PointerDownEvent`] (position, bounds,
+    /// modifiers, and 1/2/3 click streak) — ideal for editors supporting click-drag, double-click
+    /// word selection, and triple-click line selection on a stable viewport node.
+    pub fn on_pointer_event(
+        mut self,
+        f: impl Fn(crate::scene::PointerDownEvent) + 'static,
+    ) -> Self {
+        self.rare_mut().on_pointer_down_event = Some(Rc::new(f));
+        self
+    }
+
     pub fn on_pointer_move(mut self, f: impl Fn(Point, Rect) + 'static) -> Self {
         self.rare_mut().on_pointer_move = Some(Rc::new(f));
+        self
+    }
+
+    pub fn on_middle_click(mut self, f: impl Fn() + 'static) -> Self {
+        self.rare_mut().on_middle_click = Some(Rc::new(f));
         self
     }
 
@@ -801,6 +880,55 @@ impl View {
 
     pub fn on_key(mut self, f: impl Fn(Key, Modifiers) -> bool + 'static) -> Self {
         self.rare_mut().on_key = Some(Rc::new(f));
+        self
+    }
+
+    /// Rich keyboard handler receiving OS-composed UTF-8 text, clipboard paste payloads, and a
+    /// [`KeyContext`] for writing back to the OS clipboard — designed for custom editors and
+    /// terminals. Automatically enables OS IME & async paste routing when this node is focused.
+    pub fn on_key_event(
+        mut self,
+        f: impl Fn(&KeyEvent<'_>, &mut KeyContext) -> bool + 'static,
+    ) -> Self {
+        self.rare_mut().on_key_event = Some(Rc::new(f));
+        self
+    }
+
+    /// Window/subtree-level keyboard shortcut handler invoked when a key combination is not
+    /// consumed by the focused control (and even when no control currently holds focus).
+    pub fn on_shortcut(mut self, f: impl Fn(Key, Modifiers) -> bool + 'static) -> Self {
+        self.rare_mut().on_shortcut = Some(Rc::new(f));
+        self
+    }
+
+    /// Receives asynchronous OS clipboard paste payloads (e.g. Wayland pipe paste) when focused.
+    pub fn on_paste(mut self, f: impl Fn(&str) -> bool + 'static) -> Self {
+        self.rare_mut().on_paste = Some(Rc::new(f));
+        self
+    }
+
+    /// Receives OS Input Method Editor (IME) preedit/commit events when this node is focused.
+    pub fn on_ime(mut self, f: impl Fn(&ImeEvent) + 'static) -> Self {
+        self.rare_mut().on_ime = Some(Rc::new(f));
+        self
+    }
+
+    /// Binds a declarative [`FocusHandle`] so application logic can focus or blur this node.
+    pub fn focus_handle(mut self, handle: FocusHandle) -> Self {
+        self.semantics.set_focusable(true);
+        self.post_mount.push(Box::new(move |id, patches| {
+            let last_seq = Cell::new(handle.req.get_untracked().0);
+            create_effect(move || {
+                let (seq, want_focus) = handle.req.get();
+                if seq != last_seq.replace(seq) {
+                    if want_focus {
+                        patches.push(NodePatch::Focus(id));
+                    } else {
+                        patches.push(NodePatch::Blur(id));
+                    }
+                }
+            });
+        }));
         self
     }
 
@@ -1182,6 +1310,37 @@ impl View {
         self.children.extend(iter);
         self
     }
+
+    /// Reactively replaces this container's children whenever signals read by `deps` change.
+    ///
+    /// `render` executes untracked inside a dedicated child reactive scope so fine-grained bindings
+    /// inside generated children (e.g. theme colors) never force redundant rebuilds, and previous
+    /// children's scopes are cleanly disposed on every update (`0` reactive/arena leaks).
+    pub fn bind_children<T: 'static>(
+        mut self,
+        deps: impl Fn() -> T + 'static,
+        render: impl Fn(T) -> Vec<Self> + 'static,
+    ) -> Self {
+        self.post_mount.push(Box::new(move |id, patches| {
+            let owner_scope = current_scope();
+            create_effect(move || {
+                let value = deps();
+                let (child_scope, views) =
+                    with_scope(owner_scope, || create_scope(|_| untrack(|| render(value))));
+                patches.push(NodePatch::ReplaceChildren(id, child_scope, views));
+            });
+        }));
+        self
+    }
+}
+
+/// Reactive single-child container whose subtree is rebuilt (with full scope cleanup of the
+/// previous subtree) whenever signals read by `deps` change.
+pub fn dynamic_view<T: 'static>(
+    deps: impl Fn() -> T + 'static,
+    render: impl Fn(T) -> View + 'static,
+) -> View {
+    col().bind_children(deps, move |v| vec![render(v)])
 }
 
 // =========================================================================

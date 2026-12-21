@@ -8,7 +8,7 @@ use iney_platform::{CursorShape, ImeEvent, Key, Modifiers, MouseButton, TouchPha
 use iney_text::word_bounds_at;
 
 use super::paint::effective_node_transform;
-use super::{ActiveTouch, ActiveUiDrag, DirtyFlags, NodeContent, Scene};
+use super::{ActiveTouch, ActiveUiDrag, DirtyFlags, KeyContext, KeyEvent, NodeContent, Scene};
 use crate::style::{Overflow, OverlayKind, ScrollDirection};
 use crate::{NodeId, Role};
 
@@ -169,6 +169,21 @@ impl Scene {
             cur = self.node(id).and_then(|n| n.parent);
         }
         chain
+    }
+
+    fn find_pointer_event_ancestor(&self, start: NodeId) -> Option<NodeId> {
+        let mut cur = Some(start);
+        while let Some(id) = cur {
+            let n = self.node(id)?;
+            if n.rare
+                .as_deref()
+                .is_some_and(|r| r.on_pointer_down_event.is_some())
+            {
+                return Some(id);
+            }
+            cur = n.parent;
+        }
+        None
     }
 
     fn resolve_cursor_for_chain(&self, chain: &[NodeId]) -> CursorShape {
@@ -360,7 +375,7 @@ impl Scene {
                 .node(tid)
                 .and_then(|n| n.rare.as_deref().and_then(|r| r.on_file_drop.clone()))
         {
-            cb(paths, pos);
+            self.run_in_node_scope(tid, || cb(paths, pos));
             self.needs_redraw = true;
         }
     }
@@ -436,12 +451,13 @@ impl Scene {
                     .map(|cb| (cb, cap_rect, n.cursor))
             });
             if let Some((cb, rect, cursor)) = drag {
-                cb(pos, rect);
+                self.run_in_node_scope(cap_id, || cb(pos, rect));
                 self.cursor_shape = match cursor {
                     CursorShape::EwResize
                     | CursorShape::NsResize
                     | CursorShape::NwseResize
-                    | CursorShape::NeswResize => cursor,
+                    | CursorShape::NeswResize
+                    | CursorShape::Text => cursor,
                     _ => CursorShape::Grabbing,
                 };
                 self.needs_redraw = true;
@@ -631,7 +647,7 @@ impl Scene {
                                 if light_dismiss {
                                     let cb = n.rare.as_deref().and_then(|r| r.on_dismiss.clone());
                                     if let Some(cb) = cb {
-                                        cb();
+                                        self.run_in_node_scope(ov, || cb());
                                     } else if let Some(nm) = self.node_mut(ov) {
                                         nm.set_visible(false);
                                     }
@@ -658,7 +674,7 @@ impl Scene {
                                 if light_dismiss {
                                     let cb = n.rare.as_deref().and_then(|r| r.on_dismiss.clone());
                                     if let Some(cb) = cb {
-                                        cb();
+                                        self.run_in_node_scope(ov, || cb());
                                     } else if let Some(nm) = self.node_mut(ov) {
                                         nm.set_visible(false);
                                     }
@@ -678,7 +694,27 @@ impl Scene {
                             .node(cur)
                             .and_then(|n| n.rare.as_deref().and_then(|r| r.on_right_click.clone()));
                         if let Some(cb) = cb {
-                            cb(pos);
+                            self.run_in_node_scope(cur, || cb(pos));
+                            self.needs_redraw = true;
+                            return;
+                        }
+                        match self.node(cur).and_then(|n| n.parent) {
+                            Some(p) => cur = p,
+                            None => break,
+                        }
+                    }
+                }
+                return;
+            }
+
+            if button == MouseButton::Middle {
+                if let Some(mut cur) = target {
+                    loop {
+                        let cb = self.node(cur).and_then(|n| {
+                            n.rare.as_deref().and_then(|r| r.on_middle_click.clone())
+                        });
+                        if let Some(cb) = cb {
+                            self.run_in_node_scope(cur, || cb());
                             self.needs_redraw = true;
                             return;
                         }
@@ -703,14 +739,18 @@ impl Scene {
 
                 if let Some(tid) = target {
                     // Track single / double / triple click streak on the hit target (time <= 400ms & dist <= 8px).
+                    // Also matches stable ancestor nodes carrying `on_pointer_down_event` so virtualized
+                    // editors that refresh child line rows on click still receive 2x / 3x click streaks!
                     let now = Instant::now();
+                    let event_ancestor = self.find_pointer_event_ancestor(tid);
                     let streak = if self.last_click.is_some_and(|(prev_t, prev_id, prev_pos)| {
-                        prev_id == tid
+                        let same_target = prev_id == tid || event_ancestor == Some(prev_id);
+                        same_target
                             && now.duration_since(prev_t) <= Duration::from_millis(400)
                             && (pos.x - prev_pos.x).abs() <= 8.0
                             && (pos.y - prev_pos.y).abs() <= 8.0
                     }) {
-                        self.click_streak.saturating_add(1).min(3)
+                        (self.click_streak % 3) + 1
                     } else {
                         1
                     };
@@ -719,10 +759,11 @@ impl Scene {
 
                     // Focus nearest focusable ancestor (or the selectable text node itself).
                     let is_selectable_text = self.node(tid).is_some_and(|n| {
-                        matches!(
-                            &n.content,
-                            NodeContent::Text(d) if d.selectable
-                        ) || matches!(&n.content, NodeContent::RichText(_))
+                        matches!(&n.content, NodeContent::Text(d) if d.selectable)
+                            || matches!(
+                                &n.content,
+                                NodeContent::RichText(d) if d.selectable || d.on_link.is_some()
+                            )
                     });
                     let focus_target = if is_selectable_text {
                         Some(tid)
@@ -738,7 +779,7 @@ impl Scene {
                             if let Some(cb) = self.node(did).and_then(|n| {
                                 n.rare.as_deref().and_then(|r| r.on_double_click.clone())
                             }) {
-                                cb();
+                                self.run_in_node_scope(did, || cb());
                                 self.last_click = None;
                                 self.click_streak = 0;
                                 self.needs_redraw = true;
@@ -898,10 +939,14 @@ impl Scene {
                                             | Role::Tab
                                             | Role::MenuItem
                                     );
-                                let (on_down, has_drag, drag_fn) =
-                                    n.rare.as_deref().map_or((None, false, None), |r| {
+                                let (on_down, on_down_mods, on_down_event, has_drag, drag_fn) = n
+                                    .rare
+                                    .as_deref()
+                                    .map_or((None, None, None, false, None), |r| {
                                         (
                                             r.on_pointer_down.clone(),
+                                            r.on_pointer_down_mods.clone(),
+                                            r.on_pointer_down_event.clone(),
                                             r.on_pointer_move.is_some(),
                                             r.drag_payload.clone(),
                                         )
@@ -910,6 +955,8 @@ impl Scene {
                                     n.semantics.disabled(),
                                     interactive,
                                     on_down,
+                                    on_down_mods,
+                                    on_down_event,
                                     has_drag,
                                     drag_fn,
                                     n.cursor,
@@ -920,6 +967,8 @@ impl Scene {
                                 disabled,
                                 interactive,
                                 on_down,
+                                on_down_mods,
+                                on_down_event,
                                 has_drag,
                                 drag_fn,
                                 cursor,
@@ -937,12 +986,37 @@ impl Scene {
                                     CursorShape::EwResize
                                     | CursorShape::NsResize
                                     | CursorShape::NwseResize
-                                    | CursorShape::NeswResize => cursor,
+                                    | CursorShape::NeswResize
+                                    | CursorShape::Text => cursor,
                                     _ => CursorShape::Grabbing,
                                 };
                             }
+                            if let Some(cb) = on_down_event {
+                                self.last_click = Some((now, cur, pos));
+                                let ev = super::PointerDownEvent {
+                                    pos,
+                                    rect,
+                                    modifiers: self.modifiers,
+                                    click_count: streak,
+                                };
+                                self.run_in_node_scope(cur, || cb(ev));
+                                if let Some(cb2) = on_down_mods {
+                                    self.run_in_node_scope(cur, || cb2(pos, rect, self.modifiers));
+                                }
+                                if let Some(cb3) = on_down {
+                                    self.run_in_node_scope(cur, || cb3(pos, rect));
+                                }
+                                break;
+                            }
+                            if let Some(cb) = on_down_mods {
+                                self.run_in_node_scope(cur, || cb(pos, rect, self.modifiers));
+                                if let Some(cb2) = on_down {
+                                    self.run_in_node_scope(cur, || cb2(pos, rect));
+                                }
+                                break;
+                            }
                             if let Some(cb) = on_down {
-                                cb(pos, rect);
+                                self.run_in_node_scope(cur, || cb(pos, rect));
                                 break;
                             }
                             if has_drag {
@@ -986,7 +1060,7 @@ impl Scene {
                         .node(tid)
                         .and_then(|n| n.rare.as_deref().and_then(|r| r.on_drop.clone()))
                     {
-                        cb(&drag.payload, pos, trect);
+                        self.run_in_node_scope(tid, || cb(&drag.payload, pos, trect));
                     }
                 }
                 let cur_chain = self.ancestor_chain(self.hit_test(pos));
@@ -1043,7 +1117,7 @@ impl Scene {
                     None
                 };
                 if let Some((cb, url)) = rich_click {
-                    cb(&url);
+                    self.run_in_node_scope(cap_id, || cb(&url));
                 }
             }
 
@@ -1059,7 +1133,7 @@ impl Scene {
                         .node(btn_id)
                         .and_then(|n| n.rare.as_deref().and_then(|r| r.on_click.clone()))
                 {
-                    cb();
+                    self.run_in_node_scope(btn_id, || cb());
                 }
             }
             let cur_chain = self.ancestor_chain(self.hit_test(pos));
@@ -1155,6 +1229,7 @@ impl Scene {
         text: Option<&str>,
         clipboard_in: Option<String>,
     ) {
+        self.modifiers = modifiers;
         if !pressed {
             return;
         }
@@ -1172,7 +1247,7 @@ impl Scene {
                     .node(top_ov)
                     .and_then(|n| n.rare.as_deref().and_then(|r| r.on_dismiss.clone()));
                 if let Some(cb) = cb {
-                    cb();
+                    self.run_in_node_scope(top_ov, || cb());
                 } else if let Some(n) = self.node_mut(top_ov) {
                     n.set_visible(false);
                 }
@@ -1180,232 +1255,350 @@ impl Scene {
             }
         }
 
-        // Tab / Shift+Tab sequential keyboard navigation (respects active modal focus scope!).
-        if key == Key::Tab {
+        // Validate current focus target (if any).
+        let focused = if let Some(fid) = self.focused_node {
+            if self.is_node_interactive_in_tree(fid) {
+                Some(fid)
+            } else {
+                self.set_focus(None, false);
+                None
+            }
+        } else {
+            None
+        };
+
+        let key_event = KeyEvent {
+            key,
+            modifiers,
+            text,
+            clipboard_in: clipboard_in.as_deref(),
+        };
+
+        if let Some(fid) = focused {
+            let is_text_input = self
+                .node(fid)
+                .is_some_and(|n| matches!(n.content, NodeContent::TextInput(_)));
+
+            // 1. Dispatch `on_key_event` then `on_key` to focused node first (allows custom editors
+            //    to handle Tab/Shift+Tab, UTF-8 text, and Ctrl+C/X/V cleanly!).
+            if is_text_input {
+                if let Some(on_ke) = self
+                    .node(fid)
+                    .and_then(|n| n.rare.as_deref().and_then(|r| r.on_key_event.clone()))
+                {
+                    let mut kctx = KeyContext::default();
+                    let handled = self.run_in_node_scope(fid, || on_ke(&key_event, &mut kctx));
+                    if let Some(clip) = kctx.take_clipboard() {
+                        self.pending_clipboard_write = Some(clip);
+                    }
+                    if handled {
+                        return;
+                    }
+                }
+                if let Some(on_key) = self
+                    .node(fid)
+                    .and_then(|n| n.rare.as_deref().and_then(|r| r.on_key.clone()))
+                    && self.run_in_node_scope(fid, || on_key(key, modifiers))
+                {
+                    return;
+                }
+            } else {
+                let modal_root = self.active_modal();
+                for cid in self.ancestor_chain(Some(fid)) {
+                    if let Some(on_ke) = self
+                        .node(cid)
+                        .and_then(|n| n.rare.as_deref().and_then(|r| r.on_key_event.clone()))
+                    {
+                        let mut kctx = KeyContext::default();
+                        let handled = self.run_in_node_scope(cid, || on_ke(&key_event, &mut kctx));
+                        if let Some(clip) = kctx.take_clipboard() {
+                            self.pending_clipboard_write = Some(clip);
+                        }
+                        if handled {
+                            return;
+                        }
+                    }
+                    if let Some(on_key) = self
+                        .node(cid)
+                        .and_then(|n| n.rare.as_deref().and_then(|r| r.on_key.clone()))
+                        && self.run_in_node_scope(cid, || on_key(key, modifiers))
+                    {
+                        return;
+                    }
+                    if modal_root == Some(cid) {
+                        break;
+                    }
+                }
+            }
+
+            // 2. Tab / Shift+Tab sequential keyboard navigation (only if focused widget did not consume Tab!).
+            if key == Key::Tab {
+                self.keyboard_navigation = true;
+                self.move_focus_tab(modifiers.shift);
+                return;
+            }
+
+            // 3. Handle Ctrl+C / Ctrl+A on focused selectable read-only Text or RichText nodes.
+            if modifiers.ctrl && matches!(key, Key::Character('c' | 'C' | 'a' | 'A')) {
+                let mut handled_selectable = false;
+                let mut copy_out: Option<String> = None;
+                if let Some(n) = self.node_mut(fid) {
+                    match &mut n.content {
+                        NodeContent::Text(data) if data.selectable => {
+                            handled_selectable = true;
+                            match key {
+                                Key::Character('a' | 'A') => {
+                                    data.selection_anchor = 0;
+                                    data.selection_head = data.text.len();
+                                    n.dirty.insert(DirtyFlags::PAINT);
+                                }
+                                Key::Character('c' | 'C') => {
+                                    if let Some((lo, hi)) = data.selection_range()
+                                        && let Some(slice) = data.text.get(lo..hi)
+                                    {
+                                        copy_out = Some(slice.to_owned());
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        NodeContent::RichText(data) if data.selectable => {
+                            handled_selectable = true;
+                            match key {
+                                Key::Character('a' | 'A') => {
+                                    data.selection_anchor = 0;
+                                    data.selection_head = data.rich.text.len();
+                                    n.dirty.insert(DirtyFlags::PAINT);
+                                }
+                                Key::Character('c' | 'C') => {
+                                    if let Some((lo, hi)) = data.selection_range() {
+                                        copy_out = Some(data.rich.copy_range(
+                                            lo,
+                                            hi,
+                                            &data.revealed_spoilers,
+                                        ));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(clip) = copy_out {
+                    self.pending_clipboard_write = Some(clip);
+                }
+                if handled_selectable {
+                    return;
+                }
+            }
+
+            // 4. Handle built-in TextInput editing shortcuts + text insertion.
+            if is_text_input {
+                let is_builtin_text_shortcut = matches!(
+                    key,
+                    Key::Character(
+                        'a' | 'A' | 'c' | 'C' | 'x' | 'X' | 'v' | 'V' | 'z' | 'Z' | 'y' | 'Y'
+                    ) | Key::ArrowLeft
+                        | Key::ArrowRight
+                        | Key::Backspace
+                        | Key::Delete
+                        | Key::Home
+                        | Key::End
+                );
+                let is_unclaimed_global_combo = (modifiers.ctrl && !is_builtin_text_shortcut)
+                    || modifiers.alt
+                    || modifiers.super_key
+                    || matches!(key, Key::F(_) | Key::Escape);
+                if is_unclaimed_global_combo {
+                    let _ = self.dispatch_shortcut(Some(fid), key, modifiers);
+                    return;
+                }
+
+                let mut changed_text: Option<String> = None;
+                let mut submitted_text: Option<String> = None;
+                let mut copy_out: Option<String> = None;
+
+                if let Some(n) = self.node_mut(fid)
+                    && let NodeContent::TextInput(data) = &mut n.content
+                {
+                    let mut mutated = false;
+                    match key {
+                        // IME-safe Enter-to-submit (Modern Web Guidance `ime-safe-enter-submit`):
+                        // never submit while an IME composition string is active.
+                        Key::Enter if !modifiers.shift && !data.editor.multiline => {
+                            if !data.editor.is_composing() {
+                                submitted_text = Some(data.editor.text().to_owned());
+                            }
+                        }
+                        Key::Enter => {
+                            if !data.editor.is_composing() {
+                                data.editor.insert_text("\n");
+                                mutated = true;
+                            }
+                        }
+                        Key::Backspace => {
+                            let before_len = data.editor.text().len();
+                            data.editor.backspace(modifiers.ctrl);
+                            mutated = data.editor.text().len() != before_len;
+                        }
+                        Key::Delete => {
+                            let before_len = data.editor.text().len();
+                            data.editor.delete_forward(modifiers.ctrl);
+                            mutated = data.editor.text().len() != before_len;
+                        }
+                        Key::ArrowLeft => data.editor.move_left(modifiers.shift, modifiers.ctrl),
+                        Key::ArrowRight => data.editor.move_right(modifiers.shift, modifiers.ctrl),
+                        Key::Home => data.editor.move_home(modifiers.shift),
+                        Key::End => data.editor.move_end(modifiers.shift),
+                        Key::Character('a' | 'A') if modifiers.ctrl => data.editor.select_all(),
+                        Key::Character('c' | 'C') if modifiers.ctrl => {
+                            if data.editor.has_selection() {
+                                copy_out = Some(data.editor.selected_text().to_owned());
+                            }
+                        }
+                        Key::Character('x' | 'X') if modifiers.ctrl => {
+                            if data.editor.has_selection() {
+                                copy_out = Some(data.editor.delete_selection());
+                                mutated = true;
+                            }
+                        }
+                        Key::Character('v' | 'V') if modifiers.ctrl => {
+                            if let Some(clip) = clipboard_in
+                                && !clip.is_empty()
+                            {
+                                data.editor.insert_text(&clip);
+                                mutated = true;
+                            }
+                        }
+                        Key::Character('z' | 'Z') if modifiers.ctrl => {
+                            mutated = if modifiers.shift {
+                                data.editor.redo()
+                            } else {
+                                data.editor.undo()
+                            };
+                        }
+                        Key::Character('y' | 'Y') if modifiers.ctrl => {
+                            mutated = data.editor.redo();
+                        }
+                        Key::Space => {
+                            data.editor.insert_text(" ");
+                            mutated = true;
+                        }
+                        _ => {
+                            if !modifiers.ctrl
+                                && !modifiers.alt
+                                && let Some(t) = text
+                                && !t.is_empty()
+                            {
+                                data.editor.insert_text(t);
+                                mutated = true;
+                            }
+                        }
+                    }
+                    if mutated {
+                        data.cached = None;
+                        data.cached_width = -1.0;
+                        n.dirty = DirtyFlags::ALL;
+                        changed_text = Some(data.editor.text().to_owned());
+                    } else {
+                        n.dirty.insert(DirtyFlags::PAINT);
+                    }
+                }
+                if changed_text.is_some() {
+                    self.layout_dirty = true;
+                }
+
+                if let Some(clip) = copy_out {
+                    self.pending_clipboard_write = Some(clip);
+                }
+                if let Some(txt) = changed_text
+                    && let Some(cb) = self
+                        .node(fid)
+                        .and_then(|n| n.rare.as_deref().and_then(|r| r.on_text_change.clone()))
+                {
+                    self.run_in_node_scope(fid, || cb(&txt));
+                }
+                if let Some(txt) = submitted_text
+                    && let Some(cb) = self
+                        .node(fid)
+                        .and_then(|n| n.rare.as_deref().and_then(|r| r.on_submit.clone()))
+                {
+                    self.run_in_node_scope(fid, || cb(&txt));
+                }
+                return;
+            }
+
+            // 5. Activate focused button/control on Enter or Space (WCAG keyboard operability).
+            if matches!(key, Key::Enter | Key::Space)
+                && let Some(cb) = self.node(fid).and_then(|n| {
+                    if n.semantics.disabled() {
+                        None
+                    } else {
+                        n.rare.as_deref().and_then(|r| r.on_click.clone())
+                    }
+                })
+            {
+                self.run_in_node_scope(fid, || cb());
+                return;
+            }
+        } else if key == Key::Tab {
             self.keyboard_navigation = true;
             self.move_focus_tab(modifiers.shift);
             return;
         }
 
-        // Route into focused node (verifying the full ancestor chain is visible & not behind a modal).
-        let Some(fid) = self.focused_node else {
-            return;
-        };
-        if !self.is_node_interactive_in_tree(fid) {
-            self.set_focus(None, false);
-            return;
-        }
+        // 6. Window/subtree-level shortcut fallback (`View::on_shortcut`).
+        let _ = self.dispatch_shortcut(focused, key, modifiers);
+    }
 
-        let is_text_input = self
-            .node(fid)
-            .is_some_and(|n| matches!(n.content, NodeContent::TextInput(_)));
-
-        // Dispatch `on_key` to focused node first; for non-TextInput nodes, bubble unhandled
-        // keys up ancestors (stopping at any active modal dialog boundary) so focused rows inside
-        // tables/trees/menus naturally forward navigation keys to their container.
-        if is_text_input {
-            if let Some(on_key) = self
-                .node(fid)
-                .and_then(|n| n.rare.as_deref().and_then(|r| r.on_key.clone()))
-                && on_key(key, modifiers)
-            {
-                return;
-            }
-        } else {
-            let modal_root = self.active_modal();
+    fn dispatch_shortcut(&self, focused: Option<NodeId>, key: Key, modifiers: Modifiers) -> bool {
+        let modal_root = self.active_modal();
+        if let Some(fid) = focused {
             for cid in self.ancestor_chain(Some(fid)) {
-                if let Some(on_key) = self
+                if let Some(cb) = self
                     .node(cid)
-                    .and_then(|n| n.rare.as_deref().and_then(|r| r.on_key.clone()))
-                    && on_key(key, modifiers)
+                    .and_then(|n| n.rare.as_deref().and_then(|r| r.on_shortcut.clone()))
+                    && self.run_in_node_scope(cid, || cb(key, modifiers))
                 {
-                    return;
+                    return true;
                 }
                 if modal_root == Some(cid) {
-                    break;
+                    return false;
                 }
             }
         }
-
-        // Handle Ctrl+C / Ctrl+A on focused selectable read-only Text or RichText nodes.
-        if modifiers.ctrl && matches!(key, Key::Character('c' | 'C' | 'a' | 'A')) {
-            let mut handled_selectable = false;
-            let mut copy_out: Option<String> = None;
-            if let Some(n) = self.node_mut(fid) {
-                match &mut n.content {
-                    NodeContent::Text(data) if data.selectable => {
-                        handled_selectable = true;
-                        match key {
-                            Key::Character('a' | 'A') => {
-                                data.selection_anchor = 0;
-                                data.selection_head = data.text.len();
-                                n.dirty.insert(DirtyFlags::PAINT);
-                            }
-                            Key::Character('c' | 'C') => {
-                                if let Some((lo, hi)) = data.selection_range()
-                                    && let Some(slice) = data.text.get(lo..hi)
-                                {
-                                    copy_out = Some(slice.to_owned());
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    NodeContent::RichText(data) if data.selectable => {
-                        handled_selectable = true;
-                        match key {
-                            Key::Character('a' | 'A') => {
-                                data.selection_anchor = 0;
-                                data.selection_head = data.rich.text.len();
-                                n.dirty.insert(DirtyFlags::PAINT);
-                            }
-                            Key::Character('c' | 'C') => {
-                                if let Some((lo, hi)) = data.selection_range() {
-                                    copy_out =
-                                        Some(data.rich.copy_range(lo, hi, &data.revealed_spoilers));
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(clip) = copy_out {
-                self.pending_clipboard_write = Some(clip);
-            }
-            if handled_selectable {
-                return;
+        let Some(scope_root) = modal_root.or(self.root) else {
+            return false;
+        };
+        let mut handlers = Vec::new();
+        self.collect_shortcut_handlers(scope_root, modal_root.is_some(), &mut handlers);
+        for (nid, cb) in handlers {
+            if self.run_in_node_scope(nid, || cb(key, modifiers)) {
+                return true;
             }
         }
+        false
+    }
 
-        // Handle TextInput editing shortcuts + text insertion.
-        if is_text_input {
-            let mut changed_text: Option<String> = None;
-            let mut submitted_text: Option<String> = None;
-            let mut copy_out: Option<String> = None;
-
-            if let Some(n) = self.node_mut(fid)
-                && let NodeContent::TextInput(data) = &mut n.content
-            {
-                let mut mutated = false;
-                match key {
-                    // IME-safe Enter-to-submit (Modern Web Guidance `ime-safe-enter-submit`):
-                    // never submit while an IME composition string is active.
-                    Key::Enter if !modifiers.shift && !data.editor.multiline => {
-                        if !data.editor.is_composing() {
-                            submitted_text = Some(data.editor.text().to_owned());
-                        }
-                    }
-                    Key::Enter => {
-                        if !data.editor.is_composing() {
-                            data.editor.insert_text("\n");
-                            mutated = true;
-                        }
-                    }
-                    Key::Backspace => {
-                        let before_len = data.editor.text().len();
-                        data.editor.backspace(modifiers.ctrl);
-                        mutated = data.editor.text().len() != before_len;
-                    }
-                    Key::Delete => {
-                        let before_len = data.editor.text().len();
-                        data.editor.delete_forward(modifiers.ctrl);
-                        mutated = data.editor.text().len() != before_len;
-                    }
-                    Key::ArrowLeft => data.editor.move_left(modifiers.shift, modifiers.ctrl),
-                    Key::ArrowRight => data.editor.move_right(modifiers.shift, modifiers.ctrl),
-                    Key::Home => data.editor.move_home(modifiers.shift),
-                    Key::End => data.editor.move_end(modifiers.shift),
-                    Key::Character('a' | 'A') if modifiers.ctrl => data.editor.select_all(),
-                    Key::Character('c' | 'C') if modifiers.ctrl => {
-                        if data.editor.has_selection() {
-                            copy_out = Some(data.editor.selected_text().to_owned());
-                        }
-                    }
-                    Key::Character('x' | 'X') if modifiers.ctrl => {
-                        if data.editor.has_selection() {
-                            copy_out = Some(data.editor.delete_selection());
-                            mutated = true;
-                        }
-                    }
-                    Key::Character('v' | 'V') if modifiers.ctrl => {
-                        if let Some(clip) = clipboard_in
-                            && !clip.is_empty()
-                        {
-                            data.editor.insert_text(&clip);
-                            mutated = true;
-                        }
-                    }
-                    Key::Character('z' | 'Z') if modifiers.ctrl => {
-                        mutated = if modifiers.shift {
-                            data.editor.redo()
-                        } else {
-                            data.editor.undo()
-                        };
-                    }
-                    Key::Character('y' | 'Y') if modifiers.ctrl => {
-                        mutated = data.editor.redo();
-                    }
-                    Key::Space => {
-                        data.editor.insert_text(" ");
-                        mutated = true;
-                    }
-                    _ => {
-                        if !modifiers.ctrl
-                            && !modifiers.alt
-                            && let Some(t) = text
-                            && !t.is_empty()
-                        {
-                            data.editor.insert_text(t);
-                            mutated = true;
-                        }
-                    }
-                }
-                if mutated {
-                    data.cached = None;
-                    data.cached_width = -1.0;
-                    n.dirty = DirtyFlags::ALL;
-                    changed_text = Some(data.editor.text().to_owned());
-                } else {
-                    n.dirty.insert(DirtyFlags::PAINT);
-                }
-            }
-            if changed_text.is_some() {
-                self.layout_dirty = true;
-            }
-
-            if let Some(clip) = copy_out {
-                self.pending_clipboard_write = Some(clip);
-            }
-            if let Some(txt) = changed_text
-                && let Some(cb) = self
-                    .node(fid)
-                    .and_then(|n| n.rare.as_deref().and_then(|r| r.on_text_change.clone()))
-            {
-                cb(&txt);
-            }
-            if let Some(txt) = submitted_text
-                && let Some(cb) = self
-                    .node(fid)
-                    .and_then(|n| n.rare.as_deref().and_then(|r| r.on_submit.clone()))
-            {
-                cb(&txt);
-            }
+    fn collect_shortcut_handlers(
+        &self,
+        id: NodeId,
+        allow_root_overlay: bool,
+        out: &mut Vec<(NodeId, super::KeyCallback)>,
+    ) {
+        let Some(n) = self.node(id) else { return };
+        if !n.is_displayed() || n.semantics.inert() || n.style.opacity <= 0.005 {
             return;
         }
-
-        // Activate focused button/control on Enter or Space (WCAG keyboard operability).
-        if matches!(key, Key::Enter | Key::Space)
-            && let Some(cb) = self.node(fid).and_then(|n| {
-                if n.semantics.disabled() {
-                    None
-                } else {
-                    n.rare.as_deref().and_then(|r| r.on_click.clone())
-                }
-            })
-        {
-            cb();
+        if !allow_root_overlay && !matches!(n.style.overlay(), OverlayKind::None) {
+            return;
+        }
+        if let Some(cb) = n.rare.as_deref().and_then(|r| r.on_shortcut.clone()) {
+            out.push((id, cb));
+        }
+        for &cid in &n.children {
+            self.collect_shortcut_handlers(cid, false, out);
         }
     }
 
@@ -1415,6 +1608,14 @@ impl Scene {
         };
         if !self.is_node_interactive_in_tree(fid) {
             self.set_focus(None, false);
+            return;
+        }
+        if let Some(cb) = self
+            .node(fid)
+            .and_then(|n| n.rare.as_deref().and_then(|r| r.on_ime.clone()))
+        {
+            self.run_in_node_scope(fid, || cb(&event));
+            self.needs_redraw = true;
             return;
         }
         let mut changed_text = None;
@@ -1478,6 +1679,16 @@ impl Scene {
         if !self.is_node_interactive_in_tree(fid) {
             self.set_focus(None, false);
             return false;
+        }
+        if let Some(cb) = self
+            .node(fid)
+            .and_then(|n| n.rare.as_deref().and_then(|r| r.on_paste.clone()))
+        {
+            let handled = self.run_in_node_scope(fid, || cb(text));
+            if handled {
+                self.needs_redraw = true;
+            }
+            return handled;
         }
         let mut changed_text = None;
         if let Some(n) = self.node_mut(fid)
@@ -1602,7 +1813,8 @@ impl Scene {
             return;
         }
         let mut ime_layout_dirty = false;
-        let blur_cb = if let Some(prev) = self.focused_node
+        let prev_focused = self.focused_node;
+        let blur_cb = if let Some(prev) = prev_focused
             && let Some(n) = self.node_mut(prev)
         {
             n.interaction.set_focused(false);
@@ -1640,7 +1852,11 @@ impl Scene {
             n.interaction.set_focus_visible(focus_visible);
         }
         if let Some(cb) = blur_cb {
-            cb();
+            if let Some(prev) = prev_focused {
+                self.run_in_node_scope(prev, || cb());
+            } else {
+                cb();
+            }
         }
         self.needs_redraw = true;
     }

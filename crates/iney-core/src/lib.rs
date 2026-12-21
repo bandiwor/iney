@@ -26,9 +26,9 @@ pub use app::{
     App, HeadlessApp, PerfTelemetry, WindowHandle, WindowManager, WindowOpenRequest, current_rss_mb,
 };
 pub use builder::{
-    Component, View, canvas, col, context_provider, grid, image_canvas, modal_dialog, popover,
-    render_component, rich_text, row, scoped_view, scroll_x, scroll_y, stack, text, text_input,
-    text_reactive, virtual_list,
+    Component, FocusHandle, View, canvas, col, context_provider, dynamic_view, grid, image_canvas,
+    modal_dialog, popover, render_component, rich_text, row, scoped_view, scroll_x, scroll_y,
+    stack, text, text_input, text_reactive, virtual_list,
 };
 #[cfg(feature = "devtools")]
 pub use devtools::{FrameTimingRing, InspectorNodeSummary, SceneInspection, devtools_overlay};
@@ -37,14 +37,15 @@ pub use headless::{
     Disclosure, FieldValidation, NavOrientation, RovingAction, RovingNav, SelectionKind,
     SelectionState,
 };
+pub use iney_render::{Brush, LineCap, StrokeStyle, VectorPath};
 pub use motion::{
     ReducedMotionBehavior, SpringConfig, SpringValue, has_active_animations, reset_animations,
     tick_animations, use_animation_loop, use_entry_spring, use_spring, use_spring_snappable,
     use_spring_with_reduced_motion,
 };
 pub use scene::{
-    CanvasCallback, CanvasContext, DragPayload, ImageFrame, LiveAnnouncement, NodePatch,
-    PatchQueue, Scene, WindowCommand, WindowCommandQueue,
+    CanvasCallback, CanvasContext, DragPayload, ImageFrame, KeyContext, KeyEvent, LiveAnnouncement,
+    NodePatch, PatchQueue, PointerDownEvent, Scene, WindowCommand, WindowCommandQueue,
 };
 pub use style::{
     Align, AnchorPlacement, BackdropBlurStyle, DisplayMode, GridTrack, Justify, Length, Overflow,
@@ -1500,5 +1501,210 @@ mod tests {
             quad_px2[2] > 200 && quad_px2[0] < 50,
             "expected blue quad: {quad_px2:?}"
         );
+    }
+
+    #[test]
+    fn dx_focus_handle_dynamic_children_rich_key_events_and_shortcuts() {
+        use iney_platform::{ImeEvent, MouseButton};
+        use iney_reactive::on_cleanup;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        reset_runtime();
+        let editor_focus = FocusHandle::new();
+        let search_focus = FocusHandle::new();
+        let tabs = create_signal(vec![String::from("main.rs"), String::from("lib.rs")]);
+        let cleanups = Arc::new(AtomicUsize::new(0));
+        let cleanups_cb = Arc::clone(&cleanups);
+        let editor_buf = Rc::new(std::cell::RefCell::new(String::new()));
+        let buf_key = Rc::clone(&editor_buf);
+        let buf_paste = Rc::clone(&editor_buf);
+        let buf_ime = Rc::clone(&editor_buf);
+        let shortcuts = Rc::new(Cell::new(0_u32));
+        let sc_cb = Rc::clone(&shortcuts);
+        let middle_clicks = Rc::new(Cell::new(0_u32));
+        let mc_cb = Rc::clone(&middle_clicks);
+        let alt_clicks = Rc::new(Cell::new(0_u32));
+        let ac_cb = Rc::clone(&alt_clicks);
+        let editor_id = Rc::new(Cell::new(None));
+        let editor_id_cap = Rc::clone(&editor_id);
+        let search_id = Rc::new(Cell::new(None));
+        let search_id_cap = Rc::clone(&search_id);
+
+        let mut app = HeadlessApp::new(600, 400, 1.0, Color::BLACK, move |_, _| {
+            col()
+                .w_full()
+                .h_full()
+                .on_shortcut(move |key, mods| {
+                    if mods.ctrl && matches!(key, Key::Character('p' | 'P')) {
+                        sc_cb.set(sc_cb.get() + 1);
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .child(row().w_full().h(32.0).bind_children(
+                    move || tabs.get(),
+                    move |items| {
+                        let cleanups_inner = Arc::clone(&cleanups_cb);
+                        on_cleanup(move || {
+                            cleanups_inner.fetch_add(1, Ordering::SeqCst);
+                        });
+                        items
+                            .into_iter()
+                            .map(|name| {
+                                let mc = Rc::clone(&mc_cb);
+                                row()
+                                    .w(90.0)
+                                    .h(28.0)
+                                    .on_middle_click(move || mc.set(mc.get() + 1))
+                                    .child(text(name))
+                            })
+                            .collect()
+                    },
+                ))
+                .child(
+                    text_input("Find...")
+                        .capture_id(move |id| search_id_cap.set(Some(id)))
+                        .focus_handle(search_focus)
+                        .w(200.0)
+                        .h(28.0),
+                )
+                .child(
+                    col()
+                        .capture_id(move |id| editor_id_cap.set(Some(id)))
+                        .focus_handle(editor_focus)
+                        .w_full()
+                        .h(120.0)
+                        .on_pointer_down_with_mods(move |_, _, mods| {
+                            if mods.alt {
+                                ac_cb.set(ac_cb.get() + 1);
+                            }
+                        })
+                        .on_key_event(move |ev, kctx| match ev.key {
+                            Key::Tab => {
+                                buf_key.borrow_mut().push_str("    ");
+                                true
+                            }
+                            Key::Character('c' | 'C') if ev.modifiers.ctrl => {
+                                kctx.set_clipboard(buf_key.borrow().clone());
+                                true
+                            }
+                            _ => {
+                                if !ev.modifiers.ctrl
+                                    && let Some(t) = ev.text
+                                {
+                                    buf_key.borrow_mut().push_str(t);
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                        })
+                        .on_paste(move |txt| {
+                            buf_paste.borrow_mut().push_str(txt);
+                            true
+                        })
+                        .on_ime(move |ev| {
+                            if let ImeEvent::Commit(s) = ev {
+                                buf_ime.borrow_mut().push_str(s);
+                            }
+                        })
+                        .child(
+                            rich_text(iney_text::RichText::plain("fn main() {}")).non_selectable(),
+                        ),
+                )
+        });
+
+        app.render_frame().expect("frame 1");
+
+        // 1. Global Ctrl+P shortcut fires EVEN WHEN NOTHING IS FOCUSED!
+        assert_eq!(app.scene().focused_node(), None);
+        app.scene_mut().handle_key(
+            Key::Character('p'),
+            true,
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+            None,
+            None,
+        );
+        assert_eq!(shortcuts.get(), 1);
+
+        // 2. FocusHandle focuses TextInput, and Ctrl+P STILL bubbles to on_shortcut!
+        search_focus.focus();
+        app.render_frame().expect("frame 2");
+        assert_eq!(app.scene().focused_node(), search_id.get());
+        app.scene_mut().handle_key(
+            Key::Character('p'),
+            true,
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+            None,
+            None,
+        );
+        assert_eq!(shortcuts.get(), 2);
+
+        // 3. FocusHandle focuses custom editor; is_text_input_focused() is true (IME + Paste enabled!).
+        editor_focus.focus();
+        app.render_frame().expect("frame 3");
+        assert_eq!(app.scene().focused_node(), editor_id.get());
+        assert!(app.scene().is_text_input_focused());
+
+        // Tab is consumed by custom editor (does NOT move focus away!), UTF-8 text, IME, Paste, Ctrl+C work!
+        app.scene_mut()
+            .handle_key(Key::Tab, true, Modifiers::default(), None, None);
+        assert_eq!(app.scene().focused_node(), editor_id.get());
+        app.scene_mut().handle_key(
+            Key::Character('я'),
+            true,
+            Modifiers::default(),
+            Some("я"),
+            None,
+        );
+        assert!(app.scene_mut().handle_paste_text(editor_id.get(), "+clip"));
+        app.scene_mut()
+            .handle_ime(ImeEvent::Commit(String::from("+ime")));
+        app.scene_mut().handle_key(
+            Key::Character('c'),
+            true,
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+            None,
+            None,
+        );
+        assert_eq!(editor_buf.borrow().as_str(), "    я+clip+ime");
+        assert_eq!(
+            app.scene_mut().take_clipboard_write().as_deref(),
+            Some("    я+clip+ime")
+        );
+
+        // 4. Alt+Click on non-selectable RichText inside editor focuses editor & fires on_pointer_down_with_mods!
+        app.scene_mut().set_modifiers(Modifiers {
+            alt: true,
+            ..Modifiers::default()
+        });
+        let ed_rect = app.scene().node_rect(editor_id.get().unwrap());
+        let click_pt = Point::new(ed_rect.left() + 12.0, ed_rect.top() + 8.0);
+        app.scene_mut()
+            .handle_pointer_button(MouseButton::Left, true, click_pt);
+        app.scene_mut()
+            .handle_pointer_button(MouseButton::Left, false, click_pt);
+        assert_eq!(app.scene().focused_node(), editor_id.get());
+        assert_eq!(alt_clicks.get(), 1);
+
+        // 5. Middle-click on dynamically mounted tab works, and updating `tabs` disposes prior scope!
+        app.scene_mut()
+            .handle_pointer_button(MouseButton::Middle, true, Point::new(20.0, 12.0));
+        assert_eq!(middle_clicks.get(), 1);
+        assert_eq!(cleanups.load(Ordering::SeqCst), 0);
+        tabs.set(vec![String::from("lib.rs")]);
+        app.render_frame().expect("frame 4");
+        assert_eq!(cleanups.load(Ordering::SeqCst), 1);
     }
 }

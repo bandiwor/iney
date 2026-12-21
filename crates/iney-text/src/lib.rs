@@ -23,8 +23,9 @@ use swash::scale::{Render, ScaleContext, Source, StrikeWith};
 use swash::zeno::{Format, Vector};
 
 pub use document::{
-    CodeDocument, Cursor, Diagnostic, DiagnosticSeverity, HighlightSpan, SyntaxKind,
-    highlight_iney_line, highlight_rust_line,
+    CodeDocument, Cursor, Diagnostic, DiagnosticSeverity, HighlightSpan, MoveDir, SyntaxKind,
+    SyntaxLanguage, SyntaxPalette, highlight_iney_line, highlight_json_line, highlight_line,
+    highlight_rust_line, highlight_toml_line, line_to_rich_text,
 };
 pub use editor::TextEditor;
 pub use markdown::{
