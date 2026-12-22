@@ -351,6 +351,7 @@ name = "iney-cli"
 version = "0.1.0"
 dependencies = [
  "iney-i18n",
+ "iney-lsp",
 ]
 
 [[package]]
@@ -408,6 +409,13 @@ name = "iney-i18n"
 version = "0.1.0"
 dependencies = [
  "iney-reactive",
+]
+
+[[package]]
+name = "iney-lsp"
+version = "0.1.0"
+dependencies = [
+ "iney-i18n",
 ]
 
 [[package]]

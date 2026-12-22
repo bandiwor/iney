@@ -1,0 +1,21 @@
+[package]
+name = "iney-lsp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Standalone zero-dependency Language Server Protocol (LSP) server for .iney UI DSL files."
+
+[lib]
+name = "iney_lsp"
+path = "src/lib.rs"
+
+[[bin]]
+name = "iney-lsp"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+iney-i18n.workspace = true

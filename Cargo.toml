@@ -17,6 +17,7 @@ members = [
     "crates/iney-video",
     "crates/iney-net",
     "crates/iney",
+    "crates/iney-lsp",
     "crates/iney-cli",
     "examples/showcase",
     "examples/ui-gallery",
@@ -70,6 +71,7 @@ iney-audio = { path = "crates/iney-audio" }
 iney-video = { path = "crates/iney-video" }
 iney-net = { path = "crates/iney-net" }
 iney = { path = "crates/iney" }
+iney-lsp = { path = "crates/iney-lsp" }
 
 libc = "0.2"
 parley = "0.14"

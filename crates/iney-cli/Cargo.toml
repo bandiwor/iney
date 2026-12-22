@@ -15,3 +15,4 @@ workspace = true
 
 [dependencies]
 iney-i18n.workspace = true
+iney-lsp.workspace = true
