@@ -1,0 +1,118 @@
+// Left IDE sidebar (Explorer, Workspace Search, Document Outline) powered by reactive `@for`,
+// `computed`, `signal`, `$theme` tokens, `ScopeCheckbox`, and `PanelHeader`.
+let ws = use_context::<Workspace>()
+let ctx = ctx.clone()
+signal mode = ws.sidebar_mode
+computed has_items = ws.root_dir.get().is_some() || !ws.tree_roots.with(Vec::is_empty)
+
+col(full, bg = $surface)
+    PanelHeader(
+        title = @match mode {
+            SidebarMode::Explorer => t("sidebar.explorer"),
+            SidebarMode::Search => t("sidebar.search"),
+            SidebarMode::Outline => t("sidebar.outline"),
+        },
+    )
+        tool_button(
+            Plus, aria_label = "New file (Ctrl+N)",
+            tooltip = @t("actions.new_file"), tooltip_shortcut = "Ctrl+N", tooltip_placement = bottom,
+            visible = @mode == SidebarMode::Explorer,
+            @click = { let _ = ws.create_new_file(); },
+        )
+        tool_button(
+            FolderOpen, aria_label = "Open file (Ctrl+O)",
+            tooltip = @t("actions.open_file"), tooltip_shortcut = "Ctrl+O", tooltip_placement = bottom,
+            visible = @mode == SidebarMode::Explorer && has_items,
+            @click = ws.open_file_picker(),
+        )
+        tool_button(
+            Folder, aria_label = "Open folder (Ctrl+Shift+O)",
+            tooltip = @t("actions.open_folder"), tooltip_shortcut = "Ctrl+Shift+O", tooltip_placement = bottom,
+            visible = @mode == SidebarMode::Explorer && has_items,
+            @click = ws.open_folder_picker(),
+        )
+
+    // 1. Explorer pane (empty onboarding state + flat virtualized file tree).
+    col(w = 100%, grow, min_h = 0px, visible = @mode == SidebarMode::Explorer)
+        col(w = 100%, grow, p = 16px, gap = 10px, align = start, visible = @!has_items)
+            text(@t("sidebar.no_folder"), size = 12.5px, semibold, color = $text)
+            text(@t("sidebar.no_folder_hint"), size = 12px, muted)
+            col(w = 100%, gap = 8px, padding = (4px, 0px, 0px, 0px))
+                button(
+                    @t("actions.open_folder"), variant = primary, w_full,
+                    px = 12px, py = 10px, rounded = 8px, font_size = 12.5px,
+                    aria_label = "Open folder",
+                    @click = ws.open_folder_picker(),
+                )
+                button(
+                    @t("actions.open_file"), variant = secondary, w_full,
+                    px = 12px, py = 10px, rounded = 8px, font_size = 12.5px,
+                    aria_label = "Open file",
+                    @click = ws.open_file_picker(),
+                )
+        tree_view_flat(
+            roots = ws.tree_roots,
+            state = ws.tree_state.clone(),
+            focus_handle = ws.tree_focus,
+            visible = @has_items,
+            @activate(id) = {
+                if let Err(err) = ws.open_tree_item(id)
+                    && let Some(toasts) = ctx.toasts()
+                {
+                    toasts.danger(format!("{}: {err}", t("toast.open_failed")));
+                }
+            },
+        )
+
+    // 2. Scoped Workspace Search pane (Open Buffers + Disk Files).
+    col(w = 100%, grow, min_h = 0px, p = 8px, gap = 8px, visible = @mode == SidebarMode::Search)
+        search_input(t("sidebar.search_placeholder"), bind = ws.global_search_query)
+        row(w = 100%, gap = 10px, wrap, align = center)
+            ScopeCheckbox(label_key = "sidebar.search_open_buffers", aria = "Search open buffers", checked = ws.search_in_open_buffers)
+            ScopeCheckbox(label_key = "sidebar.search_workspace", aria = "Search workspace files", checked = ws.search_in_project)
+        scroll_y(w = 100%, grow, min_h = 0px, gap = 4px)
+            @for hit in ws.search_hits() when mode == SidebarMode::Search
+                let bid = hit.buffer_id
+                let hit_path = hit.path
+                let byte_off = hit.byte_offset
+                col(
+                    w = 100%, px = 8px, py = 6px, gap = 2px, rounded = 7px,
+                    cursor = pointer, role = button,
+                    aria_label = format!("{}:{}", hit.buffer_title, hit.line + 1),
+                    hover_bg = $surface_hover,
+                    @click = ws.open_search_hit(&bid, hit_path.as_deref(), byte_off),
+                )
+                    row(w = 100%, gap = 6px, align = center)
+                        row(grow, min_w = 0px, clip)
+                            text(hit.buffer_title, grow, min_w = 0px, size = 11.5px, weight = 650, ellipsis, color = $accent)
+                        text(format!("L{}:{}", hit.line + 1, hit.col + 1), size = 10.5px, mono, nowrap, muted)
+                    row(w = 100%, clip)
+                        text(hit.preview, grow, min_w = 0px, size = 11.5px, mono, ellipsis, color = $text)
+            empty
+                text(
+                    @if !ws.search_in_open_buffers.get() && !ws.search_in_project.get() {
+                        t("sidebar.search_select_scope")
+                    } else {
+                        t("sidebar.no_matches")
+                    },
+                    size = 12px, p = 6px, muted,
+                )
+
+    // 3. Live Document Outline pane.
+    scroll_y(w = 100%, grow, min_h = 0px, p = 8px, gap = 4px, visible = @mode == SidebarMode::Outline)
+        @for sym in ws.active_outline() when mode == SidebarMode::Outline
+            let ed = sym.editor
+            let target_line = sym.line
+            pressable(
+                w = 100%, px = 8px, py = 6px, gap = 8px, rounded = 7px,
+                justify = between, hover_bg = $surface_hover,
+                aria_label = format!("Jump to {}", sym.name),
+                @click = ed.jump_to_line(target_line),
+            )
+                row(grow, min_w = 0px, gap = 7px, align = center, clip)
+                    badge(sym.kind, accent)
+                    row(grow, min_w = 0px, clip)
+                        text(sym.name, grow, min_w = 0px, size = 12.5px, mono, ellipsis, color = $text)
+                text(format!(":{}", target_line + 1), size = 11px, mono, nowrap, muted)
+        empty
+            text(@t("sidebar.no_symbols"), size = 12px, p = 6px, muted)

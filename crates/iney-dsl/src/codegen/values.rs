@@ -1,4 +1,5 @@
-//! Value coercion, reactive closure shortcuts (`@t(...)`, `@nav`), and property extractors.
+//! Value coercion, reactive/event closure lowering (`@t(...)`, `@nav`, `$theme`, `state`/`computed`),
+//! and property extractors.
 
 use std::fmt::Write as _;
 
@@ -9,11 +10,12 @@ use crate::parser::{
 };
 
 use super::CratePaths;
+use super::sugar::{RewriteMode, format_body_with_theme, rewrite_expr};
 
 /// Lowers a reactive expression `expr` (already stripped of leading `@`) into a `Fn() -> ...`
-/// closure expression.
+/// closure expression, rewriting `$theme` tokens and known `state`/`signal`/`computed` bindings.
 ///
-/// Recognizes the zero-boilerplate i18n shortcut `t("key")` / `t("key", n = count.get(), ...)`
+/// Recognizes the zero-boilerplate i18n shortcut `t("key")` / `t("key", n = count, ...)`
 /// and resolves `I18n` from scoped context **once** at build time (0 ns lookup on updates).
 pub(super) fn emit_reactive_closure(
     expr: &str,
@@ -23,7 +25,125 @@ pub(super) fn emit_reactive_closure(
     if let Some(i18n_closure) = try_emit_i18n_shortcut(expr, span, paths)? {
         return Ok(i18n_closure);
     }
-    Ok(paths.wrap_closure(&format!("move || {{ {expr} }}"), expr, &[]))
+    let res = rewrite_expr(expr, RewriteMode::Reactive, false, &[], span, paths)?;
+    let body = format_body_with_theme(&res, RewriteMode::Reactive);
+    Ok(paths.wrap_closure(&format!("move || {{ {body} }}"), &res.code, &[]))
+}
+
+/// Lowers a reactive expression into a `Fn() -> <target_ty>` closure coerced via `IntoReactive`
+/// (accepting either a direct value of `<target_ty>` or a `Signal`/`ReadSignal`/`Memo` handle).
+pub(super) fn emit_typed_reactive_closure(
+    expr: &str,
+    target_ty: &str,
+    color_keywords: bool,
+    span: SpanInfo,
+    paths: &CratePaths,
+) -> Result<String, DslError> {
+    if target_ty == "::std::string::String"
+        && let Some(i18n_closure) = try_emit_i18n_shortcut(expr, span, paths)?
+    {
+        return Ok(i18n_closure);
+    }
+    let res = rewrite_expr(
+        expr,
+        RewriteMode::Reactive,
+        color_keywords,
+        &[],
+        span,
+        paths,
+    )?;
+    let arg_expr = wrap_as_call_arg(&res.code);
+    let inner = if res.used_theme {
+        format!(
+            "let __t = __theme.get(); {}::IntoReactive::<{target_ty}>::resolve_reactive({arg_expr})",
+            paths.core
+        )
+    } else {
+        format!(
+            "{}::IntoReactive::<{target_ty}>::resolve_reactive({arg_expr})",
+            paths.core
+        )
+    };
+    Ok(paths.wrap_closure(&format!("move || {{ {inner} }}"), &res.code, &[]))
+}
+
+/// Lowers a unit-returning event handler body (`@click`, `@hover(h)`, `@change(v)`, ...) with
+/// `$theme` token expansion and bare signal read/write rewriting (`open = false` -> `open.set(false)`).
+pub(super) fn emit_event_unit_closure(
+    params: &[&str],
+    body: &str,
+    span: SpanInfo,
+    paths: &CratePaths,
+) -> Result<String, DslError> {
+    let res = rewrite_expr(body, RewriteMode::Event, false, params, span, paths)?;
+    let blk = emit_unit_block(&format_body_with_theme(&res, RewriteMode::Event));
+    let header = if params.is_empty() {
+        format!("move || {blk}")
+    } else {
+        format!("move |{}| {blk}", params.join(", "))
+    };
+    Ok(paths.wrap_closure(&header, &res.code, params))
+}
+
+/// Lowers a value-returning event handler body (`@key(k, m)`, `@shortcut(k, m)`, `@wheel(ev)`).
+pub(super) fn emit_event_value_closure(
+    params: &[&str],
+    body: &str,
+    span: SpanInfo,
+    paths: &CratePaths,
+) -> Result<String, DslError> {
+    let res = rewrite_expr(body, RewriteMode::Event, false, params, span, paths)?;
+    let inner = format_body_with_theme(&res, RewriteMode::Event);
+    let header = if params.is_empty() {
+        format!("move || {{ {inner} }}")
+    } else {
+        format!("move |{}| {{ {inner} }}", params.join(", "))
+    };
+    Ok(paths.wrap_closure(&header, &res.code, params))
+}
+
+fn wrap_as_call_arg(expr: &str) -> String {
+    let trimmed = expr.trim();
+    if trimmed.starts_with('{')
+        && trimmed.ends_with('}')
+        && is_single_balanced_group(trimmed, b'{', b'}')
+    {
+        return trimmed.to_owned();
+    }
+    if has_top_level_semicolon(trimmed) {
+        format!("{{ {trimmed} }}")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn has_top_level_semicolon(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut depth = 0_i32;
+    let mut in_str = false;
+    let mut i = 0_usize;
+    while i < bytes.len() {
+        if in_str {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match bytes[i] {
+            b'"' => in_str = true,
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b';' if depth == 0 => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
 }
 
 fn try_emit_i18n_shortcut(
@@ -52,42 +172,50 @@ fn try_emit_i18n_shortcut(
         ));
     }
 
-    let key_expr = parts[0];
+    let key_res = rewrite_expr(parts[0], RewriteMode::Reactive, false, &[], span, paths)?;
+    let key_expr = &key_res.code;
     if parts.len() == 1 {
-        let inner = format!(
+        let inner_code = format!(
             "{{ let __i18n = {reactive}::use_context::<{i18n}::I18n>(); \
                 move || {{ __i18n.t({key_expr}) }} }}",
             reactive = paths.reactive,
             i18n = paths.i18n,
         );
-        return Ok(Some(paths.wrap_closure(&inner, key_expr, &[])));
+        return Ok(Some(paths.wrap_closure(&inner_code, key_expr, &[])));
     }
 
     let arg_count = parts.len() - 1;
     let mut args_builder = format!("{}::Args::with_capacity({arg_count}_usize)", paths.i18n);
+    let mut all_refs = key_res.code.clone();
     for arg_item in &parts[1..] {
         if let Some(eq_idx) = find_top_level_assign(arg_item) {
             let lhs = arg_item[..eq_idx].trim();
-            let rhs = arg_item[eq_idx + 1..].trim();
-            if !is_valid_ident(lhs) || rhs.is_empty() {
+            let rhs_raw = arg_item[eq_idx + 1..].trim();
+            if !is_valid_ident(lhs) || rhs_raw.is_empty() {
                 return Err(DslError::new(
                     span.line,
                     span.col,
                     format!("invalid `@t(...)` argument `{arg_item}` (expected `name = expr`)"),
                 ));
             }
-            let _ = write!(args_builder, ".with({lhs:?}, {rhs})");
-        } else if let Some((lhs, rhs)) = arg_item.split_once("=>") {
+            let rhs_res = rewrite_expr(rhs_raw, RewriteMode::Reactive, false, &[], span, paths)?;
+            all_refs.push(' ');
+            all_refs.push_str(&rhs_res.code);
+            let _ = write!(args_builder, ".with({lhs:?}, {})", rhs_res.code);
+        } else if let Some((lhs, rhs_raw)) = arg_item.split_once("=>") {
             let lhs = lhs.trim();
-            let rhs = rhs.trim();
-            if lhs.is_empty() || rhs.is_empty() {
+            let rhs_raw = rhs_raw.trim();
+            if lhs.is_empty() || rhs_raw.is_empty() {
                 return Err(DslError::new(
                     span.line,
                     span.col,
                     format!("invalid `@t(...)` argument `{arg_item}`"),
                 ));
             }
-            let _ = write!(args_builder, ".with({lhs}, {rhs})");
+            let rhs_res = rewrite_expr(rhs_raw, RewriteMode::Reactive, false, &[], span, paths)?;
+            all_refs.push(' ');
+            all_refs.push_str(&rhs_res.code);
+            let _ = write!(args_builder, ".with({lhs}, {})", rhs_res.code);
         } else {
             return Err(DslError::new(
                 span.line,
@@ -103,7 +231,7 @@ fn try_emit_i18n_shortcut(
         reactive = paths.reactive,
         i18n = paths.i18n,
     );
-    Ok(Some(paths.wrap_closure(&closure, inner, &[])))
+    Ok(Some(paths.wrap_closure(&closure, &all_refs, &[])))
 }
 
 /// Emits a zero-lookup click closure backed by `use_context::<Router>()` captured once at build time.
@@ -143,6 +271,8 @@ pub(super) fn extract_theme_expr(
 ) -> Result<String, DslError> {
     if let Some(p) = find_prop(elem, "theme") {
         emit_prop_static_expr(p, paths)
+    } else if paths.has_hoisted_theme {
+        Ok(String::from("__theme"))
     } else {
         Ok(format!(
             "{}::use_context::<{}::Theme>()",
@@ -152,8 +282,8 @@ pub(super) fn extract_theme_expr(
 }
 
 /// Wraps an event handler body into a clean `{ ... }` block evaluating to `()`,
-/// unwrapping a single balanced outer `{ ... }` to avoid `{ { ... }; }`
-/// (`clippy::unnecessary_operation`).
+/// unwrapping a single balanced outer `{ ... }` and omitting redundant `;` after block-ended
+/// control flow (`if ... { ... }`, `match ... { ... }`) to satisfy `clippy::pedantic`.
 pub(super) fn emit_unit_block(body: &str) -> String {
     let trimmed = body.trim();
     if trimmed.starts_with('{')
@@ -162,6 +292,8 @@ pub(super) fn emit_unit_block(body: &str) -> String {
     {
         let inner = trimmed[1..trimmed.len() - 1].trim();
         format!("{{ {inner} }}")
+    } else if trimmed.ends_with('}') || trimmed.ends_with(';') {
+        format!("{{ {trimmed} }}")
     } else {
         format!("{{ {trimmed}; }}")
     }
@@ -174,8 +306,7 @@ pub(super) fn extract_click_closure(
     if let Some(p) = find_prop(elem, "click")
         && let PropKind::EventShort { body, .. } = &p.kind
     {
-        let c = format!("move || {}", emit_unit_block(body));
-        return Ok(paths.wrap_closure(&c, body, &[]));
+        return emit_event_unit_closure(&[], body, p.span, paths);
     }
     if let Some(p) = find_prop(elem, "nav")
         && let PropKind::EventShort { body, .. } = &p.kind
@@ -200,8 +331,10 @@ pub(super) fn extract_async_click_closure(
     if let Some(p) = find_prop(elem, "click_async")
         && let PropKind::EventShort { body, .. } = &p.kind
     {
-        let c = format!("move || async move {}", emit_unit_block(body));
-        return Ok(Some(paths.wrap_closure(&c, body, &[])));
+        let res = rewrite_expr(body, RewriteMode::Event, false, &[], p.span, paths)?;
+        let blk = emit_unit_block(&format_body_with_theme(&res, RewriteMode::Event));
+        let c = format!("move || async move {blk}");
+        return Ok(Some(paths.wrap_closure(&c, &res.code, &[])));
     }
     if let Some(p) = find_prop(elem, "on_click_async") {
         return Ok(Some(emit_prop_static_expr(p, paths)?));

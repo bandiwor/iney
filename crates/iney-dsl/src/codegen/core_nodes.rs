@@ -1,5 +1,5 @@
-//! Core `iney-core` primitive emitters (`text`, `text_input`, `image`, `virtual_list`,
-//! `modal`, `popover`) — emit zero `iney-ui` references.
+//! Core `iney-core` primitive emitters (`text`, `rich_text`, `text_input`, `image`, `virtual_list`,
+//! `modal`, `popover`) — emit zero `iney-ui` references unless `$theme` / `muted` is explicitly used.
 
 use std::fmt::Write as _;
 
@@ -7,20 +7,29 @@ use crate::ast::{ArgExpr, DslError, ElementNode, PropKind};
 use crate::color::emit_color_expr;
 
 use super::CratePaths;
-use super::props::emit_with_props_and_children;
+use super::props::{emit_with_props_and_children, emit_with_props_and_children_flags};
 use super::values::{
     emit_anchor_placement, emit_arg_static, emit_f32, emit_prop_f32, emit_prop_static_expr,
-    emit_prop_usize, emit_reactive_closure, emit_usize, emit_value_as_rust, find_prop,
+    emit_prop_usize, emit_typed_reactive_closure, emit_usize, emit_value_as_rust, find_prop,
 };
 
 pub(super) fn emit_text(elem: &ElementNode, paths: &CratePaths) -> Result<String, DslError> {
-    let base = match elem.pos_args.first() {
+    let mut flag_start = 0_usize;
+    let mut base = match elem.pos_args.first() {
         Some(ArgExpr::Static(val)) => {
+            flag_start = 1;
             let expr = emit_value_as_rust(val, elem.span, paths)?;
             format!("{}::text({expr})", paths.core)
         }
         Some(ArgExpr::Reactive(expr)) => {
-            let closure = emit_reactive_closure(expr, elem.span, paths)?;
+            flag_start = 1;
+            let closure = emit_typed_reactive_closure(
+                expr,
+                "::std::string::String",
+                false,
+                elem.span,
+                paths,
+            )?;
             format!("{}::text_reactive({closure})", paths.core)
         }
         None => {
@@ -31,7 +40,13 @@ pub(super) fn emit_text(elem: &ElementNode, paths: &CratePaths) -> Result<String
                         format!("{}::text({expr})", paths.core)
                     }
                     PropKind::Reactive(expr) => {
-                        let closure = emit_reactive_closure(expr, p.span, paths)?;
+                        let closure = emit_typed_reactive_closure(
+                            expr,
+                            "::std::string::String",
+                            false,
+                            p.span,
+                            paths,
+                        )?;
                         format!("{}::text_reactive({closure})", paths.core)
                     }
                     PropKind::EventShort { .. } => {
@@ -47,11 +62,55 @@ pub(super) fn emit_text(elem: &ElementNode, paths: &CratePaths) -> Result<String
             }
         }
     };
-    emit_with_props_and_children(&base, elem, &["value", "text"], paths)
+
+    // Ergonomic `size = 12px` alias for `font_size` on `text(...)`.
+    if let Some(sz) = find_prop(elem, "size") {
+        let f = emit_prop_f32(sz)?;
+        let _ = write!(base, ".font_size({f})");
+    }
+
+    emit_with_props_and_children_flags(&base, elem, &["value", "text", "size"], flag_start, paths)
+}
+
+pub(super) fn emit_rich_text(elem: &ElementNode, paths: &CratePaths) -> Result<String, DslError> {
+    let mut flag_start = 0_usize;
+    let mut base = if let Some(arg) = elem.pos_args.first() {
+        flag_start = 1;
+        let expr = emit_arg_static(arg, elem.span, paths)?;
+        format!("{}::rich_text({expr})", paths.core)
+    } else if let Some(p) = find_prop(elem, "value") {
+        let expr = emit_prop_static_expr(p, paths)?;
+        format!("{}::rich_text({expr})", paths.core)
+    } else {
+        return Err(DslError::new(
+            elem.span.line,
+            elem.span.col,
+            "`rich_text` requires a `RichText` expression as 1st argument",
+        ));
+    };
+
+    if let Some(pal) = find_prop(elem, "palette") {
+        let expr = emit_prop_static_expr(pal, paths)?;
+        let _ = write!(base, ".rich_palette({expr})");
+    }
+    if let Some(sz) = find_prop(elem, "size") {
+        let f = emit_prop_f32(sz)?;
+        let _ = write!(base, ".font_size({f})");
+    }
+
+    emit_with_props_and_children_flags(
+        &base,
+        elem,
+        &["value", "palette", "size"],
+        flag_start,
+        paths,
+    )
 }
 
 pub(super) fn emit_text_input(elem: &ElementNode, paths: &CratePaths) -> Result<String, DslError> {
+    let mut flag_start = 0_usize;
     let placeholder = if let Some(arg) = elem.pos_args.first() {
+        flag_start = 1;
         emit_arg_static(arg, elem.span, paths)?
     } else if let Some(p) = find_prop(elem, "placeholder") {
         emit_prop_static_expr(p, paths)?
@@ -59,10 +118,33 @@ pub(super) fn emit_text_input(elem: &ElementNode, paths: &CratePaths) -> Result<
         String::from("\"\"")
     };
     let mut base = format!("{}::text_input({placeholder})", paths.core);
-    if let Some(p) = find_prop(elem, "value") {
+
+    if let Some(bind_prop) = find_prop(elem, "bind") {
+        if find_prop(elem, "value").is_some() {
+            return Err(DslError::new(
+                bind_prop.span.line,
+                bind_prop.span.col,
+                "`text_input` cannot specify both `bind` and `value`",
+            ));
+        }
+        let sig = emit_prop_static_expr(bind_prop, paths)?;
+        let read_cl = paths.wrap_closure(&format!("move || {{ ({sig}).get() }}"), &sig, &[]);
+        let write_cl = paths.wrap_closure(
+            &format!("move |__iney_txt| {{ ({sig}).set(__iney_txt.to_owned()); }}"),
+            &sig,
+            &["__iney_txt"],
+        );
+        let _ = write!(base, ".bind_text({read_cl}).on_text_change({write_cl})");
+    } else if let Some(p) = find_prop(elem, "value") {
         match &p.kind {
             PropKind::Reactive(expr) => {
-                let closure = emit_reactive_closure(expr, p.span, paths)?;
+                let closure = emit_typed_reactive_closure(
+                    expr,
+                    "::std::string::String",
+                    false,
+                    p.span,
+                    paths,
+                )?;
                 let _ = write!(base, ".bind_text({closure})");
             }
             PropKind::Static(val) => {
@@ -80,7 +162,14 @@ pub(super) fn emit_text_input(elem: &ElementNode, paths: &CratePaths) -> Result<
             }
         }
     }
-    emit_with_props_and_children(&base, elem, &["placeholder", "value"], paths)
+
+    emit_with_props_and_children_flags(
+        &base,
+        elem,
+        &["placeholder", "value", "bind"],
+        flag_start,
+        paths,
+    )
 }
 
 pub(super) fn emit_image(elem: &ElementNode, paths: &CratePaths) -> Result<String, DslError> {
@@ -207,7 +296,7 @@ pub(super) fn emit_modal(elem: &ElementNode, paths: &CratePaths) -> Result<Strin
         )
     };
     let base = format!("{}::modal_dialog({light_dismiss}, {scrim})", paths.core);
-    emit_with_props_and_children(&base, elem, &["light_dismiss", "scrim"], paths)
+    emit_with_props_and_children_flags(&base, elem, &["light_dismiss", "scrim"], 0, paths)
 }
 
 pub(super) fn emit_popover(elem: &ElementNode, paths: &CratePaths) -> Result<String, DslError> {
@@ -235,10 +324,11 @@ pub(super) fn emit_popover(elem: &ElementNode, paths: &CratePaths) -> Result<Str
         "{}::popover({anchor}, {placement}, {offset}, {light_dismiss})",
         paths.core
     );
-    emit_with_props_and_children(
+    emit_with_props_and_children_flags(
         &base,
         elem,
         &["anchor", "placement", "offset", "light_dismiss"],
+        0,
         paths,
     )
 }

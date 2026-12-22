@@ -1,96 +1,39 @@
-// Right-side titlebar toolbar: layout toggles, reactive theme button, and locale switcher.
-let theme = use_context::<Theme>()
+// Right-side titlebar toolbar: two-way bound layout toggles, reactive theme button, and locale switcher.
 let ws = use_context::<Workspace>()
 let ctx = ctx.clone()
 let i18n = ctx.i18n().cloned()
-let theme_hovered = create_signal(false)
 
 row(gap = 2px, align = center)
     tool_button_toggle(
-        SidebarLeft,
+        SidebarLeft, bind = ws.sidebar_open,
         aria_label = "Toggle sidebar (Ctrl+B)",
-        tooltip = @t("actions.toggle_sidebar"),
-        tooltip_shortcut = "Ctrl+B",
-        tooltip_placement = bottom,
-        active = @ws.sidebar_open.get(),
-        @click = ws.sidebar_open.update(|v| *v = !*v),
+        tooltip = @t("actions.toggle_sidebar"), tooltip_shortcut = "Ctrl+B", tooltip_placement = bottom,
     )
     tool_button_toggle(
-        PanelBottom,
+        PanelBottom, bind = ws.bottom_open,
         aria_label = "Toggle bottom panel (Ctrl+J)",
-        tooltip = @t("actions.toggle_panel"),
-        tooltip_shortcut = "Ctrl+J",
-        tooltip_placement = bottom,
-        active = @ws.bottom_open.get(),
-        @click = ws.bottom_open.update(|v| *v = !*v),
+        tooltip = @t("actions.toggle_panel"), tooltip_shortcut = "Ctrl+J", tooltip_placement = bottom,
     )
     tool_button_toggle(
-        Minimap,
+        Minimap, bind = ws.show_minimap,
         aria_label = "Toggle minimap (Ctrl+M)",
-        tooltip = @t("actions.toggle_minimap"),
-        tooltip_shortcut = "Ctrl+M",
-        tooltip_placement = bottom,
-        active = @ws.show_minimap.get(),
-        @click = ws.show_minimap.update(|v| *v = !*v),
+        tooltip = @t("actions.toggle_minimap"), tooltip_shortcut = "Ctrl+M", tooltip_placement = bottom,
     )
-    row(
-        size = 28px,
-        rounded = 6px,
-        align = center,
-        justify = center,
-        hit_slop = 4px,
-        cursor = pointer,
-        role = button,
+    tool_button(
+        @if $high_contrast { Icon::Contrast } else if $is_dark { Icon::Sun } else { Icon::Moon },
         aria_label = "Cycle theme",
-        tooltip = @t("actions.toggle_theme"),
-        tooltip_placement = bottom,
-        bg = @Color::TRANSPARENT,
-        hover_bg = @theme.get().surface_hover,
-        active_bg = @theme.get().surface_active,
-        focus_ring = @theme.get().focus_ring,
-        @hover(h) = theme_hovered.set(h),
+        tooltip = @t("actions.toggle_theme"), tooltip_placement = bottom,
         @click = crate::actions::cycle_theme(&ctx),
     )
-        icon(
-            @{
-                let t = theme.get();
-                if t.high_contrast {
-                    Icon::Contrast
-                } else if t.scheme == ColorScheme::Dark {
-                    Icon::Sun
-                } else {
-                    Icon::Moon
-                }
-            },
-            size = 15px,
-            color = @if theme_hovered.get() { theme.get().text } else { theme.get().text_muted },
-        )
-    row(
-        h = 28px,
-        px = 7px,
-        gap = 5px,
-        rounded = 6px,
-        align = center,
-        justify = center,
-        hit_slop = 4px,
-        cursor = pointer,
-        role = button,
+    pressable(
+        h = 28px, px = 7px, gap = 5px, rounded = 6px, center, hit_slop = 4px,
+        bg = transparent, hover_bg = $surface_hover, active_bg = $surface_active,
         aria_label = "Switch interface language",
-        tooltip = @t("actions.toggle_locale"),
-        tooltip_placement = bottom,
-        bg = @Color::TRANSPARENT,
-        hover_bg = @theme.get().surface_hover,
-        active_bg = @theme.get().surface_active,
-        focus_ring = @theme.get().focus_ring,
+        tooltip = @t("actions.toggle_locale"), tooltip_placement = bottom,
         @click = crate::actions::toggle_locale(&ctx),
     )
-        icon(Globe, size = 13.5px, muted = true)
+        icon(Globe, size = 13.5px, muted)
         text(
             @i18n.as_ref().map_or_else(|| String::from("EN"), |i| i.locale().as_str().to_uppercase()),
-            font_size = 11px,
-            font_weight = 600,
-            font_family = "monospace",
-            text_wrap = nowrap,
-            trim_text_box = true,
-            color = @theme.get().text_muted,
+            size = 11px, semibold, mono, nowrap, trim, muted,
         )

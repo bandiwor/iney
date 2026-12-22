@@ -7,8 +7,9 @@
 
 use std::rc::Rc;
 
-use iney_core::{CanvasContext, LineCap, StrokeStyle, VectorPath, View, canvas};
+use iney_core::{CanvasContext, IntoReactive, LineCap, StrokeStyle, VectorPath, View, canvas};
 use iney_math::{Color, Point, Rect};
+use iney_reactive::{Memo, ReadSignal, Signal};
 
 use crate::theme::Theme;
 
@@ -61,6 +62,34 @@ pub enum Icon {
     WarningTriangle,
     InfoCircle,
     Terminal,
+}
+
+impl IntoReactive<Self> for Icon {
+    #[inline]
+    fn resolve_reactive(self) -> Self {
+        self
+    }
+}
+
+impl IntoReactive<Icon> for Signal<Icon> {
+    #[inline]
+    fn resolve_reactive(self) -> Icon {
+        self.get()
+    }
+}
+
+impl IntoReactive<Icon> for ReadSignal<Icon> {
+    #[inline]
+    fn resolve_reactive(self) -> Icon {
+        self.get()
+    }
+}
+
+impl IntoReactive<Icon> for Memo<Icon> {
+    #[inline]
+    fn resolve_reactive(self) -> Icon {
+        self.get()
+    }
 }
 
 /// Renders a crisp pure-vector icon tinted with the active theme's primary `text` ink.

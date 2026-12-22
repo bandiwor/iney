@@ -103,49 +103,19 @@ fn hydrate_preferences(ws: &Workspace, store: &KvStore) {
 }
 
 fn persist_preferences(ws: &Workspace, store: KvStore) {
-    let sw = ws.sidebar_width;
-    let bh = ws.bottom_height;
-    let mm = ws.show_minimap;
-    let ac = ws.auto_close_pairs;
-    let fsz = ws.editor_font_size;
+    let persist_f32 = |key: &'static str, sig: Signal<f32>, store: KvStore| {
+        watch(
+            move || f64::from(sig.get()),
+            move |v| store.set_deferred(key, &v),
+        );
+    };
+    let persist_bool = |key: &'static str, sig: Signal<bool>, store: KvStore| {
+        watch(move || sig.get(), move |v| store.set_deferred(key, &v));
+    };
 
-    let first_sw = std::cell::Cell::new(true);
-    let store_sw = store.clone();
-    create_effect(move || {
-        let v = f64::from(sw.get());
-        if !first_sw.replace(false) {
-            store_sw.set_deferred("sidebar_width", &v);
-        }
-    });
-    let first_bh = std::cell::Cell::new(true);
-    let store_bh = store.clone();
-    create_effect(move || {
-        let v = f64::from(bh.get());
-        if !first_bh.replace(false) {
-            store_bh.set_deferred("bottom_height", &v);
-        }
-    });
-    let first_mm = std::cell::Cell::new(true);
-    let store_mm = store.clone();
-    create_effect(move || {
-        let v = mm.get();
-        if !first_mm.replace(false) {
-            store_mm.set_deferred("show_minimap", &v);
-        }
-    });
-    let first_ac = std::cell::Cell::new(true);
-    let store_ac = store.clone();
-    create_effect(move || {
-        let v = ac.get();
-        if !first_ac.replace(false) {
-            store_ac.set_deferred("auto_close_pairs", &v);
-        }
-    });
-    let first_fsz = std::cell::Cell::new(true);
-    create_effect(move || {
-        let v = f64::from(fsz.get());
-        if !first_fsz.replace(false) {
-            store.set_deferred("editor_font_size", &v);
-        }
-    });
+    persist_f32("sidebar_width", ws.sidebar_width, store.clone());
+    persist_f32("bottom_height", ws.bottom_height, store.clone());
+    persist_bool("show_minimap", ws.show_minimap, store.clone());
+    persist_bool("auto_close_pairs", ws.auto_close_pairs, store.clone());
+    persist_f32("editor_font_size", ws.editor_font_size, store);
 }

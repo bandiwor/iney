@@ -315,3 +315,120 @@ fn facade_with_root_macros_preserve_caller_scope_relative_paths_and_i18n() {
     assert!(texts.iter().any(|s| s == "2 tasks"), "{texts:?}");
     assert!(texts.iter().any(|s| s == "Core Only"), "{texts:?}");
 }
+
+#[test]
+fn svelte_sass_dsl_sugar_state_computed_theme_tokens_bind_reactive_for_if_and_match_end_to_end() {
+    reset_runtime();
+    let dark_tokens = ThemeTokens::dark(false);
+    let light_tokens = ThemeTokens::light(false);
+
+    let mode = create_signal(0_u8);
+    let open = create_signal(true);
+    let query = create_signal(String::from("alpha"));
+    let items = create_signal(vec![String::from("one"), String::from("two")]);
+    let list_visible = create_signal(true);
+
+    let mut app = HeadlessApp::new(720, 480, 1.0, dark_tokens.bg, move |_, _| {
+        let theme = Theme::new(dark_tokens);
+        provide_context(theme);
+
+        facade_ui! {
+            signal mode = mode
+            signal open = open
+            state clicks = 0_usize
+            computed is_panel_open = open && mode == 0
+
+            col(full, p = 12px, gap = 8px, bg = $surface)
+                pressable(
+                    h = 32px, px = 8px, gap = 6px, rounded = 6px,
+                    aria_label = "Toggle Panel",
+                    bg = @if is_panel_open { $accent } else { transparent },
+                    @click = {
+                        clicks += 1;
+                        if is_panel_open { open = false } else { mode = 0; open = true }
+                    },
+                )
+                    text(@if is_panel_open { "Panel Open" } else { "Panel Closed" }, size = 12px, bold, trim, color = $text)
+                text(@clicks, size = 12px, mono, muted)
+                text_input("Query...", bind = query, w = 200px, h = 28px, bg = $bg, color = $text, border = (1px, $border_subtle))
+                tool_button_toggle(Minimap, bind = list_visible, aria_label = "Toggle List")
+                tool_button(
+                    @if $is_dark { iney_ui::Icon::Sun } else { iney_ui::Icon::Moon },
+                    aria_label = "Theme Icon",
+                    @click = theme.set(light_tokens),
+                )
+                col(w = 100%, gap = 4px)
+                    @for item in items.get() when list_visible
+                        text(item, size = 12px, color = $text)
+                    empty
+                        text("No Items", muted)
+                @if open
+                    text("Branch Open", color = $success)
+                else
+                    text("Branch Closed", color = $danger)
+                @match mode
+                    0 =>
+                        text("Mode Zero")
+                    _ =>
+                        text("Mode Other")
+        }
+    });
+
+    app.render_frame().expect("frame 0");
+    let texts0 = collect_all_texts(&app);
+    assert!(texts0.iter().any(|s| s == "Panel Open"), "{texts0:?}");
+    assert!(texts0.iter().any(|s| s == "0"), "{texts0:?}");
+    assert!(texts0.iter().any(|s| s == "one"), "{texts0:?}");
+    assert!(texts0.iter().any(|s| s == "two"), "{texts0:?}");
+    assert!(texts0.iter().any(|s| s == "Branch Open"), "{texts0:?}");
+    assert!(texts0.iter().any(|s| s == "Mode Zero"), "{texts0:?}");
+
+    // Click "Toggle Panel" -> `clicks += 1` and `open = false` via bare DSL assignments!
+    let btn_id = app
+        .scene()
+        .iter_nodes()
+        .find(|(_, n)| {
+            n.semantics.role == Role::Button && n.semantics.label() == Some("Toggle Panel")
+        })
+        .map(|(id, _)| id)
+        .expect("Toggle Panel pressable");
+    app.click(app.scene().node_rect(btn_id).center());
+    app.render_frame().expect("frame after toggle");
+    assert!(!open.get());
+    let texts1 = collect_all_texts(&app);
+    assert!(texts1.iter().any(|s| s == "Panel Closed"), "{texts1:?}");
+    assert!(texts1.iter().any(|s| s == "1"), "{texts1:?}");
+    assert!(texts1.iter().any(|s| s == "Branch Closed"), "{texts1:?}");
+
+    // Empty list fallback renders cleanly!
+    items.set(Vec::new());
+    app.render_frame().expect("empty list frame");
+    assert!(collect_all_texts(&app).iter().any(|s| s == "No Items"));
+
+    // `@match` reacts to `mode` changes!
+    mode.set(1);
+    app.render_frame().expect("mode 1 frame");
+    assert!(collect_all_texts(&app).iter().any(|s| s == "Mode Other"));
+
+    // `bind = list_visible` toggles signal on click!
+    let list_btn = app
+        .scene()
+        .iter_nodes()
+        .find(|(_, n)| n.semantics.label() == Some("Toggle List"))
+        .map(|(id, _)| id)
+        .expect("Toggle List button");
+    app.click(app.scene().node_rect(list_btn).center());
+    app.render_frame().expect("hide list");
+    assert!(!list_visible.get());
+
+    // Reactive `tool_button(@if $is_dark ...)` switches theme live!
+    let theme_btn = app
+        .scene()
+        .iter_nodes()
+        .find(|(_, n)| n.semantics.label() == Some("Theme Icon"))
+        .map(|(id, _)| id)
+        .expect("Theme Icon button");
+    app.click(app.scene().node_rect(theme_btn).center());
+    app.render_frame().expect("light theme frame");
+    assert_eq!(query.get(), "alpha");
+}

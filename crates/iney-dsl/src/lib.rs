@@ -284,10 +284,10 @@ fn expand_include_component_impl(
     }
 
     for def in defs {
-        let param_names = codegen::extract_component_param_idents(&def.params);
+        let param_info = codegen::extract_component_param_info(&def.params);
         let body_file = ast::DslFile { items: def.body };
         let body_rust =
-            match codegen::generate_file_with_params(&body_file, None, paths, &param_names) {
+            match codegen::generate_file_with_params(&body_file, None, paths, &param_info) {
                 Ok(code) => code,
                 Err(e) => return compile_err_at(lit_span, &format!("{abs_display}:{e}")),
             };
@@ -734,10 +734,9 @@ card(title = "Profile", gap = 12px)
         assert!(rust.contains(".on_click(move || { count.update(|c| *c += 1); })"));
         assert!(rust.contains("::iney_ui::ButtonVariant::Secondary"));
         assert!(rust.contains(", reset)"));
-        assert!(rust.contains(
-            "::iney_core::text_reactive(move || { format!(\"Count: {}\", count.get()) })"
-        ));
-        assert!(rust.contains(".bind_text_color(move || { theme.get().text })"));
+        assert!(rust.contains("format!(\"Count: {}\", count.get())"));
+        assert!(rust.contains(".bind_text_color(move || {"));
+        assert!(rust.contains("theme.get().text"));
         assert!(rust.contains(".visible_when(move || (count.get() > 0))"));
         assert!(rust.contains("for tag in &tags"));
     }
@@ -958,6 +957,98 @@ col(gap = 4px)
         );
         // `one_shot` is only used in 1 closure -> moved directly without requiring `Clone`.
         assert!(!rust.contains("Clone::clone(&one_shot)"));
-        assert!(rust.contains("move || { one_shot() }"));
+        assert!(rust.contains("one_shot()"));
+    }
+
+    #[test]
+    fn reactive_sugar_state_computed_sass_theme_and_bare_assignments_lower_cleanly() {
+        let src = r#"
+pub component ActivityBtn(
+    mode: Signal<SidebarMode>,
+    open: Signal<bool>,
+    target: SidebarMode,
+    count: impl Fn() -> usize + 'static,
+)
+    state hovered = false
+    computed active = open && mode == target
+
+    pressable(
+        w = 43px, h = 38px, justify = between,
+        @hover(h) = hovered = h,
+        @click = if active { open = false } else { mode = target; open = true },
+    )
+        row(w = 2px, h = 20px, bg = @if active { $accent } else { transparent })
+        row(size = 32px, center, bg = @if active { $accent } else if hovered { $surface_hover } else { transparent })
+            text(@format!("{}", count()), size = 11px, mono, trim, muted)
+            text(@format!("{}", count()), color = $text)
+"#;
+        let defs = parser::parse_component_file(src).expect("parse component");
+        let param_info = codegen::extract_component_param_info(&defs[0].params);
+        let rust = codegen::generate_file_with_params(
+            &ast::DslFile {
+                items: defs[0].body.clone(),
+            },
+            None,
+            &CratePaths::direct(),
+            &param_info,
+        )
+        .expect("codegen");
+
+        // Single hoisted `Theme` lookup at top of component!
+        assert_eq!(
+            rust.matches("::iney_reactive::use_context::<::iney_ui::Theme>()")
+                .count(),
+            1
+        );
+        // Shared `impl Fn` param automatically wrapped in `Rc::new`!
+        assert!(rust.contains("let count = ::std::rc::Rc::new(count);"));
+        // `state` and `computed` lowered to zero-cost signal + closure.
+        assert!(rust.contains("let hovered = ::iney_reactive::create_signal(false);"));
+        assert!(rust.contains("open.get() && mode.get() == target"));
+        // Bare signal assignment & untracked computed check in event handlers!
+        assert!(rust.contains("hovered.set(h)"));
+        assert!(rust.contains("::iney_reactive::untrack(&active)"));
+        assert!(rust.contains("open.set(false)"));
+        assert!(rust.contains("mode.set(target); open.set(true)"));
+        // Sass `$token` & `transparent` lowered cleanly.
+        assert!(rust.contains("let __t = __theme.get();"));
+        assert!(rust.contains("__t.accent"));
+        assert!(rust.contains("__t.surface_hover"));
+        assert!(rust.contains("::iney_math::Color::TRANSPARENT"));
+        // Flag shorthands lowered.
+        assert!(rust.contains(".align_center().justify_center()"));
+        assert!(rust.contains(".font_family(\"monospace\")"));
+        assert!(rust.contains(".trim_text_box()"));
+    }
+
+    #[test]
+    fn reactive_for_if_match_and_unknown_theme_token_diagnostics() {
+        let src = r#"
+state count = 0_usize
+state items = Vec::<String>::new()
+col(full, bg = $bg)
+    @for item in items when count > 0
+        text(item, size = 12px, color = $text)
+    empty
+        text("Empty", muted)
+    @if count == 0
+        text("Zero")
+    else
+        text(@count)
+"#;
+        let ast = parser::parse_dsl(src).expect("parse reactive flow");
+        let rust = codegen::generate_file(&ast, None, &CratePaths::direct()).expect("codegen");
+        assert!(rust.contains(".bind_children_when("));
+        assert!(rust.contains("if __iney_items.is_empty()"));
+        assert!(rust.contains("::iney_core::dynamic_view_eq("));
+
+        let bad = "col(bg = $not_a_real_token)";
+        let bad_ast = parser::parse_dsl(bad).expect("parse bad token");
+        let err = codegen::generate_file(&bad_ast, None, &CratePaths::direct())
+            .expect_err("unknown $token must error");
+        assert!(
+            err.message
+                .contains("unknown theme token `$not_a_real_token`")
+        );
     }
 }

@@ -5,7 +5,9 @@
   "fileTypes": ["iney"],
   "patterns": [
     { "include": "#comment" },
+    { "include": "#keyword" },
     { "include": "#shortcut" },
+    { "include": "#theme_token" },
     { "include": "#property" },
     { "include": "#tag" },
     { "include": "#string" },
@@ -18,29 +20,34 @@
       "match": "//.*$",
       "name": "comment.line.double-slash.iney"
     },
+    "keyword": {
+      "match": "^(\\s*)(pub(?:\\([^)]*\\))?\\s+component|component|state|signal|computed|memo|let|when|if|else|for|empty|slot)\\b",
+      "captures": {
+        "2": { "name": "keyword.control.iney" }
+      }
+    },
     "shortcut": {
       "patterns": [
         {
-          "match": "@t\\s*\\(",
-          "name": "keyword.control.i18n.iney"
-        },
-        {
-          "match": "@nav\\b",
-          "name": "keyword.control.router.iney"
+          "match": "@(?:t|nav|replace|for|if|match|view|children|click|click_async|double_click|hover|focus|blur|change|text_change|submit|submit_async|dismiss|key|key_event|shortcut|pointer_event|paste|ime|wheel|file_drop|layout_size|select|close|detach|activate|result)\\b",
+          "name": "keyword.control.reactive.iney"
         }
       ]
     },
+    "theme_token": {
+      "match": "\\$[a-z_][a-z0-9_]*\\b",
+      "name": "variable.other.theme.iney"
+    },
     "property": {
-      "match": "^(\\s*)([a-z_][a-z0-9_-]*)\\s*(:)",
+      "match": "\\b([a-z_][a-z0-9_]*)\\s*=",
       "captures": {
-        "2": { "name": "variable.other.property.iney" },
-        "3": { "name": "punctuation.separator.key-value.iney" }
+        "1": { "name": "variable.other.property.iney" }
       }
     },
     "tag": {
       "patterns": [
         {
-          "match": "^(\\s*)(col|row|stack|grid|scroll_y|scroll_x|text|rich_text|text_input|button|icon_button|card|badge|checkbox|switch|slider|progress|divider|kbd|canvas|image_canvas|modal_dialog|popover|virtual_list|slot)\\b",
+          "match": "^(\\s*)(col|row|stack|grid|scroll|scroll_y|scroll_x|spacer|pressable|text|rich_text|text_input|image|button|async_button|action_button|icon|icon_button|tool_button|tool_button_toggle|hairline|card|badge|checkbox|switch|slider|progress|progress_ring|divider|kbd|search_input|chip|scroll_area|tab_bar|tree_view|tree_view_flat|code_editor|split|breadcrumb|command_palette|file_dialog|modal|popover|virtual_list)\\b",
           "captures": {
             "2": { "name": "entity.name.tag.builtin.iney" }
           }
@@ -67,11 +74,11 @@
     "color": {
       "patterns": [
         {
-          "match": "#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?\\b",
+          "match": "#[0-9a-fA-F]{3,8}\\b",
           "name": "constant.other.color.hex.iney"
         },
         {
-          "match": "\\boklch\\s*\\([^)]*\\)",
+          "match": "\\boklcha?\\s*\\([^)]*\\)",
           "name": "constant.other.color.oklch.iney"
         }
       ]
@@ -85,6 +92,7 @@
       "end": "\\}",
       "name": "meta.embedded.expression.rust.iney",
       "patterns": [
+        { "include": "#theme_token" },
         { "include": "#string" },
         { "include": "#number" }
       ]

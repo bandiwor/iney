@@ -5,7 +5,9 @@ use std::fmt::Write as _;
 use crate::ast::{ArgExpr, DslError, ElementNode, PropKind, Stmt};
 
 use super::props::emit_with_props_and_children;
-use super::values::{emit_reactive_closure, emit_router_nav_closure, emit_value_as_rust};
+use super::values::{
+    emit_event_unit_closure, emit_reactive_closure, emit_router_nav_closure, emit_value_as_rust,
+};
 use super::{CratePaths, emit_child_stmts, emit_root_stmt};
 
 fn is_pascal_case_tag(tag: &str) -> bool {
@@ -85,16 +87,9 @@ pub(super) fn emit_custom_component(
                     } else {
                         format!("on_{}", prop.name)
                     };
-                    if params.is_empty() {
-                        let cl = paths.wrap_closure(&format!("move || {{ {body}; }}"), body, &[]);
-                        let _ = write!(base, ".{method}({cl})");
-                    } else {
-                        let p = params.join(", ");
-                        let sh: Vec<&str> = params.iter().map(String::as_str).collect();
-                        let cl =
-                            paths.wrap_closure(&format!("move |{p}| {{ {body}; }}"), body, &sh);
-                        let _ = write!(base, ".{method}({cl})");
-                    }
+                    let p_refs: Vec<&str> = params.iter().map(String::as_str).collect();
+                    let cl = emit_event_unit_closure(&p_refs, body, prop.span, paths)?;
+                    let _ = write!(base, ".{method}({cl})");
                 }
             }
         }
@@ -119,7 +114,11 @@ pub(super) fn emit_custom_component(
             let slot_view = if children.len() == 1
                 && matches!(
                     children[0],
-                    Stmt::Element(_) | Stmt::ViewExpr { .. } | Stmt::When { .. }
+                    Stmt::Element(_)
+                        | Stmt::ViewExpr { .. }
+                        | Stmt::When { .. }
+                        | Stmt::ReactiveIf { .. }
+                        | Stmt::ReactiveMatch { .. }
                 ) {
                 emit_root_stmt(&children[0], paths)?
             } else {
@@ -149,8 +148,10 @@ fn is_standard_view_prop(name: &str, kind: &PropKind) -> bool {
         PropKind::EventShort { .. } => matches!(
             name,
             "click"
+                | "double_click"
                 | "click_async"
                 | "hover"
+                | "focus"
                 | "change"
                 | "text_change"
                 | "submit"
@@ -158,7 +159,15 @@ fn is_standard_view_prop(name: &str, kind: &PropKind) -> bool {
                 | "blur"
                 | "dismiss"
                 | "key"
+                | "key_event"
                 | "shortcut"
+                | "pointer_event"
+                | "paste"
+                | "ime"
+                | "wheel"
+                | "wheel_event"
+                | "file_drop"
+                | "layout_size"
                 | "nav"
                 | "replace"
         ),
@@ -190,6 +199,8 @@ fn is_standard_view_prop(name: &str, kind: &PropKind) -> bool {
                 | "max_w"
                 | "min_h"
                 | "max_h"
+                | "full"
+                | "center"
                 | "p"
                 | "padding"
                 | "px"
@@ -211,6 +222,7 @@ fn is_standard_view_prop(name: &str, kind: &PropKind) -> bool {
                 | "hover_bg"
                 | "active_bg"
                 | "color"
+                | "muted"
                 | "focus_ring"
                 | "border"
                 | "rounded"
@@ -218,28 +230,45 @@ fn is_standard_view_prop(name: &str, kind: &PropKind) -> bool {
                 | "shadow"
                 | "opacity"
                 | "visible"
+                | "inert"
                 | "cursor"
                 | "font_size"
                 | "font_weight"
+                | "weight"
                 | "font_family"
+                | "family"
+                | "line_height"
                 | "text_wrap"
                 | "text_align"
                 | "trim_text_box"
+                | "trim"
+                | "selectable"
+                | "multiline"
                 | "role"
                 | "aria_label"
                 | "focusable"
                 | "focus_handle"
                 | "disabled"
                 | "on_click"
+                | "on_double_click"
                 | "on_click_async"
                 | "on_hover"
+                | "on_focus"
                 | "on_text_change"
                 | "on_submit"
                 | "on_submit_async"
                 | "on_blur"
                 | "on_dismiss"
                 | "on_key"
+                | "on_key_event"
                 | "on_shortcut"
+                | "on_pointer_event"
+                | "on_paste"
+                | "on_ime"
+                | "on_wheel"
+                | "on_wheel_event"
+                | "on_file_drop"
+                | "on_layout_size"
         ),
     }
 }

@@ -1,26 +1,14 @@
-// Minimal, distraction-free empty editor canvas showing quiet keyboard shortcut hints
-// (no marketing banner or duplicate file-open buttons once the Explorer owns project onboarding).
-let theme = use_context::<Theme>()
-let _ = ws
-
-col(
-    w = 100%,
-    h = 100%,
-    align = center,
-    justify = center,
-    gap = 10px,
-    p = 24px,
-    bg = @theme.get().bg,
-)
+// Minimal, distraction-free empty editor canvas showing quiet keyboard shortcut hints.
+col(full, center, gap = 10px, p = 24px, bg = $bg)
     row(w = 290px, align = center, justify = between)
-        text(@t("actions.command_palette"), font_size = 12.5px, trim_text_box = true, color = @theme.get().text_muted)
+        text(@t("actions.command_palette"), size = 12.5px, trim, muted)
         kbd("Ctrl+P")
     row(w = 290px, align = center, justify = between)
-        text(@t("actions.open_file"), font_size = 12.5px, trim_text_box = true, color = @theme.get().text_muted)
+        text(@t("actions.open_file"), size = 12.5px, trim, muted)
         kbd("Ctrl+O")
     row(w = 290px, align = center, justify = between)
-        text(@t("actions.open_folder"), font_size = 12.5px, trim_text_box = true, color = @theme.get().text_muted)
+        text(@t("actions.open_folder"), size = 12.5px, trim, muted)
         kbd("Ctrl+Shift+O")
     row(w = 290px, align = center, justify = between)
-        text(@t("actions.new_file"), font_size = 12.5px, trim_text_box = true, color = @theme.get().text_muted)
+        text(@t("actions.new_file"), size = 12.5px, trim, muted)
         kbd("Ctrl+N")

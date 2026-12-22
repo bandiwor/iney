@@ -80,6 +80,31 @@ pub struct SearchHit {
     pub preview: String,
 }
 
+/// View-ready diagnostic row for the Problems bottom panel.
+pub struct DiagnosticRow {
+    pub editor: CodeEditorState,
+    pub byte_start: usize,
+    pub line: usize,
+    pub col: usize,
+    pub severity: DiagnosticSeverity,
+    pub icon: Icon,
+    pub message: String,
+}
+
+/// View-ready outline symbol row for the Document Outline sidebar.
+pub struct OutlineRow {
+    pub editor: CodeEditorState,
+    pub line: usize,
+    pub kind: &'static str,
+    pub name: String,
+}
+
+/// View-ready breadcrumb segments and language badge for the active buffer.
+pub struct BreadcrumbInfo {
+    pub parts: Vec<(String, Rc<dyn Fn()>)>,
+    pub lang_label: &'static str,
+}
+
 /// Active sidebar tool tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidebarMode {
@@ -415,43 +440,135 @@ impl Workspace {
 
             let ws_rev = self.clone();
             let ed_watch = editor.clone();
-            let first_run = std::cell::Cell::new(true);
-            create_effect(move || {
-                let _ = ed_watch.content_version.get();
-                if first_run.replace(false) {
-                    return;
-                }
-                let cur_lang = ed_watch.language.get_untracked();
-                // Borrow document text directly in-place (zero full-file String clone per keystroke!)
-                // and skip outline symbol extraction unless the Outline sidebar is actually visible.
-                let (diags, diags_changed) = ed_watch.with_doc(|doc| {
-                    let next_diags = analyze_buffer(doc.text(), cur_lang);
-                    let changed = doc.diagnostics() != next_diags.as_slice();
-                    (next_diags, changed)
-                });
-                if diags_changed {
-                    ed_watch.set_diagnostics(diags);
-                    ws_rev.sync_tabs();
-                }
-            });
+            watch(
+                move || ed_watch.content_version.get(),
+                move |_| {
+                    let cur_lang = ed_watch.language.get();
+                    // Borrow document text directly in-place (zero full-file String clone per keystroke!)
+                    // and skip outline symbol extraction unless the Outline sidebar is actually visible.
+                    let (diags, diags_changed) = ed_watch.with_doc(|doc| {
+                        let next_diags = analyze_buffer(doc.text(), cur_lang);
+                        let changed = doc.diagnostics() != next_diags.as_slice();
+                        (next_diags, changed)
+                    });
+                    if diags_changed {
+                        ed_watch.set_diagnostics(diags);
+                        ws_rev.sync_tabs();
+                    }
+                },
+            );
 
             let ws_dirty = self.clone();
-            let dirty_first = std::cell::Cell::new(true);
-            create_effect(move || {
-                let _ = editor.dirty.get();
-                if !dirty_first.replace(false) {
-                    ws_dirty.sync_tabs();
-                }
-            });
+            watch(move || editor.dirty.get(), move |_| ws_dirty.sync_tabs());
 
             entry
         })
     }
 
     /// Returns the currently active [`BufferEntry`], if any.
+    ///
+    /// Reading inside a reactive effect automatically subscribes to `active_id`; outside effects
+    /// (e.g. click handlers and shortcuts) it performs zero tracking work.
     pub fn active_buffer(&self) -> Option<BufferEntry> {
-        let id = self.active_id.get_untracked()?;
+        let id = self.active_id.get()?;
         self.buffers.borrow().get(&id).cloned()
+    }
+
+    /// Returns reactive view-ready diagnostic rows for the active buffer (tracking `tabs_revision`
+    /// and `active_id` automatically).
+    pub fn active_diagnostics(&self) -> Vec<DiagnosticRow> {
+        let _ = self.tabs_revision.get();
+        let Some(buf) = self.active_buffer() else {
+            return Vec::new();
+        };
+        buf.editor
+            .diagnostics()
+            .into_iter()
+            .map(|d| {
+                let (line, col) = buf
+                    .editor
+                    .with_doc(|doc| doc.byte_to_line_col(d.range.start));
+                let icon = match d.severity {
+                    DiagnosticSeverity::Error => Icon::ErrorCircle,
+                    DiagnosticSeverity::Warning => Icon::WarningTriangle,
+                    DiagnosticSeverity::Info | DiagnosticSeverity::Hint => Icon::InfoCircle,
+                };
+                DiagnosticRow {
+                    editor: buf.editor.clone(),
+                    byte_start: d.range.start,
+                    line,
+                    col,
+                    severity: d.severity,
+                    icon,
+                    message: d.message,
+                }
+            })
+            .collect()
+    }
+
+    /// Returns reactive outline symbol rows for the active buffer (tracking `active_id`,
+    /// `content_version`, and `tabs_revision`).
+    pub fn active_outline(&self) -> Vec<OutlineRow> {
+        let _ = self.tabs_revision.get();
+        let Some(buf) = self.active_buffer() else {
+            return Vec::new();
+        };
+        let _ = buf.editor.content_version.get();
+        let syms = buf
+            .editor
+            .with_doc(|doc| crate::analyzer::extract_symbols(doc.text(), buf.language));
+        syms.into_iter()
+            .map(|sym| OutlineRow {
+                editor: buf.editor.clone(),
+                line: sym.line,
+                kind: sym.kind,
+                name: sym.name,
+            })
+            .collect()
+    }
+
+    /// Reactively searches open buffers and/or workspace disk files based on the live search signals.
+    pub fn search_hits(&self) -> Vec<SearchHit> {
+        let q = self.global_search_query.get();
+        let _ = self.tabs_revision.get();
+        let in_open = self.search_in_open_buffers.get();
+        let in_ws = self.search_in_project.get();
+        let _ = self.root_dir.get();
+        if !in_open && !in_ws {
+            return Vec::new();
+        }
+        self.search_workspace(&q)
+    }
+
+    /// Opens the target file/buffer of a search hit and jumps directly to `byte_offset`.
+    pub fn open_search_hit(&self, buffer_id: &str, path: Option<&Path>, byte_offset: usize) {
+        let opened = if self.open_buffer(buffer_id) {
+            true
+        } else if let Some(p) = path {
+            self.open_path(p).is_ok()
+        } else {
+            false
+        };
+        if opened && let Some(buf) = self.active_buffer() {
+            buf.editor.jump_to_byte(byte_offset);
+        }
+    }
+
+    /// Returns breadcrumb segments + language label for the active buffer (as `Option` iterable
+    /// for `@for bc in ws.active_breadcrumb()`).
+    pub fn active_breadcrumb(&self) -> Option<BreadcrumbInfo> {
+        let _ = self.root_dir.get();
+        let buf = self.active_buffer()?;
+        let rel = self.display_path(&buf.id);
+        let parts = rel
+            .split(['/', '\\'])
+            .filter(|seg| !seg.is_empty())
+            .map(|seg| (seg.to_owned(), Rc::new(|| {}) as Rc<dyn Fn()>))
+            .collect();
+        Some(BreadcrumbInfo {
+            parts,
+            lang_label: buf.language.label(),
+        })
     }
 
     /// Returns a concise, cleanly formatted title for the titlebar Quick Open bar.
@@ -921,23 +1038,14 @@ impl Workspace {
                         _ => false,
                     }
                 })
-                .with_footer(move |fctx| {
-                    let t = fctx.theme();
+                .with_footer(move |_fctx| {
                     let ed_st = ed.clone();
-                    col()
-                        .w_full()
-                        .bind_bg(move || t.get().surface)
-                        .child(row().w_full().h(1.0).bind_bg(move || t.get().border_subtle))
-                        .child(
-                            row()
-                                .w_full()
-                                .h(25.0)
-                                .px(12.0)
-                                .gap(14.0)
-                                .align_center()
-                                .justify_between()
-                                .child(
-                                    text_reactive(move || {
+                    ui! {
+                        col(w = 100%, bg = $surface)
+                            hairline()
+                            row(w = 100%, h = 25px, px = 12px, gap = 14px, align = center, justify = between)
+                                text(
+                                    @{
                                         let (ln, col) = ed_st.cursor_line_col.get();
                                         let curs = ed_st.cursor_count.get();
                                         if curs > 1 {
@@ -945,24 +1053,14 @@ impl Workspace {
                                         } else {
                                             format!("Ln {ln}, Col {col}")
                                         }
-                                    })
-                                    .font_size(11.5)
-                                    .font_family("monospace")
-                                    .trim_text_box()
-                                    .bind_text_color(move || t.get().text_muted),
+                                    },
+                                    size = 11.5px, mono, trim, muted,
                                 )
-                                .child(
-                                    text_reactive(move || {
-                                        format!(
-                                            "{:.1}px · Live Sync · {lang_label} · UTF-8",
-                                            font_sig.get()
-                                        )
-                                    })
-                                    .font_size(11.5)
-                                    .trim_text_box()
-                                    .bind_text_color(move || t.get().accent),
-                                ),
-                        )
+                                text(
+                                    @format!("{:.1}px · Live Sync · {lang_label} · UTF-8", font_sig.get()),
+                                    size = 11.5px, trim, color = $accent,
+                                )
+                    }
                 })
                 .wrap(child_ctx, code_editor(theme, &entry.editor, cfg))
         });

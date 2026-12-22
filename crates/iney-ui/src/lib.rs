@@ -30,8 +30,8 @@ pub use components::{
     resizable_split_collapsible, rich_palette, rich_text_view, scroll_area, search_input,
     segmented_control, select, skeleton, skeleton_shimmer, slider, slider_with_format, spinner,
     spinner_animated, stat_card, switch, syntax_palette_for_theme, tab_bar, tabs, text_area,
-    toast_banner, toast_layer, tool_button, tool_button_toggle, tree_view, tree_view_flat,
-    with_hover_card, with_tooltip, with_tooltip_config, with_tooltip_reactive,
+    toast_banner, toast_layer, tool_button, tool_button_reactive, tool_button_toggle, tree_view,
+    tree_view_flat, with_hover_card, with_tooltip, with_tooltip_config, with_tooltip_reactive,
     with_tooltip_shortcut,
 };
 pub use icons::{Icon, icon, icon_colored, icon_muted, icon_reactive};

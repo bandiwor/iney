@@ -17,65 +17,59 @@ use std::fmt::Write as _;
 use crate::ast::{ArgExpr, ElementNode, PropKind, Stmt, Value};
 use crate::parser::{is_valid_ident, split_top_level};
 
-/// Extracts cloneable parameter identifier names from a raw `.iney` component parameter list
-/// (skipping non-`Clone` `impl Fn` / `View` / `Vec<View>` parameters).
-pub(crate) fn extract_component_param_idents(params_str: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for raw_chunk in split_top_level(params_str, ',') {
-        let mut s = raw_chunk.trim();
-        // Strip leading `#[prop(...)]` attributes.
-        while s.starts_with("#[") {
-            let Some(end) = find_matching_bracket(s, 1) else {
-                break;
-            };
-            s = s[end + 1..].trim_start();
-        }
-        let Some((lhs, rhs)) = s.split_once(':') else {
-            continue;
-        };
-        let name = lhs.trim().strip_prefix("mut ").unwrap_or(lhs.trim()).trim();
-        let ty = rhs.trim();
-        if !is_valid_ident(name) || name == "_" {
-            continue;
-        }
-        if ty.contains("impl Fn")
-            || ty.contains("dyn Fn")
-            || ty.contains("FnOnce")
-            || ty.contains("FnMut")
-            || ty == "View"
-            || ty.ends_with("::View")
-            || ty.contains("Vec<View>")
-            || ty.contains("Option<View>")
-        {
-            continue;
-        }
-        out.push(name.to_owned());
-    }
-    out
+/// Computed capture-cloning plan for a `.iney` file or component body.
+pub(super) struct CapturePlan {
+    /// Bindings that must be cloned into each capturing closure (`Clone::clone(&x)`).
+    pub(super) shared: HashSet<String>,
+    /// `impl Fn(...)` component params referenced across >= 2 closures (auto-wrapped in `Rc::new`).
+    pub(super) rc_wrap_params: Vec<String>,
 }
 
-/// Computes the set of scoped bindings in `items` (+ `param_names`) that need automatic
-/// per-closure cloning because they are captured by multiple closures (or a closure and an
-/// outside expression).
-pub(super) fn collect_shared_bindings(items: &[Stmt], param_names: &[String]) -> HashSet<String> {
+/// Computes the set of scoped bindings in `items` (+ `param_names` / `fn_params`) that need
+/// automatic per-closure cloning, plus any `impl Fn` component params that need `Rc::new(...)`.
+pub(super) fn analyze_captures(
+    items: &[Stmt],
+    param_names: &[String],
+    fn_params: &[String],
+) -> CapturePlan {
     let mut candidates: HashSet<String> = param_names.iter().cloned().collect();
+    let fn_set: HashSet<String> = fn_params.iter().cloned().collect();
+    candidates.extend(fn_params.iter().cloned());
     collect_declared_bindings(items, &mut candidates);
     if candidates.is_empty() {
-        return HashSet::new();
+        return CapturePlan {
+            shared: HashSet::new(),
+            rc_wrap_params: Vec::new(),
+        };
     }
 
     let mut closure_uses: HashMap<String, usize> = HashMap::new();
     let mut other_uses: HashMap<String, usize> = HashMap::new();
-    count_stmt_uses(items, &candidates, &mut closure_uses, &mut other_uses);
+    count_stmt_uses(
+        items,
+        &candidates,
+        false,
+        &mut closure_uses,
+        &mut other_uses,
+    );
 
-    candidates
-        .into_iter()
-        .filter(|name| {
-            let c = closure_uses.get(name).copied().unwrap_or(0);
-            let o = other_uses.get(name).copied().unwrap_or(0);
-            c >= 2 || (c >= 1 && o >= 1)
-        })
-        .collect()
+    let mut shared = HashSet::new();
+    let mut rc_wrap_params = Vec::new();
+    for name in candidates {
+        let c = closure_uses.get(&name).copied().unwrap_or(0);
+        let o = other_uses.get(&name).copied().unwrap_or(0);
+        if c >= 2 || (c >= 1 && o >= 1) {
+            if fn_set.contains(&name) {
+                rc_wrap_params.push(name.clone());
+            }
+            shared.insert(name);
+        }
+    }
+    rc_wrap_params.sort_unstable();
+    CapturePlan {
+        shared,
+        rc_wrap_params,
+    }
 }
 
 /// Wraps a generated closure expression with per-closure `Clone::clone` bindings for any
@@ -109,22 +103,6 @@ pub(super) fn wrap_with_captures(
     out.push_str(closure_code);
     out.push_str(" }");
     out
-}
-
-fn find_matching_bracket(s: &str, open_idx: usize) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let mut depth = 0_usize;
-    for (idx, &b) in bytes.iter().enumerate().skip(open_idx) {
-        if b == b'[' {
-            depth += 1;
-        } else if b == b']' {
-            depth -= 1;
-            if depth == 0 {
-                return Some(idx);
-            }
-        }
-    }
-    None
 }
 
 fn extract_let_ident(code: &str) -> Option<(String, &str)> {
@@ -167,7 +145,7 @@ fn find_top_level_eq(s: &str) -> Option<usize> {
     None
 }
 
-fn collect_declared_bindings(stmts: &[Stmt], out: &mut HashSet<String>) {
+pub(super) fn collect_declared_bindings(stmts: &[Stmt], out: &mut HashSet<String>) {
     for stmt in stmts {
         match stmt {
             Stmt::Let { code, .. } => {
@@ -175,12 +153,25 @@ fn collect_declared_bindings(stmts: &[Stmt], out: &mut HashSet<String>) {
                     out.insert(ident);
                 }
             }
+            Stmt::State { name, .. }
+            | Stmt::SignalBind { name, .. }
+            | Stmt::Computed { name, .. }
+            | Stmt::Memo { name, .. } => {
+                out.insert(name.clone());
+            }
             Stmt::For { pat, children, .. } => {
-                let p = pat.trim();
-                if is_valid_ident(p) && p != "_" {
-                    out.insert(p.to_owned());
-                }
+                collect_pattern_idents(pat, out);
                 collect_declared_bindings(children, out);
+            }
+            Stmt::ReactiveFor {
+                pat,
+                children,
+                empty,
+                ..
+            } => {
+                collect_pattern_idents(pat, out);
+                collect_declared_bindings(children, out);
+                collect_declared_bindings(empty, out);
             }
             Stmt::Element(elem) => collect_declared_bindings(&elem.children, out),
             Stmt::When { children, .. } | Stmt::Slot { children, .. } => {
@@ -190,24 +181,49 @@ fn collect_declared_bindings(stmts: &[Stmt], out: &mut HashSet<String>) {
                 then_branch,
                 else_branch,
                 ..
+            }
+            | Stmt::ReactiveIf {
+                then_branch,
+                else_branch,
+                ..
             } => {
                 collect_declared_bindings(then_branch, out);
                 collect_declared_bindings(else_branch, out);
+            }
+            Stmt::ReactiveMatch { arms, .. } => {
+                for (_, body, _) in arms {
+                    collect_declared_bindings(body, out);
+                }
             }
             Stmt::ViewExpr { .. } | Stmt::ChildrenExpr { .. } => {}
         }
     }
 }
 
-fn record_uses(
+fn collect_pattern_idents(pat: &str, out: &mut HashSet<String>) {
+    let p = pat.trim();
+    if is_valid_ident(p) && p != "_" {
+        out.insert(p.to_owned());
+        return;
+    }
+    // Tuple pattern `(a, b)`
+    if let Some(inner) = p.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+        for part in split_top_level(inner, ',') {
+            collect_pattern_idents(part, out);
+        }
+    }
+}
+
+fn record_uses_weight(
     expr: &str,
     shadowed: &[&str],
     candidates: &HashSet<String>,
+    weight: usize,
     counts: &mut HashMap<String, usize>,
 ) {
     for ident in collect_free_idents(expr, shadowed) {
         if candidates.contains(&ident) {
-            *counts.entry(ident).or_insert(0) += 1;
+            *counts.entry(ident).or_insert(0) += weight;
         }
     }
 }
@@ -215,18 +231,19 @@ fn record_uses(
 fn record_value_uses(
     val: &Value,
     candidates: &HashSet<String>,
+    weight: usize,
     counts: &mut HashMap<String, usize>,
 ) {
     match val {
         Value::Ident(id) => {
             if candidates.contains(id) {
-                *counts.entry(id.clone()).or_insert(0) += 1;
+                *counts.entry(id.clone()).or_insert(0) += weight;
             }
         }
-        Value::RustExpr(expr) => record_uses(expr, &[], candidates, counts),
+        Value::RustExpr(expr) => record_uses_weight(expr, &[], candidates, weight, counts),
         Value::Tuple(items) => {
             for item in items {
-                record_value_uses(item, candidates, counts);
+                record_value_uses(item, candidates, weight, counts);
             }
         }
         Value::StringLit(_)
@@ -242,22 +259,60 @@ fn record_value_uses(
 fn count_stmt_uses(
     stmts: &[Stmt],
     candidates: &HashSet<String>,
+    in_repeatable_closure: bool,
     closure_uses: &mut HashMap<String, usize>,
     other_uses: &mut HashMap<String, usize>,
 ) {
+    let w = if in_repeatable_closure { 2 } else { 1 };
     for stmt in stmts {
         match stmt {
             Stmt::Let { code, .. } => {
-                if let Some((_, rhs)) = extract_let_ident(code) {
-                    record_uses(rhs, &[], candidates, other_uses);
+                let target = if in_repeatable_closure {
+                    &mut *closure_uses
                 } else {
-                    record_uses(code, &[], candidates, other_uses);
+                    &mut *other_uses
+                };
+                if let Some((_, rhs)) = extract_let_ident(code) {
+                    record_uses_weight(rhs, &[], candidates, w, target);
+                } else {
+                    record_uses_weight(code, &[], candidates, w, target);
                 }
             }
-            Stmt::Element(elem) => count_element_uses(elem, candidates, closure_uses, other_uses),
+            Stmt::State { init, .. } => {
+                let target = if in_repeatable_closure {
+                    &mut *closure_uses
+                } else {
+                    &mut *other_uses
+                };
+                record_uses_weight(init, &[], candidates, w, target);
+            }
+            Stmt::SignalBind { expr, .. } => {
+                let target = if in_repeatable_closure {
+                    &mut *closure_uses
+                } else {
+                    &mut *other_uses
+                };
+                record_uses_weight(expr, &[], candidates, w, target);
+            }
+            Stmt::Computed { expr, .. } | Stmt::Memo { expr, .. } => {
+                record_uses_weight(expr, &[], candidates, w, closure_uses);
+            }
+            Stmt::Element(elem) => count_element_uses(
+                elem,
+                candidates,
+                in_repeatable_closure,
+                closure_uses,
+                other_uses,
+            ),
             Stmt::When { cond, children, .. } => {
-                record_uses(cond, &[], candidates, closure_uses);
-                count_stmt_uses(children, candidates, closure_uses, other_uses);
+                record_uses_weight(cond, &[], candidates, w, closure_uses);
+                count_stmt_uses(
+                    children,
+                    candidates,
+                    in_repeatable_closure,
+                    closure_uses,
+                    other_uses,
+                );
             }
             Stmt::If {
                 cond,
@@ -265,19 +320,84 @@ fn count_stmt_uses(
                 else_branch,
                 ..
             } => {
-                record_uses(cond, &[], candidates, other_uses);
-                count_stmt_uses(then_branch, candidates, closure_uses, other_uses);
-                count_stmt_uses(else_branch, candidates, closure_uses, other_uses);
+                let target = if in_repeatable_closure {
+                    &mut *closure_uses
+                } else {
+                    &mut *other_uses
+                };
+                record_uses_weight(cond, &[], candidates, w, target);
+                count_stmt_uses(
+                    then_branch,
+                    candidates,
+                    in_repeatable_closure,
+                    closure_uses,
+                    other_uses,
+                );
+                count_stmt_uses(
+                    else_branch,
+                    candidates,
+                    in_repeatable_closure,
+                    closure_uses,
+                    other_uses,
+                );
+            }
+            Stmt::ReactiveIf {
+                cond,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                record_uses_weight(cond, &[], candidates, 2, closure_uses);
+                count_stmt_uses(then_branch, candidates, true, closure_uses, other_uses);
+                count_stmt_uses(else_branch, candidates, true, closure_uses, other_uses);
+            }
+            Stmt::ReactiveMatch {
+                scrutinee, arms, ..
+            } => {
+                record_uses_weight(scrutinee, &[], candidates, 2, closure_uses);
+                for (_, body, _) in arms {
+                    count_stmt_uses(body, candidates, true, closure_uses, other_uses);
+                }
             }
             Stmt::For { iter, children, .. } => {
-                record_uses(iter, &[], candidates, other_uses);
-                count_stmt_uses(children, candidates, closure_uses, other_uses);
+                let target = if in_repeatable_closure {
+                    &mut *closure_uses
+                } else {
+                    &mut *other_uses
+                };
+                record_uses_weight(iter, &[], candidates, w, target);
+                count_stmt_uses(children, candidates, true, closure_uses, other_uses);
+            }
+            Stmt::ReactiveFor {
+                iter,
+                guard,
+                children,
+                empty,
+                ..
+            } => {
+                if let Some(g) = guard {
+                    record_uses_weight(g, &[], candidates, 2, closure_uses);
+                }
+                record_uses_weight(iter, &[], candidates, 2, closure_uses);
+                count_stmt_uses(children, candidates, true, closure_uses, other_uses);
+                count_stmt_uses(empty, candidates, true, closure_uses, other_uses);
             }
             Stmt::Slot { children, .. } => {
-                count_stmt_uses(children, candidates, closure_uses, other_uses);
+                count_stmt_uses(
+                    children,
+                    candidates,
+                    in_repeatable_closure,
+                    closure_uses,
+                    other_uses,
+                );
             }
             Stmt::ViewExpr { code, .. } | Stmt::ChildrenExpr { code, .. } => {
-                record_uses(code, &[], candidates, other_uses);
+                let target = if in_repeatable_closure {
+                    &mut *closure_uses
+                } else {
+                    &mut *other_uses
+                };
+                record_uses_weight(code, &[], candidates, w, target);
             }
         }
     }
@@ -286,26 +406,52 @@ fn count_stmt_uses(
 fn count_element_uses(
     elem: &ElementNode,
     candidates: &HashSet<String>,
+    in_repeatable_closure: bool,
     closure_uses: &mut HashMap<String, usize>,
     other_uses: &mut HashMap<String, usize>,
 ) {
+    let w = if in_repeatable_closure { 2 } else { 1 };
+    let static_target_is_closure = in_repeatable_closure;
     for arg in &elem.pos_args {
         match arg {
-            ArgExpr::Static(val) => record_value_uses(val, candidates, other_uses),
-            ArgExpr::Reactive(expr) => record_uses(expr, &[], candidates, closure_uses),
+            ArgExpr::Static(val) => {
+                let target = if static_target_is_closure {
+                    &mut *closure_uses
+                } else {
+                    &mut *other_uses
+                };
+                record_value_uses(val, candidates, w, target);
+            }
+            ArgExpr::Reactive(expr) => record_uses_weight(expr, &[], candidates, w, closure_uses),
         }
     }
     for prop in &elem.props {
         match &prop.kind {
-            PropKind::Static(val) => record_value_uses(val, candidates, other_uses),
-            PropKind::Reactive(expr) => record_uses(expr, &[], candidates, closure_uses),
+            PropKind::Static(val) => {
+                // `bind = sig` generates TWO closures (read + write), so count as closure use!
+                let is_bind = prop.name == "bind";
+                let target = if static_target_is_closure || is_bind {
+                    &mut *closure_uses
+                } else {
+                    &mut *other_uses
+                };
+                let prop_w = if is_bind { 2 } else { w };
+                record_value_uses(val, candidates, prop_w, target);
+            }
+            PropKind::Reactive(expr) => record_uses_weight(expr, &[], candidates, w, closure_uses),
             PropKind::EventShort { params, body } => {
                 let sh: Vec<&str> = params.iter().map(String::as_str).collect();
-                record_uses(body, &sh, candidates, closure_uses);
+                record_uses_weight(body, &sh, candidates, w, closure_uses);
             }
         }
     }
-    count_stmt_uses(&elem.children, candidates, closure_uses, other_uses);
+    count_stmt_uses(
+        &elem.children,
+        candidates,
+        in_repeatable_closure,
+        closure_uses,
+        other_uses,
+    );
 }
 
 const RUST_KEYWORDS: &[&str] = &[
@@ -325,7 +471,9 @@ pub(super) fn collect_free_idents(expr: &str, shadowed: &[&str]) -> HashSet<Stri
     let mut i = 0_usize;
     let mut prev_sig: Option<u8> = None;
     let mut prev_was_double_colon = false;
+    let mut prev_was_move = false;
     let mut expect_let_ident = false;
+    let mut pending_let_shadow: Vec<String> = Vec::new();
     let mut last_ident_was_format_macro = false;
 
     while i < bytes.len() {
@@ -411,14 +559,15 @@ pub(super) fn collect_free_idents(expr: &str, shadowed: &[&str]) -> HashSet<Stri
             i += 2;
             continue;
         }
-        // Inner closure parameter list `|a, b|` (single `|`, not `||`)
+        // Inner closure parameter list `|a, b|` or `move |a, b|` (single `|`, not `||`)
         if b == b'|'
             && bytes.get(i + 1) != Some(&b'|')
             && prev_sig != Some(b'|')
-            && matches!(
-                prev_sig,
-                None | Some(b'(' | b',' | b'=' | b'{' | b';' | b' ' | b'&')
-            )
+            && (prev_was_move
+                || matches!(
+                    prev_sig,
+                    None | Some(b'(' | b',' | b'=' | b'{' | b';' | b' ' | b'&')
+                ))
             && let Some((end, params)) = try_parse_closure_params(expr, i)
         {
             for p in params {
@@ -427,6 +576,7 @@ pub(super) fn collect_free_idents(expr: &str, shadowed: &[&str]) -> HashSet<Stri
             i = end;
             prev_sig = Some(b'|');
             prev_was_double_colon = false;
+            prev_was_move = false;
             continue;
         }
         // Identifier
@@ -443,6 +593,7 @@ pub(super) fn collect_free_idents(expr: &str, shadowed: &[&str]) -> HashSet<Stri
                     matches!(word, "format" | "format_args" | "write" | "writeln");
                 prev_sig = Some(b'!');
                 prev_was_double_colon = false;
+                prev_was_move = false;
                 i += 1;
                 continue;
             }
@@ -450,18 +601,24 @@ pub(super) fn collect_free_idents(expr: &str, shadowed: &[&str]) -> HashSet<Stri
                 expect_let_ident = true;
                 prev_sig = Some(b'w');
                 prev_was_double_colon = false;
+                prev_was_move = false;
                 continue;
             }
             if expect_let_ident {
-                if word == "mut" || word == "ref" {
-                    continue;
-                }
-                expect_let_ident = false;
-                if word != "_" {
-                    local_shadow.insert(word.to_owned());
+                let is_path_head = bytes.get(i) == Some(&b':') && bytes.get(i + 1) == Some(&b':');
+                let is_variant = word.chars().next().is_some_and(|c| c.is_ascii_uppercase());
+                if !matches!(word, "mut" | "ref" | "_")
+                    && !is_path_head
+                    && !prev_was_double_colon
+                    && !is_variant
+                {
+                    // Defer shadowing until after the initializer (`;` or `{`) so `let x = clone(&x);`
+                    // still records the outer `x` on the RHS!
+                    pending_let_shadow.push(word.to_owned());
                 }
                 prev_sig = Some(b'w');
                 prev_was_double_colon = false;
+                prev_was_move = false;
                 continue;
             }
 
@@ -489,17 +646,23 @@ pub(super) fn collect_free_idents(expr: &str, shadowed: &[&str]) -> HashSet<Stri
 
             prev_sig = Some(b'w');
             prev_was_double_colon = false;
+            prev_was_move = word == "move";
             continue;
         }
-        // Reset `expect_let_ident` if `let` was followed by pattern punctuation like `let (a, b)`
-        if expect_let_ident && !matches!(b, b'&' | b'*') {
+        // Reset `expect_let_ident` once the `=` or `;` after a `let <pat>` pattern is reached,
+        // and activate deferred shadowing at `;` (end of `let x = rhs;`) or `{` (`if let Some(x) = e {`).
+        if expect_let_ident && matches!(b, b'=' | b';') {
             expect_let_ident = false;
+        }
+        if !pending_let_shadow.is_empty() && matches!(b, b';' | b'{') {
+            local_shadow.extend(pending_let_shadow.drain(..));
         }
         if b != b'(' {
             last_ident_was_format_macro = false;
         }
         prev_sig = Some(b);
         prev_was_double_colon = false;
+        prev_was_move = false;
         i += 1;
     }
 
@@ -533,7 +696,7 @@ fn scan_format_placeholders(fmt_lit: &str, shadowed: &HashSet<String>, out: &mut
     }
 }
 
-fn skip_raw_string(bytes: &[u8], start: usize) -> Option<usize> {
+pub(super) fn skip_raw_string(bytes: &[u8], start: usize) -> Option<usize> {
     let mut i = start + 1;
     let mut hashes = 0_usize;
     while i < bytes.len() && bytes[i] == b'#' {
@@ -562,7 +725,7 @@ fn skip_raw_string(bytes: &[u8], start: usize) -> Option<usize> {
     Some(bytes.len())
 }
 
-fn skip_char_literal(bytes: &[u8], start: usize) -> Option<usize> {
+pub(super) fn skip_char_literal(bytes: &[u8], start: usize) -> Option<usize> {
     let b1 = *bytes.get(start + 1)?;
     if b1 == b'\\' {
         let mut i = start + 2;
@@ -583,7 +746,10 @@ fn skip_char_literal(bytes: &[u8], start: usize) -> Option<usize> {
     }
 }
 
-fn try_parse_closure_params(expr: &str, open_pipe: usize) -> Option<(usize, Vec<String>)> {
+pub(super) fn try_parse_closure_params(
+    expr: &str,
+    open_pipe: usize,
+) -> Option<(usize, Vec<String>)> {
     let bytes = expr.as_bytes();
     let mut i = open_pipe + 1;
     while i < bytes.len() {

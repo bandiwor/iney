@@ -1,10 +1,11 @@
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::rc::Rc;
 
 use iney_math::{Color, Point, Transform2D};
 use iney_platform::CursorShape;
 use iney_reactive::{
-    ReadSignal, Signal, create_effect, create_scope, current_scope, untrack, with_scope,
+    Memo, ReadSignal, Signal, create_effect, create_scope, current_scope, untrack, with_scope,
 };
 use iney_render::Brush;
 use iney_text::{RichText, RichTextPalette};
@@ -13,6 +14,99 @@ use super::View;
 use crate::NodeId;
 use crate::scene::{ImageFrame, NodeContent, NodePatch};
 use crate::style::{Length, OverlayKind, Style};
+
+/// Zero-cost compile-time coercion trait used by `iney-dsl` reactive bindings (`visible = @sig`,
+/// `bg = @color_sig`, `text(@msg_sig)`) so expressions can evaluate directly to `T` OR to a
+/// `Signal<T>` / `ReadSignal<T>` / `Memo<T>` without writing `.get()`.
+pub trait IntoReactive<T> {
+    fn resolve_reactive(self) -> T;
+}
+
+macro_rules! impl_into_reactive_direct {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl IntoReactive<$ty> for $ty {
+                #[inline]
+                fn resolve_reactive(self) -> $ty {
+                    self
+                }
+            }
+
+            impl IntoReactive<$ty> for Signal<$ty> {
+                #[inline]
+                fn resolve_reactive(self) -> $ty {
+                    self.get()
+                }
+            }
+
+            impl IntoReactive<$ty> for ReadSignal<$ty> {
+                #[inline]
+                fn resolve_reactive(self) -> $ty {
+                    self.get()
+                }
+            }
+
+            impl IntoReactive<$ty> for Memo<$ty> {
+                #[inline]
+                fn resolve_reactive(self) -> $ty {
+                    self.get()
+                }
+            }
+        )+
+    };
+}
+
+impl_into_reactive_direct!(bool, f32, Color, Length, CursorShape, Transform2D, String);
+
+impl IntoReactive<String> for &str {
+    #[inline]
+    fn resolve_reactive(self) -> String {
+        self.to_owned()
+    }
+}
+
+impl IntoReactive<String> for Cow<'_, str> {
+    #[inline]
+    fn resolve_reactive(self) -> String {
+        self.into_owned()
+    }
+}
+
+macro_rules! impl_into_reactive_display_signal {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl IntoReactive<String> for $ty {
+                #[inline]
+                fn resolve_reactive(self) -> String {
+                    self.to_string()
+                }
+            }
+
+            impl IntoReactive<String> for Signal<$ty> {
+                #[inline]
+                fn resolve_reactive(self) -> String {
+                    self.get().to_string()
+                }
+            }
+
+            impl IntoReactive<String> for ReadSignal<$ty> {
+                #[inline]
+                fn resolve_reactive(self) -> String {
+                    self.get().to_string()
+                }
+            }
+
+            impl IntoReactive<String> for Memo<$ty> {
+                #[inline]
+                fn resolve_reactive(self) -> String {
+                    self.get().to_string()
+                }
+            }
+        )+
+    };
+}
+
+impl_into_reactive_display_signal!(usize, isize, u32, u64, i32, i64, f32, f64);
 
 impl View {
     /// Statically sets whether this node is visible. When `false`, even subsequent
@@ -457,6 +551,61 @@ impl View {
         self.post_mount.push(Box::new(move |id, patches| {
             let owner_scope = current_scope();
             create_effect(move || {
+                let value = deps();
+                let (child_scope, views) =
+                    with_scope(owner_scope, || create_scope(|_| untrack(|| render(value))));
+                patches.push(NodePatch::ReplaceChildren(id, child_scope, views));
+            });
+        }));
+        self
+    }
+
+    /// Like [`Self::bind_children`], but skips rebuilding children whenever `deps()` returns a
+    /// value equal (`PartialEq`) to the previously rendered value.
+    pub fn bind_children_eq<T: PartialEq + Clone + 'static>(
+        mut self,
+        deps: impl Fn() -> T + 'static,
+        render: impl Fn(T) -> Vec<Self> + 'static,
+    ) -> Self {
+        self.post_mount.push(Box::new(move |id, patches| {
+            let owner_scope = current_scope();
+            let mut prev: Option<T> = None;
+            create_effect(move || {
+                let value = deps();
+                if prev.as_ref() == Some(&value) {
+                    return;
+                }
+                prev = Some(value.clone());
+                let (child_scope, views) =
+                    with_scope(owner_scope, || create_scope(|_| untrack(|| render(value))));
+                patches.push(NodePatch::ReplaceChildren(id, child_scope, views));
+            });
+        }));
+        self
+    }
+
+    /// Lazily guarded version of [`Self::bind_children`]: while `guard()` returns `false`, `deps()`
+    /// is never evaluated or subscribed to (zero wasted work for hidden panels/tabs), and children
+    /// are cleared once on `true -> false` without pushing redundant empty replacements.
+    pub fn bind_children_when<T: 'static>(
+        mut self,
+        guard: impl Fn() -> bool + 'static,
+        deps: impl Fn() -> T + 'static,
+        render: impl Fn(T) -> Vec<Self> + 'static,
+    ) -> Self {
+        self.post_mount.push(Box::new(move |id, patches| {
+            let owner_scope = current_scope();
+            let mut cleared = false;
+            create_effect(move || {
+                if !guard() {
+                    if !cleared {
+                        cleared = true;
+                        let (child_scope, ()) = with_scope(owner_scope, || create_scope(|_| {}));
+                        patches.push(NodePatch::ReplaceChildren(id, child_scope, Vec::new()));
+                    }
+                    return;
+                }
+                cleared = false;
                 let value = deps();
                 let (child_scope, views) =
                     with_scope(owner_scope, || create_scope(|_| untrack(|| render(value))));

@@ -7,7 +7,7 @@ use std::rc::Rc;
 use iney::platform::ImeEvent;
 use iney::prelude::*;
 #[cfg(target_os = "linux")]
-use iney::text::{RichTextPalette, TextWrap};
+use iney::text::RichTextPalette;
 
 #[cfg(target_os = "linux")]
 use super::vt::TermPalette;
@@ -33,20 +33,11 @@ pub fn build_terminal_pane(theme: Theme, ws: &Workspace) -> View {
 
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = bottom_open;
-        row()
-            .w_full()
-            .flex_grow(1.0)
-            .min_h(0.0)
-            .p(16.0)
-            .align_center()
-            .justify_center()
-            .visible_when(move || tab_sig.get() == BottomTab::Terminal)
-            .child(
-                text_reactive(|| t("panel.terminal_linux_only"))
-                    .font_size(12.5)
-                    .bind_text_color(move || theme.get().text_muted),
-            )
+        let _ = (theme, bottom_open);
+        ui! {
+            row(w = 100%, grow, min_h = 0px, p = 16px, center, visible = @tab_sig.get() == BottomTab::Terminal)
+                text(@t("panel.terminal_linux_only"), size = 12.5px, muted)
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -54,7 +45,6 @@ pub fn build_terminal_pane(theme: Theme, ws: &Workspace) -> View {
 }
 
 #[cfg(target_os = "linux")]
-#[allow(clippy::too_many_lines)]
 fn build_linux_terminal_pane(
     theme: Theme,
     ws: &Workspace,
@@ -69,93 +59,15 @@ fn build_linux_terminal_pane(
         let mgr_lazy = mgr.clone();
         create_effect(move || {
             if bottom_open.get() && tab_sig.get() == BottomTab::Terminal {
-                let cwd = root_dir.get_untracked();
+                let cwd = root_dir.peek();
                 let tab = mgr_lazy.ensure_tab(cwd.as_deref());
                 tab.focus.focus();
             }
         });
     }
 
-    // 1. Mini terminal tab strip (`[ >_ zsh × ] [ >_ bash × ]   +  Clear`).
-    let mgr_strip = mgr.clone();
-    let mgr_new = mgr.clone();
-    let mgr_clear = mgr.clone();
-    let active_sig = mgr.active_id;
-    let ver_sig = mgr.tabs_version;
-
-    let tabs_strip = row()
-        .w_full()
-        .h(29.0)
-        .px(8.0)
-        .gap(6.0)
-        .align_center()
-        .justify_between()
-        .bind_bg(move || theme.get().bg.mix_oklab(theme.get().surface, 0.45))
-        .child(
-            row()
-                .flex_grow(1.0)
-                .min_w(0.0)
-                .h_full()
-                .gap(4.0)
-                .align_center()
-                .clip()
-                .bind_children(
-                    move || {
-                        if !bottom_open.get() || tab_sig.get() != BottomTab::Terminal {
-                            return None;
-                        }
-                        Some((ver_sig.get(), active_sig.get()))
-                    },
-                    move |state| {
-                        let Some((_, active_id)) = state else {
-                            return Vec::new();
-                        };
-                        mgr_strip
-                            .tabs_snapshot()
-                            .into_iter()
-                            .enumerate()
-                            .map(|(idx, term_tab)| {
-                                build_terminal_tab_pill(
-                                    theme,
-                                    &mgr_strip,
-                                    &term_tab,
-                                    idx + 1,
-                                    active_id,
-                                )
-                            })
-                            .collect()
-                    },
-                ),
-        )
-        .child(
-            row()
-                .gap(2.0)
-                .align_center()
-                .child(with_tooltip_reactive(
-                    theme,
-                    tool_button(theme, Icon::Plus, "New terminal", move || {
-                        let cwd = root_dir.get_untracked();
-                        let _ = mgr_new.new_tab(cwd.as_deref());
-                    }),
-                    || t("panel.terminal_new"),
-                    TooltipConfig::new().top(),
-                ))
-                .child(with_tooltip_reactive(
-                    theme,
-                    tool_button(theme, Icon::Refresh, "Clear terminal", move || {
-                        if let Some(tab) = mgr_clear.active_tab() {
-                            tab.clear();
-                            tab.focus.focus();
-                        }
-                    }),
-                    || t("panel.terminal_clear"),
-                    TooltipConfig::new().top(),
-                )),
-        );
-
-    // 2. Active terminal interactive viewport (dynamic per active tab id).
     let mgr_vp = mgr.clone();
-    let mgr_empty_new = mgr;
+    let active_sig = mgr.active_id;
     let viewport_slot = dynamic_view(
         move || {
             if !bottom_open.get() || tab_sig.get() != BottomTab::Terminal {
@@ -167,28 +79,15 @@ fn build_linux_terminal_pane(
             let Some(tab) =
                 active_id.and_then(|id| mgr_vp.tabs_snapshot().into_iter().find(|t| t.id == id))
             else {
-                let mgr_btn = mgr_empty_new.clone();
-                return row()
-                    .w_full()
-                    .flex_grow(1.0)
-                    .min_h(0.0)
-                    .align_center()
-                    .justify_center()
-                    .gap(10.0)
-                    .bind_bg(move || theme.get().bg)
-                    .child(
+                let mgr_btn = mgr_vp.clone();
+                return ui! {
+                    row(w = 100%, grow, min_h = 0px, center, gap = 10px, bg = $bg)
                         button(
-                            theme,
-                            t("panel.terminal_new"),
-                            ButtonVariant::Secondary,
-                            ButtonSize::Sm,
-                            move || {
-                                let cwd = root_dir.get_untracked();
-                                let _ = mgr_btn.new_tab(cwd.as_deref());
-                            },
+                            @t("panel.terminal_new"), variant = secondary, size = sm,
+                            aria_label = "New terminal tab",
+                            @click = { let _ = mgr_btn.new_tab(root_dir.get().as_deref()); },
                         )
-                        .aria_label("New terminal tab"),
-                    );
+                };
             };
             build_terminal_viewport(theme, &mgr_vp, tab)
         },
@@ -198,24 +97,46 @@ fn build_linux_terminal_pane(
     .min_h(0.0)
     .clip();
 
-    col()
-        .w_full()
-        .flex_grow(1.0)
-        .min_h(0.0)
-        .visible_when(move || tab_sig.get() == BottomTab::Terminal)
-        .child(tabs_strip)
-        .child(
-            row()
-                .w_full()
-                .h(1.0)
-                .bind_bg(move || theme.get().border_subtle.with_alpha(0.65)),
-        )
-        .child(viewport_slot)
+    ui! {
+        let mgr = mgr.clone()
+        signal tab = tab_sig
+        signal open = bottom_open
+        signal active_id = mgr.active_id
+        signal tabs_ver = mgr.tabs_version
+
+        col(w = 100%, grow, min_h = 0px, visible = @tab == BottomTab::Terminal)
+            row(
+                w = 100%, h = 29px, px = 8px, gap = 6px, align = center, justify = between,
+                bg = @$bg.mix_oklab($surface, 0.45),
+            )
+                row(grow, min_w = 0px, h = 100%, gap = 4px, align = center, clip)
+                    @for (idx, term_tab, cur_active) in {
+                        let _ = tabs_ver;
+                        let act = active_id;
+                        mgr.tabs_snapshot().into_iter().enumerate().map(move |(i, t)| (i, t, act))
+                    } when open && tab == BottomTab::Terminal
+                        @view build_terminal_tab_pill(&mgr, &term_tab, idx + 1, cur_active)
+                row(gap = 2px, align = center)
+                    tool_button(
+                        Plus, aria_label = "New terminal",
+                        tooltip = @t("panel.terminal_new"), tooltip_placement = top,
+                        @click = { let _ = mgr.new_tab(root_dir.get().as_deref()); },
+                    )
+                    tool_button(
+                        Refresh, aria_label = "Clear terminal",
+                        tooltip = @t("panel.terminal_clear"), tooltip_placement = top,
+                        @click = if let Some(t) = mgr.active_tab() {
+                            t.clear();
+                            t.focus.focus();
+                        },
+                    )
+            hairline(alpha = 0.65)
+            @view viewport_slot
+    }
 }
 
 #[cfg(target_os = "linux")]
 fn build_terminal_tab_pill(
-    theme: Theme,
     mgr: &TerminalManager,
     tab: &Rc<TerminalTab>,
     ordinal: usize,
@@ -223,241 +144,133 @@ fn build_terminal_tab_pill(
 ) -> View {
     let tab_id = tab.id;
     let is_active = active_id == Some(tab_id);
-    let mgr_sel = mgr.clone();
-    let mgr_close = mgr.clone();
-    let tab_title = Rc::clone(tab);
     let rev_sig = tab.revision;
     let exited_sig = tab.exited;
 
-    row()
-        .h(23.0)
-        .max_w(188.0)
-        .padding(Edges::new(0.0, 4.0, 0.0, 7.0))
-        .gap(5.0)
-        .rounded(6.0)
-        .align_center()
-        .clip()
-        .cursor(CursorShape::Pointer)
-        .role(Role::Tab)
-        .aria_label(format!("Terminal {ordinal}"))
-        .bind_bg(move || {
-            let t = theme.get();
-            if is_active {
-                t.surface_elevated
-            } else {
-                Color::TRANSPARENT
-            }
-        })
-        .bind_hover_bg(move || theme.get().surface_hover)
-        .bind_border(1.0, move || {
-            let t = theme.get();
-            if is_active {
-                t.border_subtle
-            } else {
-                Color::TRANSPARENT
-            }
-        })
-        .on_click(move || mgr_sel.select_tab(tab_id))
-        .child(icon_colored(Icon::Terminal, 12.5, move || {
-            let t = theme.get();
-            if exited_sig.get() {
-                t.text_muted.with_alpha(0.55)
-            } else if is_active {
-                t.accent
-            } else {
-                t.text_muted
-            }
-        }))
-        .child(
-            row()
-                .max_w(130.0)
-                .min_w(0.0)
-                .h_full()
-                .align_center()
-                .clip()
-                .child(
-                    text_reactive(move || {
-                        let _ = rev_sig.get();
-                        let title = tab_title.display_title();
-                        if exited_sig.get() {
-                            format!("{title} (exited)")
-                        } else {
-                            format!("{ordinal}: {title}")
-                        }
-                    })
-                    .font_size(11.5)
-                    .font_weight(if is_active { 600 } else { 480 })
-                    .text_wrap(TextWrap::Ellipsis)
-                    .trim_text_box()
-                    .bind_text_color(move || {
-                        let t = theme.get();
-                        if is_active { t.text } else { t.text_muted }
-                    }),
-                ),
+    ui! {
+        let mgr = mgr.clone()
+        let tab = Rc::clone(tab)
+        signal exited = exited_sig
+        signal rev = rev_sig
+
+        row(
+            h = 23px, max_w = 188px, padding = (0px, 4px, 0px, 7px), gap = 5px,
+            rounded = 6px, align = center, clip, cursor = pointer, role = tab,
+            aria_label = format!("Terminal {ordinal}"),
+            bg = @if is_active { $surface_elevated } else { transparent },
+            hover_bg = $surface_hover,
+            border = @(1px, if is_active { $border_subtle } else { transparent }),
+            @click = mgr.select_tab(tab_id),
         )
-        .child(
-            row()
-                .w(16.0)
-                .h(16.0)
-                .rounded(4.0)
-                .align_center()
-                .justify_center()
-                .cursor(CursorShape::Pointer)
-                .role(Role::Button)
-                .aria_label(format!("Close terminal {ordinal}"))
-                .bind_hover_bg(move || theme.get().surface_active)
-                .on_click(move || mgr_close.close_tab(tab_id))
-                .child(icon_muted(theme, Icon::Close, 10.0)),
-        )
+            icon(
+                Terminal, size = 12.5px,
+                color = @if exited { $text_muted.with_alpha(0.55) } else if is_active { $accent } else { $text_muted },
+            )
+            row(max_w = 130px, min_w = 0px, h = 100%, align = center, clip)
+                text(
+                    @{
+                        let _ = rev;
+                        let title = tab.display_title();
+                        if exited { format!("{title} (exited)") } else { format!("{ordinal}: {title}") }
+                    },
+                    size = 11.5px, weight = if is_active { 600_u16 } else { 480_u16 },
+                    ellipsis, trim,
+                    color = @if is_active { $text } else { $text_muted },
+                )
+            pressable(
+                size = 16px, rounded = 4px, center,
+                aria_label = format!("Close terminal {ordinal}"),
+                hover_bg = $surface_active,
+                @click = mgr.close_tab(tab_id),
+            )
+                icon(Close, size = 10px, muted)
+    }
 }
 
 #[cfg(target_os = "linux")]
 fn build_terminal_viewport(theme: Theme, mgr: &TerminalManager, tab: Rc<TerminalTab>) -> View {
-    let focused_sig = create_signal(true);
     let rev_sig = tab.revision;
     let err_sig = tab.error;
+    let focus_handle = tab.focus;
 
-    let mgr_resize = mgr.clone();
+    ui! {
+        let mgr = mgr.clone()
+        let tab = tab
+        state focused = true
+        signal rev = rev_sig
+        signal err = err_sig
 
-    let tab_rows = Rc::clone(&tab);
-    let tab_key = Rc::clone(&tab);
-    let tab_paste = Rc::clone(&tab);
-    let tab_ime = Rc::clone(&tab);
-    let tab_wheel = Rc::clone(&tab);
-    let tab_resize = Rc::clone(&tab);
-    let tab_click = Rc::clone(&tab);
-    let tab_scroll_badge = Rc::clone(&tab);
-
-    let rows_col = col()
-        .w_full()
-        .h_full()
-        .padding(Edges::new(TERM_PAD_Y, TERM_PAD_X, TERM_PAD_Y, TERM_PAD_X))
-        .gap(0.0)
-        .clip()
-        .bind_children(
-            move || {
-                let t = theme.get();
-                (rev_sig.get(), focused_sig.get(), t.scheme, t.high_contrast)
+        stack(
+            w = 100%, grow, min_h = 0px, clip,
+            cursor = text, role = text_input, aria_label = "Integrated terminal",
+            focus_handle = focus_handle,
+            bg = $bg, focus_ring = $focus_ring,
+            @focus(_) = focused = true,
+            @blur = focused = false,
+            @pointer_event(_) = tab.focus.focus(),
+            @key_event(ev, kctx) = tab.handle_key_event(ev, kctx),
+            @paste(txt) = tab.handle_paste(txt),
+            @ime(ev) = if let ImeEvent::Commit(committed) = ev && !committed.is_empty() {
+                tab.write_bytes(committed.as_bytes());
             },
-            move |(_, is_focused, _, _)| {
-                let t = theme.get_untracked();
-                let palette = TermPalette::for_theme(&t);
-                let rich_pal = RichTextPalette {
-                    text: palette.default_fg,
-                    selection: t.accent.with_alpha(0.32),
-                    ..RichTextPalette::default()
-                };
-                let rows = tab_rows
-                    .screen
-                    .lock()
-                    .map(|scr| scr.render_rich_rows(&palette, is_focused))
-                    .unwrap_or_default();
-
-                rows.into_iter()
-                    .map(|rt| {
-                        row().w_full().h(TERM_LINE_H).align_center().clip().child(
-                            rich_text(rt)
-                                .non_selectable()
-                                .rich_palette(rich_pal)
-                                .font_family("monospace")
-                                .font_size(TERM_FONT_SIZE)
-                                .line_height(1.25)
-                                .text_wrap(TextWrap::NoWrap)
-                                .trim_text_box(),
-                        )
-                    })
-                    .collect()
+            @wheel(ev) = {
+                if ev.delta_y.abs() <= 0.01 {
+                    return false;
+                }
+                tab.scroll_wheel(if ev.delta_y < 0.0 { 3_isize } else { -3_isize });
+                true
             },
-        );
-
-    let scroll_indicator = row()
-        .padding(Edges::new(3.0, 8.0, 3.0, 8.0))
-        .rounded(6.0)
-        .align_center()
-        .visible_when(move || {
-            let _ = rev_sig.get();
-            tab_scroll_badge
-                .screen
-                .lock()
-                .is_ok_and(|scr| scr.scroll_offset() > 0)
-        })
-        .bind_bg(move || theme.get().surface_elevated.with_alpha(0.92))
-        .bind_border(1.0, move || theme.get().border_subtle)
-        .child(
-            text_reactive(move || {
-                let _ = rev_sig.get();
-                let off = tab.screen.lock().map_or(0, |scr| scr.scroll_offset());
-                format!("↑ {off}")
-            })
-            .font_size(11.0)
-            .font_family("monospace")
-            .trim_text_box()
-            .bind_text_color(move || theme.get().accent),
-        );
-
-    let error_banner = row()
-        .w_full()
-        .px(12.0)
-        .py(8.0)
-        .visible_when(move || err_sig.get().is_some())
-        .child(
-            text_reactive(move || err_sig.get().unwrap_or_default())
-                .font_size(12.0)
-                .font_family("monospace")
-                .bind_text_color(move || theme.get().danger),
-        );
-
-    stack()
-        .w_full()
-        .flex_grow(1.0)
-        .min_h(0.0)
-        .cursor(CursorShape::Text)
-        .role(Role::TextInput)
-        .aria_label("Integrated terminal")
-        .focus_handle(tab_click.focus)
-        .bind_bg(move || theme.get().bg)
-        .bind_focus_ring(move || theme.get().focus_ring)
-        .clip()
-        .on_focus(move |_| focused_sig.set(true))
-        .on_blur(move || focused_sig.set(false))
-        .on_pointer_event(move |_| {
-            tab_click.focus.focus();
-        })
-        .on_key_event(move |ev, kctx| tab_key.handle_key_event(ev, kctx))
-        .on_paste(move |txt| tab_paste.handle_paste(txt))
-        .on_ime(move |ev| {
-            if let ImeEvent::Commit(committed) = ev
-                && !committed.is_empty()
-            {
-                tab_ime.write_bytes(committed.as_bytes());
-            }
-        })
-        .on_wheel_event(move |ev: WheelEvent| {
-            if ev.delta_y.abs() <= 0.01 {
-                return false;
-            }
-            let lines = if ev.delta_y < 0.0 { 3_isize } else { -3_isize };
-            tab_wheel.scroll_wheel(lines);
-            true
-        })
-        .on_layout_size(move |sz| {
-            let inner_w = (sz.width - TERM_PAD_X * 2.0).max(TERM_CHAR_W * 10.0);
-            let inner_h = (sz.height - TERM_PAD_Y * 2.0).max(TERM_LINE_H * 4.0);
-            let cols = (inner_w / TERM_CHAR_W).floor() as usize;
-            let rows = (inner_h / TERM_LINE_H).floor() as usize;
-            mgr_resize.record_viewport_size(cols, rows);
-            tab_resize.resize(cols, rows);
-        })
-        .child(rows_col)
-        .child(error_banner)
-        .child(
-            row()
-                .w_full()
-                .h_full()
-                .p(8.0)
-                .align(Align::Start)
-                .justify(Justify::End)
-                .inert(true)
-                .child(scroll_indicator),
+            @layout_size(sz) = {
+                let inner_w = (sz.width - TERM_PAD_X * 2.0).max(TERM_CHAR_W * 10.0);
+                let inner_h = (sz.height - TERM_PAD_Y * 2.0).max(TERM_LINE_H * 4.0);
+                let cols = (inner_w / TERM_CHAR_W).floor() as usize;
+                let rows = (inner_h / TERM_LINE_H).floor() as usize;
+                mgr.record_viewport_size(cols, rows);
+                tab.resize(cols, rows);
+            },
         )
+            col(full, padding = (TERM_PAD_Y, TERM_PAD_X, TERM_PAD_Y, TERM_PAD_X), gap = 0px, clip)
+                @for (rt, rich_pal) in {
+                    let _ = rev;
+                    let is_focused = focused;
+                    let t = theme.get();
+                    let palette = TermPalette::for_theme(&t);
+                    let rich_pal = RichTextPalette {
+                        text: palette.default_fg,
+                        selection: t.accent.with_alpha(0.32),
+                        ..RichTextPalette::default()
+                    };
+                    tab.screen
+                        .lock()
+                        .map(|scr| scr.render_rich_rows(&palette, is_focused))
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(move |rt| (rt, rich_pal))
+                }
+                    row(w = 100%, h = TERM_LINE_H, align = center, clip)
+                        rich_text(
+                            rt, palette = rich_pal,
+                            non_selectable, mono, size = TERM_FONT_SIZE,
+                            line_height = 1.25, nowrap, trim,
+                        )
+            row(w = 100%, px = 12px, py = 8px, visible = @err.is_some())
+                text(@err.unwrap_or_default(), size = 12px, mono, color = $danger)
+            row(full, p = 8px, align = start, justify = end, inert)
+                row(
+                    padding = (3px, 8px), rounded = 6px, align = center,
+                    visible = @{
+                        let _ = rev;
+                        tab.screen.lock().is_ok_and(|scr| scr.scroll_offset() > 0)
+                    },
+                    bg = $surface_elevated.with_alpha(0.92),
+                    border = (1px, $border_subtle),
+                )
+                    text(
+                        @{
+                            let _ = rev;
+                            format!("↑ {}", tab.screen.lock().map_or(0, |scr| scr.scroll_offset()))
+                        },
+                        size = 11px, mono, trim, color = $accent,
+                    )
+    }
 }

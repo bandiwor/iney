@@ -17,6 +17,7 @@ use crate::NodeId;
 use crate::scene::{NodeContent, NodePatch, NodeRare, PatchQueue, Scene, Semantics};
 use crate::style::{DisplayMode, Style};
 
+pub use bindings::IntoReactive;
 pub use constructors::{
     canvas, col, grid, image_canvas, modal_dialog, popover, rich_text, row, scroll_x, scroll_y,
     stack, text, text_input, text_reactive, virtual_list,
@@ -277,4 +278,13 @@ pub fn dynamic_view<T: 'static>(
     render: impl Fn(T) -> View + 'static,
 ) -> View {
     col().bind_children(deps, move |v| vec![render(v)])
+}
+
+/// Like [`dynamic_view`], but skips rebuilding the subtree whenever `deps()` returns a value equal
+/// (`PartialEq`) to the previously rendered value (ideal for reactive `@if` / `@match` branches).
+pub fn dynamic_view_eq<T: PartialEq + Clone + 'static>(
+    deps: impl Fn() -> T + 'static,
+    render: impl Fn(T) -> View + 'static,
+) -> View {
+    col().bind_children_eq(deps, move |v| vec![render(v)])
 }

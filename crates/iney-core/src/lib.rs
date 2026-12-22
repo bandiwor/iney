@@ -29,9 +29,9 @@ pub use app::{
     App, HeadlessApp, PerfTelemetry, WindowHandle, WindowManager, WindowOpenRequest, current_rss_mb,
 };
 pub use builder::{
-    Component, FocusHandle, View, canvas, col, context_provider, dynamic_view, grid, image_canvas,
-    modal_dialog, popover, render_component, rich_text, row, scoped_view, scroll_x, scroll_y,
-    stack, text, text_input, text_reactive, virtual_list,
+    Component, FocusHandle, IntoReactive, View, canvas, col, context_provider, dynamic_view,
+    dynamic_view_eq, grid, image_canvas, modal_dialog, popover, render_component, rich_text, row,
+    scoped_view, scroll_x, scroll_y, stack, text, text_input, text_reactive, virtual_list,
 };
 #[cfg(feature = "devtools")]
 pub use devtools::{FrameTimingRing, InspectorNodeSummary, SceneInspection, devtools_overlay};

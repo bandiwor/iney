@@ -72,6 +72,29 @@ pub enum Stmt {
         children: Vec<Self>,
         span: SpanInfo,
     },
+    /// Reactive list binding: `@for <pat> in <iter> [when <guard>]` + optional `empty` fallback.
+    ReactiveFor {
+        pat: String,
+        iter: String,
+        guard: Option<String>,
+        children: Vec<Self>,
+        empty: Vec<Self>,
+        span: SpanInfo,
+    },
+    /// Reactive conditional subtree (`@if <cond>` / `else if` / `else`, including `@if let`).
+    ReactiveIf {
+        cond: String,
+        is_if_let: bool,
+        then_branch: Vec<Self>,
+        else_branch: Vec<Self>,
+        span: SpanInfo,
+    },
+    /// Reactive pattern-matched subtree (`@match <expr>` with indented `Pat =>` arms).
+    ReactiveMatch {
+        scrutinee: String,
+        arms: Vec<(String, Vec<Self>, SpanInfo)>,
+        span: SpanInfo,
+    },
     /// Named child slot passed to a custom component: `slot <name>`.
     Slot {
         name: String,
@@ -84,6 +107,31 @@ pub enum Stmt {
     ChildrenExpr { code: String, span: SpanInfo },
     /// Scoped local Rust binding inside a `.iney` file or component body: `let <pat> = <expr>`.
     Let { code: String, span: SpanInfo },
+    /// Reactive local state signal: `state <name>[: <ty>] = <init>`.
+    State {
+        name: String,
+        ty: Option<String>,
+        init: String,
+        span: SpanInfo,
+    },
+    /// Bind an existing `Signal<T>` handle into bare read/write DSL sugar: `signal <name> = <expr>`.
+    SignalBind {
+        name: String,
+        expr: String,
+        span: SpanInfo,
+    },
+    /// Zero-cost derived reactive closure: `computed <name> = <expr>`.
+    Computed {
+        name: String,
+        expr: String,
+        span: SpanInfo,
+    },
+    /// Cached derived reactive `Memo<T>`: `memo <name> = <expr>`.
+    Memo {
+        name: String,
+        expr: String,
+        span: SpanInfo,
+    },
 }
 
 /// One UI node (`tag(pos_args..., props...)` + indented `children`).

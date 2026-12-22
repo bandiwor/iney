@@ -1,21 +1,48 @@
-// Bottom IDE panel (Problems / Output / Terminal / Metrics) composed with reusable `PanelTab` components.
-let theme = use_context::<Theme>()
-let tab = ws.bottom_tab
-let bottom_open = ws.bottom_open
+// Bottom IDE panel (Problems / Output / Terminal / Metrics) using reactive `@for` + `empty`.
+let ws = use_context::<Workspace>()
+signal tab = ws.bottom_tab
+signal bottom_open = ws.bottom_open
 
-col(w = 100%, h = 100%, bg = @theme.get().surface)
+col(full, bg = $surface)
     row(w = 100%, h = 33px, px = 8px, align = center, justify = between)
         row(gap = 2px, align = center)
             PanelTab(label_key = "panel.problems", active = tab, target = BottomTab::Problems)
             PanelTab(label_key = "panel.output", active = tab, target = BottomTab::Output)
             PanelTab(label_key = "panel.terminal", active = tab, target = BottomTab::Terminal)
             PanelTab(label_key = "panel.metrics", active = tab, target = BottomTab::Metrics)
-        tool_button(Close, aria_label = "Close panel", @click = bottom_open.set(false))
+        tool_button(Close, aria_label = "Close panel", @click = bottom_open = false)
     hairline()
-    @view problems_body
-    @view output_body
+    scroll_y(w = 100%, grow, min_h = 0px, p = 8px, gap = 4px, visible = @tab == BottomTab::Problems)
+        @for item in ws.active_diagnostics() when bottom_open && tab == BottomTab::Problems
+            let ed = item.editor
+            let byte_start = item.byte_start
+            let sev = item.severity
+            pressable(
+                w = 100%, px = 10px, py = 6px, gap = 10px, rounded = 6px,
+                justify = between, hover_bg = $surface_hover,
+                aria_label = format!("Jump to diagnostic line {}", item.line + 1),
+                @click = ed.jump_to_byte(byte_start),
+            )
+                row(gap = 8px, align = center)
+                    icon(
+                        item.icon, size = 14px,
+                        color = @match sev {
+                            DiagnosticSeverity::Error => $danger,
+                            DiagnosticSeverity::Warning => $warning,
+                            DiagnosticSeverity::Info | DiagnosticSeverity::Hint => $accent,
+                        },
+                    )
+                    text(item.message, size = 12.5px, trim, color = $text)
+                text(format!("Ln {}, Col {}", item.line + 1, item.col + 1), size = 11.5px, mono, trim, muted)
+        empty
+            row(gap = 7px, px = 6px, py = 4px, align = center)
+                icon(Check, size = 13.5px, color = $success)
+                text(@t("panel.no_problems"), size = 12px, trim, muted)
+    scroll_y(w = 100%, grow, min_h = 0px, p = 10px, gap = 4px, visible = @tab == BottomTab::Output)
+        @for line in ws.output_log.get().into_iter().rev() when bottom_open && tab == BottomTab::Output
+            text(line, size = 12px, mono, muted)
     @view terminal_body
-    row(w = 100%, grow = 1, p = 12px, gap = 16px, wrap = true, align = center, visible = @tab.get() == BottomTab::Metrics)
+    row(w = 100%, grow, p = 12px, gap = 16px, wrap, align = center, visible = @tab == BottomTab::Metrics)
         text(
             @{
                 let m = telemetry.get();
@@ -24,7 +51,5 @@ col(w = 100%, h = 100%, bg = @theme.get().surface)
                     m.backend, m.fps, m.frame_ms, m.draw_calls, m.instances, m.live_nodes, m.rss_mb
                 )
             },
-            font_size = 12.5px,
-            font_family = "monospace",
-            color = @theme.get().text,
+            size = 12.5px, mono, color = $text,
         )

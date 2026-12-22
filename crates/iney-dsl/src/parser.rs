@@ -311,12 +311,19 @@ fn parse_block(
         };
         let text = line.text.as_str();
 
-        // `else` without matching `if` is an error (valid `else` is consumed by `if` below).
+        // `else` / `empty` without matching `if` / `@if` / `@for` is an error.
         if text == "else" || text.starts_with("else ") {
             return Err(DslError::new(
                 span.line,
                 span.col,
-                "`else` without matching `if`",
+                "`else` without matching `if` or `@if`",
+            ));
+        }
+        if text == "empty" {
+            return Err(DslError::new(
+                span.line,
+                span.col,
+                "`empty` without matching `@for`",
             ));
         }
 
@@ -339,6 +346,64 @@ fn parse_block(
                 cond: cond.trim().to_owned(),
                 then_branch,
                 else_branch,
+                span,
+            });
+            continue;
+        }
+
+        if let Some(rest) = text.strip_prefix("@if ") {
+            let cond = rest.trim().to_owned();
+            let is_if_let = cond.starts_with("let ");
+            let then_branch = parse_optional_children(lines, cursor, expected_indent)?;
+            let else_branch = parse_optional_reactive_else(lines, cursor, expected_indent)?;
+            stmts.push(Stmt::ReactiveIf {
+                cond,
+                is_if_let,
+                then_branch,
+                else_branch,
+                span,
+            });
+            continue;
+        }
+
+        if let Some(rest) = text.strip_prefix("@match ") {
+            let scrutinee = rest.trim().to_owned();
+            if scrutinee.is_empty() {
+                return Err(DslError::new(
+                    span.line,
+                    span.col,
+                    "expected expression after `@match`",
+                ));
+            }
+            let arms = parse_match_arms(lines, cursor, expected_indent, span)?;
+            stmts.push(Stmt::ReactiveMatch {
+                scrutinee,
+                arms,
+                span,
+            });
+            continue;
+        }
+
+        if let Some(rest) = text.strip_prefix("@for ") {
+            let Some((pat, rhs)) = rest.split_once(" in ") else {
+                return Err(DslError::new(
+                    span.line,
+                    span.col,
+                    "expected `@for <pattern> in <iterator> [when <guard>]`",
+                ));
+            };
+            let (iter, guard) = match split_top_level_keyword(rhs, " when ") {
+                Some((it, g)) => (it.trim().to_owned(), Some(g.trim().to_owned())),
+                None => (rhs.trim().to_owned(), None),
+            };
+            let children = parse_optional_children(lines, cursor, expected_indent)?;
+            let empty = parse_optional_empty(lines, cursor, expected_indent)?;
+            stmts.push(Stmt::ReactiveFor {
+                pat: pat.trim().to_owned(),
+                iter,
+                guard,
+                children,
+                empty,
                 span,
             });
             continue;
@@ -393,6 +458,35 @@ fn parse_block(
                 code: expr.trim().to_owned(),
                 span,
             });
+            continue;
+        }
+
+        if let Some(rest) = text.strip_prefix("state ") {
+            let (name, ty, init) = parse_typed_binding("state", rest, span)?;
+            stmts.push(Stmt::State {
+                name,
+                ty,
+                init,
+                span,
+            });
+            continue;
+        }
+
+        if let Some(rest) = text.strip_prefix("signal ") {
+            let (name, expr) = parse_named_binding("signal", rest, span)?;
+            stmts.push(Stmt::SignalBind { name, expr, span });
+            continue;
+        }
+
+        if let Some(rest) = text.strip_prefix("computed ") {
+            let (name, expr) = parse_named_binding("computed", rest, span)?;
+            stmts.push(Stmt::Computed { name, expr, span });
+            continue;
+        }
+
+        if let Some(rest) = text.strip_prefix("memo ") {
+            let (name, expr) = parse_named_binding("memo", rest, span)?;
+            stmts.push(Stmt::Memo { name, expr, span });
             continue;
         }
 
@@ -459,6 +553,254 @@ fn parse_optional_else(
         }]);
     }
     Ok(Vec::new())
+}
+
+fn parse_optional_reactive_else(
+    lines: &[LogicalLine],
+    cursor: &mut usize,
+    if_indent: usize,
+) -> Result<Vec<Stmt>, DslError> {
+    let Some(next) = lines.get(*cursor) else {
+        return Ok(Vec::new());
+    };
+    if next.indent != if_indent {
+        return Ok(Vec::new());
+    }
+    let text = next.text.as_str();
+    let span = SpanInfo {
+        line: next.line_no,
+        col: next.col,
+    };
+
+    if text == "else" {
+        *cursor += 1;
+        return parse_optional_children(lines, cursor, if_indent);
+    }
+    if let Some(else_if_cond) = text.strip_prefix("else if ") {
+        *cursor += 1;
+        let cond = else_if_cond.trim().to_owned();
+        let is_if_let = cond.starts_with("let ");
+        let then_branch = parse_optional_children(lines, cursor, if_indent)?;
+        let else_branch = parse_optional_reactive_else(lines, cursor, if_indent)?;
+        return Ok(vec![Stmt::ReactiveIf {
+            cond,
+            is_if_let,
+            then_branch,
+            else_branch,
+            span,
+        }]);
+    }
+    Ok(Vec::new())
+}
+
+fn parse_optional_empty(
+    lines: &[LogicalLine],
+    cursor: &mut usize,
+    for_indent: usize,
+) -> Result<Vec<Stmt>, DslError> {
+    let Some(next) = lines.get(*cursor) else {
+        return Ok(Vec::new());
+    };
+    if next.indent == for_indent && next.text == "empty" {
+        *cursor += 1;
+        return parse_optional_children(lines, cursor, for_indent);
+    }
+    Ok(Vec::new())
+}
+
+fn parse_match_arms(
+    lines: &[LogicalLine],
+    cursor: &mut usize,
+    parent_indent: usize,
+    match_span: SpanInfo,
+) -> Result<Vec<(String, Vec<Stmt>, SpanInfo)>, DslError> {
+    let Some(first) = lines.get(*cursor) else {
+        return Err(DslError::new(
+            match_span.line,
+            match_span.col,
+            "`@match` must contain at least one indented arm (`Pattern =>`)",
+        ));
+    };
+    if first.indent <= parent_indent {
+        return Err(DslError::new(
+            match_span.line,
+            match_span.col,
+            "`@match` must contain at least one indented arm (`Pattern =>`)",
+        ));
+    }
+    let arm_indent = first.indent;
+    let mut arms = Vec::new();
+    while *cursor < lines.len() {
+        let line = &lines[*cursor];
+        if line.indent < arm_indent {
+            break;
+        }
+        if line.indent > arm_indent {
+            return Err(DslError::new(
+                line.line_no,
+                line.col,
+                format!("unexpected indentation inside `@match` (expected {arm_indent} spaces)"),
+            ));
+        }
+        let arm_span = SpanInfo {
+            line: line.line_no,
+            col: line.col,
+        };
+        let Some((pat_raw, inline_rhs)) = split_top_level_arrow(&line.text) else {
+            return Err(DslError::new(
+                arm_span.line,
+                arm_span.col,
+                format!("expected match arm `Pattern =>`, found `{}`", line.text),
+            ));
+        };
+        let pat = pat_raw.trim().to_owned();
+        if pat.is_empty() {
+            return Err(DslError::new(
+                arm_span.line,
+                arm_span.col,
+                "empty pattern before `=>` in `@match` arm",
+            ));
+        }
+        let inline_trim = inline_rhs.trim();
+        *cursor += 1;
+        let body = if inline_trim.is_empty() {
+            parse_optional_children(lines, cursor, arm_indent)?
+        } else {
+            let mut elem = parse_element_header(inline_trim, arm_span)?;
+            elem.children = parse_optional_children(lines, cursor, arm_indent)?;
+            vec![Stmt::Element(elem)]
+        };
+        arms.push((pat, body, arm_span));
+    }
+    Ok(arms)
+}
+
+fn parse_typed_binding(
+    kw: &str,
+    rest: &str,
+    span: SpanInfo,
+) -> Result<(String, Option<String>, String), DslError> {
+    let trimmed = rest.trim().trim_end_matches(';');
+    let Some(eq_idx) = find_top_level_assign(trimmed) else {
+        return Err(DslError::new(
+            span.line,
+            span.col,
+            format!("expected `{kw} name = expr`"),
+        ));
+    };
+    let lhs = trimmed[..eq_idx].trim();
+    let rhs = trimmed[eq_idx + 1..].trim();
+    if rhs.is_empty() {
+        return Err(DslError::new(
+            span.line,
+            span.col,
+            format!("expected initializer expression after `=` in `{kw}`"),
+        ));
+    }
+    let (name, ty) = if let Some((n, t)) = lhs.split_once(':') {
+        (n.trim(), Some(t.trim().to_owned()))
+    } else {
+        (lhs, None)
+    };
+    if !is_valid_ident(name) || name == "_" {
+        return Err(DslError::new(
+            span.line,
+            span.col,
+            format!("invalid `{kw}` binding name `{name}`"),
+        ));
+    }
+    Ok((name.to_owned(), ty, rhs.to_owned()))
+}
+
+fn parse_named_binding(kw: &str, rest: &str, span: SpanInfo) -> Result<(String, String), DslError> {
+    let trimmed = rest.trim().trim_end_matches(';');
+    let Some(eq_idx) = find_top_level_assign(trimmed) else {
+        return Err(DslError::new(
+            span.line,
+            span.col,
+            format!("expected `{kw} name = expr`"),
+        ));
+    };
+    let name = trimmed[..eq_idx].trim();
+    let rhs = trimmed[eq_idx + 1..].trim();
+    if !is_valid_ident(name) || name == "_" {
+        return Err(DslError::new(
+            span.line,
+            span.col,
+            format!("invalid `{kw}` binding name `{name}`"),
+        ));
+    }
+    if rhs.is_empty() {
+        return Err(DslError::new(
+            span.line,
+            span.col,
+            format!("expected expression after `=` in `{kw} {name}`"),
+        ));
+    }
+    Ok((name.to_owned(), rhs.to_owned()))
+}
+
+fn split_top_level_keyword<'a>(s: &'a str, kw: &str) -> Option<(&'a str, &'a str)> {
+    let bytes = s.as_bytes();
+    let kw_bytes = kw.as_bytes();
+    let mut depth = 0_i32;
+    let mut in_str = false;
+    let mut i = 0_usize;
+    while i + kw_bytes.len() <= bytes.len() {
+        if in_str {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match bytes[i] {
+            b'"' => in_str = true,
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            _ if depth == 0 && bytes[i..].starts_with(kw_bytes) => {
+                return Some((&s[..i], &s[i + kw_bytes.len()..]));
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_top_level_arrow(s: &str) -> Option<(&str, &str)> {
+    let bytes = s.as_bytes();
+    let mut depth = 0_i32;
+    let mut in_str = false;
+    let mut i = 0_usize;
+    while i + 1 < bytes.len() {
+        if in_str {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match bytes[i] {
+            b'"' => in_str = true,
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'=' if depth == 0 && bytes[i + 1] == b'>' => {
+                return Some((&s[..i], &s[i + 2..]));
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 fn parse_element_header(text: &str, span: SpanInfo) -> Result<ElementNode, DslError> {

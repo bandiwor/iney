@@ -18,7 +18,7 @@ pub mod tree_view;
 
 pub use buttons::{
     ButtonSize, ButtonVariant, action_button, async_button, badge, button, icon_button,
-    tool_button, tool_button_toggle,
+    tool_button, tool_button_reactive, tool_button_toggle,
 };
 pub use code_editor::{
     AutoClosePairsPlugin, CodeEditorConfig, CodeEditorPlugin, CodeEditorState,

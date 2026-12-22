@@ -1,10 +1,9 @@
 // Left vertical Activity Bar rail composed from reusable `ActivityBtn` and `tool_button`.
-let theme = use_context::<Theme>()
 let ws = use_context::<Workspace>()
 let ctx = ctx.clone()
 
-row(w = 44px, h = 100%, bg = @theme.get().surface)
-    col(grow = 1, h = 100%, py = 8px, gap = 4px, align = center, justify = between)
+row(w = 44px, h = 100%, bg = $surface)
+    col(grow, h = 100%, py = 8px, gap = 4px, align = center, justify = between)
         col(gap = 4px, align = center)
             ActivityBtn(kind = Icon::Files, label = "Explorer", tooltip_key = "sidebar.explorer_tip", mode = ws.sidebar_mode, open = ws.sidebar_open, target = SidebarMode::Explorer)
             ActivityBtn(kind = Icon::Search, label = "Workspace Search", tooltip_key = "sidebar.search_tip", mode = ws.sidebar_mode, open = ws.sidebar_open, target = SidebarMode::Search)
@@ -13,9 +12,7 @@ row(w = 44px, h = 100%, bg = @theme.get().surface)
             tool_button(
                 Save,
                 aria_label = "Save file (Ctrl+S)",
-                tooltip = @t("actions.save"),
-                tooltip_shortcut = "Ctrl+S",
-                tooltip_placement = right,
+                tooltip = @t("actions.save"), tooltip_shortcut = "Ctrl+S", tooltip_placement = right,
                 @click = crate::actions::trigger_save(&ws, &ctx),
             )
     hairline(vertical)

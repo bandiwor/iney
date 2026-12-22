@@ -1,0 +1,36 @@
+// Center editor workspace: tab bar, breadcrumb, inline Find/Replace, code editor / welcome,
+// and vertical collapsible split with the bottom panel.
+let ws = use_context::<Workspace>()
+let ctx = ctx.clone()
+
+split(
+    orientation = vertical,
+    size = ws.bottom_height,
+    second_open = ws.bottom_open,
+    min_first = 110px, max_first = 560px, min_second = 180px,
+    default_first = 210px, handle_size = 1px, size_second = true,
+)
+    col(full, clip)
+        tab_bar(
+            tabs = ws.tabs,
+            active = ws.active_id,
+            @select(id) = { let _ = ws.open_buffer(id); },
+            @close(id) = ws.close_tab(id),
+            @detach(id) = {
+                if ws.detach_tab_to_window(id, &ctx).is_some()
+                    && let Some(toasts) = ctx.toasts()
+                {
+                    toasts.info(t("toast.detached"));
+                }
+            },
+        )
+        col(w = 100%, visible = @ws.active_id.get().is_some(), bg = $bg)
+            row(w = 100%, h = 30px, px = 12px, gap = 10px, align = center, justify = between)
+                @for bc in ws.active_breadcrumb()
+                    row(grow, min_w = 0px, h = 100%, align = center, clip)
+                        breadcrumb(bc.parts)
+                    badge(bc.lang_label, accent)
+            hairline(alpha = 0.65)
+        @view find_bar
+        @view editor_slot
+    @view bottom_panel

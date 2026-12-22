@@ -1,46 +1,33 @@
 // Bottom IDE status bar using reusable `StatusCounter` components and live font zoom readout.
-let theme = use_context::<Theme>()
 let ws = use_context::<Workspace>()
 let telemetry = ctx.telemetry()
 let i18n = ctx.i18n().cloned()
 
-col(w = 100%, role = footer, bg = @theme.get().surface)
+col(w = 100%, role = footer, bg = $surface)
     hairline()
     row(w = 100%, h = 25px, px = 12px, gap = 16px, align = center, justify = between)
         row(gap = 14px, align = center)
-            row(
-                px = 6px,
-                h = 20px,
-                gap = 8px,
-                rounded = 5px,
-                align = center,
-                cursor = pointer,
-                role = button,
+            pressable(
+                px = 6px, h = 20px, gap = 8px, rounded = 5px,
                 aria_label = "Toggle problems panel",
-                tooltip = @t("status.problems_tip"),
-                tooltip_shortcut = "Ctrl+J",
-                tooltip_placement = top,
-                hover_bg = @theme.get().surface_hover,
+                tooltip = @t("status.problems_tip"), tooltip_shortcut = "Ctrl+J", tooltip_placement = top,
+                hover_bg = $surface_hover,
                 @click = {
                     ws.bottom_tab.set(BottomTab::Problems);
-                    ws.bottom_open.update(|v| *v = !*v);
+                    ws.bottom_open.toggle();
                 },
             )
                 StatusCounter(
-                    kind = Icon::ErrorCircle,
-                    is_error = true,
+                    kind = Icon::ErrorCircle, is_error = true,
                     count = @{
                         let _ = ws.tabs_revision.get();
-                        let _ = ws.active_id.get();
                         ws.active_buffer().map_or(0, |b| b.editor.error_count.get())
                     },
                 )
                 StatusCounter(
-                    kind = Icon::WarningTriangle,
-                    is_error = false,
+                    kind = Icon::WarningTriangle, is_error = false,
                     count = @{
                         let _ = ws.tabs_revision.get();
-                        let _ = ws.active_id.get();
                         ws.active_buffer().map_or(0, |b| b.editor.warning_count.get())
                     },
                 )
@@ -49,15 +36,11 @@ col(w = 100%, role = footer, bg = @theme.get().surface)
                     let m = telemetry.get();
                     format!("{} · {:.1} ms · {:.1} MiB", m.backend, m.frame_ms, m.rss_mb)
                 },
-                font_size = 11px,
-                font_family = "monospace",
-                trim_text_box = true,
-                color = @theme.get().text_muted,
+                size = 11px, mono, trim, muted,
             )
         row(gap = 14px, align = center)
             text(
                 @{
-                    let _ = ws.active_id.get();
                     let Some(buf) = ws.active_buffer() else {
                         return String::from("Ln —, Col —");
                     };
@@ -69,66 +52,34 @@ col(w = 100%, role = footer, bg = @theme.get().surface)
                         format!("Ln {ln}, Col {col}")
                     }
                 },
-                font_size = 11px,
-                font_family = "monospace",
-                trim_text_box = true,
-                color = @theme.get().text,
+                size = 11px, mono, trim, color = $text,
             )
-            row(
-                px = 5px,
-                h = 20px,
-                rounded = 4px,
-                align = center,
-                cursor = pointer,
-                role = button,
+            pressable(
+                px = 5px, h = 20px, rounded = 4px,
                 aria_label = "Toggle auto-close brackets and quotes",
-                tooltip = @t("actions.toggle_auto_close"),
-                tooltip_placement = top,
-                hover_bg = @theme.get().surface_hover,
-                @click = ws.auto_close_pairs.update(|v| *v = !*v),
+                tooltip = @t("actions.toggle_auto_close"), tooltip_placement = top,
+                hover_bg = $surface_hover,
+                @click = ws.auto_close_pairs.toggle(),
             )
                 text(
-                    "\"\"()",
-                    font_size = 11px,
-                    font_family = "monospace",
-                    trim_text_box = true,
-                    color = @{
-                        let t = theme.get();
-                        if ws.auto_close_pairs.get() { t.accent } else { t.text_muted.with_alpha(0.55) }
-                    },
+                    "\"\"()", size = 11px, mono, trim,
+                    color = @if ws.auto_close_pairs.get() { $accent } else { $text_muted.with_alpha(0.55) },
                 )
-            row(
-                px = 5px,
-                h = 20px,
-                rounded = 4px,
-                align = center,
-                cursor = pointer,
-                role = button,
+            pressable(
+                px = 5px, h = 20px, rounded = 4px,
                 aria_label = "Reset editor font size (Ctrl+0)",
-                tooltip = @t("actions.zoom_reset"),
-                tooltip_shortcut = "Ctrl+0",
-                tooltip_placement = top,
-                hover_bg = @theme.get().surface_hover,
+                tooltip = @t("actions.zoom_reset"), tooltip_shortcut = "Ctrl+0", tooltip_placement = top,
+                hover_bg = $surface_hover,
                 @click = ws.zoom_reset(),
             )
-                text(
-                    @format!("{:.1}px", ws.editor_font_size.get()),
-                    font_size = 11px,
-                    font_family = "monospace",
-                    trim_text_box = true,
-                    color = @theme.get().text_muted,
-                )
+                text(@format!("{:.1}px", ws.editor_font_size.get()), size = 11px, mono, trim, muted)
             text(
                 @{
-                    let _ = ws.active_id.get();
                     let lang = ws.active_buffer().map_or("Plain", |b| b.language.label());
                     let loc = i18n
                         .as_ref()
                         .map_or_else(|| String::from("en"), |i| i.locale().as_str().to_owned());
                     format!("Spaces: 4   UTF-8   {lang}   {}", loc.to_uppercase())
                 },
-                font_size = 11px,
-                font_family = "monospace",
-                trim_text_box = true,
-                color = @theme.get().text_muted,
+                size = 11px, mono, trim, muted,
             )

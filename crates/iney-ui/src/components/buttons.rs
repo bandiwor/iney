@@ -11,7 +11,7 @@ use iney_reactive::{AsyncAction, Signal, create_signal};
 use iney_runtime::{CancelHandle, spawn_local};
 use iney_text::TextWrap;
 
-use crate::icons::{Icon, icon_colored};
+use crate::icons::{Icon, icon_colored, icon_reactive};
 use crate::theme::{Theme, ThemeTokens};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -422,6 +422,51 @@ pub fn tool_button(
         .on_hover(move |h| hovered.set(h))
         .on_click(on_click)
         .child(icon_colored(kind, 15.0, move || {
+            let t = theme.get();
+            if hovered.get() { t.text } else { t.text_muted }
+        }))
+}
+
+/// Compact borderless ghost toolbar button whose vector [`Icon`] updates reactively
+/// (e.g. a Dark/Light/High-Contrast theme toggle button).
+pub fn tool_button_reactive(
+    theme: Theme,
+    kind: impl Fn() -> Icon + 'static,
+    accessible_label: impl Into<String>,
+    on_click: impl Fn() + 'static,
+) -> View {
+    let hovered = create_signal(false);
+    row()
+        .w(28.0)
+        .h(28.0)
+        .rounded(6.0)
+        .align_center()
+        .justify_center()
+        .hit_slop(Edges::all(4.0))
+        .cursor(CursorShape::Pointer)
+        .role(Role::Button)
+        .aria_label(accessible_label)
+        .bind_bg(move || Color::TRANSPARENT)
+        .bind_hover_bg(move || theme.get().surface_hover)
+        .bind_active_bg(move || theme.get().surface_active)
+        .bind_style_from(
+            move || {
+                let t = theme.get();
+                if t.high_contrast {
+                    (1.0, t.border)
+                } else {
+                    (0.0, Color::TRANSPARENT)
+                }
+            },
+            |(w, c), s| {
+                s.border_width = w;
+                s.border_color = c;
+            },
+        )
+        .bind_focus_ring(move || theme.get().focus_ring)
+        .on_hover(move |h| hovered.set(h))
+        .on_click(on_click)
+        .child(icon_reactive(15.0, kind, move || {
             let t = theme.get();
             if hovered.get() { t.text } else { t.text_muted }
         }))

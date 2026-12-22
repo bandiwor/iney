@@ -374,6 +374,25 @@ pub fn create_effect(f: impl FnMut() + 'static) -> EffectId {
     create_effect_with_depth(2, f)
 }
 
+/// Runs `handler(value)` whenever any signal read by `source` changes, skipping the initial run.
+///
+/// `handler` always executes inside [`untrack`] so side effects (such as persistence, logging, or
+/// reading auxiliary state) never create accidental reactive subscriptions.
+pub fn watch<T: 'static>(
+    mut source: impl FnMut() -> T + 'static,
+    mut handler: impl FnMut(T) + 'static,
+) -> EffectId {
+    let mut initialized = false;
+    create_effect(move || {
+        let value = source();
+        if initialized {
+            untrack(|| handler(value));
+        } else {
+            initialized = true;
+        }
+    })
+}
+
 fn create_effect_with_depth(depth: u16, f: impl FnMut() + 'static) -> EffectId {
     let id = STORE.with(|s| s.borrow_mut().alloc_effect(Box::new(f), depth));
     run_effect(id);
@@ -881,5 +900,41 @@ mod tests {
         // Effect no longer runs after disposal.
         trigger.set(2);
         assert_eq!(seen_in_effect.borrow().len(), 2);
+    }
+
+    #[test]
+    fn toggle_peek_and_watch_skip_initial_and_untrack_handler() {
+        reset_runtime();
+        let flag = create_signal(false);
+        assert!(flag.toggle());
+        assert!(flag.peek());
+        assert!(!flag.toggle());
+        assert!(!flag.peek());
+
+        let watched = create_signal(1_i32);
+        let aux = create_signal(10_i32);
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let seen_cb = Rc::clone(&seen);
+        watch(
+            move || watched.get(),
+            move |v| {
+                // Reading `aux.get()` inside `watch` handler must NOT subscribe to `aux`!
+                seen_cb.borrow_mut().push((v, aux.get()));
+            },
+        );
+
+        // Initial run is skipped.
+        assert!(seen.borrow().is_empty());
+        // Changing `aux` must not trigger `watch`.
+        aux.set(20);
+        assert!(seen.borrow().is_empty());
+        // Changing `watched` runs handler with current `aux`.
+        watched.set(2);
+        assert_eq!(*seen.borrow(), vec![(2, 20)]);
+        // Still does not subscribe to `aux`.
+        aux.set(30);
+        assert_eq!(*seen.borrow(), vec![(2, 20)]);
+        watched.set(3);
+        assert_eq!(*seen.borrow(), vec![(2, 20), (3, 30)]);
     }
 }

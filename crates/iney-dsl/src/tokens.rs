@@ -142,7 +142,10 @@ impl ReconstructState {
             } else if tok_col < self.cur_col && !self.prev_joint && !tight_close {
                 // Synthetic/macro-generated fallback: avoid accidentally fusing distinct tokens.
                 if let Some(last) = self.out.chars().last()
-                    && !matches!(last, ' ' | '\n' | '(' | '[' | '{' | '.' | '@' | '#' | ':')
+                    && !matches!(
+                        last,
+                        ' ' | '\n' | '(' | '[' | '{' | '.' | '@' | '#' | ':' | '$'
+                    )
                 {
                     self.out.push(' ');
                     self.cur_col += 1;

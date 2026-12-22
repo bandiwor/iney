@@ -147,12 +147,13 @@ pub fn SurfacePanel(
 | Конструкция | Пример | Во что компилируется |
 |---|---|---|
 | Иерархия отступами | `col` -> `row` -> `text(...)` | Прямые вызовы `View::child(...)` |
-| Размеры и цвета | `padding = (8px, 16px)`, `w = 100%`, `bg = #2563eb`, `oklch(...)` | Константные `f32`, `Length`, линейный `Color` на этапе компиляции |
-| Статика vs реактивность | `color = #fff` vs `color = @theme.get().text` | Статика не создаёт замыканий; `@` биндит точечный `Effect` |
-| Короткие события | `@click = n.update(\|v\| *v += 1)`, `@click_async = ...`, `@change(v) = ...` | `.on_click(...)`, `.on_click_async(...)`, `.on_text_change(...)` |
-| Локализация и роутинг | `@t("hero.title")`, `@t("tasks", n = n.get())`, `@nav = "/settings"`, `@nav = back` | Захват `I18n`/`Router` из контекста **один раз** вне замыканий |
-| Управление потоком | `when cond`, `if cond` / `else`, `for x in &list`, `@view expr` | `.visible_when(...)`, нативные `if`/`for` без аллокаций |
-| Кастомные компоненты | `SurfacePanel(title = "Hi")` + `slot header` + дети | `Component::render(SurfacePanel::builder().title("Hi").header(...))` |
+| Размеры, цвета и флаги | `padding = (8px, 16px)`, `w = 100%`, `bg = #2563eb`, `center`, `mono`, `trim`, `muted` | Константные `f32`, `Length`, линейный `Color` на этапе компиляции |
+| Sass-токены темы | `bg = $surface`, `color = $text_muted`, `border = (1px, $border_subtle)`, `$is_dark` | Единый hoisted `use_context::<Theme>()` на файл/компонент (0 ссылок на `iney-ui`, если не используются) |
+| Состояние и вычисления | `state hovered = false`, `signal tab = ws.tab`, `computed active = open && mode == target`, `memo x = ...` | Zero-cost `Signal` / `Clone`-замыкание / `Memo`; прямое чтение и запись (`open = false`, `n += 1`) без `.get()` / `.get_untracked()` |
+| Двусторонний биндинг и события | `bind = ws.find_query`, `pressable(..., @click = open = false)`, `@hover(h) = hovered = h`, `@click_async = ...` | `.bind_text(...)` + `.on_text_change(...)`, `toggle()`, `.on_click(...)`, `.on_hover(...)` |
+| Локализация и роутинг | `@t("hero.title")`, `@t("tasks", n = count)`, `@nav = "/settings"`, `@nav = back` | Захват `I18n`/`Router` из контекста **один раз** вне замыканий |
+| Управление потоком | `when cond`, `@for x in iter when guard` + `empty`, `@if` / `@match`, `if` / `for`, `@view expr` | `.visible_when(...)`, `.bind_children_when(...)`, `dynamic_view_eq(...)`, нативные `if`/`for` |
+| Кастомные компоненты | `include_component!`, `SurfacePanel(title = "Hi")` + `slot header` + дети | `Component::render(...)` с авто-захватом клонов и авто-`Rc` для общих `impl Fn` пропов |
 
 ---
 

@@ -1,5 +1,5 @@
-//! Themed `iney-ui` widget emitters (`card`, `button`, `icon`, `tool_button`, `hairline`,
-//! `badge`, `kbd`, `search_input`, form controls, etc.).
+//! Themed `iney-ui` widget emitters (`pressable`, `card`, `button`, `icon`, `tool_button`,
+//! `hairline`, `badge`, `kbd`, `search_input`, form controls, desktop IDE widgets, etc.).
 
 use std::fmt::Write as _;
 
@@ -7,15 +7,40 @@ use crate::ast::{ArgExpr, DslError, ElementNode, PropKind, Value};
 use crate::color::emit_color_expr;
 
 use super::props::{
-    emit_props_inner, emit_props_only, emit_with_props_and_children, wrap_tooltip_if_present,
+    emit_props_inner_flags, emit_props_only, emit_props_only_flags, emit_with_props_and_children,
+    emit_with_props_and_children_flags, try_emit_theme_color_closure, wrap_tooltip_if_present,
 };
+use super::sugar::{RewriteMode, format_body_with_theme, rewrite_expr, value_contains_theme_token};
 use super::values::{
-    emit_arg_static, emit_button_size, emit_button_variant, emit_f32, emit_icon_arg, emit_prop_f32,
-    emit_prop_static_expr, emit_prop_u16, emit_reactive_closure, emit_value_as_rust,
-    extract_async_click_closure, extract_click_closure, extract_loading_label_opt,
-    extract_theme_expr, find_prop, require_pos_arg,
+    emit_arg_static, emit_button_size, emit_button_variant, emit_event_unit_closure, emit_f32,
+    emit_icon_arg, emit_prop_f32, emit_prop_static_expr, emit_prop_u16,
+    emit_typed_reactive_closure, emit_unit_block, emit_value_as_rust, extract_async_click_closure,
+    extract_click_closure, extract_loading_label_opt, extract_theme_expr, find_prop,
+    require_pos_arg,
 };
 use super::{CratePaths, emit_child_stmts, emit_root_stmt};
+
+/// Accessible interactive horizontal row with `align_center`, `Pointer` cursor, `Button` role,
+/// keyboard focusability, and themed `focus_ring` by default (all overridable via props).
+pub(super) fn emit_pressable(elem: &ElementNode, paths: &CratePaths) -> Result<String, DslError> {
+    let mut base = format!(
+        "{core}::row().align_center().cursor({plat}::CursorShape::Pointer).role({core}::Role::Button).focusable(true)",
+        core = paths.core,
+        plat = paths.platform,
+    );
+    if find_prop(elem, "focus_ring").is_none() {
+        let theme_expr = extract_theme_expr(elem, paths)?;
+        if theme_expr == "__theme" {
+            base.push_str(".bind_focus_ring(move || __theme.get().focus_ring)");
+        } else {
+            let _ = write!(
+                base,
+                ".bind_focus_ring({{ let __pr_t = {theme_expr}; move || __pr_t.get().focus_ring }})"
+            );
+        }
+    }
+    emit_with_props_and_children_flags(&base, elem, &["theme"], 0, paths)
+}
 
 pub(super) fn emit_card(elem: &ElementNode, paths: &CratePaths) -> Result<String, DslError> {
     let theme_expr = extract_theme_expr(elem, paths)?;
@@ -29,7 +54,13 @@ pub(super) fn emit_card(elem: &ElementNode, paths: &CratePaths) -> Result<String
                 static_title_expr = Some(emit_value_as_rust(val, elem.span, paths)?);
             }
             ArgExpr::Reactive(expr) => {
-                reactive_title_closure = Some(emit_reactive_closure(expr, elem.span, paths)?);
+                reactive_title_closure = Some(emit_typed_reactive_closure(
+                    expr,
+                    "::std::string::String",
+                    false,
+                    elem.span,
+                    paths,
+                )?);
             }
         }
     } else if let Some(p) = find_prop(elem, "title") {
@@ -38,7 +69,13 @@ pub(super) fn emit_card(elem: &ElementNode, paths: &CratePaths) -> Result<String
                 static_title_expr = Some(emit_value_as_rust(val, p.span, paths)?);
             }
             PropKind::Reactive(expr) => {
-                reactive_title_closure = Some(emit_reactive_closure(expr, p.span, paths)?);
+                reactive_title_closure = Some(emit_typed_reactive_closure(
+                    expr,
+                    "::std::string::String",
+                    false,
+                    p.span,
+                    paths,
+                )?);
             }
             PropKind::EventShort { .. } => {
                 return Err(DslError::new(
@@ -105,6 +142,7 @@ pub(super) fn emit_card(elem: &ElementNode, paths: &CratePaths) -> Result<String
 
 pub(super) fn emit_button(elem: &ElementNode, paths: &CratePaths) -> Result<String, DslError> {
     let theme_expr = extract_theme_expr(elem, paths)?;
+    let flag_start = usize::from(!elem.pos_args.is_empty());
     let has_children = !elem.children.is_empty();
     let has_reactive_label = matches!(elem.pos_args.first(), Some(ArgExpr::Reactive(_)));
     let needs_custom_button = has_children
@@ -112,7 +150,9 @@ pub(super) fn emit_button(elem: &ElementNode, paths: &CratePaths) -> Result<Stri
         || find_prop(elem, "color").is_some()
         || find_prop(elem, "font_size").is_some()
         || find_prop(elem, "font_weight").is_some()
+        || find_prop(elem, "weight").is_some()
         || find_prop(elem, "font_family").is_some()
+        || find_prop(elem, "family").is_some()
         || find_prop(elem, "bg").is_some()
         || find_prop(elem, "hover_bg").is_some()
         || find_prop(elem, "active_bg").is_some()
@@ -141,7 +181,7 @@ pub(super) fn emit_button(elem: &ElementNode, paths: &CratePaths) -> Result<Stri
                 "{}::async_button({theme_expr}, {label_expr}, {loading_label}, {variant_expr}, {size_expr}, {async_handler})",
                 paths.ui
             );
-            return emit_props_only(
+            return emit_props_only_flags(
                 &base,
                 elem,
                 &[
@@ -156,6 +196,7 @@ pub(super) fn emit_button(elem: &ElementNode, paths: &CratePaths) -> Result<Stri
                     "nav",
                     "replace",
                 ],
+                flag_start,
                 paths,
             );
         }
@@ -163,12 +204,13 @@ pub(super) fn emit_button(elem: &ElementNode, paths: &CratePaths) -> Result<Stri
             "{}::button({theme_expr}, {label_expr}, {variant_expr}, {size_expr}, {click_closure})",
             paths.ui
         );
-        return emit_props_only(
+        return emit_props_only_flags(
             &base,
             elem,
             &[
                 "theme", "variant", "size", "click", "on_click", "nav", "replace",
             ],
+            flag_start,
             paths,
         );
     }
@@ -180,6 +222,7 @@ pub(super) fn emit_button(elem: &ElementNode, paths: &CratePaths) -> Result<Stri
         &size_expr,
         &click_closure,
         async_click.as_deref(),
+        flag_start,
         paths,
     )
 }
@@ -207,7 +250,9 @@ pub(super) fn emit_async_button(
     } else if let Some(p) = find_prop(elem, "click")
         && let PropKind::EventShort { body, .. } = &p.kind
     {
-        paths.wrap_closure(&format!("move || async move {{ {body}; }}"), body, &[])
+        let res = rewrite_expr(body, RewriteMode::Event, false, &[], p.span, paths)?;
+        let blk = emit_unit_block(&format_body_with_theme(&res, RewriteMode::Event));
+        paths.wrap_closure(&format!("move || async move {blk}"), &res.code, &[])
     } else {
         String::from("|| async {}")
     };
@@ -266,6 +311,7 @@ pub(super) fn emit_action_button(
     )
 }
 
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn emit_custom_button(
     elem: &ElementNode,
     theme_expr: &str,
@@ -273,6 +319,7 @@ fn emit_custom_button(
     size_expr: &str,
     click_closure: &str,
     async_click: Option<&str>,
+    flag_start: usize,
     paths: &CratePaths,
 ) -> Result<String, DslError> {
     let mut base = format!(
@@ -330,7 +377,7 @@ fn emit_custom_button(
         let _ = write!(base, ".on_click({click_closure})");
     }
 
-    let container_with_props = emit_props_inner(
+    let container_with_props = emit_props_inner_flags(
         &base,
         elem,
         &[
@@ -347,12 +394,14 @@ fn emit_custom_button(
             "color",
             "font_size",
             "font_weight",
+            "weight",
             "font_family",
+            "family",
         ],
+        flag_start,
         paths,
     )?;
 
-    // Capture `__btn_theme` ONCE outside every reactive closure (0 ns context lookup during updates).
     let mut out = format!(
         "{{ let __btn_theme: {ui}::Theme = {theme_expr}; \
            let __btn_variant: {ui}::ButtonVariant = {variant_expr}; \
@@ -374,7 +423,13 @@ fn emit_custom_button(
         let mut lbl = match arg {
             ArgExpr::Static(_) => format!("{}::text(__btn_label)", paths.core),
             ArgExpr::Reactive(expr) => {
-                let closure = emit_reactive_closure(expr, elem.span, paths)?;
+                let closure = emit_typed_reactive_closure(
+                    expr,
+                    "::std::string::String",
+                    false,
+                    elem.span,
+                    paths,
+                )?;
                 format!("{}::text_reactive({closure})", paths.core)
             }
         };
@@ -389,24 +444,30 @@ fn emit_custom_button(
         } else {
             lbl.push_str(".font_size(__btn_font_sz)");
         }
-        if let Some(fw) = find_prop(elem, "font_weight") {
+        if let Some(fw) = find_prop(elem, "font_weight").or_else(|| find_prop(elem, "weight")) {
             let w = emit_prop_u16(fw)?;
             let _ = write!(lbl, ".font_weight({w})");
         } else {
             lbl.push_str(".font_weight(600_u16)");
         }
-        if let Some(ff) = find_prop(elem, "font_family") {
+        if let Some(ff) = find_prop(elem, "font_family").or_else(|| find_prop(elem, "family")) {
             let expr = emit_prop_static_expr(ff, paths)?;
             let _ = write!(lbl, ".font_family({expr})");
         }
         if let Some(col_prop) = find_prop(elem, "color") {
+            let color_ty = format!("{}::Color", paths.math);
             match &col_prop.kind {
                 PropKind::Static(val) => {
-                    let c = emit_color_expr(val, col_prop.span, &paths.math)?;
-                    let _ = write!(lbl, ".text_color({c})");
+                    if let Some(cl) = try_emit_theme_color_closure(val, col_prop.span, paths)? {
+                        let _ = write!(lbl, ".bind_text_color({cl})");
+                    } else {
+                        let c = emit_color_expr(val, col_prop.span, &paths.math)?;
+                        let _ = write!(lbl, ".text_color({c})");
+                    }
                 }
                 PropKind::Reactive(expr) => {
-                    let cl = paths.wrap_closure(&format!("move || {{ {expr} }}"), expr, &[]);
+                    let cl =
+                        emit_typed_reactive_closure(expr, &color_ty, true, col_prop.span, paths)?;
                     let _ = write!(lbl, ".bind_text_color({cl})");
                 }
                 PropKind::EventShort { .. } => {
@@ -458,13 +519,15 @@ pub(super) fn emit_icon_button(elem: &ElementNode, paths: &CratePaths) -> Result
 
 /// Pure-vector icon widget:
 /// - `icon(Search, size = 14px)`
-/// - `icon(Search, size = 14px, muted = true)`
-/// - `icon(Search, size = 14px, color = @theme.get().accent)`
-/// - `icon(@if dark { Icon::Sun } else { Icon::Moon }, size = 15px, color = @theme.get().text)`
+/// - `icon(Search, size = 14px, muted)` / `muted = true`
+/// - `icon(Search, size = 14px, color = $accent)` / `color = @if active { $accent } else { $text_muted }`
+/// - `icon(@if $is_dark { Icon::Sun } else { Icon::Moon }, size = 15px, color = $text)`
 pub(super) fn emit_icon(elem: &ElementNode, paths: &CratePaths) -> Result<String, DslError> {
     let size = if let Some(p) = find_prop(elem, "size") {
         emit_prop_f32(p)?
-    } else if let Some(a) = elem.pos_args.get(1) {
+    } else if let Some(a) = elem.pos_args.get(1)
+        && !matches!(a, ArgExpr::Static(Value::Ident(id)) if id == "muted")
+    {
         match a {
             ArgExpr::Static(v) => emit_f32(v, elem.span)?,
             ArgExpr::Reactive(expr) => expr.clone(),
@@ -482,34 +545,48 @@ pub(super) fn emit_icon(elem: &ElementNode, paths: &CratePaths) -> Result<String
     })?;
 
     let is_muted = find_prop(elem, "muted")
-        .is_some_and(|p| matches!(p.kind, PropKind::Static(Value::Bool(true))));
+        .is_some_and(|p| matches!(p.kind, PropKind::Static(Value::Bool(true))))
+        || elem
+            .pos_args
+            .iter()
+            .skip(1)
+            .any(|a| matches!(a, ArgExpr::Static(Value::Ident(id)) if id == "muted"));
     let color_prop = find_prop(elem, "color");
+    let color_ty = format!("{}::Color", paths.math);
+
+    let build_color_closure = |cp: &crate::ast::Prop| -> Result<String, DslError> {
+        match &cp.kind {
+            PropKind::Reactive(ce) => {
+                emit_typed_reactive_closure(ce, &color_ty, true, cp.span, paths)
+            }
+            PropKind::Static(v) => {
+                if let Some(cl) = try_emit_theme_color_closure(v, cp.span, paths)? {
+                    Ok(cl)
+                } else {
+                    let c = emit_color_expr(v, cp.span, &paths.math)?;
+                    Ok(paths.wrap_closure(&format!("move || {{ {c} }}"), &c, &[]))
+                }
+            }
+            PropKind::EventShort { .. } => Err(DslError::new(
+                cp.span.line,
+                cp.span.col,
+                "`icon(color = ...)` cannot be an event handler",
+            )),
+        }
+    };
 
     let base = match arg {
         ArgExpr::Reactive(kind_expr) => {
             let color_closure = if let Some(cp) = color_prop {
-                match &cp.kind {
-                    PropKind::Reactive(ce) => {
-                        paths.wrap_closure(&format!("move || {{ {ce} }}"), ce, &[])
-                    }
-                    PropKind::Static(v) => {
-                        let c = emit_color_expr(v, cp.span, &paths.math)?;
-                        paths.wrap_closure(&format!("move || {{ {c} }}"), &c, &[])
-                    }
-                    PropKind::EventShort { .. } => {
-                        return Err(DslError::new(
-                            cp.span.line,
-                            cp.span.col,
-                            "`icon(color = ...)` cannot be an event handler",
-                        ));
-                    }
-                }
+                build_color_closure(cp)?
             } else {
                 let theme_expr = extract_theme_expr(elem, paths)?;
                 let field = if is_muted { "text_muted" } else { "text" };
                 format!("{{ let __t = {theme_expr}; move || __t.get().{field} }}")
             };
-            let kind_cl = paths.wrap_closure(&format!("move || {{ {kind_expr} }}"), kind_expr, &[]);
+            let icon_ty = format!("{}::Icon", paths.ui);
+            let kind_cl =
+                emit_typed_reactive_closure(kind_expr, &icon_ty, false, elem.span, paths)?;
             format!(
                 "{}::icon_reactive({size}, {kind_cl}, {color_closure})",
                 paths.ui
@@ -518,22 +595,7 @@ pub(super) fn emit_icon(elem: &ElementNode, paths: &CratePaths) -> Result<String
         ArgExpr::Static(val) => {
             let kind_rust = emit_icon_arg(val, elem.span, paths)?;
             if let Some(cp) = color_prop {
-                let color_closure = match &cp.kind {
-                    PropKind::Reactive(ce) => {
-                        paths.wrap_closure(&format!("move || {{ {ce} }}"), ce, &[])
-                    }
-                    PropKind::Static(v) => {
-                        let c = emit_color_expr(v, cp.span, &paths.math)?;
-                        paths.wrap_closure(&format!("move || {{ {c} }}"), &c, &[])
-                    }
-                    PropKind::EventShort { .. } => {
-                        return Err(DslError::new(
-                            cp.span.line,
-                            cp.span.col,
-                            "`icon(color = ...)` cannot be an event handler",
-                        ));
-                    }
-                };
+                let color_closure = build_color_closure(cp)?;
                 format!(
                     "{}::icon_colored({kind_rust}, {size}, {color_closure})",
                     paths.ui
@@ -549,7 +611,8 @@ pub(super) fn emit_icon(elem: &ElementNode, paths: &CratePaths) -> Result<String
     emit_props_only(&base, elem, &["theme", "size", "muted", "color"], paths)
 }
 
-/// Ghost toolbar icon button (`tool_button(Plus, aria_label = "New file", @click = ...)`).
+/// Ghost toolbar icon button — supports both static (`tool_button(Save, ...)`) and reactive
+/// (`tool_button(@if $is_dark { Icon::Sun } else { Icon::Moon }, ...)`) vector icons!
 pub(super) fn emit_tool_button(elem: &ElementNode, paths: &CratePaths) -> Result<String, DslError> {
     let theme_expr = extract_theme_expr(elem, paths)?;
     let kind_arg = elem.pos_args.first().ok_or_else(|| {
@@ -559,10 +622,6 @@ pub(super) fn emit_tool_button(elem: &ElementNode, paths: &CratePaths) -> Result
             "`tool_button` requires an `Icon` as 1st argument (e.g. `tool_button(Plus, aria_label = \"New\", @click = ...)`)",
         )
     })?;
-    let kind_rust = match kind_arg {
-        ArgExpr::Static(v) => emit_icon_arg(v, elem.span, paths)?,
-        ArgExpr::Reactive(e) => e.clone(),
-    };
     let aria = if let Some(a) = elem.pos_args.get(1) {
         emit_arg_static(a, elem.span, paths)?
     } else if let Some(p) = find_prop(elem, "aria_label") {
@@ -571,10 +630,23 @@ pub(super) fn emit_tool_button(elem: &ElementNode, paths: &CratePaths) -> Result
         String::from("\"Action\"")
     };
     let click = extract_click_closure(elem, paths)?;
-    let base = format!(
-        "{}::tool_button({theme_expr}, {kind_rust}, {aria}, {click})",
-        paths.ui
-    );
+    let base = match kind_arg {
+        ArgExpr::Static(v) => {
+            let kind_rust = emit_icon_arg(v, elem.span, paths)?;
+            format!(
+                "{}::tool_button({theme_expr}, {kind_rust}, {aria}, {click})",
+                paths.ui
+            )
+        }
+        ArgExpr::Reactive(expr) => {
+            let icon_ty = format!("{}::Icon", paths.ui);
+            let kind_cl = emit_typed_reactive_closure(expr, &icon_ty, false, elem.span, paths)?;
+            format!(
+                "{}::tool_button_reactive({theme_expr}, {kind_cl}, {aria}, {click})",
+                paths.ui
+            )
+        }
+    };
     emit_props_only(
         &base,
         elem,
@@ -583,7 +655,8 @@ pub(super) fn emit_tool_button(elem: &ElementNode, paths: &CratePaths) -> Result
     )
 }
 
-/// Toggleable ghost toolbar icon button (`tool_button_toggle(SidebarLeft, active = @open.get(), aria_label = "...", @click = ...)`).
+/// Toggleable ghost toolbar icon button — supports either `bind = ws.sidebar_open` (two-way toggle)
+/// or explicit `active = @...` + `@click = ...`.
 pub(super) fn emit_tool_button_toggle(
     elem: &ElementNode,
     paths: &CratePaths,
@@ -607,27 +680,41 @@ pub(super) fn emit_tool_button_toggle(
     } else {
         String::from("\"Toggle\"")
     };
-    let active_closure = if let Some(p) = find_prop(elem, "active") {
-        match &p.kind {
-            PropKind::Reactive(expr) => {
-                paths.wrap_closure(&format!("move || {{ {expr} }}"), expr, &[])
-            }
-            PropKind::Static(val) => {
-                let expr = emit_value_as_rust(val, p.span, paths)?;
-                paths.wrap_closure(&format!("move || {{ {expr} }}"), &expr, &[])
-            }
-            PropKind::EventShort { .. } => {
-                return Err(DslError::new(
-                    p.span.line,
-                    p.span.col,
-                    "`active` cannot be an event handler",
-                ));
-            }
-        }
+
+    let (active_closure, click) = if let Some(bind_prop) = find_prop(elem, "bind") {
+        let sig = emit_prop_static_expr(bind_prop, paths)?;
+        let act = paths.wrap_closure(&format!("move || {{ ({sig}).get() }}"), &sig, &[]);
+        let clk = if find_prop(elem, "click").is_some() || find_prop(elem, "on_click").is_some() {
+            extract_click_closure(elem, paths)?
+        } else {
+            paths.wrap_closure(&format!("move || {{ ({sig}).toggle(); }}"), &sig, &[])
+        };
+        (act, clk)
     } else {
-        String::from("|| false")
+        let active_closure = if let Some(p) = find_prop(elem, "active") {
+            match &p.kind {
+                PropKind::Reactive(expr) => {
+                    emit_typed_reactive_closure(expr, "bool", false, p.span, paths)?
+                }
+                PropKind::Static(val) => {
+                    let expr = emit_value_as_rust(val, p.span, paths)?;
+                    paths.wrap_closure(&format!("move || {{ {expr} }}"), &expr, &[])
+                }
+                PropKind::EventShort { .. } => {
+                    return Err(DslError::new(
+                        p.span.line,
+                        p.span.col,
+                        "`active` cannot be an event handler",
+                    ));
+                }
+            }
+        } else {
+            String::from("|| false")
+        };
+        let click = extract_click_closure(elem, paths)?;
+        (active_closure, click)
     };
-    let click = extract_click_closure(elem, paths)?;
+
     let base = format!(
         "{}::tool_button_toggle({theme_expr}, {kind_rust}, {aria}, {active_closure}, {click})",
         paths.ui
@@ -639,6 +726,7 @@ pub(super) fn emit_tool_button_toggle(
             "theme",
             "aria_label",
             "active",
+            "bind",
             "click",
             "on_click",
             "nav",
@@ -686,7 +774,11 @@ pub(super) fn emit_badge(elem: &ElementNode, paths: &CratePaths) -> Result<Strin
     let accent = if let Some(p) = find_prop(elem, "accent") {
         emit_prop_static_expr(p, paths)?
     } else if let Some(a) = elem.pos_args.get(1) {
-        emit_arg_static(a, elem.span, paths)?
+        if matches!(a, ArgExpr::Static(Value::Ident(id)) if id == "accent") {
+            String::from("true")
+        } else {
+            emit_arg_static(a, elem.span, paths)?
+        }
     } else {
         String::from("false")
     };
@@ -699,17 +791,20 @@ pub(super) fn emit_checkbox(elem: &ElementNode, paths: &CratePaths) -> Result<St
     let label = require_pos_arg(elem, 0, "checkbox label", paths)?;
     let sig = if let Some(a) = elem.pos_args.get(1) {
         emit_arg_static(a, elem.span, paths)?
-    } else if let Some(p) = find_prop(elem, "checked").or_else(|| find_prop(elem, "value")) {
+    } else if let Some(p) = find_prop(elem, "checked")
+        .or_else(|| find_prop(elem, "bind"))
+        .or_else(|| find_prop(elem, "value"))
+    {
         emit_prop_static_expr(p, paths)?
     } else {
         return Err(DslError::new(
             elem.span.line,
             elem.span.col,
-            "`checkbox` requires a `Signal<bool>` (2nd arg or `checked = sig`)",
+            "`checkbox` requires a `Signal<bool>` (2nd arg or `checked = sig` / `bind = sig`)",
         ));
     };
     let base = format!("{}::checkbox({theme_expr}, {label}, {sig})", paths.ui);
-    emit_with_props_and_children(&base, elem, &["theme", "checked", "value"], paths)
+    emit_with_props_and_children(&base, elem, &["theme", "checked", "bind", "value"], paths)
 }
 
 pub(super) fn emit_switch(elem: &ElementNode, paths: &CratePaths) -> Result<String, DslError> {
@@ -717,17 +812,20 @@ pub(super) fn emit_switch(elem: &ElementNode, paths: &CratePaths) -> Result<Stri
     let label = require_pos_arg(elem, 0, "switch label", paths)?;
     let sig = if let Some(a) = elem.pos_args.get(1) {
         emit_arg_static(a, elem.span, paths)?
-    } else if let Some(p) = find_prop(elem, "on").or_else(|| find_prop(elem, "value")) {
+    } else if let Some(p) = find_prop(elem, "on")
+        .or_else(|| find_prop(elem, "bind"))
+        .or_else(|| find_prop(elem, "value"))
+    {
         emit_prop_static_expr(p, paths)?
     } else {
         return Err(DslError::new(
             elem.span.line,
             elem.span.col,
-            "`switch` requires a `Signal<bool>` (2nd arg or `on = sig`)",
+            "`switch` requires a `Signal<bool>` (2nd arg or `on = sig` / `bind = sig`)",
         ));
     };
     let base = format!("{}::switch({theme_expr}, {label}, {sig})", paths.ui);
-    emit_with_props_and_children(&base, elem, &["theme", "on", "value"], paths)
+    emit_with_props_and_children(&base, elem, &["theme", "on", "bind", "value"], paths)
 }
 
 pub(super) fn emit_slider(elem: &ElementNode, paths: &CratePaths) -> Result<String, DslError> {
@@ -747,13 +845,13 @@ pub(super) fn emit_slider(elem: &ElementNode, paths: &CratePaths) -> Result<Stri
         .unwrap_or_else(|| String::from("1.0_f32"));
     let sig = if let Some(a) = elem.pos_args.get(1) {
         emit_arg_static(a, elem.span, paths)?
-    } else if let Some(p) = find_prop(elem, "value") {
+    } else if let Some(p) = find_prop(elem, "value").or_else(|| find_prop(elem, "bind")) {
         emit_prop_static_expr(p, paths)?
     } else {
         return Err(DslError::new(
             elem.span.line,
             elem.span.col,
-            "`slider` requires a `Signal<f32>` (2nd arg or `value = sig`)",
+            "`slider` requires a `Signal<f32>` (2nd arg or `value = sig` / `bind = sig`)",
         ));
     };
     let base = format!(
@@ -763,7 +861,7 @@ pub(super) fn emit_slider(elem: &ElementNode, paths: &CratePaths) -> Result<Stri
     emit_with_props_and_children(
         &base,
         elem,
-        &["theme", "min", "max", "step", "value"],
+        &["theme", "min", "max", "step", "value", "bind"],
         paths,
     )
 }
@@ -835,7 +933,10 @@ pub(super) fn emit_search_input(
     let placeholder = require_pos_arg(elem, 0, "search_input placeholder", paths)?;
     let sig = if let Some(a) = elem.pos_args.get(1) {
         emit_arg_static(a, elem.span, paths)?
-    } else if let Some(p) = find_prop(elem, "query").or_else(|| find_prop(elem, "value")) {
+    } else if let Some(p) = find_prop(elem, "query")
+        .or_else(|| find_prop(elem, "bind"))
+        .or_else(|| find_prop(elem, "value"))
+    {
         emit_prop_static_expr(p, paths)?
     } else {
         return Err(DslError::new(
@@ -848,7 +949,7 @@ pub(super) fn emit_search_input(
         "{}::search_input({theme_expr}, {placeholder}, {sig})",
         paths.ui
     );
-    emit_with_props_and_children(&base, elem, &["theme", "query", "value"], paths)
+    emit_with_props_and_children(&base, elem, &["theme", "query", "bind", "value"], paths)
 }
 
 pub(super) fn emit_chip(elem: &ElementNode, paths: &CratePaths) -> Result<String, DslError> {
@@ -856,7 +957,7 @@ pub(super) fn emit_chip(elem: &ElementNode, paths: &CratePaths) -> Result<String
     let label = require_pos_arg(elem, 0, "chip label", paths)?;
     let sig = if let Some(a) = elem.pos_args.get(1) {
         emit_arg_static(a, elem.span, paths)?
-    } else if let Some(p) = find_prop(elem, "selected") {
+    } else if let Some(p) = find_prop(elem, "selected").or_else(|| find_prop(elem, "bind")) {
         emit_prop_static_expr(p, paths)?
     } else {
         return Err(DslError::new(
@@ -869,7 +970,7 @@ pub(super) fn emit_chip(elem: &ElementNode, paths: &CratePaths) -> Result<String
         "{}::chip({theme_expr}, {label}, {sig}, ::core::option::Option::None)",
         paths.ui
     );
-    emit_with_props_and_children(&base, elem, &["theme", "selected"], paths)
+    emit_with_props_and_children(&base, elem, &["theme", "selected", "bind"], paths)
 }
 
 pub(super) fn emit_scroll_area(elem: &ElementNode, paths: &CratePaths) -> Result<String, DslError> {
@@ -884,3 +985,407 @@ pub(super) fn emit_scroll_area(elem: &ElementNode, paths: &CratePaths) -> Result
     let base = format!("{}::scroll_area({inner})", paths.ui);
     emit_props_only(&base, elem, &[], paths)
 }
+
+// =========================================================================
+// Desktop / IDE widgets (`tab_bar`, `tree_view`, `code_editor`, `split`, ...)
+// =========================================================================
+
+fn extract_callback_prop(
+    elem: &ElementNode,
+    short_name: &str,
+    long_name: &str,
+    default_params: &[&str],
+    paths: &CratePaths,
+) -> Result<Option<String>, DslError> {
+    if let Some(p) = find_prop(elem, short_name)
+        && let PropKind::EventShort { params, body } = &p.kind
+    {
+        let p_refs: Vec<&str> = if params.is_empty() {
+            default_params.to_vec()
+        } else {
+            params.iter().map(String::as_str).collect()
+        };
+        return Ok(Some(emit_event_unit_closure(&p_refs, body, p.span, paths)?));
+    }
+    if let Some(p) = find_prop(elem, long_name) {
+        return Ok(Some(emit_prop_static_expr(p, paths)?));
+    }
+    Ok(None)
+}
+
+pub(super) fn emit_tab_bar(elem: &ElementNode, paths: &CratePaths) -> Result<String, DslError> {
+    let theme_expr = extract_theme_expr(elem, paths)?;
+    let tabs = find_prop(elem, "tabs")
+        .map(|p| emit_prop_static_expr(p, paths))
+        .transpose()?
+        .ok_or_else(|| {
+            DslError::new(
+                elem.span.line,
+                elem.span.col,
+                "`tab_bar` requires `tabs = <Signal<Vec<TabItem>>>`",
+            )
+        })?;
+    let active = find_prop(elem, "active")
+        .map(|p| emit_prop_static_expr(p, paths))
+        .transpose()?
+        .ok_or_else(|| {
+            DslError::new(
+                elem.span.line,
+                elem.span.col,
+                "`tab_bar` requires `active = <Signal<Option<String>>>`",
+            )
+        })?;
+    let on_select = extract_callback_prop(elem, "select", "on_select", &["_"], paths)?
+        .unwrap_or_else(|| String::from("|_| {}"));
+    let on_close = extract_callback_prop(elem, "close", "on_close", &["_"], paths)?
+        .unwrap_or_else(|| String::from("|_| {}"));
+    let on_detach =
+        if let Some(cb) = extract_callback_prop(elem, "detach", "on_detach", &["_"], paths)? {
+            format!("::core::option::Option::Some(::std::rc::Rc::new({cb}))")
+        } else {
+            String::from("::core::option::Option::None")
+        };
+    let base = format!(
+        "{}::tab_bar({theme_expr}, {tabs}, {active}, {on_select}, {on_close}, {on_detach})",
+        paths.ui
+    );
+    emit_props_only(
+        &base,
+        elem,
+        &[
+            "theme",
+            "tabs",
+            "active",
+            "select",
+            "on_select",
+            "close",
+            "on_close",
+            "detach",
+            "on_detach",
+        ],
+        paths,
+    )
+}
+
+pub(super) fn emit_tree_view(
+    elem: &ElementNode,
+    paths: &CratePaths,
+    flat: bool,
+) -> Result<String, DslError> {
+    let theme_expr = extract_theme_expr(elem, paths)?;
+    let roots = find_prop(elem, "roots")
+        .map(|p| emit_prop_static_expr(p, paths))
+        .transpose()?
+        .ok_or_else(|| {
+            DslError::new(
+                elem.span.line,
+                elem.span.col,
+                format!("`{}` requires `roots = <Signal<Vec<TreeNode>>>`", elem.tag),
+            )
+        })?;
+    let state = find_prop(elem, "state")
+        .map(|p| emit_prop_static_expr(p, paths))
+        .transpose()?
+        .ok_or_else(|| {
+            DslError::new(
+                elem.span.line,
+                elem.span.col,
+                format!("`{}` requires `state = <TreeViewState>`", elem.tag),
+            )
+        })?;
+    let on_activate = extract_callback_prop(elem, "activate", "on_activate", &["_"], paths)?
+        .unwrap_or_else(|| String::from("|_| {}"));
+    let on_drop = if let Some(p) = find_prop(elem, "on_drop") {
+        let cb = emit_prop_static_expr(p, paths)?;
+        format!("::core::option::Option::Some({cb})")
+    } else {
+        String::from("::core::option::Option::None")
+    };
+    let fn_name = if flat { "tree_view_flat" } else { "tree_view" };
+    let base = format!(
+        "{}::{fn_name}({theme_expr}, {roots}, {state}, {on_activate}, {on_drop})",
+        paths.ui
+    );
+    emit_props_only(
+        &base,
+        elem,
+        &[
+            "theme",
+            "roots",
+            "state",
+            "activate",
+            "on_activate",
+            "on_drop",
+        ],
+        paths,
+    )
+}
+
+pub(super) fn emit_code_editor(elem: &ElementNode, paths: &CratePaths) -> Result<String, DslError> {
+    let theme_expr = extract_theme_expr(elem, paths)?;
+    let state = if let Some(a) = elem.pos_args.first() {
+        emit_arg_static(a, elem.span, paths)?
+    } else if let Some(p) = find_prop(elem, "state") {
+        emit_prop_static_expr(p, paths)?
+    } else {
+        return Err(DslError::new(
+            elem.span.line,
+            elem.span.col,
+            "`code_editor` requires a `&CodeEditorState` argument (1st arg or `state = ...`)",
+        ));
+    };
+    let mut cfg_fields = String::new();
+    if let Some(p) = find_prop(elem, "minimap") {
+        let s = emit_prop_static_expr(p, paths)?;
+        let _ = write!(
+            cfg_fields,
+            "minimap_visible: ::core::option::Option::Some({s}), "
+        );
+    }
+    if let Some(p) = find_prop(elem, "font_size") {
+        let s = emit_prop_static_expr(p, paths)?;
+        let _ = write!(
+            cfg_fields,
+            "font_size_signal: ::core::option::Option::Some({s}), "
+        );
+    }
+    if let Some(p) = find_prop(elem, "auto_close") {
+        let s = emit_prop_static_expr(p, paths)?;
+        let _ = write!(
+            cfg_fields,
+            "auto_close_signal: ::core::option::Option::Some({s}), "
+        );
+    }
+    let cfg = if let Some(p) = find_prop(elem, "config") {
+        emit_prop_static_expr(p, paths)?
+    } else {
+        format!(
+            "{ui}::CodeEditorConfig {{ {cfg_fields}..{ui}::CodeEditorConfig::default() }}",
+            ui = paths.ui
+        )
+    };
+    let base = format!("{}::code_editor({theme_expr}, {state}, {cfg})", paths.ui);
+    emit_props_only(
+        &base,
+        elem,
+        &[
+            "theme",
+            "state",
+            "config",
+            "minimap",
+            "font_size",
+            "auto_close",
+        ],
+        paths,
+    )
+}
+
+pub(super) fn emit_split(elem: &ElementNode, paths: &CratePaths) -> Result<String, DslError> {
+    if elem.children.len() != 2 {
+        return Err(DslError::new(
+            elem.span.line,
+            elem.span.col,
+            format!(
+                "`split` requires exactly 2 indented children (found {})",
+                elem.children.len()
+            ),
+        ));
+    }
+    let theme_expr = extract_theme_expr(elem, paths)?;
+    let orient = if let Some(p) = find_prop(elem, "orientation") {
+        match &p.kind {
+            PropKind::Static(Value::Ident(s)) => match s.as_str() {
+                "horizontal" | "h" => format!("{}::SplitOrientation::Horizontal", paths.ui),
+                "vertical" | "v" => format!("{}::SplitOrientation::Vertical", paths.ui),
+                other => {
+                    return Err(DslError::new(
+                        p.span.line,
+                        p.span.col,
+                        format!(
+                            "invalid `split(orientation = {other})` (expected horizontal or vertical)"
+                        ),
+                    ));
+                }
+            },
+            _ => emit_prop_static_expr(p, paths)?,
+        }
+    } else if matches!(elem.pos_args.first(), Some(ArgExpr::Static(Value::Ident(s))) if s == "vertical" || s == "v")
+    {
+        format!("{}::SplitOrientation::Vertical", paths.ui)
+    } else {
+        format!("{}::SplitOrientation::Horizontal", paths.ui)
+    };
+    let size_sig = find_prop(elem, "size")
+        .map(|p| emit_prop_static_expr(p, paths))
+        .transpose()?
+        .ok_or_else(|| {
+            DslError::new(
+                elem.span.line,
+                elem.span.col,
+                "`split` requires `size = <Signal<f32>>`",
+            )
+        })?;
+    let mut cfg_fields = String::new();
+    let mut cfg_count = 0_usize;
+    for (prop_name, field_name) in [
+        ("min_first", "min_first"),
+        ("max_first", "max_first"),
+        ("min_second", "min_second"),
+        ("default_first", "default_first"),
+        ("handle_size", "handle_size"),
+    ] {
+        if let Some(p) = find_prop(elem, prop_name) {
+            let v = emit_prop_f32(p)?;
+            let _ = write!(cfg_fields, "{field_name}: {v}, ");
+            cfg_count += 1;
+        }
+    }
+    if let Some(p) = find_prop(elem, "size_second") {
+        let v = emit_prop_static_expr(p, paths)?;
+        let _ = write!(cfg_fields, "size_second: {v}, ");
+        cfg_count += 1;
+    }
+    let cfg = if cfg_count == 6 {
+        format!("{ui}::SplitConfig {{ {cfg_fields} }}", ui = paths.ui)
+    } else {
+        format!(
+            "{ui}::SplitConfig {{ {cfg_fields}..{ui}::SplitConfig::default() }}",
+            ui = paths.ui
+        )
+    };
+    let first_view = emit_root_stmt(&elem.children[0], paths)?;
+    let second_view = emit_root_stmt(&elem.children[1], paths)?;
+
+    let first_open = find_prop(elem, "first_open")
+        .map(|p| emit_prop_static_expr(p, paths))
+        .transpose()?;
+    let second_open = find_prop(elem, "second_open")
+        .map(|p| emit_prop_static_expr(p, paths))
+        .transpose()?;
+
+    let base = if first_open.is_some() || second_open.is_some() {
+        let fo = first_open.unwrap_or_else(|| format!("{}::create_signal(true)", paths.reactive));
+        let so = second_open.unwrap_or_else(|| format!("{}::create_signal(true)", paths.reactive));
+        format!(
+            "{}::resizable_split_collapsible({theme_expr}, {orient}, {size_sig}, {fo}, {so}, {cfg}, {first_view}, {second_view})",
+            paths.ui
+        )
+    } else {
+        format!(
+            "{}::resizable_split({theme_expr}, {orient}, {size_sig}, {cfg}, {first_view}, {second_view})",
+            paths.ui
+        )
+    };
+    emit_props_only(
+        &base,
+        elem,
+        &[
+            "theme",
+            "orientation",
+            "size",
+            "first_open",
+            "second_open",
+            "min_first",
+            "max_first",
+            "min_second",
+            "default_first",
+            "handle_size",
+            "size_second",
+        ],
+        paths,
+    )
+}
+
+pub(super) fn emit_breadcrumb(elem: &ElementNode, paths: &CratePaths) -> Result<String, DslError> {
+    let theme_expr = extract_theme_expr(elem, paths)?;
+    let items = if let Some(a) = elem.pos_args.first() {
+        emit_arg_static(a, elem.span, paths)?
+    } else if let Some(p) = find_prop(elem, "items") {
+        emit_prop_static_expr(p, paths)?
+    } else {
+        return Err(DslError::new(
+            elem.span.line,
+            elem.span.col,
+            "`breadcrumb` requires an items expression (1st arg or `items = ...`)",
+        ));
+    };
+    let base = format!("{}::breadcrumb({theme_expr}, {items})", paths.ui);
+    emit_props_only(&base, elem, &["theme", "items"], paths)
+}
+
+pub(super) fn emit_command_palette(
+    elem: &ElementNode,
+    paths: &CratePaths,
+) -> Result<String, DslError> {
+    let theme_expr = extract_theme_expr(elem, paths)?;
+    let open = find_prop(elem, "open")
+        .map(|p| emit_prop_static_expr(p, paths))
+        .transpose()?
+        .ok_or_else(|| {
+            DslError::new(
+                elem.span.line,
+                elem.span.col,
+                "`command_palette` requires `open = <Signal<bool>>`",
+            )
+        })?;
+    let items = find_prop(elem, "items")
+        .map(|p| emit_prop_static_expr(p, paths))
+        .transpose()?
+        .ok_or_else(|| {
+            DslError::new(
+                elem.span.line,
+                elem.span.col,
+                "`command_palette` requires `items = <Signal<Vec<CommandItem>>>`",
+            )
+        })?;
+    let labels = if let Some(p) = find_prop(elem, "labels") {
+        let l = emit_prop_static_expr(p, paths)?;
+        format!("::core::option::Option::Some({l})")
+    } else {
+        String::from("::core::option::Option::None")
+    };
+    let base = format!(
+        "{}::command_palette_dynamic_localized({theme_expr}, {open}, {items}, {labels})",
+        paths.ui
+    );
+    emit_props_only(&base, elem, &["theme", "open", "items", "labels"], paths)
+}
+
+pub(super) fn emit_file_dialog(elem: &ElementNode, paths: &CratePaths) -> Result<String, DslError> {
+    let theme_expr = extract_theme_expr(elem, paths)?;
+    let config = find_prop(elem, "config")
+        .map(|p| emit_prop_static_expr(p, paths))
+        .transpose()?
+        .ok_or_else(|| {
+            DslError::new(
+                elem.span.line,
+                elem.span.col,
+                "`file_dialog` requires `config = <Signal<FileDialogConfig>>`",
+            )
+        })?;
+    let open = find_prop(elem, "open")
+        .map(|p| emit_prop_static_expr(p, paths))
+        .transpose()?
+        .ok_or_else(|| {
+            DslError::new(
+                elem.span.line,
+                elem.span.col,
+                "`file_dialog` requires `open = <Signal<bool>>`",
+            )
+        })?;
+    let on_result = extract_callback_prop(elem, "result", "on_result", &["_"], paths)?
+        .unwrap_or_else(|| String::from("|_| {}"));
+    let base = format!(
+        "{}::file_dialog({theme_expr}, {config}, {open}, {on_result})",
+        paths.ui
+    );
+    emit_props_only(
+        &base,
+        elem,
+        &["theme", "config", "open", "result", "on_result"],
+        paths,
+    )
+}
+
+#[allow(dead_code)]
+const _: fn(&Value) -> bool = value_contains_theme_token;

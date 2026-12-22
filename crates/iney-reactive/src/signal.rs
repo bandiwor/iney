@@ -60,6 +60,10 @@ impl<T: 'static> Signal<T> {
     }
 
     /// Reads and clones the value while subscribing the active effect (if any).
+    ///
+    /// Outside any reactive effect (for example inside click/key event handlers), this performs
+    /// zero subscription work.
+    #[inline]
     pub fn get(self) -> T
     where
         T: Clone,
@@ -68,6 +72,7 @@ impl<T: 'static> Signal<T> {
     }
 
     /// Reads and clones without subscribing.
+    #[inline]
     pub fn get_untracked(self) -> T
     where
         T: Clone,
@@ -75,21 +80,40 @@ impl<T: 'static> Signal<T> {
         self.with_untracked(Clone::clone)
     }
 
-    /// Borrows the value via `f`, tracking the read in the active effect.
+    /// Concise alias for [`Self::get_untracked`] — reads and clones without subscribing.
+    #[inline]
+    pub fn peek(self) -> T
+    where
+        T: Clone,
+    {
+        self.get_untracked()
+    }
+
+    /// Borrows the value via `f`, tracking the read in the active effect (if any).
+    #[inline]
     pub fn with<R>(self, f: impl FnOnce(&T) -> R) -> R {
-        STORE.with(|s| s.borrow_mut().record_read(self.id));
-        self.with_untracked(f)
+        self.with_impl(true, f)
     }
 
     /// Borrows the value without subscribing.
     ///
     /// Nested writes to other signals inside `f` are batched and flushed after this signal's value
     /// is restored to its slot, preventing re-entrant read panics in dependent effects.
+    #[inline]
     pub fn with_untracked<R>(self, f: impl FnOnce(&T) -> R) -> R {
-        // Temporarily take the boxed value so re-entrant borrows never hit RefCell conflicts,
-        // while bumping `batch_depth` so effects never observe the transiently empty slot.
+        self.with_impl(false, f)
+    }
+
+    #[inline]
+    fn with_impl<R>(self, track: bool, f: impl FnOnce(&T) -> R) -> R {
+        // Temporarily take the boxed value inside a single `STORE` borrow so re-entrant borrows
+        // never hit RefCell conflicts, while bumping `batch_depth` so effects never observe the
+        // transiently empty slot.
         let boxed = STORE.with(|s| {
             let mut store = s.borrow_mut();
+            if track && !store.tracking_stack.is_empty() {
+                store.record_read(self.id);
+            }
             let slot = store
                 .signal_slot_mut(self.id)
                 .expect("attempted to read a disposed Signal");
@@ -173,7 +197,19 @@ impl<T: 'static> Signal<T> {
     }
 }
 
+impl Signal<bool> {
+    /// Flips a boolean signal (`true <-> false`) in place and returns the new value.
+    #[inline]
+    pub fn toggle(self) -> bool {
+        self.update(|v| {
+            *v = !*v;
+            *v
+        })
+    }
+}
+
 impl<T: 'static> ReadSignal<T> {
+    #[inline]
     pub fn get(self) -> T
     where
         T: Clone,
@@ -185,6 +221,7 @@ impl<T: 'static> ReadSignal<T> {
         .get()
     }
 
+    #[inline]
     pub fn get_untracked(self) -> T
     where
         T: Clone,
@@ -196,6 +233,16 @@ impl<T: 'static> ReadSignal<T> {
         .get_untracked()
     }
 
+    /// Concise alias for [`Self::get_untracked`].
+    #[inline]
+    pub fn peek(self) -> T
+    where
+        T: Clone,
+    {
+        self.get_untracked()
+    }
+
+    #[inline]
     pub fn with<R>(self, f: impl FnOnce(&T) -> R) -> R {
         Signal {
             id: self.id,
@@ -203,9 +250,19 @@ impl<T: 'static> ReadSignal<T> {
         }
         .with(f)
     }
+
+    #[inline]
+    pub fn with_untracked<R>(self, f: impl FnOnce(&T) -> R) -> R {
+        Signal {
+            id: self.id,
+            _marker: PhantomData,
+        }
+        .with_untracked(f)
+    }
 }
 
 impl<T: 'static> Memo<T> {
+    #[inline]
     pub fn get(self) -> T
     where
         T: Clone,
@@ -213,6 +270,7 @@ impl<T: 'static> Memo<T> {
         self.signal.get()
     }
 
+    #[inline]
     pub fn get_untracked(self) -> T
     where
         T: Clone,
@@ -220,6 +278,26 @@ impl<T: 'static> Memo<T> {
         self.signal.get_untracked()
     }
 
+    /// Concise alias for [`Self::get_untracked`].
+    #[inline]
+    pub fn peek(self) -> T
+    where
+        T: Clone,
+    {
+        self.signal.peek()
+    }
+
+    #[inline]
+    pub fn with<R>(self, f: impl FnOnce(&T) -> R) -> R {
+        self.signal.with(f)
+    }
+
+    #[inline]
+    pub fn with_untracked<R>(self, f: impl FnOnce(&T) -> R) -> R {
+        self.signal.with_untracked(f)
+    }
+
+    #[inline]
     pub fn read_signal(self) -> ReadSignal<T> {
         self.signal
     }
