@@ -1046,6 +1046,10 @@ fn ide_ctrl_o_enter_deep_tree_context_menus_pinning_settings_plugins_and_sqlite(
     app.scene_mut()
         .handle_pointer_button(iney::platform::MouseButton::Right, false, src_label_pt);
     app.render_frame().expect("folder context menu");
+    if let Ok(dir) = std::env::var("INEY_PREVIEW_DIR") {
+        let _ = fs::create_dir_all(&dir);
+        let _ = app.save_png(format!("{dir}/folder_context_menu.png"));
+    }
     assert!(ws.context_menu.is_open());
     assert!(app.has_text("Open as Project"));
     assert!(app.has_text("Open in New Window"));

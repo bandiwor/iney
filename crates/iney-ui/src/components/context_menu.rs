@@ -299,7 +299,7 @@ pub fn context_menu(theme: Theme, state: ContextMenuState) -> View {
             },
             move |active_rev| {
                 if active_rev.is_none() {
-                    return col();
+                    return col().w_full();
                 }
                 let items = items_sig.get_untracked();
                 let (view, _focus_first) = build_menu_level_content(
@@ -313,7 +313,8 @@ pub fn context_menu(theme: Theme, state: ContextMenuState) -> View {
                 );
                 view
             },
-        );
+        )
+        .w_full();
 
         popover(None, AnchorPlacement::BottomStart, 2.0, true)
             .visible_when(move || open.get())

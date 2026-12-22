@@ -994,6 +994,35 @@ fn context_menu_cursor_anchor_icons_submenus_keyboard_and_viewport_flip() {
         "context menu must flip/clamp inside viewport, got {menu_rect:?}"
     );
 
+    // Every MenuItem and Separator inside a short-label menu must stretch symmetrically to the
+    // full inner width of the popover (never stopping short on the right!).
+    for (id, n) in app.scene().iter_nodes() {
+        if !n.is_visible() {
+            continue;
+        }
+        let r = app.scene().node_rect(id);
+        if r.is_empty() {
+            continue;
+        }
+        if n.semantics.role == Role::MenuItem {
+            let expected_inner = menu_rect.width() - 10.0; // popover p(5.0)
+            assert!(
+                (r.width() - expected_inner).abs() <= 2.0,
+                "MenuItem {:?} width {} must fill menu inner width {} (menu={menu_rect:?}, item={r:?})",
+                n.semantics.label(),
+                r.width(),
+                expected_inner
+            );
+        } else if (r.height() - 1.0).abs() < 0.25 && r.width() > 20.0 {
+            let left_gap = r.left() - menu_rect.left();
+            let right_gap = menu_rect.right() - r.right();
+            assert!(
+                (left_gap - right_gap).abs() <= 1.5,
+                "context menu separator must be centered symmetrically: left_gap={left_gap}, right_gap={right_gap}, sep={r:?}, menu={menu_rect:?}"
+            );
+        }
+    }
+
     // 2. Keyboard navigation: ArrowDown selects Rename -> ArrowDown skips Disabled Action -> lands on Copy submenu!
     //    ArrowRight opens submenu, Enter activates "Copy Path", and menu closes!
     app.press_key(Key::ArrowDown, Modifiers::default(), None); // Rename
