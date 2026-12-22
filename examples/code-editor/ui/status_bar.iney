@@ -1,6 +1,7 @@
 // Bottom IDE status bar using reusable `StatusCounter` components and live font zoom readout.
 let ws = use_context::<Workspace>()
 let telemetry = ctx.telemetry()
+let ui_scale = ctx.ui_scale()
 let i18n = ctx.i18n().cloned()
 
 col(w = 100%, role = footer, bg = $surface)
@@ -79,7 +80,9 @@ col(w = 100%, role = footer, bg = $surface)
                     let loc = i18n
                         .as_ref()
                         .map_or_else(|| String::from("en"), |i| i.locale().as_str().to_owned());
-                    format!("Spaces: 4   UTF-8   {lang}   {}", loc.to_uppercase())
+                    let spaces = ws.tab_spaces.get();
+                    let scale_pct = (ui_scale.get() * 100.0).round() as u32;
+                    format!("Spaces: {spaces}   UI: {scale_pct}%   UTF-8   {lang}   {}", loc.to_uppercase())
                 },
                 size = 11px, mono, trim, muted,
             )

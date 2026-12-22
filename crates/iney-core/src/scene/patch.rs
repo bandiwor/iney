@@ -185,14 +185,20 @@ impl PatchQueue {
 }
 
 impl Scene {
-    /// Applies all queued reactive patches emitted by `iney_reactive::Effect`s.
+    /// Applies all queued reactive patches emitted by `iney_reactive::Effect`s, looping up to
+    /// 8 passes so patches emitted by `post_mount` inside `ReplaceChildren` settle in the same frame.
     pub fn apply_patches(&mut self) -> u32 {
-        let patches = self.patches.drain();
         let mut count = 0_u32;
-        for patch in patches {
-            count += 1;
-            self.needs_redraw = true;
-            self.apply_single_patch(patch);
+        for _ in 0..8 {
+            let patches = self.patches.drain();
+            if patches.is_empty() {
+                break;
+            }
+            for patch in patches {
+                count += 1;
+                self.needs_redraw = true;
+                self.apply_single_patch(patch);
+            }
         }
         self.dirty_node_count = count;
         count

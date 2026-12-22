@@ -92,6 +92,7 @@ pub(super) fn build_top_bar(
                 None,
                 move || st_back.go_back_async(),
             )
+            .bind_disabled(move || back_len.get() == 0)
             .bind_opacity(move || if back_len.get() == 0 { 0.36 } else { 1.0 }),
         )
         .child(
@@ -103,6 +104,7 @@ pub(super) fn build_top_bar(
                 None,
                 move || st_fwd.go_forward_async(),
             )
+            .bind_disabled(move || fwd_len.get() == 0)
             .bind_opacity(move || if fwd_len.get() == 0 { 0.36 } else { 1.0 }),
         )
         .child(toolbar_icon_btn(

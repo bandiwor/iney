@@ -60,10 +60,35 @@ pub fn handle_global_shortcut(ws: &Workspace, ctx: &AppContext, key: Key, mods: 
         ws.close_find();
         return true;
     }
+    if key == Key::F(2)
+        && !mods.ctrl
+        && !mods.alt
+        && let Some(sel) = ws.tree_state.selected.get_untracked()
+    {
+        let raw = sel.strip_prefix("dir:").unwrap_or(&sel);
+        let p = std::path::PathBuf::from(raw);
+        if p.exists() {
+            let name = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(raw)
+                .to_owned();
+            ws.open_prompt(crate::workspace::FilePromptKind::Rename(p), &name);
+            return true;
+        }
+    }
     if !mods.ctrl || mods.alt {
         return false;
     }
     match key {
+        Key::Character(',') => {
+            if ws.settings_open.get_untracked() {
+                ws.close_settings();
+            } else {
+                ws.open_settings();
+            }
+            true
+        }
         Key::Character('p' | 'P' | 'k' | 'K') => {
             ws.palette_open.toggle();
             true
@@ -385,6 +410,15 @@ pub fn build_command_items(ws: &Workspace, ctx: &AppContext) -> Vec<CommandItem>
         None,
         |_, ctx| {
             toggle_locale(ctx);
+        },
+    );
+    push_cmd(
+        &mut cmds,
+        t("actions.open_settings"),
+        &cat_appearance,
+        Some("Ctrl+,"),
+        |ws, _| {
+            ws.open_settings();
         },
     );
 

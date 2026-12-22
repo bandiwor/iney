@@ -89,8 +89,13 @@ impl Scene {
     pub(in crate::scene) fn focus_first_inside(&mut self, container: NodeId) -> bool {
         let mut list = Vec::new();
         self.collect_focusables(container, &mut list, true);
-        if let Some(&first) = list.first() {
-            self.set_focus(Some(first), self.keyboard_navigation);
+        let preferred = list
+            .iter()
+            .copied()
+            .find(|&id| self.node(id).is_some_and(|n| n.semantics.autofocus()))
+            .or_else(|| list.first().copied());
+        if let Some(target) = preferred {
+            self.set_focus(Some(target), self.keyboard_navigation);
             true
         } else {
             false

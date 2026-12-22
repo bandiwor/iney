@@ -36,6 +36,7 @@ const SEM_FOCUSABLE: u8 = 1 << 0;
 const SEM_DISABLED: u8 = 1 << 1;
 const SEM_INVALID: u8 = 1 << 2;
 const SEM_INERT: u8 = 1 << 3;
+const SEM_AUTOFOCUS: u8 = 1 << 4;
 
 /// Cold accessibility strings allocated only for nodes with explicit `aria_label`/`aria_description`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -107,6 +108,20 @@ impl Semantics {
             self.flags |= SEM_INERT;
         } else {
             self.flags &= !SEM_INERT;
+        }
+    }
+
+    #[inline]
+    pub const fn autofocus(&self) -> bool {
+        (self.flags & SEM_AUTOFOCUS) != 0
+    }
+
+    #[inline]
+    pub fn set_autofocus(&mut self, v: bool) {
+        if v {
+            self.flags |= SEM_AUTOFOCUS;
+        } else {
+            self.flags &= !SEM_AUTOFOCUS;
         }
     }
 

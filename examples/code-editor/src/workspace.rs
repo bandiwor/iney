@@ -8,12 +8,14 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use iney::prelude::*;
+use iney::runtime::{CancelHandle, spawn_blocking, spawn_local};
 
-use crate::analyzer::analyze_buffer;
 use crate::fs_io::{
-    atomic_write_file, display_rel_path, normalize_path, read_text_file, scan_workspace_tree,
+    atomic_write_file, create_empty_file, create_subdirectory, delete_entry, display_rel_path,
+    duplicate_file, normalize_path, read_text_file, rename_entry, scan_workspace_tree,
     vector_icon_for_lang, walk_workspace_files,
 };
+use crate::plugins::PluginRegistry;
 use crate::terminal::TerminalManager;
 
 pub const DEFAULT_FONT_SIZE: f32 = iney::ui::DEFAULT_EDITOR_FONT_SIZE;
@@ -66,6 +68,15 @@ pub enum FileDialogPurpose {
     OpenFiles,
     OpenFolder,
     SaveAs(String),
+}
+
+/// Active filesystem prompt modal kind triggered from Explorer context menus.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FilePromptKind {
+    Rename(PathBuf),
+    NewFile(PathBuf),
+    NewFolder(PathBuf),
+    Delete(PathBuf),
 }
 
 /// One cross-buffer or disk workspace search match.
@@ -131,6 +142,7 @@ pub struct WorkspaceInner {
     pub root_dir: Signal<Option<PathBuf>>,
     pub buffers: RefCell<HashMap<String, BufferEntry>>,
     pub detached_ids: RefCell<HashSet<String>>,
+    pub pinned_ids: RefCell<HashSet<String>>,
     pub dock: RefCell<DockTree>,
     pub tabs: Signal<Vec<TabItem>>,
     pub active_id: Signal<Option<String>>,
@@ -146,7 +158,21 @@ pub struct WorkspaceInner {
     pub terminal: TerminalManager,
     pub show_minimap: Signal<bool>,
     pub auto_close_pairs: Signal<bool>,
+    pub tab_spaces: Signal<usize>,
+    pub accent_hue: Signal<f32>,
     pub editor_font_size: Signal<f32>,
+    pub plugins: PluginRegistry,
+    pub context_menu: ContextMenuState,
+    pub settings_open: Signal<bool>,
+    pub settings_query: Signal<String>,
+    pub settings_focus: FocusHandle,
+    pub prompt_open: Signal<bool>,
+    pub prompt_kind: Signal<Option<FilePromptKind>>,
+    pub prompt_input: Signal<String>,
+    pub prompt_error: Signal<Option<String>>,
+    pub prompt_focus: FocusHandle,
+    pub db: RefCell<Option<Database>>,
+    pub db_revision: Signal<u64>,
     pub find_open: Signal<bool>,
     pub replace_open: Signal<bool>,
     pub find_query: Signal<String>,
@@ -215,11 +241,14 @@ impl Workspace {
             None => String::from("[ready] Iney Studio ready (no folder opened)"),
         };
 
+        let auto_close_pairs = create_signal(true);
+        let plugins = PluginRegistry::with_defaults(auto_close_pairs);
         let ws = Self(Rc::new(WorkspaceInner {
             owner_scope,
             root_dir: create_signal(resolved_root),
             buffers: RefCell::new(HashMap::new()),
             detached_ids: RefCell::new(HashSet::new()),
+            pinned_ids: RefCell::new(HashSet::new()),
             dock: RefCell::new(dock),
             tabs: create_signal(Vec::new()),
             active_id: create_signal(None),
@@ -234,8 +263,22 @@ impl Workspace {
             bottom_height: create_signal(210.0),
             terminal: TerminalManager::new(owner_scope),
             show_minimap: create_signal(true),
-            auto_close_pairs: create_signal(true),
+            auto_close_pairs,
+            tab_spaces: create_signal(4_usize),
+            accent_hue: create_signal(255.0_f32),
             editor_font_size: create_signal(DEFAULT_FONT_SIZE),
+            plugins,
+            context_menu: ContextMenuState::new(),
+            settings_open: create_signal(false),
+            settings_query: create_signal(String::new()),
+            settings_focus: FocusHandle::new(),
+            prompt_open: create_signal(false),
+            prompt_kind: create_signal(None),
+            prompt_input: create_signal(String::new()),
+            prompt_error: create_signal(None),
+            prompt_focus: FocusHandle::new(),
+            db: RefCell::new(None),
+            db_revision: create_signal(0_u64),
             find_open: create_signal(false),
             replace_open: create_signal(false),
             find_query: create_signal(String::new()),
@@ -312,10 +355,421 @@ impl Workspace {
         }
         let normalized = normalize_path(dir);
         self.root_dir.set(Some(normalized.clone()));
+        self.record_recent_project(&normalized);
         self.refresh_folder();
         self.focus_explorer_if_idle();
         self.log(format!("Opened folder {}", normalized.display()));
         Ok(())
+    }
+
+    /// Attaches the workspace SQLite [`Database`] handle (persisting recent projects & pinned tabs).
+    pub fn attach_database(&self, db: Database) {
+        *self.db.borrow_mut() = Some(db);
+        if let Some(root) = self.root_dir.get_untracked() {
+            self.record_recent_project(&root);
+        }
+        self.db_revision.update(|r| *r = r.wrapping_add(1));
+    }
+
+    fn record_recent_project(&self, dir: &Path) {
+        let Some(db) = self.db.borrow().clone() else {
+            return;
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0_i64, |d| d.as_secs() as i64);
+        let path_str = dir.display().to_string();
+        let _ = db.insert(
+            &InsertQuery::into("recent_projects")
+                .or_replace()
+                .set("path", path_str)
+                .set("opened_at", now),
+        );
+        self.db_revision.update(|r| *r = r.wrapping_add(1));
+    }
+
+    /// Returns how many distinct recent project folders are persisted in SQLite.
+    #[must_use]
+    pub fn recent_projects_count(&self) -> usize {
+        let _ = self.db_revision.get();
+        let Some(db) = self.db.borrow().clone() else {
+            return 0;
+        };
+        db.query_one::<(usize,)>("SELECT COUNT(*) FROM recent_projects", &[])
+            .map_or(0, |r| r.0)
+    }
+
+    /// Returns how many tabs are currently pinned.
+    #[must_use]
+    pub fn pinned_count(&self) -> usize {
+        let _ = self.tabs_revision.get();
+        self.pinned_ids.borrow().len()
+    }
+
+    /// Opens the IDE Settings dialog and focuses its search input immediately.
+    pub fn open_settings(&self) {
+        self.context_menu.close();
+        self.settings_open.set(true);
+        self.settings_focus.focus();
+    }
+
+    /// Closes the IDE Settings dialog.
+    pub fn close_settings(&self) {
+        self.settings_open.set(false);
+    }
+
+    /// Opens the inline filesystem prompt modal (Rename / New File / New Folder / Delete).
+    pub fn open_prompt(&self, kind: FilePromptKind, initial_value: &str) {
+        self.context_menu.close();
+        batch(|| {
+            self.prompt_kind.set(Some(kind));
+            self.prompt_input.set(initial_value.to_owned());
+            self.prompt_error.set(None);
+            self.prompt_open.set(true);
+        });
+        self.prompt_focus.focus();
+    }
+
+    /// Closes the active filesystem prompt modal without applying changes.
+    pub fn close_prompt(&self) {
+        batch(|| {
+            self.prompt_open.set(false);
+            self.prompt_kind.set(None);
+            self.prompt_error.set(None);
+        });
+    }
+
+    /// Executes the active filesystem prompt modal (`Rename`, `NewFile`, `NewFolder`, `Delete`).
+    pub fn submit_prompt(&self, ctx: &AppContext) -> bool {
+        let Some(kind) = self.prompt_kind.get_untracked() else {
+            self.close_prompt();
+            return false;
+        };
+        let input = self.prompt_input.get_untracked();
+        let res = match kind {
+            FilePromptKind::Rename(path) => self.rename_disk_entry(&path, &input).map(|new_p| {
+                let name = new_p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default();
+                format!("{}: {name}", t("toast.renamed"))
+            }),
+            FilePromptKind::NewFile(dir) => self.create_file_in_dir(&dir, &input).map(|new_p| {
+                let name = new_p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default();
+                format!("{}: {name}", t("toast.created"))
+            }),
+            FilePromptKind::NewFolder(dir) => {
+                self.create_folder_in_dir(&dir, &input).map(|new_p| {
+                    let name = new_p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or_default();
+                    format!("{}: {name}", t("toast.created"))
+                })
+            }
+            FilePromptKind::Delete(path) => {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                self.delete_disk_entry(&path)
+                    .map(|()| format!("{}: {name}", t("toast.deleted")))
+            }
+        };
+        match res {
+            Ok(msg) => {
+                self.close_prompt();
+                if let Some(toasts) = ctx.toasts() {
+                    toasts.success(msg);
+                }
+                true
+            }
+            Err(err) => {
+                self.prompt_error.set(Some(err));
+                false
+            }
+        }
+    }
+
+    /// Toggles pinned status of tab `id` (pinned tabs move to the left and cannot be closed by
+    /// bulk close actions) and persists the state in SQLite when available.
+    pub fn toggle_pin_tab(&self, id: &str) -> bool {
+        let now_pinned = {
+            let mut pinned = self.pinned_ids.borrow_mut();
+            if pinned.remove(id) {
+                false
+            } else {
+                pinned.insert(id.to_owned());
+                true
+            }
+        };
+        if let Some(db) = self.db.borrow().clone() {
+            let ws_key = self
+                .root_dir
+                .get_untracked()
+                .map_or_else(|| String::from("__default__"), |p| p.display().to_string());
+            if now_pinned {
+                let _ = db.insert(
+                    &InsertQuery::into("pinned_tabs")
+                        .or_replace()
+                        .set("workspace", ws_key)
+                        .set("tab_id", id),
+                );
+            } else {
+                let _ = db.delete(
+                    &DeleteQuery::from("pinned_tabs")
+                        .where_eq("workspace", ws_key)
+                        .where_eq("tab_id", id),
+                );
+            }
+            self.db_revision.update(|r| *r = r.wrapping_add(1));
+        }
+        self.sync_tabs();
+        now_pinned
+    }
+
+    #[must_use]
+    pub fn is_pinned(&self, id: &str) -> bool {
+        self.pinned_ids.borrow().contains(id)
+    }
+
+    /// Closes every unpinned docked tab except `keep_id`.
+    pub fn close_other_tabs(&self, keep_id: &str) {
+        let to_close: Vec<String> = self.tabs.with_untracked(|tabs| {
+            tabs.iter()
+                .filter(|tab| tab.id != keep_id && !tab.pinned)
+                .map(|tab| tab.id.clone())
+                .collect()
+        });
+        for id in to_close {
+            self.close_tab(&id);
+        }
+    }
+
+    /// Closes every unpinned docked tab positioned to the right of `anchor_id`.
+    pub fn close_tabs_to_right(&self, anchor_id: &str) {
+        let to_close: Vec<String> = self.tabs.with_untracked(|tabs| {
+            let Some(pos) = tabs.iter().position(|tab| tab.id == anchor_id) else {
+                return Vec::new();
+            };
+            tabs[pos + 1..]
+                .iter()
+                .filter(|tab| !tab.pinned)
+                .map(|tab| tab.id.clone())
+                .collect()
+        });
+        for id in to_close {
+            self.close_tab(&id);
+        }
+    }
+
+    /// Closes all unpinned docked tabs while keeping pinned tabs open.
+    pub fn close_unpinned_tabs(&self) {
+        let to_close: Vec<String> = self.tabs.with_untracked(|tabs| {
+            tabs.iter()
+                .filter(|tab| !tab.pinned)
+                .map(|tab| tab.id.clone())
+                .collect()
+        });
+        for id in to_close {
+            self.close_tab(&id);
+        }
+    }
+
+    /// Closes every docked tab (including pinned tabs).
+    pub fn close_all_tabs(&self) {
+        self.pinned_ids.borrow_mut().clear();
+        let to_close: Vec<String> = self
+            .tabs
+            .with_untracked(|tabs| tabs.iter().map(|tab| tab.id.clone()).collect());
+        for id in to_close {
+            self.close_tab(&id);
+        }
+    }
+
+    /// Renames a file or folder on disk and updates affected open buffers, tabs, and Explorer tree.
+    pub fn rename_disk_entry(&self, old_path: &Path, new_name: &str) -> Result<PathBuf, String> {
+        let old_norm = normalize_path(old_path);
+        let new_path = rename_entry(&old_norm, new_name)?;
+        let old_id = old_norm.to_string_lossy().into_owned();
+        let new_id = new_path.to_string_lossy().into_owned();
+
+        // Update matching single-file buffer if open (drop RefMut before re-inserting!).
+        let removed_entry = self.buffers.borrow_mut().remove(&old_id);
+        if let Some(mut entry) = removed_entry {
+            let new_title = new_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&entry.title)
+                .to_owned();
+            let new_lang = SyntaxLanguage::from_path(&new_title);
+            entry.id.clone_from(&new_id);
+            entry.title.clone_from(&new_title);
+            entry.path = Some(new_path.clone());
+            entry.language = new_lang;
+            entry.editor.language.set(new_lang);
+            self.buffers.borrow_mut().insert(new_id.clone(), entry);
+
+            let was_pinned = self.pinned_ids.borrow_mut().remove(&old_id);
+            if was_pinned {
+                self.pinned_ids.borrow_mut().insert(new_id.clone());
+            }
+
+            {
+                let mut dock = self.dock.borrow_mut();
+                let pane = dock
+                    .all_pane_ids()
+                    .first()
+                    .copied()
+                    .unwrap_or(PaneId::FIRST);
+                if dock.close_tab(&old_id) {
+                    dock.add_tab(pane, DockTab::new(new_id.clone(), new_title));
+                }
+            }
+            if self.active_id.get_untracked().as_deref() == Some(old_id.as_str()) {
+                self.active_id.set(Some(new_id.clone()));
+            }
+        }
+
+        if self.root_dir.get_untracked().as_deref() == Some(old_norm.as_path()) {
+            self.root_dir.set(Some(new_path.clone()));
+        }
+        self.refresh_folder();
+        self.sync_tabs();
+        self.log(format!(
+            "Renamed {} -> {}",
+            old_norm.display(),
+            new_path.display()
+        ));
+        Ok(new_path)
+    }
+
+    /// Duplicates `src` on disk, refreshes Explorer, and opens the new copy in the editor.
+    pub fn duplicate_disk_file(&self, src: &Path) -> Result<PathBuf, String> {
+        let copied = duplicate_file(src)?;
+        self.refresh_folder();
+        let _ = self.open_path(&copied);
+        self.log(format!(
+            "Duplicated {} -> {}",
+            src.display(),
+            copied.display()
+        ));
+        Ok(copied)
+    }
+
+    /// Permanently deletes `target` (file or folder) from disk and closes any affected open tabs.
+    pub fn delete_disk_entry(&self, target: &Path) -> Result<(), String> {
+        let norm = normalize_path(target);
+        delete_entry(&norm)?;
+        let affected_ids: Vec<String> = self
+            .buffers
+            .borrow()
+            .values()
+            .filter(|b| {
+                b.path
+                    .as_deref()
+                    .is_some_and(|p| p == norm.as_path() || p.starts_with(&norm))
+            })
+            .map(|b| b.id.clone())
+            .collect();
+        for id in affected_ids {
+            self.pinned_ids.borrow_mut().remove(&id);
+            self.close_tab(&id);
+        }
+        self.refresh_folder();
+        self.log(format!("Deleted {}", norm.display()));
+        Ok(())
+    }
+
+    /// Creates a new file inside `dir`, refreshes Explorer, expands `dir`, and opens the file.
+    pub fn create_file_in_dir(&self, dir: &Path, name: &str) -> Result<PathBuf, String> {
+        let created = create_empty_file(dir, name)?;
+        self.tree_state
+            .set_expanded(&format!("dir:{}", dir.display()), true);
+        self.refresh_folder();
+        let _ = self.open_path(&created);
+        self.log(format!("Created file {}", created.display()));
+        Ok(created)
+    }
+
+    /// Creates a new subdirectory inside `dir`, refreshes Explorer, and expands both parent & child.
+    pub fn create_folder_in_dir(&self, dir: &Path, name: &str) -> Result<PathBuf, String> {
+        let created = create_subdirectory(dir, name)?;
+        self.tree_state
+            .set_expanded(&format!("dir:{}", dir.display()), true);
+        self.tree_state
+            .set_expanded(&format!("dir:{}", created.display()), true);
+        self.refresh_folder();
+        self.log(format!("Created folder {}", created.display()));
+        Ok(created)
+    }
+
+    /// Opens the Explorer sidebar, expands ancestor folders of `path`, and highlights it in the tree.
+    pub fn reveal_in_explorer(&self, path: &Path) {
+        let norm = normalize_path(path);
+        self.sidebar_mode.set(SidebarMode::Explorer);
+        self.sidebar_open.set(true);
+        let mut cur = norm.parent();
+        while let Some(ancestor) = cur {
+            self.tree_state
+                .set_expanded(&format!("dir:{}", ancestor.display()), true);
+            if self
+                .root_dir
+                .get_untracked()
+                .as_deref()
+                .is_some_and(|root| root == ancestor)
+            {
+                break;
+            }
+            cur = ancestor.parent();
+        }
+        let target_id = if norm.is_dir() {
+            format!("dir:{}", norm.display())
+        } else {
+            norm.to_string_lossy().into_owned()
+        };
+        self.tree_state.selected.set(Some(target_id));
+        self.tree_focus.focus();
+    }
+
+    /// Opens `dir` as a complete independent IDE workspace inside a new native OS window.
+    pub fn open_folder_in_new_window(&self, dir: &Path, ctx: &AppContext) -> WindowHandle {
+        let norm = normalize_path(dir);
+        let title_name = norm
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Workspace")
+            .to_owned();
+        let title = format!("{title_name} — Iney Studio");
+        let db_opt = self.db.borrow().clone();
+        self.log(format!("Opened {} in new OS window", norm.display()));
+        ctx.open_window(
+            WindowConfig {
+                title,
+                app_id: ctx.app_id().to_owned(),
+                size: Size::new(1220.0, 780.0),
+                min_size: Some(Size::new(760.0, 500.0)),
+                kind: WindowKind::Normal,
+                parent: None,
+                ..WindowConfig::default()
+            },
+            move |child_ctx| {
+                let child_ws = Workspace::new(Some(norm), Vec::new());
+                if let Some(db) = db_opt {
+                    child_ws.attach_database(db);
+                }
+                provide_context(child_ws);
+                Shell::desktop()
+                    .with_titlebar_center(crate::views::build_titlebar_center)
+                    .with_titlebar_right(crate::views::build_titlebar_right)
+                    .with_footer(crate::views::build_status_bar)
+                    .wrap(child_ctx, crate::views::build_ide_workspace(child_ctx))
+            },
+        )
     }
 
     /// Moves keyboard focus to the Explorer file tree whenever no editor buffer is active so
@@ -415,6 +869,10 @@ impl Workspace {
 
     /// Registers a buffer and wires reactive effects inside `self.owner_scope` so signals
     /// survive `VirtualList` row recycling and `dynamic_view` transitions cleanly.
+    ///
+    /// Buffer diagnostics execute asynchronously off the UI thread (`spawn_blocking`) with
+    /// monotonic revision tracking so fast edits cancel/discard stale analysis results without
+    /// stalling the 60+ FPS UI thread on multi-megabyte files.
     pub fn register_buffer(
         &self,
         id: &str,
@@ -425,7 +883,6 @@ impl Workspace {
         with_scope(self.owner_scope, || {
             let lang = SyntaxLanguage::from_path(title);
             let editor = CodeEditorState::new(content, lang);
-            editor.set_diagnostics(analyze_buffer(content, lang));
 
             let entry = BufferEntry {
                 id: id.to_owned(),
@@ -438,24 +895,81 @@ impl Workspace {
                 .borrow_mut()
                 .insert(id.to_owned(), entry.clone());
 
-            let ws_rev = self.clone();
-            let ed_watch = editor.clone();
-            watch(
-                move || ed_watch.content_version.get(),
-                move |_| {
-                    let cur_lang = ed_watch.language.get();
-                    // Borrow document text directly in-place (zero full-file String clone per keystroke!)
-                    // and skip outline symbol extraction unless the Outline sidebar is actually visible.
-                    let (diags, diags_changed) = ed_watch.with_doc(|doc| {
-                        let next_diags = analyze_buffer(doc.text(), cur_lang);
-                        let changed = doc.diagnostics() != next_diags.as_slice();
-                        (next_diags, changed)
-                    });
-                    if diags_changed {
-                        ed_watch.set_diagnostics(diags);
-                        ws_rev.sync_tabs();
+            let latest_rev = Rc::new(std::cell::Cell::new(0_u64));
+            let active_job: Rc<RefCell<Option<CancelHandle>>> = Rc::new(RefCell::new(None));
+
+            let schedule_diagnostics = {
+                let ws_sched = self.clone();
+                let ed_sched = editor.clone();
+                let buf_id = id.to_owned();
+                let rev_cell = Rc::clone(&latest_rev);
+                let job_slot = Rc::clone(&active_job);
+                move || {
+                    let rev = rev_cell.get().wrapping_add(1);
+                    rev_cell.set(rev);
+                    if let Some(prev) = job_slot.borrow_mut().take() {
+                        prev.cancel();
                     }
-                },
+                    let active_plugins = ws_sched.plugins.enabled_plugins_snapshot();
+                    let cur_lang = ed_sched.language.get_untracked();
+                    let content_ver = ed_sched.content_version.get_untracked();
+                    let snapshot = ed_sched.with_doc(|doc| doc.text().to_owned());
+
+                    let ws_apply = ws_sched.clone();
+                    let ed_apply = ed_sched.clone();
+                    let buf_id_apply = buf_id.clone();
+                    let rev_check = Rc::clone(&rev_cell);
+                    let job_clear = Rc::clone(&job_slot);
+
+                    let handle = spawn_local(async move {
+                        let bg = spawn_blocking(move || {
+                            let mut diags = Vec::new();
+                            for plugin in &active_plugins {
+                                diags.extend(plugin.analyze(&snapshot, cur_lang));
+                            }
+                            diags
+                        });
+                        let bg_cancel = bg.cancel_handle().cancel_on_drop();
+                        let Ok(next_diags) = bg.await else {
+                            return;
+                        };
+                        bg_cancel.detach();
+                        // Discard stale results if the buffer was closed or superseded by a newer edit.
+                        if rev_check.get() != rev
+                            || ed_apply.content_version.get_untracked() != content_ver
+                            || !ws_apply.buffers.borrow().contains_key(&buf_id_apply)
+                        {
+                            return;
+                        }
+                        let changed =
+                            ed_apply.with_doc(|doc| doc.diagnostics() != next_diags.as_slice());
+                        if changed {
+                            ed_apply.set_diagnostics(next_diags);
+                            ws_apply.sync_tabs();
+                        }
+                        if rev_check.get() == rev {
+                            *job_clear.borrow_mut() = None;
+                        }
+                    });
+                    *job_slot.borrow_mut() = Some(handle.cancel_handle());
+                }
+            };
+
+            let cancel_on_dispose = Rc::clone(&active_job);
+            on_cleanup(move || {
+                if let Some(prev) = cancel_on_dispose.borrow_mut().take() {
+                    prev.cancel();
+                }
+            });
+
+            // Run initial diagnostics off the UI thread immediately upon buffer registration.
+            schedule_diagnostics();
+
+            let ed_watch = editor.clone();
+            let plugins_watch = self.plugins.clone();
+            watch(
+                move || (ed_watch.content_version.get(), plugins_watch.enabled_mask()),
+                move |_| schedule_diagnostics(),
             );
 
             let ws_dirty = self.clone();
@@ -516,7 +1030,7 @@ impl Workspace {
         let _ = buf.editor.content_version.get();
         let syms = buf
             .editor
-            .with_doc(|doc| crate::analyzer::extract_symbols(doc.text(), buf.language));
+            .with_doc(|doc| self.plugins.run_outline(doc.text(), buf.language));
         syms.into_iter()
             .map(|sym| OutlineRow {
                 editor: buf.editor.clone(),
@@ -703,6 +1217,7 @@ impl Workspace {
         let Some(old_entry) = self.buffers.borrow().get(buffer_id).cloned() else {
             return Err(format!("buffer not found: {buffer_id}"));
         };
+        self.plugins.run_before_save(&old_entry.editor);
         let content = old_entry.editor.text();
         atomic_write_file(target_path, &content)
             .map_err(|e| format!("{}: {e}", target_path.display()))?;
@@ -720,7 +1235,7 @@ impl Workspace {
         old_entry.editor.mark_saved();
         old_entry
             .editor
-            .set_diagnostics(analyze_buffer(&content, new_lang));
+            .set_diagnostics(self.plugins.run_diagnostics(&content, new_lang));
 
         let updated = BufferEntry {
             id: new_id.clone(),
@@ -767,6 +1282,7 @@ impl Workspace {
     }
 
     fn write_buffer_to_path(&self, buf: &BufferEntry, path: &Path) -> SaveOutcome {
+        self.plugins.run_before_save(&buf.editor);
         let text = buf.editor.text();
         match atomic_write_file(path, &text) {
             Ok(()) => {
@@ -979,6 +1495,7 @@ impl Workspace {
         let minimap_sig = self.show_minimap;
         let auto_close_sig = self.auto_close_pairs;
         let font_sig = self.editor_font_size;
+        let tab_spaces_sig = self.tab_spaces;
         let lang_label = entry.language.label();
         let display_sub = self.display_path(&entry.id);
         let ws_child = self.clone();
@@ -989,6 +1506,7 @@ impl Workspace {
                 minimap_visible: Some(minimap_sig),
                 font_size_signal: Some(font_sig),
                 auto_close_signal: Some(auto_close_sig),
+                tab_spaces_signal: Some(tab_spaces_sig),
                 ..CodeEditorConfig::default()
             };
             let child_ctx_sc = child_ctx.clone();
@@ -1230,22 +1748,30 @@ impl Workspace {
                 .unwrap_or_default()
         };
         let buffers = self.buffers.borrow();
-        let items: Vec<TabItem> = dock_tabs
-            .into_iter()
-            .filter_map(|dt| {
-                let buf = buffers.get(&dt.id)?;
-                let errs = buf.editor.error_count.get_untracked();
-                let badge = (errs > 0).then(|| format!("{errs}"));
-                Some(
-                    TabItem::new(buf.id.clone(), buf.title.clone())
-                        .with_vector_icon(vector_icon_for_lang(buf.language))
-                        .with_dirty(buf.editor.dirty.get_untracked())
-                        .with_badge(badge),
-                )
-            })
-            .collect();
+        let pinned_set = self.pinned_ids.borrow();
+        let mut pinned_items = Vec::new();
+        let mut regular_items = Vec::new();
+        for dt in dock_tabs {
+            let Some(buf) = buffers.get(&dt.id) else {
+                continue;
+            };
+            let errs = buf.editor.error_count.get_untracked();
+            let badge = (errs > 0).then(|| format!("{errs}"));
+            let is_pinned = pinned_set.contains(&buf.id);
+            let item = TabItem::new(buf.id.clone(), buf.title.clone())
+                .with_vector_icon(vector_icon_for_lang(buf.language))
+                .with_dirty(buf.editor.dirty.get_untracked())
+                .with_pinned(is_pinned)
+                .with_badge(badge);
+            if is_pinned {
+                pinned_items.push(item);
+            } else {
+                regular_items.push(item);
+            }
+        }
+        pinned_items.extend(regular_items);
         batch(|| {
-            self.tabs.set(items);
+            self.tabs.set(pinned_items);
             self.tabs_revision.update(|v| *v = v.wrapping_add(1));
         });
     }

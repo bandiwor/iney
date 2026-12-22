@@ -2,6 +2,8 @@
 
 mod bottom_panel;
 mod editor_pane;
+mod file_prompts;
+mod settings;
 mod sidebar;
 mod status_bar;
 mod titlebar;
@@ -22,6 +24,8 @@ pub fn build_ide_workspace(ctx: &AppContext) -> View {
     let activity_bar = include_ui!("../../ui/activity_bar.iney");
     let sidebar = sidebar::build_sidebar(&ws, ctx);
     let editor_and_bottom = editor_pane::build_center_stack(theme, &ws, ctx);
+    let settings_modal = settings::build_settings_modal(theme, &ws, ctx);
+    let file_prompt_modal = file_prompts::build_file_prompt_modal(theme, &ws, ctx);
 
     let commands_sig = create_signal(Vec::<CommandItem>::new());
     let palette_labels = create_signal(CommandPaletteLabels::default());
@@ -67,5 +71,8 @@ pub fn build_ide_workspace(ctx: &AppContext) -> View {
                 open = ws.dialog_open,
                 @result(res) = ws.handle_file_dialog_result(res, &ctx),
             )
+            @view settings_modal
+            @view file_prompt_modal
+            context_menu(state = ws.context_menu)
     }
 }

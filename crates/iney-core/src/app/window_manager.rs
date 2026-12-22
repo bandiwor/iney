@@ -4,11 +4,18 @@ use std::rc::Rc;
 
 use iney_math::Color;
 use iney_platform::{WindowConfig, WindowId};
-use iney_reactive::Signal;
+use iney_reactive::{Signal, create_signal};
 
 use super::PerfTelemetry;
 use crate::builder::View;
 use crate::scene::Scene;
+
+/// Default global UI scale factor (`100%`).
+pub const DEFAULT_UI_SCALE: f32 = 1.0;
+/// Minimum supported global UI scale factor (`75%`).
+pub const MIN_UI_SCALE: f32 = 0.75;
+/// Maximum supported global UI scale factor (`200%`).
+pub const MAX_UI_SCALE: f32 = 2.0;
 
 /// Builder callback invoked inside a newly created child window's isolated reactive scope.
 pub type WindowBuilderFn = Box<dyn FnOnce(WindowId, Signal<PerfTelemetry>, &Scene) -> View>;
@@ -39,12 +46,16 @@ pub(crate) enum WindowManagerCmd {
     CloseHandle(Rc<Cell<Option<WindowId>>>),
     SetTitle(WindowId, String),
     SetTitleHandle(Rc<Cell<Option<WindowId>>>, String),
+    SetUiScale(f32),
+    SetClipboard(String),
+    RequestPaste(WindowId),
 }
 
 struct WindowManagerInner {
     queue: Vec<WindowManagerCmd>,
     open_windows: HashSet<WindowId>,
     primary_window: Option<WindowId>,
+    ui_scale: Signal<f32>,
 }
 
 /// Shared handle automatically provided in the application's root reactive scope (`use_context::<WindowManager>()`)
@@ -74,8 +85,50 @@ impl WindowManager {
                 queue: Vec::new(),
                 open_windows: open,
                 primary_window: Some(primary),
+                ui_scale: create_signal(DEFAULT_UI_SCALE),
             })),
         }
+    }
+
+    /// Global reactive UI scale factor (`0.75..=2.0`, default `1.0`) applied crisply at native
+    /// vector/text resolution across all application windows.
+    #[must_use]
+    pub fn ui_scale(&self) -> Signal<f32> {
+        self.inner.borrow().ui_scale
+    }
+
+    /// Updates the global UI scale factor (clamped to `0.75..=2.0`) and schedules immediate
+    /// layout/redraw across all open windows.
+    pub fn set_ui_scale(&self, scale: f32) {
+        let clamped = if scale.is_finite() {
+            scale.clamp(MIN_UI_SCALE, MAX_UI_SCALE)
+        } else {
+            DEFAULT_UI_SCALE
+        };
+        let sig = self.inner.borrow().ui_scale;
+        if (sig.get_untracked() - clamped).abs() > 1e-4 {
+            sig.set(clamped);
+        }
+        self.inner
+            .borrow_mut()
+            .queue
+            .push(WindowManagerCmd::SetUiScale(clamped));
+    }
+
+    /// Writes `text` directly to the OS clipboard (usable from context menus and actions).
+    pub fn set_clipboard_text(&self, text: impl Into<String>) {
+        self.inner
+            .borrow_mut()
+            .queue
+            .push(WindowManagerCmd::SetClipboard(text.into()));
+    }
+
+    /// Initiates an OS clipboard paste into the currently focused editable node in `window`.
+    pub fn request_paste(&self, window: WindowId) {
+        self.inner
+            .borrow_mut()
+            .queue
+            .push(WindowManagerCmd::RequestPaste(window));
     }
 
     /// Returns the primary application window's [`WindowId`].

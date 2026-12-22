@@ -35,6 +35,8 @@ pub use iney_text as text;
 // ---- Feature-gated subsystems (Pay Only for What You Use) ----
 #[cfg(feature = "audio")]
 pub use iney_audio as audio;
+#[cfg(feature = "db")]
+pub use iney_db as db;
 #[cfg(feature = "dsl")]
 pub use iney_dsl as dsl;
 #[cfg(feature = "i18n")]
@@ -67,6 +69,8 @@ pub mod __private {
     pub use iney_runtime as runtime;
     pub use iney_text as text;
 
+    #[cfg(feature = "db")]
+    pub use iney_db as db;
     #[cfg(feature = "dsl")]
     pub use iney_dsl as dsl;
     #[cfg(feature = "i18n")]

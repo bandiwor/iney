@@ -432,3 +432,36 @@ fn svelte_sass_dsl_sugar_state_computed_theme_tokens_bind_reactive_for_if_and_ma
     app.render_frame().expect("light theme frame");
     assert_eq!(query.get(), "alpha");
 }
+
+#[test]
+fn auto_capture_disjoint_non_clone_fields_shadowing_let_and_raw_format_strings() {
+    struct NonClonePair {
+        left: String,
+        right: String,
+    }
+
+    reset_runtime();
+    let mut app = HeadlessApp::new(400, 200, 1.0, Color::BLACK, move |_, _| {
+        ui! {
+            let pair = NonClonePair { left: String::from("LEFT"), right: String::from("RIGHT") }
+            let value = String::from("VAL")
+            col(w = 100%, gap = 4px)
+                // Two closures accessing disjoint fields of a `!Clone` struct must NOT emit `Clone::clone(&pair)`.
+                text(@pair.left.clone(), color = #fff)
+                text(@pair.right.clone(), color = #fff)
+                // Shadowing `let value = value.clone()` and raw format strings `format!(r"{value}")`
+                // MUST be detected as captures so `value` is cloned into each closure (no E0382).
+                text(@{ let value = value.clone(); value }, color = #fff)
+                text(@{ let value = { value.clone() }; value }, color = #fff)
+                text(@format!(r"{value}"), color = #fff)
+                text(@format!(r#"{value}-raw"#), color = #fff)
+        }
+    });
+
+    app.render_frame().expect("auto_capture frame");
+    let texts = collect_all_texts(&app);
+    assert!(texts.iter().any(|s| s == "LEFT"), "{texts:?}");
+    assert!(texts.iter().any(|s| s == "RIGHT"), "{texts:?}");
+    assert!(texts.iter().any(|s| s == "VAL"), "{texts:?}");
+    assert!(texts.iter().any(|s| s == "VAL-raw"), "{texts:?}");
+}

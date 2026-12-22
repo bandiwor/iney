@@ -12,6 +12,7 @@ pub fn build_center_stack(theme: Theme, ws: &Workspace, ctx: &AppContext) -> Vie
 
     let active_sig = ws.active_id;
     let ws_editor = ws.clone();
+    let ctx_editor = ctx.clone();
     let editor_slot = dynamic_view(
         move || active_sig.get(),
         move |active| {
@@ -19,12 +20,17 @@ pub fn build_center_stack(theme: Theme, ws: &Workspace, ctx: &AppContext) -> Vie
             else {
                 return include_ui!("../../ui/welcome.iney");
             };
+            let ed_ctx = buf.editor.clone();
+            let ws_ctx = ws_editor.clone();
+            let app_ctx = ctx_editor.clone();
             ui! {
                 code_editor(
                     &buf.editor,
                     minimap = ws_editor.show_minimap,
                     font_size = ws_editor.editor_font_size,
                     auto_close = ws_editor.auto_close_pairs,
+                    tab_spaces = ws_editor.tab_spaces,
+                    @context_menu(pos) = crate::context_menus::open_editor_context_menu(&ws_ctx, &app_ctx, &ed_ctx, pos),
                 )
             }
         },

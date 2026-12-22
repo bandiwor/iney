@@ -528,3 +528,147 @@ fn toast_auto_dismisses_and_stays_isolated_per_window() {
         "transient toast must auto-dismiss once its timer expires"
     );
 }
+
+#[cfg(feature = "ui")]
+#[test]
+fn global_ui_scale_updates_viewport_and_scale_factor_across_windows() {
+    iney::reactive::reset_runtime();
+    reset_animations();
+
+    let mut app = App::new("dev.example.ui_scale")
+        .title("Scale Test")
+        .theme(ThemeMode::Dark)
+        .into_headless_view(1000, 600, |ctx| {
+            let scale = ctx.ui_scale();
+            let ctx_up = ctx.clone();
+            let ctx_child = ctx.clone();
+            let theme = ctx.theme();
+            col()
+                .w_full()
+                .h_full()
+                .p(16.0)
+                .gap(8.0)
+                .child(text_reactive(move || {
+                    format!("Scale: {:.0}%", scale.get() * 100.0)
+                }))
+                .child(
+                    button(
+                        theme,
+                        "Scale 125%",
+                        ButtonVariant::Primary,
+                        ButtonSize::Md,
+                        move || ctx_up.set_ui_scale(1.25),
+                    )
+                    .aria_label("Scale 125%"),
+                )
+                .child(
+                    button(
+                        theme,
+                        "Spawn Child",
+                        ButtonVariant::Secondary,
+                        ButtonSize::Md,
+                        move || {
+                            let _ = ctx_child.open_utility_window(
+                                "Scaled Child",
+                                Size::new(400.0, 300.0),
+                                |c| {
+                                    let s = c.ui_scale();
+                                    col().w_full().h_full().child(text_reactive(move || {
+                                        format!("Child scale: {:.0}%", s.get() * 100.0)
+                                    }))
+                                },
+                            );
+                        },
+                    )
+                    .aria_label("Spawn Child"),
+                )
+        })
+        .expect("scale headless");
+
+    app.render_all_windows().expect("frame 0");
+    assert!(app.has_text("Scale: 100%"));
+    assert!((app.scene().scale_factor() - 1.0).abs() < 1e-4);
+
+    assert!(app.click_button("Spawn Child"));
+    app.render_all_windows().expect("with child");
+    assert_eq!(app.window_count(), 2);
+
+    assert!(app.click_button("Scale 125%"));
+    app.render_all_windows().expect("after 125% scale");
+    assert!(app.has_text("Scale: 125%"));
+    assert!((app.scene().scale_factor() - 1.25).abs() < 1e-4);
+    assert!((app.scene().viewport().width - 800.0).abs() < 0.5);
+    assert!((app.scene().viewport().height - 480.0).abs() < 0.5);
+
+    let child_id = app.window_ids()[1];
+    assert!(app.has_text_in(child_id, "Child scale: 125%"));
+}
+
+#[cfg(all(feature = "ui", feature = "db"))]
+#[test]
+fn app_sqlite_database_migrations_and_live_query_integration() {
+    use iney::db::{Migration, SelectQuery, sql_params};
+
+    const MIGRATIONS: &[Migration] = &[Migration::new(
+        1,
+        "create_notes",
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL);",
+    )];
+
+    iney::reactive::reset_runtime();
+    reset_animations();
+
+    let mut app = App::new("dev.example.db_app")
+        .title("DB App")
+        .theme(ThemeMode::Dark)
+        .database_in_memory()
+        .database_migrations(MIGRATIONS)
+        .into_headless_view(600, 400, |ctx| {
+            let db = ctx.db().expect("SQLite database configured").clone();
+            let live = db.live_query_sync(&["notes"], |conn| {
+                conn.query_map("SELECT body FROM notes ORDER BY id ASC", &[], |r| {
+                    r.get::<String>(0)
+                })
+            });
+            let db_add = db.clone();
+            let theme = ctx.theme();
+            col()
+                .w_full()
+                .h_full()
+                .p(16.0)
+                .gap(8.0)
+                .child(text_reactive(move || {
+                    let count = live.data.with(|opt| opt.as_ref().map_or(0, Vec::len));
+                    format!("Rows: {count}")
+                }))
+                .child(
+                    button(
+                        theme,
+                        "Insert Note",
+                        ButtonVariant::Primary,
+                        ButtonSize::Md,
+                        move || {
+                            let _ = db_add.execute_on(
+                                &["notes"],
+                                "INSERT INTO notes (body) VALUES (?1)",
+                                &sql_params!["hello sqlite"],
+                            );
+                        },
+                    )
+                    .aria_label("Insert Note"),
+                )
+        })
+        .expect("db app headless");
+
+    app.render_frame().expect("db frame 0");
+    assert!(app.has_text("Rows: 0"));
+    assert!(app.click_button("Insert Note"));
+    app.render_frame().expect("db frame 1");
+    assert!(app.has_text("Rows: 1"));
+
+    let db = app.db().expect("TestApp::db()");
+    let bodies: Vec<(String,)> = db
+        .select(&SelectQuery::from("notes").columns(&["body"]))
+        .expect("select notes");
+    assert_eq!(bodies, vec![(String::from("hello sqlite"),)]);
+}

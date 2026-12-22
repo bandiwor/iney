@@ -249,35 +249,49 @@ impl ThreadPoolExecutor {
                         };
                         let waker = Waker::from(Arc::clone(&task));
                         let mut cx = Context::from_waker(&waker);
-                        let is_pending = fut.as_mut().poll(&mut cx).is_pending();
+                        let poll_result =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                fut.as_mut().poll(&mut cx)
+                            }));
                         poll_guard.disarmed = true;
                         drop(poll_guard);
-                        if is_pending {
-                            // Restore future BEFORE transitioning out of RUNNING so any worker
-                            // observing the re-enqueued task is guaranteed to find `Some(fut)`.
-                            if let Ok(mut guard) = task.future.lock() {
-                                *guard = Some(fut);
-                            } else {
+                        match poll_result {
+                            Ok(Poll::Pending) => {
+                                // Restore future BEFORE transitioning out of RUNNING so any worker
+                                // observing the re-enqueued task is guaranteed to find `Some(fut)`.
+                                if let Ok(mut guard) = task.future.lock() {
+                                    *guard = Some(fut);
+                                } else {
+                                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                        move || drop(fut),
+                                    ));
+                                    task.state.store(TASK_COMPLETED, Ordering::Release);
+                                    continue;
+                                }
+                                if task
+                                    .state
+                                    .compare_exchange(
+                                        TASK_RUNNING,
+                                        TASK_IDLE,
+                                        Ordering::AcqRel,
+                                        Ordering::Acquire,
+                                    )
+                                    .is_err()
+                                {
+                                    // Woken while polling (`TASK_RUNNING_NOTIFIED`): re-queue immediately.
+                                    task.state.store(TASK_QUEUED, Ordering::Release);
+                                    q.push(task);
+                                }
+                            }
+                            Ok(Poll::Ready(())) | Err(_) => {
+                                // Drop the completed or panicked future cleanly without killing
+                                // the worker thread (`CancellableFuture::drop` guarantees any
+                                // awaiting `TaskHandle` resolves cleanly on panic).
+                                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                    move || drop(fut),
+                                ));
                                 task.state.store(TASK_COMPLETED, Ordering::Release);
-                                continue;
                             }
-                            if task
-                                .state
-                                .compare_exchange(
-                                    TASK_RUNNING,
-                                    TASK_IDLE,
-                                    Ordering::AcqRel,
-                                    Ordering::Acquire,
-                                )
-                                .is_err()
-                            {
-                                // Woken while polling (`TASK_RUNNING_NOTIFIED`): re-queue immediately.
-                                task.state.store(TASK_QUEUED, Ordering::Release);
-                                q.push(task);
-                            }
-                        } else {
-                            drop(fut);
-                            task.state.store(TASK_COMPLETED, Ordering::Release);
                         }
                     }
                 })
@@ -368,7 +382,7 @@ fn default_blocking_pool() -> &'static Arc<BlockingPool> {
                                 q = next;
                             }
                         };
-                        job();
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
                     }
                 });
         }
@@ -444,6 +458,12 @@ impl<T, F> CancellableFuture<T, F> {
 impl<T, F> Drop for CancellableFuture<T, F> {
     fn drop(&mut self) {
         self.clear_task_waker();
+        // If dropped before completing (e.g. panic during `poll` or executor teardown),
+        // mark the task terminated and wake any awaiting `TaskHandle` with `Err(TaskCancelled)`.
+        if !self.finished.swap(true, Ordering::AcqRel) {
+            self.cancelled.store(true, Ordering::Release);
+            self.join.complete(Err(TaskCancelled));
+        }
     }
 }
 
@@ -577,9 +597,25 @@ where
     let join_bg = Arc::clone(&join);
 
     exec.spawn_blocking(Box::new(move || {
+        struct BlockingCompletionGuard<T> {
+            cancelled: Arc<AtomicBool>,
+            finished: Arc<AtomicBool>,
+            join: Arc<JoinChannel<T>>,
+        }
+        impl<T> Drop for BlockingCompletionGuard<T> {
+            fn drop(&mut self) {
+                if !self.finished.swap(true, Ordering::AcqRel) {
+                    self.cancelled.store(true, Ordering::Release);
+                    self.join.complete(Err(TaskCancelled));
+                }
+            }
+        }
+        let guard = BlockingCompletionGuard {
+            cancelled: Arc::clone(&cancel_bg),
+            finished: Arc::clone(&fin_bg),
+            join: Arc::clone(&join_bg),
+        };
         if cancel_bg.load(Ordering::Acquire) {
-            join_bg.complete(Err(TaskCancelled));
-            fin_bg.store(true, Ordering::Release);
             return;
         }
         let val = f();
@@ -588,8 +624,10 @@ where
         } else {
             Ok(val)
         };
-        join_bg.complete(res);
-        fin_bg.store(true, Ordering::Release);
+        if !fin_bg.swap(true, Ordering::AcqRel) {
+            join_bg.complete(res);
+        }
+        drop(guard);
     }));
 
     let join_waker_cancel = Arc::clone(&join.waker);

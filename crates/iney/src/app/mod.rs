@@ -9,15 +9,19 @@ use std::cell::RefCell;
 use std::io;
 #[cfg(feature = "storage")]
 use std::num::NonZeroU64;
-#[cfg(feature = "storage")]
+#[cfg(any(feature = "storage", feature = "db"))]
 use std::path::PathBuf;
 #[cfg(feature = "router")]
 use std::rc::Rc;
 use std::sync::Arc;
 
 use iney_core::app::App as CoreApp;
-pub use iney_core::app::{PerfTelemetry, WindowHandle, WindowManager};
+pub use iney_core::app::{
+    DEFAULT_UI_SCALE, MAX_UI_SCALE, MIN_UI_SCALE, PerfTelemetry, WindowHandle, WindowManager,
+};
 use iney_core::{HeadlessApp, Scene, View};
+#[cfg(feature = "db")]
+use iney_db::{Database, DbConfig, Migration};
 #[cfg(feature = "i18n")]
 use iney_i18n::{Catalog, I18n};
 use iney_math::{Color, OptColor, Size};
@@ -63,6 +67,15 @@ enum StorageMode {
     Custom(KvStore),
 }
 
+#[cfg(feature = "db")]
+enum DatabaseMode {
+    None,
+    Auto(String),
+    Path(PathBuf, DbConfig),
+    InMemory,
+    Custom(Database),
+}
+
 /// Unified multi-tier application builder for `iney`.
 ///
 /// Works seamlessly across all four abstraction tiers:
@@ -91,6 +104,10 @@ pub struct App {
     storage: StorageMode,
     #[cfg(feature = "storage")]
     disk_cache_bytes: Option<NonZeroU64>,
+    #[cfg(feature = "db")]
+    database: DatabaseMode,
+    #[cfg(feature = "db")]
+    db_migrations: Vec<Migration>,
     #[cfg(feature = "router")]
     routes: Option<RoutesBuilder>,
 }
@@ -138,6 +155,10 @@ impl App {
             storage: StorageMode::None,
             #[cfg(feature = "storage")]
             disk_cache_bytes: None,
+            #[cfg(feature = "db")]
+            database: DatabaseMode::None,
+            #[cfg(feature = "db")]
+            db_migrations: Vec::new(),
             #[cfg(feature = "router")]
             routes: None,
         }
@@ -323,6 +344,49 @@ impl App {
         self
     }
 
+    /// Opens a persistent WAL SQLite [`Database`] inside the OS data directory for this app
+    /// (e.g. `app.database_auto("workspace.sqlite3")`) and registers automatic WAL checkpointing on shutdown.
+    #[cfg(feature = "db")]
+    pub fn database_auto(mut self, filename: impl Into<String>) -> Self {
+        self.database = DatabaseMode::Auto(filename.into());
+        self
+    }
+
+    /// Opens a persistent WAL SQLite [`Database`] at an explicit filesystem path.
+    #[cfg(feature = "db")]
+    pub fn database_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.database = DatabaseMode::Path(path.into(), DbConfig::default());
+        self
+    }
+
+    /// Opens a persistent SQLite [`Database`] at `path` with custom [`DbConfig`].
+    #[cfg(feature = "db")]
+    pub fn database_with_config(mut self, path: impl Into<PathBuf>, config: DbConfig) -> Self {
+        self.database = DatabaseMode::Path(path.into(), config);
+        self
+    }
+
+    /// Opens an isolated in-memory SQLite [`Database`] (ideal for headless tests and previews).
+    #[cfg(feature = "db")]
+    pub fn database_in_memory(mut self) -> Self {
+        self.database = DatabaseMode::InMemory;
+        self
+    }
+
+    /// Installs a pre-opened [`Database`] handle into `AppContext` and root reactive context.
+    #[cfg(feature = "db")]
+    pub fn database(mut self, db: Database) -> Self {
+        self.database = DatabaseMode::Custom(db);
+        self
+    }
+
+    /// Registers forward SQL [`Migration`]s executed atomically before the UI mounts.
+    #[cfg(feature = "db")]
+    pub fn database_migrations(mut self, migrations: impl Into<Vec<Migration>>) -> Self {
+        self.db_migrations.extend(migrations.into());
+        self
+    }
+
     /// Configures declarative screens, transitions, deep-link policies, and optional history persistence.
     #[cfg(feature = "router")]
     pub fn routes(mut self, configure: impl FnOnce(RoutesBuilder) -> RoutesBuilder) -> Self {
@@ -427,6 +491,9 @@ impl App {
             self.disk_cache_bytes,
         )?;
 
+        #[cfg(feature = "db")]
+        let database = init_database(&self.config.app_id, &mut self.database, &self.db_migrations)?;
+
         Ok(PrevalidatedSubsystems {
             #[cfg(feature = "i18n")]
             i18n_builder,
@@ -436,6 +503,8 @@ impl App {
             app_dirs,
             #[cfg(feature = "storage")]
             disk_cache,
+            #[cfg(feature = "db")]
+            database,
         })
     }
 
@@ -495,6 +564,8 @@ impl App {
             handles.router,
             #[cfg(feature = "storage")]
             handles.storage,
+            #[cfg(feature = "db")]
+            handles.database,
         ))
     }
 
@@ -552,6 +623,18 @@ impl App {
                 provide_context(cache.clone());
             }
             (pre.storage, pre.app_dirs, pre.disk_cache)
+        };
+
+        #[cfg(feature = "db")]
+        let database = {
+            if let Some(ref db) = pre.database {
+                provide_context(db.clone());
+                let db_close = db.clone();
+                on_cleanup(move || {
+                    let _ = db_close.checkpoint_wal();
+                });
+            }
+            pre.database
         };
 
         #[cfg(feature = "i18n")]
@@ -624,6 +707,8 @@ impl App {
             app_dirs,
             #[cfg(feature = "storage")]
             disk_cache,
+            #[cfg(feature = "db")]
+            database: database.clone(),
             #[cfg(feature = "router")]
             router: router.clone(),
             #[cfg(feature = "router")]
@@ -651,6 +736,8 @@ impl App {
             router: router.clone(),
             #[cfg(feature = "storage")]
             storage,
+            #[cfg(feature = "db")]
+            database,
         };
         let mounted = MountedAppState {
             ctx,
@@ -736,6 +823,8 @@ struct PrevalidatedSubsystems {
     app_dirs: Option<AppDirs>,
     #[cfg(feature = "storage")]
     disk_cache: Option<DiskCache>,
+    #[cfg(feature = "db")]
+    database: Option<Database>,
 }
 
 struct CapturedHandles {
@@ -749,6 +838,8 @@ struct CapturedHandles {
     router: Option<Router>,
     #[cfg(feature = "storage")]
     storage: Option<KvStore>,
+    #[cfg(feature = "db")]
+    database: Option<Database>,
 }
 
 #[cfg(feature = "ui")]
@@ -805,4 +896,28 @@ fn init_storage(
     };
 
     Ok((store, dirs, cache))
+}
+
+#[cfg(feature = "db")]
+fn init_database(
+    app_id: &str,
+    mode: &mut DatabaseMode,
+    migrations: &[Migration],
+) -> io::Result<Option<Database>> {
+    let taken = std::mem::replace(mode, DatabaseMode::None);
+    let db = match taken {
+        DatabaseMode::None => return Ok(None),
+        DatabaseMode::Auto(filename) => {
+            Database::open_app_db(app_id, &filename).map_err(io::Error::other)?
+        }
+        DatabaseMode::Path(path, cfg) => {
+            Database::open_with_config(path, cfg).map_err(io::Error::other)?
+        }
+        DatabaseMode::InMemory => Database::open_in_memory().map_err(io::Error::other)?,
+        DatabaseMode::Custom(db) => db,
+    };
+    if !migrations.is_empty() {
+        db.migrate(migrations).map_err(io::Error::other)?;
+    }
+    Ok(Some(db))
 }

@@ -1,0 +1,22 @@
+[package]
+name = "iney-db"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Fast bundled SQLite database layer with WAL reader/writer pooling, migrations, query builder, FTS5, async execution, and reactive live queries for iney."
+
+[lints]
+workspace = true
+
+[features]
+default = ["reactive", "async", "storage"]
+reactive = ["dep:iney-reactive"]
+async = ["dep:iney-runtime"]
+storage = ["dep:iney-storage"]
+
+[dependencies]
+rusqlite.workspace = true
+iney-reactive = { workspace = true, optional = true }
+iney-runtime = { workspace = true, optional = true }
+iney-storage = { workspace = true, optional = true }

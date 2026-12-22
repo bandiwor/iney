@@ -15,4 +15,10 @@ row(w = 44px, h = 100%, bg = $surface)
                 tooltip = @t("actions.save"), tooltip_shortcut = "Ctrl+S", tooltip_placement = right,
                 @click = crate::actions::trigger_save(&ws, &ctx),
             )
+            tool_button(
+                Settings,
+                aria_label = "Open settings (Ctrl+,)",
+                tooltip = @t("actions.open_settings"), tooltip_shortcut = "Ctrl+,", tooltip_placement = right,
+                @click = ws.open_settings(),
+            )
     hairline(vertical)

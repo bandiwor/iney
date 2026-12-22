@@ -253,6 +253,7 @@ fn build_file_list_pane(
         .rounded(10.0)
         .clip()
         .focus_handle(state.list_focus)
+        .autofocus(true)
         .bind_bg(move || theme.get().bg)
         .bind_border(1.0, move || theme.get().border_subtle)
         .on_key(move |key, mods| {
@@ -288,7 +289,7 @@ fn build_file_list_pane(
             row()
                 .w_full()
                 .h(1.0)
-                .bind_bg(move || theme.get().border_subtle.with_alpha(0.75)),
+                .bind_bg(move || theme.get().border_subtle),
         )
         .child(vlist)
         .child(empty_state)

@@ -3,7 +3,7 @@
 use std::io;
 use std::time::{Duration, Instant};
 
-use iney_math::{Color, Rect, Size};
+use iney_math::{Color, Point, Rect, Size};
 use iney_platform::{
     CursorShape, Key, Modifiers, PlatformEvent, SystemPreferences, WindowConfig, WindowId,
 };
@@ -17,7 +17,10 @@ use iney_runtime::{
 };
 use iney_text::TextEngine;
 
-use super::{AppScopeGuard, PerfTelemetry, WindowManager, WindowManagerCmd, current_rss_mb};
+use super::{
+    AppScopeGuard, DEFAULT_UI_SCALE, MAX_UI_SCALE, MIN_UI_SCALE, PerfTelemetry, WindowManager,
+    WindowManagerCmd, current_rss_mb,
+};
 use crate::NodeId;
 use crate::builder::View;
 use crate::scene::{Scene, WindowCommand};
@@ -78,7 +81,8 @@ struct WindowInstance {
     scene: Scene,
     scope: ScopeId,
     clear_color: Color,
-    initial_size: Size,
+    os_logical_size: Size,
+    os_scale_factor: f32,
     transparent: bool,
     dirty: bool,
     pending_resize_commit: bool,
@@ -86,6 +90,32 @@ struct WindowInstance {
     last_ime_focused: bool,
     last_ime_rect: iney_math::OptRect,
     last_present_instant: Option<Instant>,
+}
+
+#[inline]
+fn clamp_ui_scale(scale: f32) -> f32 {
+    if scale.is_finite() {
+        scale.clamp(MIN_UI_SCALE, MAX_UI_SCALE)
+    } else {
+        DEFAULT_UI_SCALE
+    }
+}
+
+#[inline]
+fn scale_os_point(pos: Point, ui_scale: f32) -> Point {
+    Point::new(pos.x / ui_scale, pos.y / ui_scale)
+}
+
+#[inline]
+fn apply_window_scale(win: &mut WindowInstance, ui_scale: f32) {
+    let eff_scale = (win.os_scale_factor * ui_scale).max(0.5);
+    let eff_logical = Size::new(
+        (win.os_logical_size.width / ui_scale).max(1.0),
+        (win.os_logical_size.height / ui_scale).max(1.0),
+    );
+    win.scene.set_viewport(eff_logical, eff_scale);
+    win.dirty = true;
+    win.pending_resize_commit = true;
 }
 
 struct HeldKey {
@@ -176,14 +206,17 @@ pub(crate) fn run_desktop_loop<H: DesktopHost, S>(
         .and_then(|s| s.parse().ok());
 
     let primary_id = host.create_window(config)?;
-    let window_manager = WindowManager::new(primary_id);
+    let (init_logical, init_os_scale) = host
+        .window_metrics(primary_id)
+        .unwrap_or((initial_size, 1.0));
 
-    let mut primary_scene = Scene::new(initial_size, 1.0);
+    let mut primary_scene = Scene::new(init_logical, init_os_scale);
     primary_scene.set_preferences(host.preferences());
 
     let (root_scope, ()) = create_scope(|_| {});
     let root_scope_guard = AppScopeGuard::new(root_scope);
-    let (telemetry, root_state, primary_scope) = with_scope(root_scope, || {
+    let (window_manager, telemetry, root_state, primary_scope) = with_scope(root_scope, || {
+        let window_manager = WindowManager::new(primary_id);
         provide_context(window_manager.clone());
         let telemetry = create_signal(PerfTelemetry {
             backend: "Initializing",
@@ -191,7 +224,7 @@ pub(crate) fn run_desktop_loop<H: DesktopHost, S>(
         });
         let state = setup_root(primary_id, telemetry, &primary_scene);
         let (primary_scope, ()) = create_scope(|_| {});
-        (telemetry, state, primary_scope)
+        (window_manager, telemetry, state, primary_scope)
     });
     let primary_scope_guard = AppScopeGuard::new(primary_scope);
     primary_scene.set_event_scope(primary_scope);
@@ -201,12 +234,14 @@ pub(crate) fn run_desktop_loop<H: DesktopHost, S>(
         primary_scene.set_root(root);
     });
 
-    let mut windows = vec![WindowInstance {
+    let mut current_ui_scale = clamp_ui_scale(window_manager.ui_scale().get_untracked());
+    let mut primary_win = WindowInstance {
         id: primary_id,
         scene: primary_scene,
         scope: primary_scope_guard.into_scope(),
         clear_color,
-        initial_size,
+        os_logical_size: init_logical,
+        os_scale_factor: init_os_scale,
         transparent,
         dirty: false,
         pending_resize_commit: false,
@@ -214,7 +249,11 @@ pub(crate) fn run_desktop_loop<H: DesktopHost, S>(
         last_ime_focused: false,
         last_ime_rect: iney_math::OptRect::NONE,
         last_present_instant: None,
-    }];
+    };
+    if (current_ui_scale - DEFAULT_UI_SCALE).abs() > 1e-4 {
+        apply_window_scale(&mut primary_win, current_ui_scale);
+    }
+    let mut windows = vec![primary_win];
 
     // Shared across ALL windows: ONE TextEngine (glyph/image atlases) and ONE reusable DisplayList.
     let mut text_engine = TextEngine::new();
@@ -282,9 +321,9 @@ pub(crate) fn run_desktop_loop<H: DesktopHost, S>(
                     scale_factor,
                 } => {
                     if let Some(win) = windows.iter_mut().find(|w| w.id == window) {
-                        win.scene.set_viewport(logical_size, scale_factor);
-                        win.dirty = true;
-                        win.pending_resize_commit = true;
+                        win.os_logical_size = logical_size;
+                        win.os_scale_factor = scale_factor;
+                        apply_window_scale(win, current_ui_scale);
                     }
                 }
                 PlatformEvent::SafeAreaChanged { window, insets } => {
@@ -306,7 +345,8 @@ pub(crate) fn run_desktop_loop<H: DesktopHost, S>(
                 }
                 PlatformEvent::PointerMoved { window, position } => {
                     if let Some(win) = windows.iter_mut().find(|w| w.id == window) {
-                        win.scene.handle_pointer_move(position);
+                        win.scene
+                            .handle_pointer_move(scale_os_point(position, current_ui_scale));
                         host.set_cursor(window, win.scene.cursor_shape());
                     }
                 }
@@ -317,7 +357,14 @@ pub(crate) fn run_desktop_loop<H: DesktopHost, S>(
                     position,
                 } => {
                     if let Some(win) = windows.iter_mut().find(|w| w.id == window) {
-                        win.scene.handle_pointer_button(button, pressed, position);
+                        win.scene.handle_pointer_button(
+                            button,
+                            pressed,
+                            scale_os_point(position, current_ui_scale),
+                        );
+                        if let Some(copy_text) = win.scene.take_clipboard_write() {
+                            host.set_clipboard_text(copy_text);
+                        }
                         host.set_cursor(window, win.scene.cursor_shape());
                     }
                 }
@@ -338,7 +385,11 @@ pub(crate) fn run_desktop_loop<H: DesktopHost, S>(
                     position,
                 } => {
                     if let Some(win) = windows.iter_mut().find(|w| w.id == window) {
-                        win.scene.handle_touch(id, phase, position);
+                        win.scene.handle_touch(
+                            id,
+                            phase,
+                            scale_os_point(position, current_ui_scale),
+                        );
                     }
                 }
                 PlatformEvent::KeyInput {
@@ -413,7 +464,8 @@ pub(crate) fn run_desktop_loop<H: DesktopHost, S>(
                 PlatformEvent::FileDragEntered { window, position }
                 | PlatformEvent::FileDragMoved { window, position } => {
                     if let Some(win) = windows.iter_mut().find(|w| w.id == window) {
-                        win.scene.handle_file_drag_move(position);
+                        win.scene
+                            .handle_file_drag_move(scale_os_point(position, current_ui_scale));
                     }
                 }
                 PlatformEvent::FileDragLeft { window } => {
@@ -427,7 +479,8 @@ pub(crate) fn run_desktop_loop<H: DesktopHost, S>(
                     paths,
                 } => {
                     if let Some(win) = windows.iter_mut().find(|w| w.id == window) {
-                        win.scene.handle_file_drop(position, &paths);
+                        win.scene
+                            .handle_file_drop(scale_os_point(position, current_ui_scale), &paths);
                     }
                 }
             }
@@ -492,10 +545,15 @@ pub(crate) fn run_desktop_loop<H: DesktopHost, S>(
                     let child_transparent = request.config.transparent;
                     let child_initial_size = request.config.size;
                     if let Ok(child_id) = host.create_window(request.config) {
-                        let (logical, scale) = host
+                        let (os_logical, os_scale) = host
                             .window_metrics(child_id)
                             .unwrap_or((child_initial_size, 1.0));
-                        let mut child_scene = Scene::new(logical, scale);
+                        let eff_scale = (os_scale * current_ui_scale).max(0.5);
+                        let eff_logical = Size::new(
+                            (os_logical.width / current_ui_scale).max(1.0),
+                            (os_logical.height / current_ui_scale).max(1.0),
+                        );
+                        let mut child_scene = Scene::new(eff_logical, eff_scale);
                         child_scene.set_preferences(host.preferences());
                         let (child_scope, ()) = with_scope(root_scope, || create_scope(|_| {}));
                         let child_guard = AppScopeGuard::new(child_scope);
@@ -512,7 +570,8 @@ pub(crate) fn run_desktop_loop<H: DesktopHost, S>(
                             scene: child_scene,
                             scope: child_guard.into_scope(),
                             clear_color: request.clear_color,
-                            initial_size: child_initial_size,
+                            os_logical_size: os_logical,
+                            os_scale_factor: os_scale,
                             transparent: child_transparent,
                             dirty: true,
                             pending_resize_commit: false,
@@ -547,6 +606,36 @@ pub(crate) fn run_desktop_loop<H: DesktopHost, S>(
                         host.set_title(id, &title);
                     }
                 }
+                WindowManagerCmd::SetUiScale(scale) => {
+                    let next = clamp_ui_scale(scale);
+                    if (next - current_ui_scale).abs() > 1e-4 {
+                        current_ui_scale = next;
+                        for win in &mut windows {
+                            apply_window_scale(win, current_ui_scale);
+                        }
+                    }
+                }
+                WindowManagerCmd::SetClipboard(text) => {
+                    host.set_clipboard_text(text);
+                }
+                WindowManagerCmd::RequestPaste(win_id) => {
+                    if let Some(win) = windows.iter_mut().find(|w| w.id == win_id) {
+                        let target = win.scene.focused_node();
+                        if let Some(text) = host.begin_clipboard_paste(win_id, target)
+                            && win.scene.handle_paste_text(target, &text)
+                        {
+                            win.dirty = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        let sig_ui_scale = clamp_ui_scale(window_manager.ui_scale().get_untracked());
+        if (sig_ui_scale - current_ui_scale).abs() > 1e-4 {
+            current_ui_scale = sig_ui_scale;
+            for win in &mut windows {
+                apply_window_scale(win, current_ui_scale);
             }
         }
 
@@ -573,7 +662,14 @@ pub(crate) fn run_desktop_loop<H: DesktopHost, S>(
             // Sync per-window IME state & cursor anchor box.
             let ime_focused = win.scene.is_text_input_focused();
             let cur_ime_rect = if ime_focused {
-                win.scene.focused_rect()
+                win.scene.focused_rect().map(|r| {
+                    Rect::new(
+                        r.origin.x * current_ui_scale,
+                        r.origin.y * current_ui_scale,
+                        r.size.width * current_ui_scale,
+                        r.size.height * current_ui_scale,
+                    )
+                })
             } else {
                 None
             };
@@ -629,11 +725,14 @@ pub(crate) fn run_desktop_loop<H: DesktopHost, S>(
                 }
             }
 
-            let (logical, scale) = host
+            let (os_logical, os_scale) = host
                 .window_metrics(win_id)
-                .unwrap_or((windows[idx].initial_size, 1.0));
-            let pw = (logical.width * scale).round().max(1.0) as u32;
-            let ph = (logical.height * scale).round().max(1.0) as u32;
+                .unwrap_or((windows[idx].os_logical_size, windows[idx].os_scale_factor));
+            windows[idx].os_logical_size = os_logical;
+            windows[idx].os_scale_factor = os_scale;
+            let pw = (os_logical.width * os_scale).round().max(1.0) as u32;
+            let ph = (os_logical.height * os_scale).round().max(1.0) as u32;
+            let eff_scale = (os_scale * current_ui_scale).max(0.5);
             let win_transparent = windows[idx].transparent;
 
             windows[idx].scene.layout(&mut text_engine);
@@ -646,7 +745,7 @@ pub(crate) fn run_desktop_loop<H: DesktopHost, S>(
                 win_id,
                 pw,
                 ph,
-                scale,
+                eff_scale,
                 win_transparent,
                 &mut text_engine,
                 &display_list,

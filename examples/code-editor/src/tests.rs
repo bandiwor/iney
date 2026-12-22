@@ -132,6 +132,12 @@ fn ide_real_disk_open_save_zoom_find_narrow_palette_i18n_and_isolated_detach_toa
     iney_buf
         .editor
         .insert_text("  bad_prop: 99\n  text \"unterminated\n");
+    assert!(
+        test_app.wait_until(std::time::Duration::from_secs(2), || {
+            iney_buf.editor.error_count.get() >= 1 && iney_buf.editor.warning_count.get() >= 1
+        }),
+        "off-UI-thread diagnostics must publish errors and warnings"
+    );
     test_app.render_frame().expect("frame 6");
     assert!(iney_buf.editor.error_count.get() >= 1);
     assert!(iney_buf.editor.warning_count.get() >= 1);
@@ -873,4 +879,395 @@ fn terminal_linux_multi_tab_pty_live_shell_io_and_clean_close() {
     }
     app.render_frame().expect("all terminal tabs closed");
     assert!(ws.terminal.tabs_snapshot().is_empty());
+}
+
+#[test]
+fn c_diagnostics_handle_c23_digit_separators_and_preprocessor_branches() {
+    use crate::plugins::diagnostics::analyze_buffer;
+
+    let valid_c = "\
+#include <stdio.h>
+#define MAX_ITEMS 1'000'000
+
+int compute(int flag) {
+    int dec = 1'000;
+    int hex = 0xDE'AD'BE'EF;
+    int bin = 0b1010'0101;
+    double flt = 3.14'159e+1;
+    char ch = '\\'';
+
+#ifdef USE_FAST
+    if (flag > 0) {
+#else
+    if (flag >= 0) {
+#endif
+        dec += hex + bin + (int)flt + (int)ch;
+    }
+
+    if (dec > 0) {
+#if defined(OPT_A)
+        return 1;
+    }
+#elif defined(OPT_B)
+        return 2;
+    }
+#else
+        return 3;
+    }
+#endif
+
+#if 0
+    this disabled block has unbalanced { ( and don't break
+#endif
+    return 0;
+}
+";
+    let diags = analyze_buffer(valid_c, SyntaxLanguage::C);
+    assert!(
+        diags.is_empty(),
+        "valid C23 digit separators & #if/#else branches must yield 0 diagnostics, got: {diags:?}"
+    );
+
+    // Real syntax errors inside C code must still be caught!
+    let broken_c = "int f(void) {\n    char c = 'x;\n    return (1 + 2];\n}\n";
+    let bad_diags = analyze_buffer(broken_c, SyntaxLanguage::C);
+    assert!(
+        bad_diags
+            .iter()
+            .any(|d| d.message.contains("Unterminated character literal")),
+        "expected unterminated char literal diagnostic, got: {bad_diags:?}"
+    );
+    assert!(
+        bad_diags
+            .iter()
+            .any(|d| d.message.contains("Unexpected closing delimiter")),
+        "expected delimiter error, got: {bad_diags:?}"
+    );
+}
+
+#[test]
+fn async_buffer_diagnostics_discard_stale_revisions_off_ui_thread() {
+    let proj = TempProject::new("async_diags");
+    let c_path = proj.dir.join("src/test.c");
+    fs::write(&c_path, "int ok(void) { return 1'000; }\n").expect("write test.c");
+
+    let mut app = build_app(Some(proj.dir.clone()), vec![c_path.clone()], true)
+        .into_headless_view(1000, 640, build_ide_workspace)
+        .expect("boot studio for async diags");
+    app.render_frame().expect("frame 0");
+
+    let ws = app.use_context::<Workspace>();
+    let buf = ws.active_buffer().expect("test.c active");
+
+    // Rapidly introduce an error (rev N), then immediately fix it (rev N+1):
+    // stale diagnostics from rev N must be discarded and final state must converge to 0 errors!
+    buf.editor
+        .set_text("int broken(void) { return (1; }\n", SyntaxLanguage::C);
+    buf.editor
+        .set_text("int fixed(void) { return 1'000; }\n", SyntaxLanguage::C);
+    assert!(
+        app.wait_until(std::time::Duration::from_secs(2), || {
+            buf.editor.error_count.get() == 0
+        }),
+        "final valid revision must converge to 0 errors"
+    );
+
+    // Now leave an error in the final revision -> must appear asynchronously!
+    buf.editor
+        .set_text("int broken(void) { return (1; }\n", SyntaxLanguage::C);
+    assert!(
+        app.wait_until(std::time::Duration::from_secs(2), || {
+            buf.editor.error_count.get() >= 1
+        }),
+        "off-UI-thread diagnostics must report error on final broken revision"
+    );
+}
+
+fn tree_contains_label(nodes: &[TreeNode], needle: &str) -> bool {
+    nodes
+        .iter()
+        .any(|n| n.label == needle || tree_contains_label(&n.children, needle))
+}
+
+#[test]
+fn ide_ctrl_o_enter_deep_tree_context_menus_pinning_settings_plugins_and_sqlite() {
+    const {
+        assert!(crate::fs_io::MAX_FILE_BYTES >= 256 * 1024 * 1024);
+        assert!(crate::fs_io::MAX_SCAN_DEPTH >= 32);
+    }
+
+    let proj = TempProject::new("ide_full_features");
+    // Build a 10-level deep directory hierarchy (previous limit was 5!).
+    let deep_dir = proj.dir.join("a1/a2/a3/a4/a5/a6/a7/a8/a9/a10");
+    fs::create_dir_all(&deep_dir).expect("mkdir 10 levels");
+    let deep_file = deep_dir.join("deep.rs");
+    fs::write(&deep_file, "pub fn deep() -> i32 { 42 }\n").expect("write deep.rs");
+
+    // 1. Ctrl+O -> immediate Enter confirms current folder without clicking any button!
+    let mut app = build_app(Some(proj.dir.clone()), Vec::new(), true)
+        .into_headless_view(1280, 780, build_ide_workspace)
+        .expect("boot Iney Studio");
+    app.render_frame().expect("frame 0");
+    let ws = app.use_context::<Workspace>();
+
+    // Verify 10-level deep file is present in scanned tree!
+    assert!(
+        tree_contains_label(&ws.tree_roots.get_untracked(), "deep.rs"),
+        "10-level deep file must be scanned into Explorer tree"
+    );
+
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Modifiers::default()
+    };
+    app.press_key(Key::Character('o'), ctrl, None);
+    app.render_frame().expect("Ctrl+O dialog open");
+    assert!(ws.dialog_open.get());
+    app.press_key(Key::Enter, Modifiers::default(), None);
+    app.render_frame().expect("immediate Enter confirms folder");
+    assert!(
+        !ws.dialog_open.get(),
+        "Ctrl+O followed immediately by Enter must open current folder and close dialog"
+    );
+    assert!(ws.root_dir.get().is_some());
+
+    // 2. Right-click on Explorer folder (`src`) opens context menu with Open as Project / Open in New Window!
+    let src_label_pt = app
+        .scene()
+        .iter_nodes()
+        .find(|(_, n)| {
+            n.is_visible()
+                && matches!(&n.content, iney::core::scene::NodeContent::Text(t) if t.text == "src")
+        })
+        .map(|(id, _)| app.scene().node_rect(id).center())
+        .expect("src tree row");
+    app.scene_mut()
+        .handle_pointer_button(iney::platform::MouseButton::Right, true, src_label_pt);
+    app.scene_mut()
+        .handle_pointer_button(iney::platform::MouseButton::Right, false, src_label_pt);
+    app.render_frame().expect("folder context menu");
+    assert!(ws.context_menu.is_open());
+    assert!(app.has_text("Open as Project"));
+    assert!(app.has_text("Open in New Window"));
+    assert!(app.has_text("Rename"));
+    assert!(app.has_text("Delete"));
+
+    // Click "Open in New Window" -> opens an independent OS window rooted at `src`!
+    let open_win_pt = app
+        .scene()
+        .iter_nodes()
+        .find(|(_, n)| {
+            n.is_visible()
+                && n.semantics.role == Role::MenuItem
+                && n.semantics.label() == Some("Open in New Window")
+        })
+        .map(|(id, _)| app.scene().node_rect(id).center())
+        .expect("Open in New Window menu item");
+    app.click(open_win_pt);
+    app.render_all_windows().expect("second OS window opened");
+    assert_eq!(app.window_count(), 2);
+    assert!(!ws.context_menu.is_open());
+
+    // 3. File prompt actions: New File, Rename, Duplicate, Delete on real disk!
+    ws.open_prompt(
+        crate::workspace::FilePromptKind::NewFile(proj.dir.join("src")),
+        "",
+    );
+    ws.prompt_input.set(String::from("helper.rs"));
+    let helper_path = proj.dir.join("src/helper.rs");
+    app.render_frame().expect("prompt open");
+    // Click Confirm button on prompt modal!
+    let confirm_prompt_pt = app
+        .scene()
+        .iter_nodes()
+        .find(|(_, n)| n.is_visible() && n.semantics.label() == Some("Confirm prompt"))
+        .map(|(id, _)| app.scene().node_rect(id).center())
+        .expect("Confirm prompt button");
+    app.click(confirm_prompt_pt);
+    app.render_frame().expect("created helper.rs");
+    assert!(helper_path.is_file());
+    assert!(!ws.prompt_open.get());
+
+    // Duplicate helper.rs -> creates helper copy.rs
+    let dup_path = ws
+        .duplicate_disk_file(&helper_path)
+        .expect("duplicate helper.rs");
+    assert!(dup_path.is_file());
+
+    // Rename helper.rs -> helper_renamed.rs
+    ws.open_prompt(
+        crate::workspace::FilePromptKind::Rename(helper_path.clone()),
+        "helper.rs",
+    );
+    ws.prompt_input.set(String::from("helper_renamed.rs"));
+    app.render_frame().expect("rename prompt");
+    let confirm_ren_pt = app
+        .scene()
+        .iter_nodes()
+        .find(|(_, n)| n.is_visible() && n.semantics.label() == Some("Confirm prompt"))
+        .map(|(id, _)| app.scene().node_rect(id).center())
+        .expect("Confirm rename button");
+    app.click(confirm_ren_pt);
+    app.render_frame().expect("renamed helper.rs");
+    let renamed_path = proj.dir.join("src/helper_renamed.rs");
+    assert!(!helper_path.exists() && renamed_path.is_file());
+
+    // Delete duplicate file via prompt
+    ws.open_prompt(
+        crate::workspace::FilePromptKind::Delete(dup_path.clone()),
+        "",
+    );
+    app.render_frame().expect("delete prompt");
+    let confirm_del_pt = app
+        .scene()
+        .iter_nodes()
+        .find(|(_, n)| n.is_visible() && n.semantics.label() == Some("Confirm prompt"))
+        .map(|(id, _)| app.scene().node_rect(id).center())
+        .expect("Confirm delete button");
+    app.click(confirm_del_pt);
+    app.render_frame().expect("deleted dup");
+    assert!(!dup_path.exists());
+
+    // 4. Tab pinning & SQLite persistence + bulk close protection!
+    let id_main = ws
+        .open_path(&proj.dir.join("src/main.rs"))
+        .expect("open main.rs");
+    let id_iney = ws
+        .open_path(&proj.dir.join("ui/studio.iney"))
+        .expect("open studio.iney");
+    let id_ren = ws.open_path(&renamed_path).expect("open renamed");
+    app.render_frame().expect("3 tabs open");
+
+    assert!(ws.toggle_pin_tab(&id_iney));
+    assert!(ws.is_pinned(&id_iney));
+    assert_eq!(
+        ws.tabs.get().first().map(|t| t.id.as_str()),
+        Some(id_iney.as_str()),
+        "pinned tab must sort to the front of the tab bar"
+    );
+    assert!(ws.pinned_count() >= 1);
+    assert!(ws.recent_projects_count() >= 1);
+
+    // Close Other Tabs keeping `id_main`: pinned `id_iney` MUST survive while unpinned `id_ren` closes!
+    ws.close_other_tabs(&id_main);
+    let remaining_ids: Vec<String> = ws.tabs.get().into_iter().map(|t| t.id).collect();
+    assert!(remaining_ids.contains(&id_main));
+    assert!(remaining_ids.contains(&id_iney));
+    assert!(!remaining_ids.contains(&id_ren));
+
+    // 5. Right-clicking inside CodeEditor preserves active selection and opens editor context menu!
+    assert!(ws.open_buffer(&id_main));
+    app.render_frame().expect("main.rs active");
+    let main_buf = ws.active_buffer().expect("main active");
+    main_buf.editor.select_all();
+    let sel_before = main_buf.editor.selected_text();
+    assert_ne!(sel_before, "");
+    let editor_rect = app
+        .scene()
+        .iter_nodes()
+        .find(|(_, n)| {
+            n.is_visible()
+                && n.semantics.role == Role::TextInput
+                && n.semantics.label() == Some("Code editor")
+        })
+        .map(|(id, _)| app.scene().node_rect(id))
+        .expect("visible code editor");
+    app.scene_mut().handle_pointer_button(
+        iney::platform::MouseButton::Right,
+        true,
+        editor_rect.center(),
+    );
+    app.scene_mut().handle_pointer_button(
+        iney::platform::MouseButton::Right,
+        false,
+        editor_rect.center(),
+    );
+    app.render_frame().expect("editor context menu");
+    assert!(ws.context_menu.is_open());
+    assert_eq!(
+        main_buf.editor.selected_text(),
+        sel_before,
+        "right-clicking code editor must preserve active text selection"
+    );
+    assert!(app.has_text("Copy"));
+    assert!(app.has_text("Transform"));
+    ws.context_menu.close();
+
+    // 6. Settings window (`Ctrl+,`): live search, modular save plugins (`TrimWhitespace` + `FinalNewline`), and UI scale!
+    app.press_key(Key::Character(','), ctrl, None);
+    app.render_frame().expect("settings opened");
+    assert!(ws.settings_open.get());
+    assert!(app.has_text("UI Scale"));
+
+    // Search filters to plugins cleanly (checking full ancestor visibility chain!).
+    let text_visible_in_tree = |app: &iney::testing::TestApp, needle: &str| -> bool {
+        app.scene().iter_nodes().any(|(id, n)| {
+            let matches = matches!(
+                &n.content,
+                iney::core::scene::NodeContent::Text(t) if t.text.contains(needle)
+            );
+            if !matches {
+                return false;
+            }
+            let mut cur = Some(id);
+            while let Some(nid) = cur {
+                let Some(node) = app.scene().node(nid) else {
+                    return false;
+                };
+                if !node.is_visible() {
+                    return false;
+                }
+                cur = node.parent;
+            }
+            true
+        })
+    };
+    ws.settings_query.set(String::from("trim"));
+    app.render_frame().expect("settings filtered");
+    assert!(text_visible_in_tree(
+        &app,
+        "Trim Trailing Whitespace on Save"
+    ));
+    assert!(!text_visible_in_tree(&app, "UI Scale"));
+    ws.settings_query.set(String::new());
+    app.render_frame().expect("settings cleared search");
+    assert!(text_visible_in_tree(&app, "UI Scale"));
+
+    // Click 125% UI scale preset button in Settings -> updates global UI scale!
+    let scale_125_pt = app
+        .scene()
+        .iter_nodes()
+        .find(|(_, n)| {
+            n.is_visible()
+                && n.semantics.role == Role::Button
+                && n.semantics.label() == Some("125%")
+        })
+        .map(|(id, _)| app.scene().node_rect(id).center())
+        .expect("125% scale pill");
+    app.click(scale_125_pt);
+    app.render_all_windows().expect("125% UI scale applied");
+    assert!((app.scene().scale_factor() - 1.25).abs() < 1e-4);
+
+    // Enable TrimWhitespace + FinalNewline plugins and save a file with trailing spaces & no newline!
+    ws.plugins
+        .enabled_signal(crate::plugins::trim_whitespace::PLUGIN_ID)
+        .expect("trim plugin")
+        .set(true);
+    ws.plugins
+        .enabled_signal(crate::plugins::final_newline::PLUGIN_ID)
+        .expect("final nl plugin")
+        .set(true);
+    let dirty_file = proj.dir.join("src/dirty_ws.rs");
+    fs::write(&dirty_file, "let x = 1;   \nlet y = 2;\t").expect("write dirty_ws.rs");
+    let dirty_id = ws.open_path(&dirty_file).expect("open dirty_ws.rs");
+    assert!(ws.open_buffer(&dirty_id));
+    assert!(matches!(
+        ws.save_active(),
+        crate::workspace::SaveOutcome::SavedDisk { .. }
+    ));
+    assert_eq!(
+        fs::read_to_string(&dirty_file).expect("read cleaned dirty_ws.rs"),
+        "let x = 1;\nlet y = 2;\n",
+        "TrimWhitespacePlugin and FinalNewlinePlugin must run automatically on save"
+    );
 }

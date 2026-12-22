@@ -513,4 +513,22 @@ fn live_vulkan_culls_transparent_and_clipped_instances_and_caches_descriptors() 
         "visible R8 glyph with pad=0 and CPU gamma must render crisp green, got {:?}",
         &rgba[glyph_px..glyph_px + 4]
     );
+
+    // Fused single-submit `render_and_readback_bgra8_into` must match `render` + `readback_bgra8_into`
+    // pixel-for-pixel (including when an atlas upload is staged in the exact same command buffer).
+    let mut ref_bgra = vec![0_u8; 128 * 128 * 4];
+    vk.readback_bgra8_into(&mut ref_bgra)
+        .expect("ref readback bgra8");
+    let _ = vk
+        .try_upload_texture(None, 8, 8, PixelFormat::R8, &r8_pixels)
+        .expect("re-stage r8 glyph");
+    let mut fused_bgra = vec![0_u8; 128 * 128 * 4];
+    let st_fused = vk
+        .render_and_readback_bgra8_into(&list, &mut fused_bgra)
+        .expect("fused single-submit render+readback");
+    assert_eq!(st_fused.instances, 2);
+    assert_eq!(
+        fused_bgra, ref_bgra,
+        "fused single-submit render_and_readback_bgra8_into must produce identical BGRA8 pixels"
+    );
 }

@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use iney_core::{Role, View, col, row, text, virtual_list};
-use iney_math::{Color, Edges};
+use iney_math::{Color, Edges, Point};
 use iney_platform::{CursorShape, Key};
 use iney_reactive::{Signal, batch, create_effect, create_signal};
 use iney_text::TextWrap;
@@ -182,6 +182,9 @@ fn flatten_rec(
 /// Optional drop handler `(dragged_node_id, target_node_id)` for tree reparenting.
 pub type TreeDropHandler = Rc<dyn Fn(&str, &str)>;
 
+/// Optional right-click context menu handler `(node_id, cursor_pos)` for tree rows.
+pub type TreeContextHandler = Rc<dyn Fn(&str, Point)>;
+
 /// Virtualized collapsible desktop tree view with WAI-ARIA arrow-key navigation
 /// (`ArrowUp`/`Down`, `ArrowRight` expand/enter, `ArrowLeft` collapse/parent, `Enter`/`Space`)
 /// and optional drag-and-drop between nodes.
@@ -192,7 +195,7 @@ pub fn tree_view(
     on_select: impl Fn(&str) + 'static,
     on_drop_into: Option<TreeDropHandler>,
 ) -> View {
-    build_tree_view(theme, roots, state, on_select, on_drop_into, true)
+    build_tree_view(theme, roots, state, on_select, on_drop_into, None, true)
 }
 
 /// Borderless docked variant of [`tree_view`] designed for IDE sidebars and navigation rails
@@ -204,7 +207,47 @@ pub fn tree_view_flat(
     on_select: impl Fn(&str) + 'static,
     on_drop_into: Option<TreeDropHandler>,
 ) -> View {
-    build_tree_view(theme, roots, state, on_select, on_drop_into, false)
+    build_tree_view(theme, roots, state, on_select, on_drop_into, None, false)
+}
+
+/// Variant of [`tree_view`] with per-row right-click context menu callback.
+pub fn tree_view_with_context(
+    theme: Theme,
+    roots: Signal<Vec<TreeNode>>,
+    state: TreeViewState,
+    on_select: impl Fn(&str) + 'static,
+    on_drop_into: Option<TreeDropHandler>,
+    on_context_menu: Option<TreeContextHandler>,
+) -> View {
+    build_tree_view(
+        theme,
+        roots,
+        state,
+        on_select,
+        on_drop_into,
+        on_context_menu,
+        true,
+    )
+}
+
+/// Borderless variant of [`tree_view_flat`] with per-row right-click context menu callback.
+pub fn tree_view_flat_with_context(
+    theme: Theme,
+    roots: Signal<Vec<TreeNode>>,
+    state: TreeViewState,
+    on_select: impl Fn(&str) + 'static,
+    on_drop_into: Option<TreeDropHandler>,
+    on_context_menu: Option<TreeContextHandler>,
+) -> View {
+    build_tree_view(
+        theme,
+        roots,
+        state,
+        on_select,
+        on_drop_into,
+        on_context_menu,
+        false,
+    )
 }
 
 #[allow(clippy::too_many_lines)]
@@ -214,6 +257,7 @@ fn build_tree_view(
     state: TreeViewState,
     on_select: impl Fn(&str) + 'static,
     on_drop_into: Option<TreeDropHandler>,
+    on_context_menu: Option<TreeContextHandler>,
     framed: bool,
 ) -> View {
     let flat_rows = create_signal(Arc::new(Vec::<FlatTreeRow>::new()));
@@ -309,6 +353,16 @@ fn build_tree_view(
             })
             .focusable(false)
             .child(active_bar);
+
+        if let Some(ref ctx_cb) = on_context_menu {
+            let st_rc = st_item.clone();
+            let id_rc = row_id.clone();
+            let cb = Rc::clone(ctx_cb);
+            item = item.on_right_click(move |pos| {
+                st_rc.selected.set(Some(id_rc.clone()));
+                cb(&id_rc, pos);
+            });
+        }
 
         if has_children {
             let chev_kind = if is_expanded {

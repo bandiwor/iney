@@ -279,7 +279,7 @@ impl VulkanRenderer {
         })
     }
 
-    fn invalidate_staging(&self) -> io::Result<()> {
+    pub(super) fn invalidate_staging(&self) -> io::Result<()> {
         if self.staging_buf.coherent {
             return Ok(());
         }
@@ -374,6 +374,11 @@ impl VulkanRenderer {
     /// avoiding temporary heap allocations and redundant channel swaps.
     pub fn readback_bgra8_into(&mut self, dst: &mut [u8]) -> io::Result<()> {
         let (byte_len, fmt) = self.copy_active_target_to_staging()?;
+        self.copy_staging_bgra8_into(dst, byte_len, fmt);
+        Ok(())
+    }
+
+    pub(super) fn copy_staging_bgra8_into(&self, dst: &mut [u8], byte_len: usize, fmt: u32) {
         let copy_len = byte_len.min(dst.len());
         // SAFETY: staging_buf is persistently mapped and invalidated with size >= copy_len.
         let src = unsafe { std::slice::from_raw_parts(self.staging_buf.mapped, copy_len) };
@@ -386,7 +391,6 @@ impl VulkanRenderer {
                 *d = [s[2], s[1], s[0], s[3]];
             }
         }
-        Ok(())
     }
 
     pub(super) fn recreate_staging_buffer(&mut self, min_size: u64) -> io::Result<()> {

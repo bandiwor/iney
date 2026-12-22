@@ -365,24 +365,35 @@ impl DesktopHost for WaylandHost {
                 Ok(Some(stats))
             }
             WaylandRenderer::VulkanShm { vk } => {
+                if !self.platform.has_free_shm_slot(window) {
+                    return Ok(None);
+                }
                 vk.select_window_surface(window.get(), phys_w, phys_h, scale)?;
                 if display_list.has_textured_quads() {
                     text_engine.try_sync_atlases(vk)?;
                 }
-                let stats = vk.render(display_list)?;
-                self.platform
-                    .present_shm_with(window, phys_w, phys_h, |dst| vk.readback_bgra8_into(dst))?;
-                Ok(Some(stats))
+                let mut stats = None;
+                let presented = self
+                    .platform
+                    .present_shm_with(window, phys_w, phys_h, |dst| {
+                        stats = Some(vk.render_and_readback_bgra8_into(display_list, dst)?);
+                        Ok(())
+                    })?;
+                Ok(if presented { stats } else { None })
             }
             WaylandRenderer::Cpu { cpu } => {
+                if !self.platform.has_free_shm_slot(window) {
+                    return Ok(None);
+                }
                 cpu.resize(Size::new(phys_w as f32, phys_h as f32), scale);
                 if display_list.has_textured_quads() {
                     text_engine.try_sync_atlases(cpu)?;
                 }
                 let stats = cpu.render(display_list)?;
-                self.platform
-                    .present_shm_rgba8(window, phys_w, phys_h, cpu.pixels_rgba8())?;
-                Ok(Some(stats))
+                let presented =
+                    self.platform
+                        .present_shm_rgba8(window, phys_w, phys_h, cpu.pixels_rgba8())?;
+                Ok(presented.then_some(stats))
             }
         }
     }

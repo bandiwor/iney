@@ -9,9 +9,10 @@
 //!   `cargo run --release -p iney-code-editor -- path/to/project_dir`
 
 mod actions;
-mod analyzer;
 mod components;
+mod context_menus;
 mod fs_io;
+mod plugins;
 mod terminal;
 #[cfg(test)]
 mod tests;
@@ -29,6 +30,20 @@ use crate::views::{
 };
 use crate::workspace::{MAX_FONT_SIZE, MIN_FONT_SIZE, Workspace};
 
+const STUDIO_DB_MIGRATIONS: &[Migration] = &[Migration::new(
+    1,
+    "create_recent_projects_and_pinned_tabs",
+    "CREATE TABLE IF NOT EXISTS recent_projects (\
+            path TEXT PRIMARY KEY, \
+            opened_at INTEGER NOT NULL\
+        );\
+        CREATE TABLE IF NOT EXISTS pinned_tabs (\
+            workspace TEXT NOT NULL, \
+            tab_id TEXT NOT NULL, \
+            PRIMARY KEY (workspace, tab_id)\
+        );",
+)];
+
 pub(crate) fn build_app(
     initial_dir: Option<PathBuf>,
     initial_files: Vec<PathBuf>,
@@ -42,16 +57,20 @@ pub(crate) fn build_app(
         .min_size(840.0, 560.0)
         .theme(ThemeMode::System);
     let app = if in_memory_storage {
-        app.storage_in_memory()
+        app.storage_in_memory().database_in_memory()
     } else {
-        app.storage_auto()
+        app.storage_auto().database_auto("studio.sqlite3")
     };
-    app.i18n(move |i| i.catalog(locales).default_locale("en"))
+    app.database_migrations(STUDIO_DB_MIGRATIONS)
+        .i18n(move |i| i.catalog(locales).default_locale("en"))
         .provide_with(move |ctx| {
             let ws = Workspace::new(initial_dir, initial_files);
+            if let Some(db) = ctx.db() {
+                ws.attach_database(db.clone());
+            }
             if let Some(store) = ctx.storage() {
-                hydrate_preferences(&ws, store);
-                persist_preferences(&ws, store.clone());
+                hydrate_preferences(&ws, ctx, store);
+                persist_preferences(&ws, ctx, store);
             }
             ws
         })
@@ -83,7 +102,7 @@ fn main() -> iney::Result<()> {
     Ok(())
 }
 
-fn hydrate_preferences(ws: &Workspace, store: &KvStore) {
+fn hydrate_preferences(ws: &Workspace, ctx: &AppContext, store: &KvStore) {
     if let Some(w) = store.get::<f64>("sidebar_width") {
         ws.sidebar_width.set((w as f32).clamp(180.0, 460.0));
     }
@@ -96,13 +115,25 @@ fn hydrate_preferences(ws: &Workspace, store: &KvStore) {
     if let Some(ac) = store.get::<bool>("auto_close_pairs") {
         ws.auto_close_pairs.set(ac);
     }
+    if let Some(ts) = store.get::<i64>("tab_spaces") {
+        ws.tab_spaces.set((ts as usize).clamp(2, 8));
+    }
     if let Some(fsz) = store.get::<f64>("editor_font_size") {
         ws.editor_font_size
             .set((fsz as f32).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE));
     }
+    if let Some(scale) = store.get::<f64>("ui_scale") {
+        ctx.set_ui_scale((scale as f32).clamp(MIN_UI_SCALE, MAX_UI_SCALE));
+    }
+    for entry in ws.plugins.entries() {
+        let key = format!("plugin.{}", entry.meta.id);
+        if let Some(en) = store.get::<bool>(&key) {
+            entry.enabled.set(en);
+        }
+    }
 }
 
-fn persist_preferences(ws: &Workspace, store: KvStore) {
+fn persist_preferences(ws: &Workspace, ctx: &AppContext, store: &KvStore) {
     let persist_f32 = |key: &'static str, sig: Signal<f32>, store: KvStore| {
         watch(
             move || f64::from(sig.get()),
@@ -117,5 +148,20 @@ fn persist_preferences(ws: &Workspace, store: KvStore) {
     persist_f32("bottom_height", ws.bottom_height, store.clone());
     persist_bool("show_minimap", ws.show_minimap, store.clone());
     persist_bool("auto_close_pairs", ws.auto_close_pairs, store.clone());
-    persist_f32("editor_font_size", ws.editor_font_size, store);
+    persist_f32("editor_font_size", ws.editor_font_size, store.clone());
+    persist_f32("ui_scale", ctx.ui_scale(), store.clone());
+    {
+        let ts_sig = ws.tab_spaces;
+        let st = store.clone();
+        watch(
+            move || ts_sig.get() as i64,
+            move |v| st.set_deferred("tab_spaces", &v),
+        );
+    }
+    for entry in ws.plugins.entries() {
+        let key = format!("plugin.{}", entry.meta.id);
+        let en_sig = entry.enabled;
+        let st = store.clone();
+        watch(move || en_sig.get(), move |v| st.set_deferred(&key, &v));
+    }
 }

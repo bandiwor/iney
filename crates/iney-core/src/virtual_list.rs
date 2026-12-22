@@ -1,10 +1,24 @@
 //! High-performance `O(visible)` anchor-based virtualized list engine for 100k–1M+ variable-height items.
 //!
-//! Uses item-anchored scrolling (`anchor_index` + `anchor_offset` + `pinned_to_bottom`) rather than
-//! fragile global pixel prefix sums — guaranteeing **0.0 px height drift**, zero `f32` precision
-//! loss at 1M+ items, and smooth Telegram-grade bottom-anchored chat threads.
+//! Uses item-anchored scrolling (`anchor_index` + `anchor_offset` + `pinned_to_bottom`) paired with
+//! sparse `f64` prefix sums of height deltas — guaranteeing **0.0 px height drift**, zero `f32`
+//! precision loss at 1M+ items, `O(log K)` `scroll_to_offset` seeks, and smooth bottom-anchored
+//! chat threads.
 
 use std::collections::HashMap;
+
+/// Sparse sorted prefix-sum entry for a single measured item whose height may differ from
+/// `estimated_height`. All cumulative pixel offsets are kept in `f64` to avoid `f32` drift.
+#[derive(Debug, Clone, Copy)]
+struct DeltaPrefix {
+    index: usize,
+    /// `f64::from(measured_height) - f64::from(estimated_height)`.
+    delta: f64,
+    /// Sum of `delta` for all measured items with index strictly `< self.index`.
+    prefix_excl: f64,
+    /// Sum of `delta` for all measured items with index `<= self.index`.
+    prefix_incl: f64,
+}
 
 /// Anchor-based virtualized scroll state with exact lazy per-item heights.
 #[derive(Debug, Clone)]
@@ -12,6 +26,9 @@ pub struct VirtualListState {
     item_count: usize,
     estimated_height: f32,
     measured_heights: HashMap<usize, f32>,
+    /// Cached sorted sparse delta prefix sums (rebuilt lazily when `prefix_dirty` is `true`).
+    prefix_deltas: Vec<DeltaPrefix>,
+    prefix_dirty: bool,
     /// Index of the item anchored at the top edge of the viewport when not `pinned_to_bottom`.
     pub anchor_index: usize,
     /// Pixels of `anchor_index` scrolled above the top edge (`0.0 <= anchor_offset < item_stride`).
@@ -28,6 +45,8 @@ impl VirtualListState {
             item_count,
             estimated_height: estimated_height.max(8.0),
             measured_heights: HashMap::with_capacity(256),
+            prefix_deltas: Vec::new(),
+            prefix_dirty: false,
             anchor_index: 0,
             anchor_offset: 0.0,
             reverse_anchor,
@@ -54,29 +73,120 @@ impl VirtualListState {
         self.item_height(index) + self.item_gap
     }
 
-    /// Returns the estimated scroll offset in pixels from the top of the list.
-    ///
-    /// Accounts for all recorded measured item heights before `anchor_index` plus `item_gap`,
-    /// falling back to `estimated_height + item_gap` for unmeasured items. For uniform-height
-    /// lists this matches `anchor_index * (item_height + item_gap) + anchor_offset` exactly.
-    pub fn estimated_scroll_y(&self) -> f32 {
-        if self.anchor_index == 0 {
-            return self.anchor_offset.max(0.0);
-        }
-        let default_stride = self.estimated_height + self.item_gap;
-        let mut total = (self.anchor_index as f32) * default_stride + self.anchor_offset;
-        for (&idx, &measured_h) in &self.measured_heights {
-            if idx < self.anchor_index {
-                total += measured_h - self.estimated_height;
-            }
-        }
-        total.max(0.0)
+    #[inline]
+    fn default_stride_f64(&self) -> f64 {
+        (f64::from(self.estimated_height) + f64::from(self.item_gap)).max(1.0)
     }
 
-    /// Updates total item count while keeping reverse-anchored chats smoothly pinned to bottom.
+    /// Ensures `self.prefix_deltas` is sorted and synchronized with `self.measured_heights`
+    /// (filtering out any index `>= self.item_count`).
+    fn ensure_prefix_deltas(&mut self) {
+        if !self.prefix_dirty {
+            return;
+        }
+        self.prefix_deltas.clear();
+        if !self.measured_heights.is_empty() && self.item_count > 0 {
+            let est = f64::from(self.estimated_height);
+            self.prefix_deltas.reserve(self.measured_heights.len());
+            for (&index, &measured_h) in &self.measured_heights {
+                if index < self.item_count {
+                    let delta = f64::from(measured_h) - est;
+                    if delta != 0.0 {
+                        self.prefix_deltas.push(DeltaPrefix {
+                            index,
+                            delta,
+                            prefix_excl: 0.0,
+                            prefix_incl: 0.0,
+                        });
+                    }
+                }
+            }
+            self.prefix_deltas.sort_unstable_by_key(|e| e.index);
+            let mut running = 0.0_f64;
+            for entry in &mut self.prefix_deltas {
+                entry.prefix_excl = running;
+                running += entry.delta;
+                entry.prefix_incl = running;
+            }
+        }
+        self.prefix_dirty = false;
+    }
+
+    /// Returns the total content height in `f64` logical pixels (in-bounds items only).
+    fn total_height_f64(&self) -> f64 {
+        if self.item_count == 0 {
+            return 0.0;
+        }
+        let default_stride = self.default_stride_f64();
+        let gap = f64::from(self.item_gap);
+        let delta_sum = if self.prefix_dirty {
+            let est = f64::from(self.estimated_height);
+            let mut sum = 0.0_f64;
+            for (&idx, &measured_h) in &self.measured_heights {
+                if idx < self.item_count {
+                    sum += f64::from(measured_h) - est;
+                }
+            }
+            sum
+        } else {
+            self.prefix_deltas.last().map_or(0.0, |e| e.prefix_incl)
+        };
+        ((self.item_count as f64) * default_stride - gap + delta_sum).max(0.0)
+    }
+
+    /// Returns the estimated scroll offset in pixels from the top of the list (computed in `f64`).
+    ///
+    /// Accounts for all recorded measured item heights strictly before `anchor_index` plus
+    /// `item_gap`, falling back to `estimated_height + item_gap` for unmeasured items.
+    pub fn estimated_scroll_y(&self) -> f32 {
+        if self.item_count == 0 {
+            return 0.0;
+        }
+        let clamped_anchor = self.anchor_index.min(self.item_count - 1);
+        if clamped_anchor == 0 {
+            return self.anchor_offset.max(0.0);
+        }
+        let default_stride = self.default_stride_f64();
+        let delta_before = if self.prefix_dirty {
+            let est = f64::from(self.estimated_height);
+            let mut sum = 0.0_f64;
+            for (&idx, &measured_h) in &self.measured_heights {
+                if idx < clamped_anchor {
+                    sum += f64::from(measured_h) - est;
+                }
+            }
+            sum
+        } else {
+            let k = self
+                .prefix_deltas
+                .partition_point(|e| e.index < clamped_anchor);
+            if k == 0 {
+                0.0
+            } else {
+                self.prefix_deltas[k - 1].prefix_incl
+            }
+        };
+        let total =
+            (clamped_anchor as f64) * default_stride + delta_before + f64::from(self.anchor_offset);
+        total.max(0.0) as f32
+    }
+
+    /// Updates total item count while pruning stale heights for removed rows and keeping
+    /// reverse-anchored chats smoothly pinned to bottom.
     pub fn set_item_count(&mut self, new_count: usize, viewport_height: f32) {
+        let old_count = self.item_count;
         self.item_count = new_count;
+        if new_count < old_count && !self.measured_heights.is_empty() {
+            let before_len = self.measured_heights.len();
+            self.measured_heights.retain(|&idx, _| idx < new_count);
+            if self.measured_heights.len() != before_len {
+                self.prefix_dirty = true;
+            }
+        }
         if new_count == 0 {
+            self.measured_heights.clear();
+            self.prefix_deltas.clear();
+            self.prefix_dirty = false;
             self.anchor_index = 0;
             self.anchor_offset = 0.0;
             return;
@@ -94,10 +204,15 @@ impl VirtualListState {
         if index >= self.item_count {
             return;
         }
+        let clamped = height.max(8.0);
+        if self.measured_heights.get(&index).copied() == Some(clamped) {
+            return;
+        }
         if self.measured_heights.len() > 2048 && !self.measured_heights.contains_key(&index) {
             self.measured_heights.clear();
         }
-        self.measured_heights.insert(index, height.max(8.0));
+        self.measured_heights.insert(index, clamped);
+        self.prefix_dirty = true;
     }
 
     /// Updates the estimated item height (e.g. when code editor font size zooms), clearing
@@ -107,13 +222,16 @@ impl VirtualListState {
         if (self.estimated_height - next).abs() > 0.05 {
             self.estimated_height = next;
             self.measured_heights.clear();
+            self.prefix_deltas.clear();
+            self.prefix_dirty = false;
             let stride = self.estimated_height + self.item_gap;
             self.anchor_offset = self.anchor_offset.clamp(0.0, (stride - 0.01).max(0.0));
         }
     }
 
     /// Scrolls directly to an absolute pixel offset `offset_y` from the top of the list (clamped
-    /// to `[0.0, max_scroll]`), enabling smooth pixel-accurate scrollbar and minimap scrubbing.
+    /// to `[0.0, max_scroll]`) in `O(log K)` time with `f64` precision — zero linear scans and
+    /// zero accumulated `f32` drift even at 1M+ rows with mixed heights.
     pub fn scroll_to_offset(&mut self, offset_y: f32, viewport_height: f32) {
         if self.item_count == 0 {
             self.anchor_index = 0;
@@ -121,59 +239,71 @@ impl VirtualListState {
             self.pinned_to_bottom = false;
             return;
         }
-        let vh = viewport_height.max(1.0);
-        let default_stride = (self.estimated_height + self.item_gap).max(1.0);
-        let mut total_h = (self.item_count as f32) * default_stride - self.item_gap;
-        for &measured_h in self.measured_heights.values() {
-            total_h += measured_h - self.estimated_height;
-        }
+        self.ensure_prefix_deltas();
+
+        let vh = f64::from(viewport_height.max(1.0));
+        let default_stride = self.default_stride_f64();
+        let total_h = self.total_height_f64();
         let max_scroll = (total_h - vh).max(0.0);
-        let clamped = if offset_y.is_finite() {
-            offset_y.clamp(0.0, max_scroll)
+        let target = if offset_y.is_finite() {
+            f64::from(offset_y).clamp(0.0, max_scroll)
         } else {
             0.0
         };
 
-        if clamped <= 0.0 {
+        if target <= 0.0 {
             self.anchor_index = 0;
             self.anchor_offset = 0.0;
             self.pinned_to_bottom = false;
             return;
         }
-        if max_scroll > 0.0 && clamped >= max_scroll - 0.5 {
-            self.sync_anchor_from_bottom(vh);
+        if max_scroll > 0.0 && target >= max_scroll - 0.5 {
+            self.sync_anchor_from_bottom(viewport_height.max(1.0));
             self.pinned_to_bottom = self.reverse_anchor;
             return;
         }
 
-        if self.measured_heights.is_empty()
-            || self
-                .measured_heights
-                .values()
-                .all(|&h| (h - self.estimated_height).abs() <= 0.5)
-        {
-            let idx = ((clamped / default_stride).floor() as usize).min(self.item_count - 1);
-            let rem = (clamped - (idx as f32) * default_stride)
-                .clamp(0.0, (default_stride - 0.01).max(0.0));
-            self.anchor_index = idx;
-            self.anchor_offset = rem;
-            self.pinned_to_bottom = false;
+        // Binary search the sparse `f64` delta prefix table for the first measured item whose
+        // top edge exceeds `target` (`O(log K)` where `K <= 2048`).
+        let k = self
+            .prefix_deltas
+            .partition_point(|e| (e.index as f64) * default_stride + e.prefix_excl <= target);
+
+        let (idx, rem) = if k == 0 {
+            let idx = ((target / default_stride).floor() as usize).min(self.item_count - 1);
+            let top = (idx as f64) * default_stride;
+            (idx, target - top)
         } else {
-            let mut y = 0.0_f32;
-            let mut idx = 0_usize;
-            while idx + 1 < self.item_count {
-                let stride = self.item_stride(idx);
-                if y + stride > clamped {
-                    break;
+            let e = self.prefix_deltas[k - 1];
+            let e_top = (e.index as f64) * default_stride + e.prefix_excl;
+            let e_stride = (default_stride + e.delta).max(1.0);
+            if target < e_top + e_stride {
+                (e.index, target - e_top)
+            } else {
+                // `target` lies inside the uniform unmeasured span starting at `e.index + 1`.
+                let base_idx = e.index + 1;
+                if base_idx >= self.item_count {
+                    (self.item_count - 1, 0.0)
+                } else {
+                    let base_y = e_top + e_stride;
+                    let steps = ((target - base_y) / default_stride).floor().max(0.0) as usize;
+                    let upper_bound = self
+                        .prefix_deltas
+                        .get(k)
+                        .map_or(self.item_count, |next| next.index)
+                        .saturating_sub(1)
+                        .min(self.item_count - 1);
+                    let idx = base_idx.saturating_add(steps).min(upper_bound);
+                    let top = (idx as f64) * default_stride + e.prefix_incl;
+                    (idx, target - top)
                 }
-                y += stride;
-                idx += 1;
             }
-            let stride = self.item_stride(idx);
-            self.anchor_index = idx;
-            self.anchor_offset = (clamped - y).clamp(0.0, (stride - 0.01).max(0.0));
-            self.pinned_to_bottom = false;
-        }
+        };
+
+        let stride = f64::from(self.item_stride(idx));
+        self.anchor_index = idx;
+        self.anchor_offset = rem.clamp(0.0, (stride - 0.01).max(0.0)) as f32;
+        self.pinned_to_bottom = false;
     }
 
     /// Pins the list cleanly to the newest/bottom item.
@@ -247,26 +377,25 @@ impl VirtualListState {
             && self.distance_from_bottom(vh) <= 0.5;
     }
 
-    /// Approximate distance from the bottom edge in logical pixels (O(1) for far offsets).
+    /// Distance from the bottom edge in logical pixels (O(1)/O(log K) for far offsets).
     pub fn distance_from_bottom(&self, viewport_height: f32) -> f32 {
         if self.item_count == 0 || self.pinned_to_bottom {
             return 0.0;
         }
         let remaining_items = self.item_count.saturating_sub(self.anchor_index);
         if remaining_items > 40 {
-            return ((remaining_items as f32) * (self.estimated_height + self.item_gap)
-                - self.anchor_offset
-                - viewport_height)
-                .max(0.0);
+            let total = self.total_height_f64();
+            let cur = f64::from(self.estimated_scroll_y());
+            return (total - cur - f64::from(viewport_height)).max(0.0) as f32;
         }
-        let mut h = -self.anchor_offset;
+        let mut h = -f64::from(self.anchor_offset);
         for idx in self.anchor_index..self.item_count {
-            h += self.item_height(idx);
+            h += f64::from(self.item_height(idx));
             if idx + 1 < self.item_count {
-                h += self.item_gap;
+                h += f64::from(self.item_gap);
             }
         }
-        (h - viewport_height).max(0.0)
+        (h - f64::from(viewport_height)).max(0.0) as f32
     }
 
     /// Scrolls smoothly by `delta_y` (`< 0` = toward older/top items, `> 0` = toward newer/bottom).
@@ -473,7 +602,6 @@ mod tests {
                 visible_count >= 4,
                 "viewport must stay full at up-scroll step {step}, got {visible_count}"
             );
-            // Top of viewport must be covered (allowing only up to `item_gap` between items).
             let first_vis = items
                 .iter()
                 .find(|&&(i, y)| y + list.item_height(i) > 0.0)
@@ -505,7 +633,6 @@ mod tests {
             );
         }
 
-        // Back at bottom -> automatically re-pinned!
         assert!(list.pinned_to_bottom);
         assert!(list.distance_from_bottom(vh) < 1.0);
     }
@@ -525,5 +652,59 @@ mod tests {
         assert!(win0.iter().any(|&(idx, _)| idx == 0));
         let (_, y0) = win0.iter().copied().find(|&(i, _)| i == 0).expect("0");
         assert!(y0.abs() < 1.0);
+    }
+
+    #[test]
+    fn shrinking_list_prunes_removed_row_heights_from_scroll_clamp() {
+        let mut list = VirtualListState::new(100, 10.0, false);
+        list.item_gap = 0.0;
+        // Measure rows 50..60 with tall heights that will be removed when shrinking to 10 rows.
+        for idx in 50..60 {
+            list.record_measured_height(idx, 50.0);
+        }
+        list.set_item_count(10, 30.0);
+        // 10 rows * 10px = 100px total; viewport 30px -> max_scroll = 70px!
+        list.scroll_to_offset(500.0, 30.0);
+        let scroll_y = list.estimated_scroll_y();
+        assert!(
+            (scroll_y - 70.0).abs() < 0.05,
+            "expected clamped scroll_y = 70.0 after shrink, got {scroll_y}"
+        );
+    }
+
+    #[test]
+    fn scroll_to_offset_1m_rows_sparse_prefix_f64_is_exact_and_sub_millisecond() {
+        let est = 20.1_f32;
+        let mut list = VirtualListState::new(1_000_000, est, false);
+        list.item_gap = 0.0;
+        // Two tall outlier rows that previously triggered the O(N) f32 loop & 3,887-row drift!
+        list.record_measured_height(10, est + 20.0); // delta = +20.0
+        list.record_measured_height(500_000, est + 40.0); // delta = +40.0
+
+        // Exact f64 offset of row 900_000 using the stored f32 stride (`f64::from(est)`):
+        // note that at ~18M px, `f32` has 2 px ULP, so add 1.0 px inside row 900_000.
+        let est_f64 = f64::from(est);
+        let target_offset = (900_000.0_f64 * est_f64 + 60.0 + 2.0) as f32;
+        let t0 = std::time::Instant::now();
+        for _ in 0..1_000 {
+            list.scroll_to_offset(target_offset, 600.0);
+        }
+        let elapsed = t0.elapsed();
+        assert_eq!(
+            list.anchor_index, 900_000,
+            "row 900_000 must not drift (got {})",
+            list.anchor_index
+        );
+        assert!(list.anchor_offset < 5.0, "offset = {}", list.anchor_offset);
+        assert!(
+            elapsed < std::time::Duration::from_millis(50),
+            "1,000 seeks on 1M rows must be sub-millisecond in O(log K), took {elapsed:?}"
+        );
+
+        // Also test landing right inside a measured outlier row!
+        let inside_outlier = (500_000.0_f64 * est_f64 + 20.0 + 15.0) as f32;
+        list.scroll_to_offset(inside_outlier, 600.0);
+        assert_eq!(list.anchor_index, 500_000);
+        assert!((list.anchor_offset - 15.0).abs() < 2.0);
     }
 }

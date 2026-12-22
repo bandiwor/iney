@@ -789,4 +789,46 @@ fn code_editor_auto_close_brackets_quotes_plugin_and_custom_plugin_api() {
     assert_eq!(custom.text(), "-> ");
     assert!(custom.remove_plugin("arrow-test"));
     assert!(!custom.has_plugin("arrow-test"));
+
+    // 7. Pressing `"` right before an OPENING quote (`let b = |"a";`) must INSERT `"`, NOT skip!
+    auto_sig.set(true);
+    let open_q = CodeEditorState::new("let b = \"a\";", SyntaxLanguage::Rust);
+    open_q.jump_to_byte(8); // right before opening `"` in `let b = |"a";`
+    send_char(&open_q, '"');
+    assert_eq!(
+        open_q.text(),
+        "let b = \"\"a\";",
+        "typing `\"` before an opening quote must insert, not skip over"
+    );
+    assert_eq!(open_q.cursor_line_col.get(), (1, 10));
+
+    // Pressing `"` before a CLOSING quote (`let b = "a|";`) still skips over cleanly.
+    let close_q = CodeEditorState::new("let b = \"a\";", SyntaxLanguage::Rust);
+    close_q.jump_to_byte(10); // right before closing `"`
+    send_char(&close_q, '"');
+    assert_eq!(close_q.text(), "let b = \"a\";");
+    assert_eq!(close_q.cursor_line_col.get(), (1, 12));
+
+    // 8. `AutoClosePairsPlugin::new().with_quotes(false)` must NOT paired-delete quotes on Backspace!
+    let no_q_cfg = CodeEditorConfig {
+        auto_close_signal: None,
+        ..CodeEditorConfig::default()
+    };
+    let no_q = CodeEditorState::new("\"\"", SyntaxLanguage::Rust);
+    no_q.remove_plugin("auto-close-pairs");
+    no_q.add_plugin(AutoClosePairsPlugin::new().with_quotes(false));
+    no_q.jump_to_byte(1); // between `"` and `"`
+    let bs_ev = KeyEvent {
+        key: Key::Backspace,
+        modifiers: Modifiers::default(),
+        text: None,
+        clipboard_in: None,
+    };
+    let mut kctx = KeyContext::default();
+    assert!(no_q.handle_key_event(&bs_ev, &mut kctx, no_q_cfg));
+    assert_eq!(
+        no_q.text(),
+        "\"",
+        "Backspace must delete only one quote when with_quotes(false) is set"
+    );
 }

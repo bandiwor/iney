@@ -23,6 +23,7 @@ split(
                     toasts.info(t("toast.detached"));
                 }
             },
+            @context_menu(id, pos) = crate::context_menus::open_tab_context_menu(&ws, &ctx, id, pos),
         )
         col(w = 100%, visible = @ws.active_id.get().is_some(), bg = $bg)
             row(w = 100%, h = 30px, px = 12px, gap = 10px, align = center, justify = between)

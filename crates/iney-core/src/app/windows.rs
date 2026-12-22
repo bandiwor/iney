@@ -263,12 +263,11 @@ impl DesktopHost for Win32Host {
                     vk.detach_win32_surface(window.get());
                     attached_windows.remove(&window);
                 }
-                let stats = vk.render(display_list)?;
                 let byte_len = (phys_w as usize)
                     .saturating_mul(phys_h as usize)
                     .saturating_mul(4);
                 bgra_fallback.resize(byte_len, 0);
-                vk.readback_bgra8_into(bgra_fallback)?;
+                let stats = vk.render_and_readback_bgra8_into(display_list, bgra_fallback)?;
                 self.platform
                     .present_bgra8_gdi(window, phys_w, phys_h, bgra_fallback)?;
                 Ok(Some(stats))
@@ -278,12 +277,11 @@ impl DesktopHost for Win32Host {
                 if display_list.has_textured_quads() {
                     text_engine.try_sync_atlases(vk)?;
                 }
-                let stats = vk.render(display_list)?;
                 let byte_len = (phys_w as usize)
                     .saturating_mul(phys_h as usize)
                     .saturating_mul(4);
                 bgra_scratch.resize(byte_len, 0);
-                vk.readback_bgra8_into(bgra_scratch)?;
+                let stats = vk.render_and_readback_bgra8_into(display_list, bgra_scratch)?;
                 self.platform
                     .present_bgra8_gdi(window, phys_w, phys_h, bgra_scratch)?;
                 Ok(Some(stats))

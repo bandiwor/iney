@@ -827,13 +827,34 @@ pub const TAB_BAR_EVENTS: &[EventSpec] = &[
         summary: "Invoked when a tab is detached to a new window (`id: &str`).",
         snippet: "@detach(${1:id}) = $0",
     },
+    EventSpec {
+        name: "context_menu",
+        signature: "@context_menu(id, pos) = <expr>",
+        summary: "Invoked on right-click over a tab (`id: &str, pos: Point`).",
+        snippet: "@context_menu(${1:id}, ${2:pos}) = $0",
+    },
 ];
 
-pub const TREE_VIEW_EVENTS: &[EventSpec] = &[EventSpec {
-    name: "activate",
-    signature: "@activate(id) = <expr>",
-    summary: "Invoked when a tree item is activated/opened (`id: &str`).",
-    snippet: "@activate(${1:id}) = $0",
+pub const TREE_VIEW_EVENTS: &[EventSpec] = &[
+    EventSpec {
+        name: "activate",
+        signature: "@activate(id) = <expr>",
+        summary: "Invoked when a tree item is activated/opened (`id: &str`).",
+        snippet: "@activate(${1:id}) = $0",
+    },
+    EventSpec {
+        name: "context_menu",
+        signature: "@context_menu(id, pos) = <expr>",
+        summary: "Invoked on right-click over a tree row (`id: &str, pos: Point`).",
+        snippet: "@context_menu(${1:id}, ${2:pos}) = $0",
+    },
+];
+
+pub const CODE_EDITOR_EVENTS: &[EventSpec] = &[EventSpec {
+    name: "context_menu",
+    signature: "@context_menu(pos) = <expr>",
+    summary: "Invoked on right-click inside the code editor (`pos: Point`).",
+    snippet: "@context_menu(${1:pos}) = $0",
 }];
 
 pub const FILE_DIALOG_EVENTS: &[EventSpec] = &[EventSpec {
@@ -2298,7 +2319,26 @@ const CODE_EDITOR_PROPS: &[PropSpec] = &[
         summary: "Reactive auto-closing brackets/quotes signal.",
         snippet: "auto_close = $0",
     },
+    PropSpec {
+        name: "tab_spaces",
+        value_type: "Signal<usize>",
+        supports_reactive: false,
+        is_color: false,
+        enum_values: &[],
+        summary: "Reactive Tab indentation width signal (spaces).",
+        snippet: "tab_spaces = $0",
+    },
 ];
+
+const CONTEXT_MENU_PROPS: &[PropSpec] = &[PropSpec {
+    name: "state",
+    value_type: "ContextMenuState",
+    supports_reactive: false,
+    is_color: false,
+    enum_values: &[],
+    summary: "Shared reactive `ContextMenuState` controlling open anchor & items.",
+    snippet: "state = $0",
+}];
 
 const SPLIT_PROPS: &[PropSpec] = &[
     PropSpec {
@@ -3167,7 +3207,7 @@ pub const TAGS: &[TagSpec] = &[
     TagSpec {
         name: "code_editor",
         category: TagCategory::Ui,
-        signature: "code_editor(state, minimap?, font_size?, auto_close?, config?)",
+        signature: "code_editor(state, minimap?, font_size?, auto_close?, tab_spaces?, config?, @context_menu(pos)?)",
         summary: "Native GPU-rendered code editor widget with syntax highlighting & minimap (`iney_ui::code_editor`).",
         example: "code_editor(&ed, minimap = ws.minimap, font_size = ws.font_size)",
         snippet: "code_editor(${1:&state})$0",
@@ -3178,6 +3218,23 @@ pub const TAGS: &[TagSpec] = &[
             doc: "Code editor document state.",
         }],
         specific_props: CODE_EDITOR_PROPS,
+        extra_flags: &[],
+        extra_events: CODE_EDITOR_EVENTS,
+    },
+    TagSpec {
+        name: "context_menu",
+        category: TagCategory::Ui,
+        signature: "context_menu(state = ctx_menu_state)",
+        summary: "Cursor-anchored right-click context menu overlay with icons, shortcuts, separators, and nested submenus (`iney_ui::context_menu`).",
+        example: "context_menu(state = ws.context_menu)",
+        snippet: "context_menu(state = ${1:ws.context_menu})$0",
+        accepts_children: false,
+        first_arg_is_icon: false,
+        pos_params: &[ParamDoc {
+            label: "state: ContextMenuState",
+            doc: "Reactive context menu controller.",
+        }],
+        specific_props: CONTEXT_MENU_PROPS,
         extra_flags: &[],
         extra_events: &[],
     },
@@ -3554,6 +3611,62 @@ pub const ICONS: &[IconSpec] = &[
     IconSpec {
         name: "Terminal",
         summary: "Integrated PTY terminal prompt icon.",
+    },
+    IconSpec {
+        name: "Settings",
+        summary: "Settings / preferences gear icon.",
+    },
+    IconSpec {
+        name: "Pin",
+        summary: "Pin tab or item icon.",
+    },
+    IconSpec {
+        name: "PinOff",
+        summary: "Unpin tab or item icon.",
+    },
+    IconSpec {
+        name: "Copy",
+        summary: "Copy to clipboard icon.",
+    },
+    IconSpec {
+        name: "Cut",
+        summary: "Cut selection scissors icon.",
+    },
+    IconSpec {
+        name: "Paste",
+        summary: "Paste from clipboard icon.",
+    },
+    IconSpec {
+        name: "Trash",
+        summary: "Delete / trash bin icon.",
+    },
+    IconSpec {
+        name: "Edit",
+        summary: "Rename / edit pencil icon.",
+    },
+    IconSpec {
+        name: "FilePlus",
+        summary: "Create new file icon.",
+    },
+    IconSpec {
+        name: "ExternalLink",
+        summary: "Open in new window / external link icon.",
+    },
+    IconSpec {
+        name: "Sliders",
+        summary: "Adjustments / sliders icon.",
+    },
+    IconSpec {
+        name: "Puzzle",
+        summary: "Plugins / extensions puzzle piece icon.",
+    },
+    IconSpec {
+        name: "Database",
+        summary: "SQLite / database cylinder icon.",
+    },
+    IconSpec {
+        name: "Code",
+        summary: "Code brackets icon.",
     },
 ];
 

@@ -111,6 +111,7 @@ const THEMED_UI_TAGS: &[&str] = &[
     "chip",
     "code_editor",
     "command_palette",
+    "context_menu",
     "divider",
     "file_dialog",
     "hairline",

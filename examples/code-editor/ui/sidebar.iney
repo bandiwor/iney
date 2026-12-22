@@ -62,6 +62,7 @@ col(full, bg = $surface)
                     toasts.danger(format!("{}: {err}", t("toast.open_failed")));
                 }
             },
+            @context_menu(id, pos) = crate::context_menus::open_tree_context_menu(&ws, &ctx, id, pos),
         )
 
     // 2. Scoped Workspace Search pane (Open Buffers + Disk Files).

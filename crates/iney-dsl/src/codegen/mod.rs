@@ -1158,6 +1158,7 @@ fn emit_element(elem: &ElementNode, paths: &CratePaths) -> Result<String, DslErr
         "breadcrumb" => ui_widgets::emit_breadcrumb(elem, paths),
         "command_palette" => ui_widgets::emit_command_palette(elem, paths),
         "file_dialog" => ui_widgets::emit_file_dialog(elem, paths),
+        "context_menu" => ui_widgets::emit_context_menu(elem, paths),
 
         // ---- Custom user Rust or `.iney` component (`MyCard(...)` or `my_widget(...)`) ----
         _ => components::emit_custom_component(elem, paths),

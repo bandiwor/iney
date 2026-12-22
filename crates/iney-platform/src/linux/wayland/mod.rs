@@ -506,14 +506,28 @@ impl WaylandPlatform {
         self.conn.flush()
     }
 
+    /// Returns `true` if at least one of the window's triple-buffered `wl_shm` slots is free
+    /// (either unallocated or already released by the compositor).
+    pub fn has_free_shm_slot(&self, window: WindowId) -> bool {
+        self.windows.get(&window).is_some_and(|win| {
+            win.shm_slots
+                .iter()
+                .any(|s| s.as_ref().is_none_or(|slot| !slot.busy))
+        })
+    }
+
     /// Triple-buffered CPU software presentation via `wl_shm` (`memfd_create`).
+    ///
+    /// Returns `Ok(true)` when a frame was committed to the compositor, or `Ok(false)` when all
+    /// three SHM buffers are still held by the compositor (so the caller must keep `dirty = true`
+    /// and retry after `wl_buffer::release`).
     pub fn present_shm_rgba8(
         &mut self,
         window: WindowId,
         physical_width: u32,
         physical_height: u32,
         rgba: &[u8],
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         self.present_shm_with(window, physical_width, physical_height, |dst| {
             let src_px = rgba.as_chunks::<4>().0;
             let dst_px = dst.as_chunks_mut::<4>().0;
@@ -526,15 +540,17 @@ impl WaylandPlatform {
 
     /// Triple-buffered `wl_shm` presentation that lets the caller write directly into the mapped
     /// BGRA8 (`WL_SHM_FORMAT_ARGB8888` / `XRGB8888`) buffer without intermediate allocations.
-    /// Checks all slots for a compositor-released buffer and skips the frame rather than
-    /// overwriting a buffer currently held by the compositor.
+    ///
+    /// Returns `Ok(true)` when a frame was committed, or `Ok(false)` when all three SHM slots are
+    /// still held by the compositor (without invoking `fill_bgra` or clearing the caller's dirty
+    /// flag).
     pub fn present_shm_with(
         &mut self,
         window: WindowId,
         physical_width: u32,
         physical_height: u32,
         fill_bgra: impl FnOnce(&mut [u8]) -> io::Result<()>,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         let shm_id = self
             .globals
             .shm
@@ -555,8 +571,9 @@ impl WaylandPlatform {
             (win.transparent, free_slot)
         };
         let Some(slot_idx) = slot_idx else {
-            // All triple-buffered SHM slots are still held by the compositor; skip stale frame safely.
-            return Ok(());
+            // All triple-buffered SHM slots are still held by the compositor; report skipped so
+            // the app loop keeps the window dirty until `wl_buffer::release` frees a slot.
+            return Ok(false);
         };
         let format = if transparent {
             WL_SHM_FORMAT_ARGB8888
@@ -630,7 +647,8 @@ impl WaylandPlatform {
             slot.buffer_id
         };
 
-        self.commit_buffer(window, buffer_id, w, h)
+        self.commit_buffer(window, buffer_id, w, h)?;
+        Ok(true)
     }
 
     /// Toggles maximized state on `window`.

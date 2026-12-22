@@ -423,6 +423,15 @@ impl View {
         self
     }
 
+    /// Marks this node as the preferred initial focus target when its enclosing modal opens.
+    pub fn autofocus(mut self, yes: bool) -> Self {
+        if yes {
+            self.semantics.set_focusable(true);
+        }
+        self.semantics.set_autofocus(yes);
+        self
+    }
+
     pub fn disabled(mut self, yes: bool) -> Self {
         self.semantics.set_disabled(yes);
         self

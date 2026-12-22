@@ -881,3 +881,84 @@ fn file_dialog_arrow_navigation_and_space_toggle_selection() {
         ]))
     );
 }
+
+#[test]
+fn file_dialog_immediate_enter_opens_current_folder_and_dividers_match_border_subtle() {
+    use iney_platform::{Key, Modifiers};
+
+    let tree = TempTree::new("immediate-enter");
+    reset_runtime();
+    reset_animations();
+
+    let captured: Rc<RefCell<Option<FileDialogResult>>> = Rc::new(RefCell::new(None));
+    let captured_cb = Rc::clone(&captured);
+    let dir = tree.path().to_path_buf();
+    let open = create_signal(false);
+    let cfg = create_signal(
+        FileDialogConfig::new(FileSelectionMode::MultipleFiles)
+            .initial_dir(dir.clone())
+            .allow_empty_dir_confirm(true),
+    );
+    let expected_border = ThemeTokens::dark(false).border_subtle;
+
+    let mut app = HeadlessApp::new(980, 620, 1.0, ThemeTokens::dark(false).bg, move |_, _| {
+        let theme = Theme::new(ThemeTokens::dark(false));
+        let cb = Rc::clone(&captured_cb);
+        col()
+            .w_full()
+            .h_full()
+            .bind_bg(move || theme.get().bg)
+            .child(file_dialog(theme, cfg, open, move |res| {
+                *cb.borrow_mut() = Some(res);
+            }))
+    });
+    app.render_frame().expect("closed initial frame");
+
+    // 1. Open dialog dynamically (same transition as Ctrl+O in IDE) and press Enter IMMEDIATELY!
+    open.set(true);
+    app.render_frame().expect("opened frame");
+
+    // Verify all 1px horizontal dividers use `theme.border_subtle` (never brighter alpha 0.75).
+    let bright_dividers: Vec<_> = app
+        .scene()
+        .iter_nodes()
+        .filter(|(id, n)| {
+            let r = app.scene().node_rect(*id);
+            n.is_visible()
+                && (r.height() - 1.0).abs() < 0.25
+                && r.width() > 200.0
+                && (n.style.bg_color.a - expected_border.a).abs() > 0.05
+        })
+        .map(|(_, n)| n.style.bg_color)
+        .collect();
+    assert!(
+        bright_dividers.is_empty(),
+        "file dialog horizontal dividers must match border_subtle ({expected_border:?}), found mismatches: {bright_dividers:?}"
+    );
+
+    // Pressing Enter immediately with zero prior focus manipulation must confirm current folder!
+    app.press_key(Key::Enter, Modifiers::default(), None);
+    app.render_frame().expect("immediate Enter confirm");
+    assert!(
+        !open.get_untracked(),
+        "immediate Enter after opening file dialog must confirm and close"
+    );
+    assert_eq!(
+        *captured.borrow(),
+        Some(FileDialogResult::Selected(vec![dir.clone()])),
+        "immediate Enter must open the current folder rather than clicking Back"
+    );
+
+    // 2. Also verify SingleFolder mode (Open Folder) confirms immediately on Enter!
+    *captured.borrow_mut() = None;
+    cfg.set(FileDialogConfig::new(FileSelectionMode::SingleFolder).initial_dir(dir.clone()));
+    open.set(true);
+    app.render_frame().expect("opened SingleFolder frame");
+    app.press_key(Key::Enter, Modifiers::default(), None);
+    app.render_frame().expect("SingleFolder immediate Enter");
+    assert!(!open.get_untracked());
+    assert_eq!(
+        *captured.borrow(),
+        Some(FileDialogResult::Selected(vec![dir]))
+    );
+}

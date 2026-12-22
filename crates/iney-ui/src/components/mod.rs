@@ -3,6 +3,7 @@
 
 pub mod buttons;
 pub mod code_editor;
+pub mod context_menu;
 pub mod data_table;
 pub mod dnd;
 pub mod extras;
@@ -21,10 +22,12 @@ pub use buttons::{
     tool_button, tool_button_reactive, tool_button_toggle,
 };
 pub use code_editor::{
-    AutoClosePairsPlugin, CodeEditorConfig, CodeEditorPlugin, CodeEditorState,
-    DEFAULT_EDITOR_FONT_SIZE, EDITOR_FONT_ZOOM_STEP, MAX_EDITOR_FONT_SIZE, MIN_EDITOR_FONT_SIZE,
-    PluginAction, code_editor, syntax_palette_for_theme,
+    AutoClosePairsPlugin, CodeEditorConfig, CodeEditorContextHandler, CodeEditorPlugin,
+    CodeEditorState, DEFAULT_EDITOR_FONT_SIZE, EDITOR_FONT_ZOOM_STEP, MAX_EDITOR_FONT_SIZE,
+    MIN_EDITOR_FONT_SIZE, PluginAction, code_editor, code_editor_with_context,
+    syntax_palette_for_theme,
 };
+pub use context_menu::{ContextMenuItem, ContextMenuState, context_menu};
 pub use data_table::{ColumnSort, DataTableState, TableColumn, data_table, data_table_async};
 pub use dnd::file_drop_zone;
 pub use extras::{
@@ -51,7 +54,8 @@ pub use overlays::{
     with_tooltip_shortcut,
 };
 pub use split::{SplitConfig, SplitOrientation, resizable_split, resizable_split_collapsible};
-pub use tab_bar::{TabDetachHandler, TabItem, tab_bar};
+pub use tab_bar::{TabContextHandler, TabDetachHandler, TabItem, tab_bar, tab_bar_with_context};
 pub use tree_view::{
-    FlatTreeRow, TreeDropHandler, TreeNode, TreeViewState, tree_view, tree_view_flat,
+    FlatTreeRow, TreeContextHandler, TreeDropHandler, TreeNode, TreeViewState, tree_view,
+    tree_view_flat, tree_view_flat_with_context, tree_view_with_context,
 };

@@ -7,11 +7,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use iney::prelude::*;
 
-const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_SEARCH_FILE_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_SCAN_DEPTH: usize = 5;
-const MAX_SEARCH_DEPTH: usize = 10;
-const MAX_TREE_ENTRIES: usize = 600;
+const MAX_FILE_MIB: u64 = 256;
+pub const MAX_FILE_BYTES: u64 = MAX_FILE_MIB * 1024 * 1024;
+const MAX_SEARCH_FILE_BYTES: u64 = 16 * 1024 * 1024;
+pub const MAX_SCAN_DEPTH: usize = 32;
+const MAX_SEARCH_DEPTH: usize = 32;
+pub const MAX_TREE_ENTRIES: usize = 25_000;
 const SKIPPED_DIRS: &[&str] = &[
     ".git",
     ".hg",
@@ -25,8 +26,8 @@ const SKIPPED_DIRS: &[&str] = &[
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Reads a UTF-8 text file from disk with a generous 16 MiB safety cap so accidental binary files
-/// fail cleanly instead of freezing the UI.
+/// Reads a UTF-8 text file from disk with a generous 256 MiB safety cap so accidental huge binary
+/// blobs fail cleanly instead of exhausting RAM.
 pub fn read_text_file(path: &Path) -> Result<String, String> {
     let meta = fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if !meta.is_file() {
@@ -34,7 +35,7 @@ pub fn read_text_file(path: &Path) -> Result<String, String> {
     }
     if meta.len() > MAX_FILE_BYTES {
         return Err(format!(
-            "file exceeds 16 MiB limit ({} bytes): {}",
+            "file exceeds {MAX_FILE_MIB} MiB limit ({} bytes): {}",
             meta.len(),
             path.display()
         ));
@@ -268,4 +269,102 @@ pub const fn vector_icon_for_lang(lang: SyntaxLanguage) -> Icon {
         SyntaxLanguage::Json => Icon::FileBraces,
         SyntaxLanguage::Toml => Icon::FileSliders,
     }
+}
+
+fn validate_entry_name(name: &str) -> Result<&str, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(String::from("name cannot be empty"));
+    }
+    if trimmed == "." || trimmed == ".." || trimmed.contains('/') || trimmed.contains('\\') {
+        return Err(String::from("name cannot contain path separators"));
+    }
+    Ok(trimmed)
+}
+
+/// Renames a file or folder inside its current parent directory without overwriting an existing entry.
+pub fn rename_entry(from: &Path, new_name: &str) -> Result<PathBuf, String> {
+    let clean = validate_entry_name(new_name)?;
+    let parent = from
+        .parent()
+        .ok_or_else(|| format!("cannot rename root path: {}", from.display()))?;
+    let dest = parent.join(clean);
+    if dest == from {
+        return Ok(normalize_path(&dest));
+    }
+    if dest.exists() {
+        return Err(format!("target already exists: {}", dest.display()));
+    }
+    fs::rename(from, &dest).map_err(|e| format!("{}: {e}", from.display()))?;
+    Ok(normalize_path(&dest))
+}
+
+/// Creates a sibling duplicate of file `src` (`foo.rs` -> `foo_copy.rs`, `foo_copy2.rs`, ...).
+pub fn duplicate_file(src: &Path) -> Result<PathBuf, String> {
+    if !src.is_file() {
+        return Err(format!("not a regular file: {}", src.display()));
+    }
+    let parent = src
+        .parent()
+        .ok_or_else(|| format!("missing parent directory for {}", src.display()))?;
+    let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("copy");
+    let ext = src.extension().and_then(|e| e.to_str());
+
+    let mut dest = PathBuf::new();
+    for idx in 1..=999_u32 {
+        let candidate_name = match (idx, ext) {
+            (1, Some(e)) => format!("{stem}_copy.{e}"),
+            (1, None) => format!("{stem}_copy"),
+            (n, Some(e)) => format!("{stem}_copy{n}.{e}"),
+            (n, None) => format!("{stem}_copy{n}"),
+        };
+        let candidate = parent.join(candidate_name);
+        if !candidate.exists() {
+            dest = candidate;
+            break;
+        }
+    }
+    if dest.as_os_str().is_empty() {
+        return Err(String::from("failed to pick unique duplicate file name"));
+    }
+    fs::copy(src, &dest).map_err(|e| format!("{}: {e}", src.display()))?;
+    Ok(normalize_path(&dest))
+}
+
+/// Permanently removes a file or folder recursively from disk.
+pub fn delete_entry(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Ok(());
+    }
+    if path.is_dir() {
+        fs::remove_dir_all(path).map_err(|e| format!("{}: {e}", path.display()))
+    } else {
+        fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))
+    }
+}
+
+/// Creates a new empty file `name` inside `dir` (refusing to overwrite existing files).
+pub fn create_empty_file(dir: &Path, name: &str) -> Result<PathBuf, String> {
+    let clean = validate_entry_name(name)?;
+    let dest = dir.join(clean);
+    if dest.exists() {
+        return Err(format!("already exists: {}", dest.display()));
+    }
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&dest)
+        .map_err(|e| format!("{}: {e}", dest.display()))?;
+    Ok(normalize_path(&dest))
+}
+
+/// Creates a new subdirectory `name` inside `dir`.
+pub fn create_subdirectory(dir: &Path, name: &str) -> Result<PathBuf, String> {
+    let clean = validate_entry_name(name)?;
+    let dest = dir.join(clean);
+    if dest.exists() {
+        return Err(format!("already exists: {}", dest.display()));
+    }
+    fs::create_dir(&dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+    Ok(normalize_path(&dest))
 }

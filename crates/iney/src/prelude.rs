@@ -5,8 +5,8 @@
 //! enabled in `Cargo.toml`.
 
 pub use crate::app::{
-    App, AppContext, PerfTelemetry, Shell, WindowConfig, WindowHandle, WindowId, WindowKind,
-    WindowManager,
+    App, AppContext, DEFAULT_UI_SCALE, MAX_UI_SCALE, MIN_UI_SCALE, PerfTelemetry, Shell,
+    WindowConfig, WindowHandle, WindowId, WindowKind, WindowManager,
 };
 
 pub use iney_core::headless::{
@@ -40,16 +40,19 @@ pub use iney_text::{
 pub use crate::app::ToastController;
 #[cfg(feature = "ui")]
 pub use iney_ui::{
-    ButtonSize, ButtonVariant, CodeEditorConfig, CodeEditorState, CommandItem,
-    CommandPaletteLabels, FileDialogConfig, FileDialogResult, FileFilter, FileSelectionMode, Icon,
-    SplitConfig, SplitOrientation, TabDetachHandler, TabItem, Theme, ThemeMode, ThemeTokens,
-    ToastItem, ToastTone, TooltipConfig, TreeNode, TreeViewState, badge, breadcrumb, button, card,
-    checkbox, code_editor, command_palette, command_palette_dynamic,
-    command_palette_dynamic_localized, divider, file_dialog, icon, icon_button, icon_colored,
-    icon_muted, icon_reactive, kbd, progress, resizable_split, resizable_split_collapsible,
-    search_input, slider, switch, syntax_palette_for_theme, tab_bar, titlebar, tool_button,
-    tool_button_reactive, tool_button_toggle, tree_view, tree_view_flat, with_hover_card,
-    with_tooltip, with_tooltip_config, with_tooltip_reactive, with_tooltip_shortcut,
+    ButtonSize, ButtonVariant, CodeEditorConfig, CodeEditorContextHandler, CodeEditorState,
+    CommandItem, CommandPaletteLabels, ContextMenuItem, ContextMenuState, FileDialogConfig,
+    FileDialogResult, FileFilter, FileSelectionMode, Icon, SplitConfig, SplitOrientation,
+    TabContextHandler, TabDetachHandler, TabItem, Theme, ThemeMode, ThemeTokens, ToastItem,
+    ToastTone, TooltipConfig, TreeContextHandler, TreeNode, TreeViewState, badge, breadcrumb,
+    button, card, checkbox, chip, code_editor, code_editor_with_context, command_palette,
+    command_palette_dynamic, command_palette_dynamic_localized, context_menu, divider, file_dialog,
+    icon, icon_button, icon_colored, icon_muted, icon_reactive, kbd, progress, resizable_split,
+    resizable_split_collapsible, search_input, slider, switch, syntax_palette_for_theme, tab_bar,
+    tab_bar_with_context, titlebar, tool_button, tool_button_reactive, tool_button_toggle,
+    tree_view, tree_view_flat, tree_view_flat_with_context, tree_view_with_context,
+    with_hover_card, with_tooltip, with_tooltip_config, with_tooltip_reactive,
+    with_tooltip_shortcut,
 };
 
 #[cfg(all(feature = "dsl", feature = "i18n"))]
@@ -72,3 +75,9 @@ pub use iney_i18n::{
 
 #[cfg(feature = "storage")]
 pub use iney_storage::{AppDirs, DiskCache, KvStore, persisted_signal};
+
+#[cfg(feature = "db")]
+pub use iney_db::{
+    Database, DbConfig, DbError, DbResult, DbRow, DeleteQuery, FromRow, Fts5Table, FtsHit,
+    InsertQuery, LiveQuery, Migration, OrderDir, SelectQuery, SqlValue, UpdateQuery, sql_params,
+};

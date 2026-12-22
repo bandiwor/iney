@@ -62,6 +62,20 @@ pub enum Icon {
     WarningTriangle,
     InfoCircle,
     Terminal,
+    Settings,
+    Pin,
+    PinOff,
+    Copy,
+    Cut,
+    Paste,
+    Trash,
+    Edit,
+    FilePlus,
+    ExternalLink,
+    Sliders,
+    Puzzle,
+    Database,
+    Code,
 }
 
 impl IntoReactive<Self> for Icon {
@@ -670,6 +684,170 @@ fn paint_icon(ctx: &mut CanvasContext<'_>, kind: Icon, color: Color) {
             prompt.add_polyline(&[pt(4.8, 6.2), pt(7.2, 8.1), pt(4.8, 10.0)]);
             ctx.stroke_path(&prompt, color, thin);
             ctx.draw_line(pt(8.4, 10.1), pt(11.3, 10.1), thin.width, color);
+        }
+        Icon::Settings => {
+            path.add_circle(pt(8.0, 8.0).x, pt(8.0, 8.0).y, 2.4 * s);
+            ctx.stroke_path(&path, color, stroke);
+            let mut ring = VectorPath::new();
+            ring.add_circle(pt(8.0, 8.0).x, pt(8.0, 8.0).y, 4.9 * s);
+            ctx.stroke_path(&ring, color, thin);
+            for i in 0..8 {
+                let angle = (i as f32) * std::f32::consts::FRAC_PI_4;
+                let (sin_a, cos_a) = angle.sin_cos();
+                ctx.draw_line(
+                    pt(8.0 + cos_a * 4.9, 8.0 + sin_a * 4.9),
+                    pt(8.0 + cos_a * 6.4, 8.0 + sin_a * 6.4),
+                    stroke.width,
+                    color,
+                );
+            }
+        }
+        Icon::Pin => {
+            path.move_to(pt(6.0, 2.8).x, pt(6.0, 2.8).y)
+                .line_to(pt(10.0, 2.8).x, pt(10.0, 2.8).y)
+                .line_to(pt(9.6, 6.6).x, pt(9.6, 6.6).y)
+                .line_to(pt(12.2, 9.2).x, pt(12.2, 9.2).y)
+                .line_to(pt(3.8, 9.2).x, pt(3.8, 9.2).y)
+                .line_to(pt(6.4, 6.6).x, pt(6.4, 6.6).y)
+                .close();
+            ctx.stroke_path(&path, color, thin);
+            ctx.draw_line(pt(8.0, 9.2), pt(8.0, 13.8), stroke.width, color);
+        }
+        Icon::PinOff => {
+            path.move_to(pt(6.0, 2.8).x, pt(6.0, 2.8).y)
+                .line_to(pt(10.0, 2.8).x, pt(10.0, 2.8).y)
+                .line_to(pt(9.6, 6.6).x, pt(9.6, 6.6).y)
+                .line_to(pt(12.2, 9.2).x, pt(12.2, 9.2).y)
+                .line_to(pt(3.8, 9.2).x, pt(3.8, 9.2).y)
+                .line_to(pt(6.4, 6.6).x, pt(6.4, 6.6).y)
+                .close();
+            ctx.stroke_path(&path, color, thin);
+            ctx.draw_line(pt(8.0, 9.2), pt(8.0, 13.6), thin.width, color);
+            ctx.draw_line(pt(2.6, 2.6), pt(13.4, 13.4), stroke.width, color);
+        }
+        Icon::Copy => {
+            path.add_rounded_rect(rect(5.4, 5.0, 7.6, 8.6), 1.4 * s);
+            ctx.stroke_path(&path, color, thin);
+            let mut back = VectorPath::new();
+            back.add_polyline(&[
+                pt(5.4, 11.0),
+                pt(3.2, 11.0),
+                pt(3.2, 2.6),
+                pt(10.2, 2.6),
+                pt(10.2, 5.0),
+            ]);
+            ctx.stroke_path(&back, color, thin);
+        }
+        Icon::Cut => {
+            let mut c1 = VectorPath::new();
+            c1.add_circle(pt(4.8, 4.8).x, pt(4.8, 4.8).y, 1.9 * s);
+            ctx.stroke_path(&c1, color, thin);
+            let mut c2 = VectorPath::new();
+            c2.add_circle(pt(4.8, 11.2).x, pt(4.8, 11.2).y, 1.9 * s);
+            ctx.stroke_path(&c2, color, thin);
+            ctx.draw_line(pt(6.4, 6.0), pt(13.2, 11.8), stroke.width, color);
+            ctx.draw_line(pt(6.4, 10.0), pt(13.2, 4.2), stroke.width, color);
+        }
+        Icon::Paste => {
+            path.add_rounded_rect(rect(3.2, 3.6, 9.6, 10.4), 1.5 * s);
+            ctx.stroke_path(&path, color, thin);
+            let mut clip = VectorPath::new();
+            clip.add_rounded_rect(rect(5.8, 2.0, 4.4, 2.8), 0.9 * s);
+            ctx.stroke_path(&clip, color, thin);
+            ctx.draw_line(pt(5.6, 8.0), pt(10.4, 8.0), thin.width, color);
+            ctx.draw_line(pt(5.6, 10.6), pt(9.2, 10.6), thin.width, color);
+        }
+        Icon::Trash => {
+            ctx.draw_line(pt(2.8, 4.4), pt(13.2, 4.4), stroke.width, color);
+            let mut handle = VectorPath::new();
+            handle.add_polyline(&[pt(6.0, 4.4), pt(6.0, 2.6), pt(10.0, 2.6), pt(10.0, 4.4)]);
+            ctx.stroke_path(&handle, color, thin);
+            let mut body = VectorPath::new();
+            body.add_polyline(&[pt(4.2, 4.4), pt(4.8, 13.4), pt(11.2, 13.4), pt(11.8, 4.4)]);
+            ctx.stroke_path(&body, color, thin);
+            ctx.draw_line(pt(6.8, 6.8), pt(6.8, 11.2), thin.width, color);
+            ctx.draw_line(pt(9.2, 6.8), pt(9.2, 11.2), thin.width, color);
+        }
+        Icon::Edit => {
+            path.move_to(pt(3.0, 13.0).x, pt(3.0, 13.0).y)
+                .line_to(pt(3.8, 9.6).x, pt(3.8, 9.6).y)
+                .line_to(pt(10.6, 2.8).x, pt(10.6, 2.8).y)
+                .line_to(pt(13.2, 5.4).x, pt(13.2, 5.4).y)
+                .line_to(pt(6.4, 12.2).x, pt(6.4, 12.2).y)
+                .close();
+            ctx.stroke_path(&path, color, thin);
+            ctx.draw_line(pt(9.2, 4.2), pt(11.8, 6.8), thin.width, color);
+        }
+        Icon::FilePlus => {
+            path.move_to(pt(3.6, 2.4).x, pt(3.6, 2.4).y)
+                .line_to(pt(9.6, 2.4).x, pt(9.6, 2.4).y)
+                .line_to(pt(12.4, 5.2).x, pt(12.4, 5.2).y)
+                .line_to(pt(12.4, 13.6).x, pt(12.4, 13.6).y)
+                .line_to(pt(3.6, 13.6).x, pt(3.6, 13.6).y)
+                .close();
+            ctx.stroke_path(&path, color, thin);
+            ctx.draw_line(pt(8.0, 7.2), pt(8.0, 11.2), thin.width, color);
+            ctx.draw_line(pt(6.0, 9.2), pt(10.0, 9.2), thin.width, color);
+        }
+        Icon::ExternalLink => {
+            let mut box_p = VectorPath::new();
+            box_p.add_polyline(&[
+                pt(7.4, 3.6),
+                pt(3.0, 3.6),
+                pt(3.0, 13.0),
+                pt(12.4, 13.0),
+                pt(12.4, 8.6),
+            ]);
+            ctx.stroke_path(&box_p, color, thin);
+            ctx.draw_line(pt(7.8, 8.2), pt(13.0, 3.0), stroke.width, color);
+            let mut arrow = VectorPath::new();
+            arrow.add_polyline(&[pt(9.6, 3.0), pt(13.0, 3.0), pt(13.0, 6.4)]);
+            ctx.stroke_path(&arrow, color, stroke);
+        }
+        Icon::Sliders => {
+            ctx.draw_line(pt(2.6, 4.4), pt(13.4, 4.4), thin.width, color);
+            ctx.draw_line(pt(2.6, 8.0), pt(13.4, 8.0), thin.width, color);
+            ctx.draw_line(pt(2.6, 11.6), pt(13.4, 11.6), thin.width, color);
+            let mut k1 = VectorPath::new();
+            k1.add_circle(pt(5.8, 4.4).x, pt(5.8, 4.4).y, 1.45 * s);
+            ctx.fill_path(&k1, color);
+            let mut k2 = VectorPath::new();
+            k2.add_circle(pt(10.4, 8.0).x, pt(10.4, 8.0).y, 1.45 * s);
+            ctx.fill_path(&k2, color);
+            let mut k3 = VectorPath::new();
+            k3.add_circle(pt(6.8, 11.6).x, pt(6.8, 11.6).y, 1.45 * s);
+            ctx.fill_path(&k3, color);
+        }
+        Icon::Puzzle => {
+            path.add_rounded_rect(rect(3.0, 4.4, 10.0, 8.8), 1.6 * s);
+            ctx.stroke_path(&path, color, thin);
+            let mut tab = VectorPath::new();
+            tab.add_circle(pt(8.0, 3.4).x, pt(8.0, 3.4).y, 1.5 * s);
+            ctx.stroke_path(&tab, color, thin);
+            let mut knob = VectorPath::new();
+            knob.add_circle(pt(8.0, 8.8).x, pt(8.0, 8.8).y, 1.4 * s);
+            ctx.fill_path(&knob, color);
+        }
+        Icon::Database => {
+            path.add_rounded_rect(rect(3.0, 2.8, 10.0, 3.2), 1.6 * s);
+            ctx.stroke_path(&path, color, thin);
+            ctx.draw_line(pt(3.0, 4.4), pt(3.0, 12.0), thin.width, color);
+            ctx.draw_line(pt(13.0, 4.4), pt(13.0, 12.0), thin.width, color);
+            let mut mid = VectorPath::new();
+            mid.add_polyline(&[pt(3.0, 8.4), pt(5.5, 9.6), pt(10.5, 9.6), pt(13.0, 8.4)]);
+            ctx.stroke_path(&mid, color, thin);
+            let mut bot = VectorPath::new();
+            bot.add_polyline(&[pt(3.0, 12.0), pt(5.5, 13.2), pt(10.5, 13.2), pt(13.0, 12.0)]);
+            ctx.stroke_path(&bot, color, thin);
+        }
+        Icon::Code => {
+            let mut left = VectorPath::new();
+            left.add_polyline(&[pt(6.0, 4.4), pt(2.6, 8.0), pt(6.0, 11.6)]);
+            ctx.stroke_path(&left, color, stroke);
+            let mut right = VectorPath::new();
+            right.add_polyline(&[pt(10.0, 4.4), pt(13.4, 8.0), pt(10.0, 11.6)]);
+            ctx.stroke_path(&right, color, stroke);
+            ctx.draw_line(pt(8.8, 3.6), pt(7.2, 12.4), thin.width, color);
         }
     }
 }

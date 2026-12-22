@@ -60,6 +60,11 @@ pub fn file_dialog(
                 let is_open = open.get();
                 if is_open && !prev.get() {
                     st.reset_from_config();
+                    if st.config.get_untracked().mode.is_save() {
+                        st.save_focus.focus();
+                    } else {
+                        st.list_focus.focus();
+                    }
                 } else if !is_open && prev.get() {
                     st.cancel_active_scan();
                 }
@@ -209,7 +214,7 @@ pub fn file_dialog(
                 row()
                     .w_full()
                     .h(1.0)
-                    .bind_bg(move || theme.get().border_subtle.with_alpha(0.75)),
+                    .bind_bg(move || theme.get().border_subtle),
             )
             .child(footer_bar)
     })

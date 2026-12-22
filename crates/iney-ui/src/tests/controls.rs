@@ -917,3 +917,121 @@ fn tooltips_wcag_hover_focus_escape_single_active_and_breadcrumb_alignment() {
     );
     let _ = AnchorPlacement::Top;
 }
+
+#[test]
+fn context_menu_cursor_anchor_icons_submenus_keyboard_and_viewport_flip() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use iney_core::{HeadlessApp, Role, col};
+    use iney_math::{Color, Point};
+    use iney_platform::{Key, Modifiers};
+    use iney_reactive::reset_runtime;
+
+    reset_runtime();
+    iney_core::reset_animations();
+    let theme = Theme::new(ThemeTokens::dark(false));
+    let menu = ContextMenuState::new();
+    let log: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+
+    let mut app = HeadlessApp::new(640, 480, 1.0, Color::BLACK, move |_, _| {
+        col().w_full().h_full().child(context_menu(theme, menu))
+    });
+    app.render_frame().expect("closed menu frame");
+    assert!(!menu.is_open());
+
+    let l_rename = Rc::clone(&log);
+    let l_disabled = Rc::clone(&log);
+    let l_copy_path = Rc::clone(&log);
+    let l_delete = Rc::clone(&log);
+    let open_sample = move |pos: Point| {
+        let r1 = Rc::clone(&l_rename);
+        let r2 = Rc::clone(&l_disabled);
+        let r3 = Rc::clone(&l_copy_path);
+        let r4 = Rc::clone(&l_delete);
+        menu.open_at(
+            pos,
+            vec![
+                ContextMenuItem::header("Actions"),
+                ContextMenuItem::action("Rename", move || r1.borrow_mut().push("rename"))
+                    .icon(Icon::Edit)
+                    .shortcut("F2"),
+                ContextMenuItem::action("Disabled Action", move || {
+                    r2.borrow_mut().push("disabled");
+                })
+                .disabled(true),
+                ContextMenuItem::separator(),
+                ContextMenuItem::submenu(
+                    "Copy",
+                    vec![
+                        ContextMenuItem::action("Copy Path", move || {
+                            r3.borrow_mut().push("copy_path");
+                        })
+                        .icon(Icon::Copy),
+                    ],
+                )
+                .icon(Icon::Copy),
+                ContextMenuItem::action("Delete", move || r4.borrow_mut().push("delete"))
+                    .icon(Icon::Trash)
+                    .danger(true),
+            ],
+        );
+    };
+
+    // 1. Open near bottom-right corner -> menu must stay inside 640x480 viewport!
+    open_sample(Point::new(610.0, 440.0));
+    app.render_frame().expect("corner menu frame");
+    assert!(menu.is_open());
+    let menu_id = app
+        .scene()
+        .iter_nodes()
+        .find(|(_, n)| n.is_visible() && n.semantics.role == Role::Menu)
+        .map(|(id, _)| id)
+        .expect("visible Role::Menu");
+    let menu_rect = app.scene().node_rect(menu_id);
+    assert!(
+        menu_rect.right() <= 640.0 && menu_rect.bottom() <= 480.0 && menu_rect.left() >= 0.0,
+        "context menu must flip/clamp inside viewport, got {menu_rect:?}"
+    );
+
+    // 2. Keyboard navigation: ArrowDown selects Rename -> ArrowDown skips Disabled Action -> lands on Copy submenu!
+    //    ArrowRight opens submenu, Enter activates "Copy Path", and menu closes!
+    app.press_key(Key::ArrowDown, Modifiers::default(), None); // Rename
+    app.press_key(Key::ArrowDown, Modifiers::default(), None); // Copy (skipping Disabled)
+    app.press_key(Key::ArrowRight, Modifiers::default(), None); // Open Copy submenu
+    app.render_frame().expect("submenu opened");
+    assert!(
+        app.scene().iter_nodes().any(|(id, n)| {
+            let mut cur = Some(id);
+            let mut eff_vis = true;
+            while let Some(nid) = cur {
+                let Some(node) = app.scene().node(nid) else {
+                    eff_vis = false;
+                    break;
+                };
+                if !node.is_visible() {
+                    eff_vis = false;
+                    break;
+                }
+                cur = node.parent;
+            }
+            eff_vis
+                && n.semantics.role == Role::MenuItem
+                && n.semantics.label() == Some("Copy Path")
+        }),
+        "ArrowRight on submenu item must display nested submenu items"
+    );
+    app.press_key(Key::Enter, Modifiers::default(), None);
+    app.render_frame().expect("submenu activated");
+    assert!(!menu.is_open());
+    assert_eq!(*log.borrow(), vec!["copy_path"]);
+
+    // 3. Reopen and press Escape -> dismisses without running anything.
+    open_sample(Point::new(140.0, 120.0));
+    app.render_frame().expect("reopened menu");
+    assert!(menu.is_open());
+    app.press_key(Key::Escape, Modifiers::default(), None);
+    app.render_frame().expect("escaped menu");
+    assert!(!menu.is_open());
+    assert_eq!(*log.borrow(), vec!["copy_path"]);
+}

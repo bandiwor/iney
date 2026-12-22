@@ -8,6 +8,8 @@ use iney_core::app::WindowManager;
 use iney_core::scene::NodeContent;
 pub use iney_core::{HeadlessApp, has_active_animations, reset_animations};
 use iney_core::{NodeId, Role};
+#[cfg(feature = "db")]
+use iney_db::Database;
 #[cfg(feature = "i18n")]
 use iney_i18n::{AuditReport, I18n, LocaleId};
 use iney_math::Point;
@@ -37,6 +39,8 @@ pub struct TestApp {
     router: Option<Router>,
     #[cfg(feature = "storage")]
     storage: Option<KvStore>,
+    #[cfg(feature = "db")]
+    database: Option<Database>,
 }
 
 impl std::fmt::Debug for TestApp {
@@ -73,6 +77,7 @@ impl TestApp {
         #[cfg(feature = "i18n")] i18n: Option<I18n>,
         #[cfg(feature = "router")] router: Option<Router>,
         #[cfg(feature = "storage")] storage: Option<KvStore>,
+        #[cfg(feature = "db")] database: Option<Database>,
     ) -> Self {
         Self {
             inner,
@@ -86,6 +91,8 @@ impl TestApp {
             router,
             #[cfg(feature = "storage")]
             storage,
+            #[cfg(feature = "db")]
+            database,
         }
     }
 
@@ -128,6 +135,11 @@ impl TestApp {
     #[cfg(feature = "storage")]
     pub fn storage(&self) -> Option<&KvStore> {
         self.storage.as_ref()
+    }
+
+    #[cfg(feature = "db")]
+    pub fn db(&self) -> Option<&Database> {
+        self.database.as_ref()
     }
 
     /// Finds the first visible node matching `role`.

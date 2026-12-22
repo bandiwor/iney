@@ -23,7 +23,10 @@ use crate::scene::Scene;
 
 pub use headless::HeadlessApp;
 pub(crate) use window_manager::WindowManagerCmd;
-pub use window_manager::{WindowBuilderFn, WindowHandle, WindowManager, WindowOpenRequest};
+pub use window_manager::{
+    DEFAULT_UI_SCALE, MAX_UI_SCALE, MIN_UI_SCALE, WindowBuilderFn, WindowHandle, WindowManager,
+    WindowOpenRequest,
+};
 
 /// High-level desktop application builder supporting pluggable background async executors.
 ///

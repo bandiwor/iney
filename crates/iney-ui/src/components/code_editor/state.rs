@@ -48,6 +48,8 @@ pub struct CodeEditorConfig {
     pub auto_close_pairs: bool,
     /// Optional shared workspace signal toggling [`AutoClosePairsPlugin`] live across all tabs/windows.
     pub auto_close_signal: Option<Signal<bool>>,
+    /// Optional shared workspace signal controlling tab width (`2`, `4`, `8`, etc.) live across tabs.
+    pub tab_spaces_signal: Option<Signal<usize>>,
     pub read_only: bool,
 }
 
@@ -63,6 +65,7 @@ impl Default for CodeEditorConfig {
             font_size_signal: None,
             auto_close_pairs: true,
             auto_close_signal: None,
+            tab_spaces_signal: None,
             read_only: false,
         }
     }
@@ -207,6 +210,134 @@ impl CodeEditorState {
     #[must_use]
     pub fn selected_text(&self) -> String {
         self.doc.borrow().selected_text()
+    }
+
+    /// Returns `true` if any cursor currently has a non-empty text selection.
+    #[must_use]
+    pub fn has_selection(&self) -> bool {
+        self.doc
+            .borrow()
+            .cursors()
+            .iter()
+            .any(|c| c.anchor != c.head)
+    }
+
+    /// Selects the entire document.
+    pub fn select_all(&self) {
+        self.doc.borrow_mut().select_all();
+        self.sync_cursor_only(false);
+    }
+
+    /// Copies the active selection (or current line if nothing is selected) and returns it.
+    #[must_use]
+    pub fn copy_selection_or_line(&self) -> Option<String> {
+        let doc = self.doc.borrow();
+        let selected = doc.selected_text();
+        if !selected.is_empty() {
+            return Some(selected);
+        }
+        let line = doc.primary_line_col_chars().0;
+        let line_txt = doc.line_str(line)?;
+        Some(format!("{line_txt}\n"))
+    }
+
+    /// Cuts the active selection (or current line if nothing is selected) and returns the cut text.
+    #[must_use]
+    pub fn cut_selection_or_line(&self) -> Option<String> {
+        let cut = {
+            let mut doc = self.doc.borrow_mut();
+            let selected = doc.cut_selected();
+            if selected.is_empty() {
+                let line = doc.primary_line_col_chars().0;
+                if let Some(range) = doc.line_full_range(line) {
+                    let removed = doc.text().get(range.clone()).unwrap_or("").to_owned();
+                    doc.set_selection(range.start, range.end);
+                    let _ = doc.cut_selected();
+                    (!removed.is_empty()).then_some(removed)
+                } else {
+                    None
+                }
+            } else {
+                Some(selected)
+            }
+        };
+        if cut.is_some() {
+            self.after_content_mutation(true);
+        }
+        cut
+    }
+
+    /// Deletes the current line(s) containing cursors.
+    pub fn delete_lines(&self) {
+        let mut changed = false;
+        {
+            let mut doc = self.doc.borrow_mut();
+            let line = doc.primary_line_col_chars().0;
+            if let Some(range) = doc.line_full_range(line)
+                && !range.is_empty()
+            {
+                doc.set_selection(range.start, range.end);
+                let _ = doc.cut_selected();
+                changed = true;
+            }
+        }
+        if changed {
+            self.after_content_mutation(true);
+        }
+    }
+
+    /// Transforms the currently selected text in place (e.g. uppercase / lowercase).
+    /// Returns `true` if the document changed.
+    pub fn transform_selection(&self, f: impl FnOnce(&str) -> String) -> bool {
+        let current = self.doc.borrow().selected_text();
+        if current.is_empty() {
+            return false;
+        }
+        let next = f(&current);
+        if next == current {
+            return false;
+        }
+        self.insert_text(&next);
+        true
+    }
+
+    /// Strips trailing spaces/tabs from every line in the document (preserving line endings).
+    /// Returns `true` if any line was modified.
+    pub fn trim_trailing_whitespace(&self) -> bool {
+        let original = self.text();
+        let mut out = String::with_capacity(original.len());
+        let mut changed = false;
+        for chunk in original.split_inclusive('\n') {
+            let (body, nl) = if let Some(s) = chunk.strip_suffix("\r\n") {
+                (s, "\r\n")
+            } else if let Some(s) = chunk.strip_suffix('\n') {
+                (s, "\n")
+            } else {
+                (chunk, "")
+            };
+            let trimmed = body.trim_end_matches([' ', '\t']);
+            if trimmed.len() != body.len() {
+                changed = true;
+            }
+            out.push_str(trimmed);
+            out.push_str(nl);
+        }
+        if !changed {
+            return false;
+        }
+        {
+            let mut doc = self.doc.borrow_mut();
+            let prev_head = doc.primary_cursor().head;
+            let total_len = doc.text().len();
+            doc.replace_range(0..total_len, &out);
+            let mut clamped = prev_head.min(doc.text().len());
+            while clamped > 0 && !doc.text().is_char_boundary(clamped) {
+                clamped -= 1;
+            }
+            doc.set_cursor(clamped);
+        }
+        self.after_content_mutation(false);
+        true
     }
 
     /// Replaces the entire buffer contents and resets undo/dirty state (e.g. when loading a file).
@@ -651,17 +782,23 @@ impl CodeEditorState {
                 true
             }
             Key::Tab if !mods.ctrl && !mods.alt && !cfg.read_only => {
+                let tab_w = cfg
+                    .tab_spaces_signal
+                    .map_or(cfg.tab_spaces, Signal::get_untracked)
+                    .clamp(1, 16);
                 if mods.shift {
-                    self.outdent(cfg.tab_spaces);
+                    self.outdent(tab_w);
                 } else {
-                    self.indent(cfg.tab_spaces);
+                    self.indent(tab_w);
                 }
                 true
             }
             Key::Enter if !mods.ctrl && !mods.alt && !cfg.read_only => {
-                match self.run_plugins(cfg, |plugin, doc, lang| {
-                    plugin.on_enter(doc, lang, cfg.tab_spaces)
-                }) {
+                let tab_w = cfg
+                    .tab_spaces_signal
+                    .map_or(cfg.tab_spaces, Signal::get_untracked)
+                    .clamp(1, 16);
+                match self.run_plugins(cfg, |plugin, doc, lang| plugin.on_enter(doc, lang, tab_w)) {
                     PluginAction::MutatedText => self.after_content_mutation(true),
                     PluginAction::MovedCursor => self.sync_cursor_only(true),
                     PluginAction::Pass => {
@@ -672,6 +809,10 @@ impl CodeEditorState {
                 true
             }
             Key::Backspace if !mods.alt && !cfg.read_only => {
+                let tab_w = cfg
+                    .tab_spaces_signal
+                    .map_or(cfg.tab_spaces, Signal::get_untracked)
+                    .clamp(1, 16);
                 if mods.ctrl {
                     let mut doc = self.doc.borrow_mut();
                     doc.move_cursors(MoveDir::WordLeft, true);
@@ -680,15 +821,15 @@ impl CodeEditorState {
                     self.after_content_mutation(true);
                 } else {
                     match self.run_plugins(cfg, |plugin, doc, lang| {
-                        plugin.on_backspace(doc, lang, cfg.tab_spaces)
+                        plugin.on_backspace(doc, lang, tab_w)
                     }) {
                         PluginAction::MutatedText => self.after_content_mutation(true),
                         PluginAction::MovedCursor => self.sync_cursor_only(true),
                         PluginAction::Pass => {
                             if self.language.get_untracked().uses_smart_indent_backspace()
-                                && cfg.tab_spaces > 1
+                                && tab_w > 1
                             {
-                                self.doc.borrow_mut().backspace_indent_aware(cfg.tab_spaces);
+                                self.doc.borrow_mut().backspace_indent_aware(tab_w);
                             } else {
                                 self.doc.borrow_mut().backspace_all();
                             }
@@ -722,8 +863,12 @@ impl CodeEditorState {
                     let mut chars = t.chars();
                     let single_ch = chars.next().filter(|_| chars.next().is_none());
                     if let Some(ch) = single_ch {
+                        let tab_w = cfg
+                            .tab_spaces_signal
+                            .map_or(cfg.tab_spaces, Signal::get_untracked)
+                            .clamp(1, 16);
                         match self.run_plugins(cfg, |plugin, doc, lang| {
-                            plugin.on_char_input(doc, lang, ch, cfg.tab_spaces)
+                            plugin.on_char_input(doc, lang, ch, tab_w)
                         }) {
                             PluginAction::MutatedText => {
                                 self.after_content_mutation(true);

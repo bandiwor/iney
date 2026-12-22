@@ -7,6 +7,8 @@ use std::rc::Rc;
 
 use iney_core::app::{PerfTelemetry, WindowHandle, WindowManager};
 use iney_core::{PatchQueue, View, WindowCommandQueue};
+#[cfg(feature = "db")]
+use iney_db::Database;
 #[cfg(feature = "i18n")]
 use iney_i18n::I18n;
 #[cfg(not(feature = "ui"))]
@@ -50,6 +52,8 @@ pub struct AppContext {
     pub(super) app_dirs: Option<AppDirs>,
     #[cfg(feature = "storage")]
     pub(super) disk_cache: Option<DiskCache>,
+    #[cfg(feature = "db")]
+    pub(super) database: Option<Database>,
     #[cfg(feature = "router")]
     pub(super) router: Option<Router>,
     #[cfg(feature = "router")]
@@ -76,6 +80,28 @@ impl AppContext {
     /// Multi-window manager handle for opening, retitling, or closing windows dynamically.
     pub fn windows(&self) -> WindowManager {
         self.windows.clone()
+    }
+
+    /// Global reactive UI scale factor (`0.75..=2.0`, default `1.0`) applied crisply at native
+    /// vector/text resolution across all open windows.
+    #[must_use]
+    pub fn ui_scale(&self) -> Signal<f32> {
+        self.windows.ui_scale()
+    }
+
+    /// Updates the global UI scale factor (`0.75..=2.0`) across all open windows.
+    pub fn set_ui_scale(&self, scale: f32) {
+        self.windows.set_ui_scale(scale);
+    }
+
+    /// Copies `text` to the OS clipboard (usable from context menus, buttons, and commands).
+    pub fn copy_to_clipboard(&self, text: impl Into<String>) {
+        self.windows.set_clipboard_text(text);
+    }
+
+    /// Triggers an OS clipboard paste into the currently focused editable control in this window.
+    pub fn request_paste(&self) {
+        self.windows.request_paste(self.window_id);
     }
 
     /// Opens a secondary OS window (child, utility palette, or modal dialog) sharing the app's
@@ -108,6 +134,8 @@ impl AppContext {
         let app_dirs = self.app_dirs.clone();
         #[cfg(feature = "storage")]
         let disk_cache = self.disk_cache.clone();
+        #[cfg(feature = "db")]
+        let database = self.database.clone();
         #[cfg(feature = "router")]
         let router = self.router.clone();
 
@@ -144,6 +172,8 @@ impl AppContext {
                     app_dirs,
                     #[cfg(feature = "storage")]
                     disk_cache,
+                    #[cfg(feature = "db")]
+                    database,
                     #[cfg(feature = "router")]
                     router,
                     #[cfg(feature = "router")]
@@ -283,6 +313,12 @@ impl AppContext {
     #[cfg(feature = "storage")]
     pub fn disk_cache(&self) -> Option<&DiskCache> {
         self.disk_cache.as_ref()
+    }
+
+    /// Configured SQLite [`Database`] handle, if `.database_*()` was enabled.
+    #[cfg(feature = "db")]
+    pub fn db(&self) -> Option<&Database> {
+        self.database.as_ref()
     }
 
     /// Configured [`Router`], if `.routes(...)` was enabled.

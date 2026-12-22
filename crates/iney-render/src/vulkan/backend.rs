@@ -303,6 +303,34 @@ impl RenderBackend for VulkanRenderer {
     }
 
     fn render(&mut self, list: &DisplayList) -> io::Result<FrameStats> {
+        self.render_internal(list, false)
+    }
+}
+
+impl VulkanRenderer {
+    /// Renders `list` and copies the resulting frame into the mapped staging buffer inside the
+    /// **same** Vulkan command buffer and single fence wait (eliminating the second
+    /// `vkQueueSubmit` + `vkWaitForFences` stall on `wl_shm` / GDI CPU-readback presentation
+    /// paths), then writes BGRA8 pixels directly into `dst`.
+    pub fn render_and_readback_bgra8_into(
+        &mut self,
+        list: &DisplayList,
+        dst: &mut [u8],
+    ) -> io::Result<FrameStats> {
+        let stats = self.render_internal(list, true)?;
+        let byte_len = (self.width as usize)
+            .saturating_mul(self.height as usize)
+            .saturating_mul(4);
+        let fmt = self.targets[self.active_target].format;
+        self.copy_staging_bgra8_into(dst, byte_len, fmt);
+        Ok(stats)
+    }
+
+    fn render_internal(
+        &mut self,
+        list: &DisplayList,
+        readback_to_staging: bool,
+    ) -> io::Result<FrameStats> {
         let start = Instant::now();
         self.encode_display_list(list);
         let total_instances = self.staged_instances.len() as u32;
@@ -328,33 +356,42 @@ impl RenderBackend for VulkanRenderer {
             }
         }
 
-        // Pack any pending atlas uploads into `staging_buf` once so atlas transfers and frame
-        // rendering execute inside a single `vkQueueSubmit` without extra fence stalls.
+        // Pack any pending atlas uploads into `staging_buf` once so atlas transfers, frame
+        // rendering, and optional readback execute inside a single `vkQueueSubmit` without
+        // extra fence stalls.
+        let readback_bytes = if readback_to_staging {
+            u64::from(self.width) * u64::from(self.height) * 4
+        } else {
+            0
+        };
         self.staged_uploads_scratch.clear();
+        let mut upload_bytes = 0_u64;
         if !self.pending_uploads.is_empty() {
-            let mut total_bytes = 0_u64;
             for u in &self.pending_uploads {
-                total_bytes = (total_bytes + 3) & !3;
+                upload_bytes = (upload_bytes + 3) & !3;
                 self.staged_uploads_scratch.push((
                     u.is_r8,
-                    total_bytes,
+                    upload_bytes,
                     u.x,
                     u.y,
                     u.width,
                     u.height,
                 ));
-                total_bytes += u.bytes.len() as u64;
+                upload_bytes += u.bytes.len() as u64;
             }
-            if total_bytes > self.staging_buf.size {
-                self.recreate_staging_buffer(total_bytes)?;
-            }
+        }
+        let required_staging = upload_bytes.max(readback_bytes);
+        if required_staging > self.staging_buf.size {
+            self.recreate_staging_buffer(required_staging)?;
+        }
+        if !self.pending_uploads.is_empty() {
             for (u, &(_, offset, _, _, _, _)) in self
                 .pending_uploads
                 .iter()
                 .zip(self.staged_uploads_scratch.iter())
             {
                 if !u.bytes.is_empty() {
-                    // SAFETY: `staging_buf.mapped` is valid for at least `total_bytes`.
+                    // SAFETY: `staging_buf.mapped` is valid for at least `upload_bytes`.
                     unsafe {
                         ptr::copy_nonoverlapping(
                             u.bytes.as_ptr(),
@@ -604,8 +641,79 @@ impl RenderBackend for VulkanRenderer {
                 unsafe { (fns.cmd_end_rendering)(cmd) };
             }
 
-            // Transition final frame to GENERAL so Wayland DMA-BUF compositor can scan it out directly.
-            cmd_transition(fns, cmd, target_image, cur_layout, VK_IMAGE_LAYOUT_GENERAL);
+            if readback_to_staging {
+                // If `staging_buf` was read by atlas uploads earlier in this same command buffer,
+                // synchronize `TRANSFER_READ -> TRANSFER_WRITE` before copying the rendered frame
+                // back into `staging_buf`.
+                if !self.staged_uploads_scratch.is_empty() {
+                    let mb = VkMemoryBarrier {
+                        s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                        p_next: ptr::null(),
+                        src_access_mask: VK_ACCESS_TRANSFER_READ_BIT,
+                        dst_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+                    };
+                    // SAFETY: valid global transfer memory barrier ordering staging read before write.
+                    unsafe {
+                        (fns.cmd_pipeline_barrier)(
+                            cmd,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            0,
+                            1,
+                            (&raw const mb).cast(),
+                            0,
+                            ptr::null(),
+                            0,
+                            ptr::null(),
+                        );
+                    }
+                }
+                cmd_transition(
+                    fns,
+                    cmd,
+                    target_image,
+                    cur_layout,
+                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                );
+                let copy = VkBufferImageCopy {
+                    buffer_offset: 0,
+                    buffer_row_length: 0,
+                    buffer_image_height: 0,
+                    image_subresource: VkImageSubresourceLayers {
+                        aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    },
+                    image_offset: VkOffset3D::default(),
+                    image_extent: VkExtent3D {
+                        width: w,
+                        height: h,
+                        depth: 1,
+                    },
+                };
+                // SAFETY: valid fused image-to-buffer readback into sufficiently sized `staging_buf`.
+                unsafe {
+                    (fns.cmd_copy_image_to_buffer)(
+                        cmd,
+                        target_image,
+                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        staging_buffer,
+                        1,
+                        &raw const copy,
+                    );
+                }
+                cmd_transition(
+                    fns,
+                    cmd,
+                    target_image,
+                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    VK_IMAGE_LAYOUT_GENERAL,
+                );
+            } else {
+                // Transition final frame to GENERAL so Wayland DMA-BUF compositor can scan it out directly.
+                cmd_transition(fns, cmd, target_image, cur_layout, VK_IMAGE_LAYOUT_GENERAL);
+            }
 
             if let Some(pool) = ts_pool {
                 // SAFETY: writing end timestamp on valid query pool.
@@ -624,6 +732,9 @@ impl RenderBackend for VulkanRenderer {
         self.rgba_atlas_img.layout = rgba_layout;
         self.pending_uploads.clear();
         self.targets[self.active_target].layout = VK_IMAGE_LAYOUT_GENERAL;
+        if readback_to_staging {
+            self.invalidate_staging()?;
+        }
 
         let cpu_time_us = submit_done.saturating_duration_since(start).as_micros() as u64;
         let gpu_time_us = self.read_gpu_timestamp_us();

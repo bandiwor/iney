@@ -242,7 +242,15 @@ fn code_editor_lsp_roundtrip_all_features() {
             )]),
         ),
     ])));
-    // 9. Signature help inside `ScopeCheckbox(...)` on sidebar.iney line 70
+    // 9. Signature help inside `ScopeCheckbox(...)` in sidebar.iney
+    let (scope_line, scope_col) = sidebar_src
+        .lines()
+        .enumerate()
+        .find_map(|(i, line)| {
+            line.find("ScopeCheckbox(")
+                .map(|c| (i as u32, (c + "ScopeCheckbox(".len() + 2) as u32))
+        })
+        .expect("ScopeCheckbox call in sidebar.iney");
     input.extend_from_slice(&frame(&JsonValue::object([
         ("jsonrpc", JsonValue::str("2.0")),
         ("id", JsonValue::u32(8)),
@@ -257,8 +265,8 @@ fn code_editor_lsp_roundtrip_all_features() {
                 (
                     "position",
                     JsonValue::object([
-                        ("line", JsonValue::u32(70)),
-                        ("character", JsonValue::u32(30)),
+                        ("line", JsonValue::u32(scope_line)),
+                        ("character", JsonValue::u32(scope_col)),
                     ]),
                 ),
             ]),

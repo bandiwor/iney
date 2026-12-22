@@ -45,6 +45,7 @@ pub(super) fn build_save_bar(
                 )
                 .child(
                     text_input("output.txt")
+                        .focus_handle(state.save_focus)
                         .flex_grow(1.0)
                         .min_w(0.0)
                         .h(30.0)

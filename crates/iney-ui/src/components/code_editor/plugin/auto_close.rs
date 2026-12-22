@@ -1,59 +1,13 @@
-//! Extensible editing plugin hook ([`CodeEditorPlugin`]) and built-in [`AutoClosePairsPlugin`]
-//! for smart bracket & string quote auto-closing, selection wrapping, closing-delimiter skip-over,
-//! smart Enter expansion (`{|}`), and paired Backspace deletion.
+//! Built-in [`AutoClosePairsPlugin`] for smart bracket & string quote auto-closing,
+//! selection wrapping, closing-delimiter skip-over, smart Enter expansion (`{|}`), and paired
+//! Backspace deletion.
 
 use iney_text::{CodeDocument, SyntaxLanguage};
 
-/// Outcome returned by a [`CodeEditorPlugin`] hook when handling a keyboard editing event.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PluginAction {
-    /// Plugin did not intercept the event; continue to the next plugin or default editor behavior.
-    Pass,
-    /// Plugin mutated document text (triggers incremental line refresh, dirty state, and search sync).
-    MutatedText,
-    /// Plugin moved cursors/selections only without mutating text (zero line rebuilds).
-    MovedCursor,
-}
-
-/// Pluggable editing hook attached to [`super::CodeEditorState`] for language-aware typing helpers
-/// (auto-closing pairs, smart Enter, paired Backspace, snippets, or custom IDE extensions).
-pub trait CodeEditorPlugin {
-    /// Stable identifier used for inspection and dynamic removal (`state.remove_plugin(id)`).
-    fn id(&self) -> &'static str;
-
-    /// Runs before default single-character keyboard typing (not invoked for multi-char pastes).
-    fn on_char_input(
-        &self,
-        _doc: &mut CodeDocument,
-        _lang: SyntaxLanguage,
-        _ch: char,
-        _tab_spaces: usize,
-    ) -> PluginAction {
-        PluginAction::Pass
-    }
-
-    /// Runs before default `Enter` auto-indent handling.
-    fn on_enter(
-        &self,
-        _doc: &mut CodeDocument,
-        _lang: SyntaxLanguage,
-        _tab_spaces: usize,
-    ) -> PluginAction {
-        PluginAction::Pass
-    }
-
-    /// Runs before default plain `Backspace` handling (not invoked for `Ctrl+Backspace`).
-    fn on_backspace(
-        &self,
-        _doc: &mut CodeDocument,
-        _lang: SyntaxLanguage,
-        _tab_spaces: usize,
-    ) -> PluginAction {
-        PluginAction::Pass
-    }
-}
+use super::{CodeEditorPlugin, PluginAction};
 
 const BRACKET_PAIRS: &[(char, char)] = &[('(', ')'), ('[', ']'), ('{', '}')];
+const QUOTE_PAIRS: &[(char, char)] = &[('"', '"'), ('\'', '\''), ('`', '`')];
 const ALL_DELETE_PAIRS: &[(char, char)] = &[
     ('(', ')'),
     ('[', ']'),
@@ -64,15 +18,6 @@ const ALL_DELETE_PAIRS: &[(char, char)] = &[
 ];
 
 /// Built-in **Auto-Close Brackets & Strings** plugin (`()`, `[]`, `{}`, `""`, `''`, and backticks).
-///
-/// Features:
-/// - Auto-closes opening brackets & language-appropriate string quotes (skipping `'` in Rust so
-///   lifetimes like `'a` / `'static` never get unwanted closing quotes, while keeping `'` active
-///   in C/H for `'a'` / `'\0'` char literals);
-/// - Wraps active single- and multi-cursor selections cleanly when typing an opener or quote;
-/// - Overtypes (skips over) balanced closing brackets (`)`, `]`, `}`) and closing quotes;
-/// - Expands `Enter` inside `{|}`, `[|]`, `(|)` into an indented inner line plus aligned closer;
-/// - Deletes empty matching pairs together on `Backspace` in one atomic Undo step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct AutoClosePairsPlugin {
@@ -128,7 +73,6 @@ impl CodeEditorPlugin for AutoClosePairsPlugin {
     ) -> PluginAction {
         let has_selection = doc.cursors().iter().any(|c| !c.is_collapsed());
 
-        // 1. Wrapping an active selection works for any enabled bracket or quote opener.
         if has_selection {
             let wrap_close = match ch {
                 '(' if self.brackets => Some(')'),
@@ -144,7 +88,6 @@ impl CodeEditorPlugin for AutoClosePairsPlugin {
             return PluginAction::Pass;
         }
 
-        // 2. Quotes (`"`, `'`, `` ` ``): skip-over existing closer OR smart-open new pair.
         if self.quotes && matches!(ch, '"' | '\'' | '`') {
             if self.skip_closing && can_skip_over_quote(doc, ch) && doc.skip_over_char_all(ch) {
                 return PluginAction::MovedCursor;
@@ -156,7 +99,6 @@ impl CodeEditorPlugin for AutoClosePairsPlugin {
             return PluginAction::Pass;
         }
 
-        // 3. Opening brackets (`(`, `[`, `{`): auto-close before whitespace/EOL/delimiters.
         if self.brackets
             && let Some(close) = matching_bracket_close(ch)
         {
@@ -167,7 +109,6 @@ impl CodeEditorPlugin for AutoClosePairsPlugin {
             return PluginAction::Pass;
         }
 
-        // 4. Closing brackets (`)`, `]`, `}`): skip over existing balanced closer cleanly.
         if self.brackets
             && self.skip_closing
             && let Some(open) = matching_bracket_open(ch)
@@ -186,7 +127,10 @@ impl CodeEditorPlugin for AutoClosePairsPlugin {
         _lang: SyntaxLanguage,
         tab_spaces: usize,
     ) -> PluginAction {
-        if self.smart_enter && doc.expand_bracket_newline_all(BRACKET_PAIRS, tab_spaces) {
+        if self.smart_enter
+            && self.brackets
+            && doc.expand_bracket_newline_all(BRACKET_PAIRS, tab_spaces)
+        {
             PluginAction::MutatedText
         } else {
             PluginAction::Pass
@@ -199,7 +143,16 @@ impl CodeEditorPlugin for AutoClosePairsPlugin {
         _lang: SyntaxLanguage,
         _tab_spaces: usize,
     ) -> PluginAction {
-        if self.paired_backspace && doc.delete_surrounding_pair_all(ALL_DELETE_PAIRS) {
+        if !self.paired_backspace {
+            return PluginAction::Pass;
+        }
+        let pairs: &[(char, char)] = match (self.brackets, self.quotes) {
+            (true, true) => ALL_DELETE_PAIRS,
+            (true, false) => BRACKET_PAIRS,
+            (false, true) => QUOTE_PAIRS,
+            (false, false) => return PluginAction::Pass,
+        };
+        if doc.delete_surrounding_pair_all(pairs) {
             PluginAction::MutatedText
         } else {
             PluginAction::Pass
@@ -228,8 +181,6 @@ const fn matching_bracket_open(close: char) -> Option<char> {
 const fn quote_auto_close_allowed_for_lang(lang: SyntaxLanguage, quote: char) -> bool {
     match quote {
         '"' => true,
-        // Skip `'` auto-close in Rust so lifetimes (`'a`, `'static`) never fight the user,
-        // and in JSON/Iney where single quotes are not string delimiters.
         '\'' => matches!(
             lang,
             SyntaxLanguage::C | SyntaxLanguage::Toml | SyntaxLanguage::Plain
@@ -268,13 +219,90 @@ fn can_auto_close_bracket(doc: &CodeDocument) -> bool {
         })
 }
 
+fn is_inside_quote_on_line(doc: &CodeDocument, pos: usize, quote: char) -> bool {
+    let text = doc.text();
+    let line = doc.byte_to_line_col(pos).0;
+    let line_start = doc.line_range(line).map_or(0, |r| r.start);
+    let prefix = &text[line_start..pos.min(text.len())];
+    let bytes = prefix.as_bytes();
+    let mut i = 0_usize;
+    let mut in_double = false;
+    let mut in_target = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote == '"' {
+            if in_double {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == b'"' {
+                    in_double = false;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'"') && bytes.get(i + 2) == Some(&b'\'') {
+                    i += 3;
+                    continue;
+                }
+                if bytes.get(i + 1) == Some(&b'\\')
+                    && bytes.get(i + 2) == Some(&b'"')
+                    && bytes.get(i + 3) == Some(&b'\'')
+                {
+                    i += 4;
+                    continue;
+                }
+            }
+            if b == b'"' {
+                in_double = true;
+            }
+            i += 1;
+        } else {
+            if in_double {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == b'"' {
+                    in_double = false;
+                }
+                i += 1;
+                continue;
+            }
+            if in_target {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == quote as u8 {
+                    in_target = false;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'"' {
+                in_double = true;
+            } else if b == quote as u8 {
+                in_target = true;
+            }
+            i += 1;
+        }
+    }
+
+    if quote == '"' { in_double } else { in_target }
+}
+
 fn can_skip_over_quote(doc: &CodeDocument, quote: char) -> bool {
     let text = doc.text();
     !doc.cursors().is_empty()
-        && doc
-            .cursors()
-            .iter()
-            .all(|c| text[c.head..].starts_with(quote) && !is_escaped_at(text, c.head))
+        && doc.cursors().iter().all(|c| {
+            text[c.head..].starts_with(quote)
+                && !is_escaped_at(text, c.head)
+                && is_inside_quote_on_line(doc, c.head, quote)
+        })
 }
 
 fn can_auto_close_quote(doc: &CodeDocument, quote: char) -> bool {
@@ -295,25 +323,7 @@ fn can_auto_close_quote(doc: &CodeDocument, quote: char) -> bool {
         if !allows_auto_close_before(next) || next == Some(quote) {
             return false;
         }
-        // Only open a new quote pair if unescaped quotes of this kind before cursor on the line
-        // are even (if odd, the user is closing an already-open string).
-        let line = doc.byte_to_line_col(pos).0;
-        let line_start = doc.line_range(line).map_or(0, |r| r.start);
-        let prefix = &text[line_start..pos];
-        let mut count = 0_usize;
-        let mut escaped = false;
-        for ch in prefix.chars() {
-            if escaped {
-                escaped = false;
-                continue;
-            }
-            if ch == '\\' {
-                escaped = true;
-            } else if ch == quote {
-                count += 1;
-            }
-        }
-        if count % 2 == 1 {
+        if is_inside_quote_on_line(doc, pos, quote) {
             return false;
         }
     }
@@ -330,8 +340,6 @@ fn can_skip_over_closing_bracket(doc: &CodeDocument, open: char, close: char) ->
         if !text[pos..].starts_with(close) || is_escaped_at(text, pos) {
             return false;
         }
-        // Skip over only when this bracket kind is already balanced or over-closed on the line
-        // (so typing `)` in `foo(bar(x|)` inserts the missing `)` instead of skipping!).
         let line = doc.byte_to_line_col(pos).0;
         let line_str = doc.line_str(line).unwrap_or("");
         let mut opens = 0_usize;

@@ -4,9 +4,8 @@
 //! files while keeping **zero runtime overhead**:
 //! - Only analyzes bindings declared in the `.iney` file (`let x = ...`) or component parameters
 //!   (`component Foo(ws: Workspace, ...)`), preserving 100% compatibility with outer Rust locals.
-//! - Only marks a binding as shared if it is referenced across **>= 2 closures** (or a closure
-//!   plus a non-closure expression), so single-use non-`Clone` props (`impl Fn() -> ...`) move
-//!   directly without requiring `Clone`.
+//! - Tracks field-path granularity (`s.a` vs `s.b`), so closures accessing disjoint fields of a
+//!   non-`Clone` struct rely on Rust 2021+ disjoint field capture without requiring `Clone`.
 //! - Emits `#[allow(clippy::clone_on_copy)] let x = ::core::clone::Clone::clone(&x);` inside each
 //!   capturing closure block — compiling to a zero-cost copy for `Copy` handles (`Signal<T>`,
 //!   `Theme`) and a single mount-time `Rc::clone` for shared controllers (`Workspace`, `AppContext`).
@@ -23,6 +22,69 @@ pub(super) struct CapturePlan {
     pub(super) shared: HashSet<String>,
     /// `impl Fn(...)` component params referenced across >= 2 closures (auto-wrapped in `Rc::new`).
     pub(super) rc_wrap_params: Vec<String>,
+}
+
+/// How a free variable is accessed inside an expression.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum AccessKind {
+    /// Whole value is used (`x`, `&x`, `x.method()`, `format!("{x}")`, `x[i]`).
+    Whole,
+    /// Dotted struct/tuple field projection (`x.a`, `x.inner.b`, `x.0`) — eligible for Rust 2021+
+    /// disjoint field capture when non-overlapping across closures.
+    Field(String),
+}
+
+/// Accumulated access profile of a single candidate binding across a template or component.
+#[derive(Debug, Default)]
+struct UsageProfile {
+    whole_closure: usize,
+    whole_other: usize,
+    /// `(dotted_field_path, weight)` for each closure use.
+    field_closure: Vec<(String, usize)>,
+    /// `(dotted_field_path, weight)` for each non-closure use.
+    field_other: Vec<(String, usize)>,
+}
+
+impl UsageProfile {
+    fn needs_clone(&self) -> bool {
+        let has_field_closure = !self.field_closure.is_empty();
+        let has_field_other = !self.field_other.is_empty();
+
+        // Any whole-value capture that overlaps with any other use (whole or field) requires cloning.
+        if self.whole_closure >= 2
+            || (self.whole_closure >= 1
+                && (self.whole_other >= 1 || has_field_closure || has_field_other))
+            || (self.whole_other >= 1 && has_field_closure)
+        {
+            return true;
+        }
+
+        // Check whether any closure field access has weight >= 2 (e.g. inside `@for`/`for` loop)
+        // or overlaps with another closure field access or a non-closure field access.
+        for (i, (path_a, w_a)) in self.field_closure.iter().enumerate() {
+            if *w_a >= 2 {
+                return true;
+            }
+            for (path_b, _) in &self.field_closure[i + 1..] {
+                if field_paths_overlap(path_a, path_b) {
+                    return true;
+                }
+            }
+            for (path_o, _) in &self.field_other {
+                if field_paths_overlap(path_a, path_o) {
+                    return true;
+                }
+            }
+        }
+
+        false
+    }
+}
+
+fn field_paths_overlap(a: &str, b: &str) -> bool {
+    a == b
+        || (a.len() > b.len() && a.starts_with(b) && a.as_bytes()[b.len()] == b'.')
+        || (b.len() > a.len() && b.starts_with(a) && b.as_bytes()[a.len()] == b'.')
 }
 
 /// Computes the set of scoped bindings in `items` (+ `param_names` / `fn_params`) that need
@@ -43,22 +105,13 @@ pub(super) fn analyze_captures(
         };
     }
 
-    let mut closure_uses: HashMap<String, usize> = HashMap::new();
-    let mut other_uses: HashMap<String, usize> = HashMap::new();
-    count_stmt_uses(
-        items,
-        &candidates,
-        false,
-        &mut closure_uses,
-        &mut other_uses,
-    );
+    let mut usage: HashMap<String, UsageProfile> = HashMap::new();
+    count_stmt_uses(items, &candidates, false, &mut usage);
 
     let mut shared = HashSet::new();
     let mut rc_wrap_params = Vec::new();
     for name in candidates {
-        let c = closure_uses.get(&name).copied().unwrap_or(0);
-        let o = other_uses.get(&name).copied().unwrap_or(0);
-        if c >= 2 || (c >= 1 && o >= 1) {
+        if usage.get(&name).is_some_and(UsageProfile::needs_clone) {
             if fn_set.contains(&name) {
                 rc_wrap_params.push(name.clone());
             }
@@ -214,16 +267,58 @@ fn collect_pattern_idents(pat: &str, out: &mut HashSet<String>) {
     }
 }
 
-fn record_uses_weight(
+fn record_expr_uses(
     expr: &str,
     shadowed: &[&str],
     candidates: &HashSet<String>,
+    is_closure: bool,
     weight: usize,
-    counts: &mut HashMap<String, usize>,
+    usage: &mut HashMap<String, UsageProfile>,
 ) {
-    for ident in collect_free_idents(expr, shadowed) {
+    let accesses = collect_free_accesses(expr, shadowed);
+    // Group per-variable accesses inside THIS single expression so repeated mentions of the
+    // same variable/field inside one closure count as a single capture of that expression.
+    let mut per_var: HashMap<String, Vec<AccessKind>> = HashMap::new();
+    for (ident, kind) in accesses {
         if candidates.contains(&ident) {
-            *counts.entry(ident).or_insert(0) += weight;
+            per_var.entry(ident).or_default().push(kind);
+        }
+    }
+    for (ident, kinds) in per_var {
+        let entry = usage.entry(ident).or_default();
+        if kinds.iter().any(|k| matches!(k, AccessKind::Whole)) {
+            if is_closure {
+                entry.whole_closure += weight;
+            } else {
+                entry.whole_other += weight;
+            }
+        } else {
+            let mut dedup_fields: Vec<String> = kinds
+                .into_iter()
+                .filter_map(|k| match k {
+                    AccessKind::Field(f) => Some(f),
+                    AccessKind::Whole => None,
+                })
+                .collect();
+            dedup_fields.sort_unstable();
+            dedup_fields.dedup();
+            // Prune deeper paths already covered by a shallower prefix in the same expression.
+            let mut minimal: Vec<String> = Vec::with_capacity(dedup_fields.len());
+            for f in dedup_fields {
+                if !minimal
+                    .iter()
+                    .any(|p| f.starts_with(p) && f.as_bytes().get(p.len()) == Some(&b'.'))
+                {
+                    minimal.push(f);
+                }
+            }
+            for f in minimal {
+                if is_closure {
+                    entry.field_closure.push((f, weight));
+                } else {
+                    entry.field_other.push((f, weight));
+                }
+            }
         }
     }
 }
@@ -231,19 +326,25 @@ fn record_uses_weight(
 fn record_value_uses(
     val: &Value,
     candidates: &HashSet<String>,
+    is_closure: bool,
     weight: usize,
-    counts: &mut HashMap<String, usize>,
+    usage: &mut HashMap<String, UsageProfile>,
 ) {
     match val {
         Value::Ident(id) => {
             if candidates.contains(id) {
-                *counts.entry(id.clone()).or_insert(0) += weight;
+                let entry = usage.entry(id.clone()).or_default();
+                if is_closure {
+                    entry.whole_closure += weight;
+                } else {
+                    entry.whole_other += weight;
+                }
             }
         }
-        Value::RustExpr(expr) => record_uses_weight(expr, &[], candidates, weight, counts),
+        Value::RustExpr(expr) => record_expr_uses(expr, &[], candidates, is_closure, weight, usage),
         Value::Tuple(items) => {
             for item in items {
-                record_value_uses(item, candidates, weight, counts);
+                record_value_uses(item, candidates, is_closure, weight, usage);
             }
         }
         Value::StringLit(_)
@@ -260,59 +361,33 @@ fn count_stmt_uses(
     stmts: &[Stmt],
     candidates: &HashSet<String>,
     in_repeatable_closure: bool,
-    closure_uses: &mut HashMap<String, usize>,
-    other_uses: &mut HashMap<String, usize>,
+    usage: &mut HashMap<String, UsageProfile>,
 ) {
     let w = if in_repeatable_closure { 2 } else { 1 };
     for stmt in stmts {
         match stmt {
             Stmt::Let { code, .. } => {
-                let target = if in_repeatable_closure {
-                    &mut *closure_uses
-                } else {
-                    &mut *other_uses
-                };
                 if let Some((_, rhs)) = extract_let_ident(code) {
-                    record_uses_weight(rhs, &[], candidates, w, target);
+                    record_expr_uses(rhs, &[], candidates, in_repeatable_closure, w, usage);
                 } else {
-                    record_uses_weight(code, &[], candidates, w, target);
+                    record_expr_uses(code, &[], candidates, in_repeatable_closure, w, usage);
                 }
             }
             Stmt::State { init, .. } => {
-                let target = if in_repeatable_closure {
-                    &mut *closure_uses
-                } else {
-                    &mut *other_uses
-                };
-                record_uses_weight(init, &[], candidates, w, target);
+                record_expr_uses(init, &[], candidates, in_repeatable_closure, w, usage);
             }
             Stmt::SignalBind { expr, .. } => {
-                let target = if in_repeatable_closure {
-                    &mut *closure_uses
-                } else {
-                    &mut *other_uses
-                };
-                record_uses_weight(expr, &[], candidates, w, target);
+                record_expr_uses(expr, &[], candidates, in_repeatable_closure, w, usage);
             }
             Stmt::Computed { expr, .. } | Stmt::Memo { expr, .. } => {
-                record_uses_weight(expr, &[], candidates, w, closure_uses);
+                record_expr_uses(expr, &[], candidates, true, w, usage);
             }
-            Stmt::Element(elem) => count_element_uses(
-                elem,
-                candidates,
-                in_repeatable_closure,
-                closure_uses,
-                other_uses,
-            ),
+            Stmt::Element(elem) => {
+                count_element_uses(elem, candidates, in_repeatable_closure, usage);
+            }
             Stmt::When { cond, children, .. } => {
-                record_uses_weight(cond, &[], candidates, w, closure_uses);
-                count_stmt_uses(
-                    children,
-                    candidates,
-                    in_repeatable_closure,
-                    closure_uses,
-                    other_uses,
-                );
+                record_expr_uses(cond, &[], candidates, true, w, usage);
+                count_stmt_uses(children, candidates, in_repeatable_closure, usage);
             }
             Stmt::If {
                 cond,
@@ -320,26 +395,9 @@ fn count_stmt_uses(
                 else_branch,
                 ..
             } => {
-                let target = if in_repeatable_closure {
-                    &mut *closure_uses
-                } else {
-                    &mut *other_uses
-                };
-                record_uses_weight(cond, &[], candidates, w, target);
-                count_stmt_uses(
-                    then_branch,
-                    candidates,
-                    in_repeatable_closure,
-                    closure_uses,
-                    other_uses,
-                );
-                count_stmt_uses(
-                    else_branch,
-                    candidates,
-                    in_repeatable_closure,
-                    closure_uses,
-                    other_uses,
-                );
+                record_expr_uses(cond, &[], candidates, in_repeatable_closure, w, usage);
+                count_stmt_uses(then_branch, candidates, in_repeatable_closure, usage);
+                count_stmt_uses(else_branch, candidates, in_repeatable_closure, usage);
             }
             Stmt::ReactiveIf {
                 cond,
@@ -347,26 +405,21 @@ fn count_stmt_uses(
                 else_branch,
                 ..
             } => {
-                record_uses_weight(cond, &[], candidates, 2, closure_uses);
-                count_stmt_uses(then_branch, candidates, true, closure_uses, other_uses);
-                count_stmt_uses(else_branch, candidates, true, closure_uses, other_uses);
+                record_expr_uses(cond, &[], candidates, true, 2, usage);
+                count_stmt_uses(then_branch, candidates, true, usage);
+                count_stmt_uses(else_branch, candidates, true, usage);
             }
             Stmt::ReactiveMatch {
                 scrutinee, arms, ..
             } => {
-                record_uses_weight(scrutinee, &[], candidates, 2, closure_uses);
+                record_expr_uses(scrutinee, &[], candidates, true, 2, usage);
                 for (_, body, _) in arms {
-                    count_stmt_uses(body, candidates, true, closure_uses, other_uses);
+                    count_stmt_uses(body, candidates, true, usage);
                 }
             }
             Stmt::For { iter, children, .. } => {
-                let target = if in_repeatable_closure {
-                    &mut *closure_uses
-                } else {
-                    &mut *other_uses
-                };
-                record_uses_weight(iter, &[], candidates, w, target);
-                count_stmt_uses(children, candidates, true, closure_uses, other_uses);
+                record_expr_uses(iter, &[], candidates, in_repeatable_closure, w, usage);
+                count_stmt_uses(children, candidates, true, usage);
             }
             Stmt::ReactiveFor {
                 iter,
@@ -376,28 +429,17 @@ fn count_stmt_uses(
                 ..
             } => {
                 if let Some(g) = guard {
-                    record_uses_weight(g, &[], candidates, 2, closure_uses);
+                    record_expr_uses(g, &[], candidates, true, 2, usage);
                 }
-                record_uses_weight(iter, &[], candidates, 2, closure_uses);
-                count_stmt_uses(children, candidates, true, closure_uses, other_uses);
-                count_stmt_uses(empty, candidates, true, closure_uses, other_uses);
+                record_expr_uses(iter, &[], candidates, true, 2, usage);
+                count_stmt_uses(children, candidates, true, usage);
+                count_stmt_uses(empty, candidates, true, usage);
             }
             Stmt::Slot { children, .. } => {
-                count_stmt_uses(
-                    children,
-                    candidates,
-                    in_repeatable_closure,
-                    closure_uses,
-                    other_uses,
-                );
+                count_stmt_uses(children, candidates, in_repeatable_closure, usage);
             }
             Stmt::ViewExpr { code, .. } | Stmt::ChildrenExpr { code, .. } => {
-                let target = if in_repeatable_closure {
-                    &mut *closure_uses
-                } else {
-                    &mut *other_uses
-                };
-                record_uses_weight(code, &[], candidates, w, target);
+                record_expr_uses(code, &[], candidates, in_repeatable_closure, w, usage);
             }
         }
     }
@@ -407,22 +449,15 @@ fn count_element_uses(
     elem: &ElementNode,
     candidates: &HashSet<String>,
     in_repeatable_closure: bool,
-    closure_uses: &mut HashMap<String, usize>,
-    other_uses: &mut HashMap<String, usize>,
+    usage: &mut HashMap<String, UsageProfile>,
 ) {
     let w = if in_repeatable_closure { 2 } else { 1 };
-    let static_target_is_closure = in_repeatable_closure;
     for arg in &elem.pos_args {
         match arg {
             ArgExpr::Static(val) => {
-                let target = if static_target_is_closure {
-                    &mut *closure_uses
-                } else {
-                    &mut *other_uses
-                };
-                record_value_uses(val, candidates, w, target);
+                record_value_uses(val, candidates, in_repeatable_closure, w, usage);
             }
-            ArgExpr::Reactive(expr) => record_uses_weight(expr, &[], candidates, w, closure_uses),
+            ArgExpr::Reactive(expr) => record_expr_uses(expr, &[], candidates, true, w, usage),
         }
     }
     for prop in &elem.props {
@@ -430,28 +465,23 @@ fn count_element_uses(
             PropKind::Static(val) => {
                 // `bind = sig` generates TWO closures (read + write), so count as closure use!
                 let is_bind = prop.name == "bind";
-                let target = if static_target_is_closure || is_bind {
-                    &mut *closure_uses
-                } else {
-                    &mut *other_uses
-                };
                 let prop_w = if is_bind { 2 } else { w };
-                record_value_uses(val, candidates, prop_w, target);
+                record_value_uses(
+                    val,
+                    candidates,
+                    in_repeatable_closure || is_bind,
+                    prop_w,
+                    usage,
+                );
             }
-            PropKind::Reactive(expr) => record_uses_weight(expr, &[], candidates, w, closure_uses),
+            PropKind::Reactive(expr) => record_expr_uses(expr, &[], candidates, true, w, usage),
             PropKind::EventShort { params, body } => {
                 let sh: Vec<&str> = params.iter().map(String::as_str).collect();
-                record_uses_weight(body, &sh, candidates, w, closure_uses);
+                record_expr_uses(body, &sh, candidates, true, w, usage);
             }
         }
     }
-    count_stmt_uses(
-        &elem.children,
-        candidates,
-        in_repeatable_closure,
-        closure_uses,
-        other_uses,
-    );
+    count_stmt_uses(&elem.children, candidates, in_repeatable_closure, usage);
 }
 
 const RUST_KEYWORDS: &[&str] = &[
@@ -461,20 +491,64 @@ const RUST_KEYWORDS: &[&str] = &[
     "super", "trait", "true", "type", "unsafe", "use", "where", "while",
 ];
 
+fn is_format_macro_name(word: &str) -> bool {
+    matches!(
+        word,
+        "format"
+            | "format_args"
+            | "write"
+            | "writeln"
+            | "print"
+            | "println"
+            | "eprint"
+            | "eprintln"
+            | "panic"
+            | "todo"
+            | "unimplemented"
+            | "unreachable"
+            | "assert"
+            | "debug_assert"
+    )
+}
+
+#[derive(Debug)]
+struct PendingLet {
+    names: Vec<String>,
+    in_pattern: bool,
+    in_type: bool,
+    is_cond: bool,
+    start_depth: usize,
+}
+
 /// Lexically extracts free variable identifiers referenced in a Rust expression `expr`,
 /// skipping comments, strings, char literals, field names (`.field`), path segments (`::item`),
 /// and locally shadowed bindings (`shadowed`, `let x =`, inner closure `|x|`).
 pub(super) fn collect_free_idents(expr: &str, shadowed: &[&str]) -> HashSet<String> {
+    collect_free_accesses(expr, shadowed)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect()
+}
+
+fn is_shadowed(scopes: &[HashSet<String>], name: &str) -> bool {
+    scopes.iter().any(|s| s.contains(name))
+}
+
+/// Extracts `(ident, AccessKind)` pairs for all free variable references in `expr`.
+fn collect_free_accesses(expr: &str, shadowed: &[&str]) -> Vec<(String, AccessKind)> {
     let bytes = expr.as_bytes();
-    let mut local_shadow: HashSet<String> = shadowed.iter().map(|s| (*s).to_owned()).collect();
-    let mut out = HashSet::new();
+    let base_shadow: HashSet<String> = shadowed.iter().map(|s| (*s).to_owned()).collect();
+    let mut shadow_scopes: Vec<HashSet<String>> = vec![base_shadow];
+    let mut out: Vec<(String, AccessKind)> = Vec::new();
     let mut i = 0_usize;
     let mut prev_sig: Option<u8> = None;
     let mut prev_was_double_colon = false;
     let mut prev_was_move = false;
-    let mut expect_let_ident = false;
-    let mut pending_let_shadow: Vec<String> = Vec::new();
-    let mut last_ident_was_format_macro = false;
+    let mut prev_was_cond_kw = false;
+    let mut delim_depth = 0_usize;
+    let mut pending_lets: Vec<PendingLet> = Vec::new();
+    let mut expect_format_delim = false;
+    let mut format_macro_depths: Vec<usize> = Vec::new();
 
     while i < bytes.len() {
         let b = bytes[i];
@@ -508,17 +582,27 @@ pub(super) fn collect_free_idents(expr: &str, shadowed: &[&str]) -> HashSet<Stri
             }
             continue;
         }
-        // Raw string literal `r"..."` or `r#"..."#`
+        // Raw string literal `r"..."` or `r#"..."#` (also scan `{ident}` inside format macros!)
         if b == b'r'
-            && let Some(end) = skip_raw_string(bytes, i)
+            && let Some((inner_start, inner_end, end)) = scan_raw_string_bounds(bytes, i)
         {
+            if format_macro_depths
+                .last()
+                .is_some_and(|&d| d == delim_depth)
+                && inner_start <= inner_end
+                && inner_end <= bytes.len()
+            {
+                scan_format_placeholders(&expr[inner_start..inner_end], &shadow_scopes, &mut out);
+            }
             i = end;
             prev_sig = Some(b'"');
             prev_was_double_colon = false;
-            last_ident_was_format_macro = false;
+            prev_was_move = false;
+            prev_was_cond_kw = false;
+            expect_format_delim = false;
             continue;
         }
-        // Double-quoted string literal `"..."` (also scan `{ident}` when inside `format!(...)`)
+        // Double-quoted string literal `"..."` (also scan `{ident}` when inside format macros)
         if b == b'"' {
             let start = i + 1;
             i += 1;
@@ -532,15 +616,22 @@ pub(super) fn collect_free_idents(expr: &str, shadowed: &[&str]) -> HashSet<Stri
                 }
                 i += 1;
             }
-            if last_ident_was_format_macro && start <= i && i <= bytes.len() {
-                scan_format_placeholders(&expr[start..i], &local_shadow, &mut out);
+            if format_macro_depths
+                .last()
+                .is_some_and(|&d| d == delim_depth)
+                && start <= i
+                && i <= bytes.len()
+            {
+                scan_format_placeholders(&expr[start..i], &shadow_scopes, &mut out);
             }
             if i < bytes.len() {
                 i += 1;
             }
             prev_sig = Some(b'"');
             prev_was_double_colon = false;
-            last_ident_was_format_macro = false;
+            prev_was_move = false;
+            prev_was_cond_kw = false;
+            expect_format_delim = false;
             continue;
         }
         // Character literal `'x'` / `'\n'` / `'\x1b'` / `'\u{...}'` (don't confuse with `'a` lifetime)
@@ -550,12 +641,28 @@ pub(super) fn collect_free_idents(expr: &str, shadowed: &[&str]) -> HashSet<Stri
             i = end;
             prev_sig = Some(b'\'');
             prev_was_double_colon = false;
+            prev_was_move = false;
+            prev_was_cond_kw = false;
+            expect_format_delim = false;
             continue;
         }
         // `::` path separator
         if b == b':' && bytes.get(i + 1) == Some(&b':') {
             prev_sig = Some(b':');
             prev_was_double_colon = true;
+            prev_was_move = false;
+            prev_was_cond_kw = false;
+            expect_format_delim = false;
+            i += 2;
+            continue;
+        }
+        // `&&` logical AND (can precede chained `let` in `if cond && let Some(x) = e`)
+        if b == b'&' && bytes.get(i + 1) == Some(&b'&') {
+            prev_sig = Some(b'&');
+            prev_was_double_colon = false;
+            prev_was_move = false;
+            prev_was_cond_kw = true;
+            expect_format_delim = false;
             i += 2;
             continue;
         }
@@ -570,13 +677,17 @@ pub(super) fn collect_free_idents(expr: &str, shadowed: &[&str]) -> HashSet<Stri
                 ))
             && let Some((end, params)) = try_parse_closure_params(expr, i)
         {
-            for p in params {
-                local_shadow.insert(p);
+            if let Some(scope) = shadow_scopes.last_mut() {
+                for p in params {
+                    scope.insert(p);
+                }
             }
             i = end;
             prev_sig = Some(b'|');
             prev_was_double_colon = false;
             prev_was_move = false;
+            prev_was_cond_kw = false;
+            expect_format_delim = false;
             continue;
         }
         // Identifier
@@ -589,36 +700,51 @@ pub(super) fn collect_free_idents(expr: &str, shadowed: &[&str]) -> HashSet<Stri
             let word = &expr[start..i];
             let is_macro = bytes.get(i) == Some(&b'!');
             if is_macro {
-                last_ident_was_format_macro =
-                    matches!(word, "format" | "format_args" | "write" | "writeln");
+                expect_format_delim = is_format_macro_name(word);
                 prev_sig = Some(b'!');
                 prev_was_double_colon = false;
                 prev_was_move = false;
+                prev_was_cond_kw = false;
                 i += 1;
                 continue;
             }
+            expect_format_delim = false;
+
             if word == "let" {
-                expect_let_ident = true;
+                pending_lets.push(PendingLet {
+                    names: Vec::new(),
+                    in_pattern: true,
+                    in_type: false,
+                    is_cond: prev_was_cond_kw,
+                    start_depth: delim_depth,
+                });
                 prev_sig = Some(b'w');
                 prev_was_double_colon = false;
                 prev_was_move = false;
+                prev_was_cond_kw = false;
                 continue;
             }
-            if expect_let_ident {
+
+            if let Some(top_let) = pending_lets.last_mut()
+                && top_let.in_pattern
+            {
                 let is_path_head = bytes.get(i) == Some(&b':') && bytes.get(i + 1) == Some(&b':');
                 let is_variant = word.chars().next().is_some_and(|c| c.is_ascii_uppercase());
-                if !matches!(word, "mut" | "ref" | "_")
+                if !top_let.in_type
+                    && !matches!(word, "mut" | "ref" | "_")
                     && !is_path_head
                     && !prev_was_double_colon
                     && !is_variant
                 {
-                    // Defer shadowing until after the initializer (`;` or `{`) so `let x = clone(&x);`
-                    // still records the outer `x` on the RHS!
-                    pending_let_shadow.push(word.to_owned());
+                    // Defer shadowing until after the initializer (`;` for `let x = rhs;`, or
+                    // `{` for `if let ... = rhs {`) so `let value = value.clone();` still captures
+                    // the outer `value` on the RHS!
+                    top_let.names.push(word.to_owned());
                 }
                 prev_sig = Some(b'w');
                 prev_was_double_colon = false;
                 prev_was_move = false;
+                prev_was_cond_kw = false;
                 continue;
             }
 
@@ -639,37 +765,174 @@ pub(super) fn collect_free_idents(expr: &str, shadowed: &[&str]) -> HashSet<Stri
                 && !is_struct_field
                 && word != "_"
                 && RUST_KEYWORDS.binary_search(&word).is_err()
-                && !local_shadow.contains(word)
+                && !is_shadowed(&shadow_scopes, word)
             {
-                out.insert(word.to_owned());
+                let access = scan_field_projection(expr, i);
+                out.push((word.to_owned(), access));
             }
 
             prev_sig = Some(b'w');
             prev_was_double_colon = false;
             prev_was_move = word == "move";
+            prev_was_cond_kw = matches!(word, "if" | "while");
             continue;
         }
-        // Reset `expect_let_ident` once the `=` or `;` after a `let <pat>` pattern is reached,
-        // and activate deferred shadowing at `;` (end of `let x = rhs;`) or `{` (`if let Some(x) = e {`).
-        if expect_let_ident && matches!(b, b'=' | b';') {
-            expect_let_ident = false;
+
+        // Delimiters, `=`, `:`, `;`
+        match b {
+            b':' if pending_lets
+                .last()
+                .is_some_and(|l| l.in_pattern && l.start_depth == delim_depth) =>
+            {
+                if let Some(top_let) = pending_lets.last_mut() {
+                    top_let.in_type = true;
+                }
+            }
+            b'=' if bytes.get(i + 1) != Some(&b'=')
+                && bytes.get(i + 1) != Some(&b'>')
+                && !matches!(prev_sig, Some(b'!' | b'<' | b'>')) =>
+            {
+                if let Some(top_let) = pending_lets.last_mut()
+                    && top_let.in_pattern
+                    && top_let.start_depth == delim_depth
+                {
+                    top_let.in_pattern = false;
+                    top_let.in_type = false;
+                }
+            }
+            b';' => {
+                while pending_lets
+                    .last()
+                    .is_some_and(|l| !l.is_cond && l.start_depth == delim_depth)
+                {
+                    if let Some(done_let) = pending_lets.pop()
+                        && let Some(scope) = shadow_scopes.last_mut()
+                    {
+                        scope.extend(done_let.names);
+                    }
+                }
+            }
+            b'(' | b'[' | b'{' => {
+                let mut new_scope = HashSet::new();
+                if b == b'{' {
+                    while pending_lets
+                        .last()
+                        .is_some_and(|l| l.is_cond && l.start_depth == delim_depth)
+                    {
+                        if let Some(done_let) = pending_lets.pop() {
+                            new_scope.extend(done_let.names);
+                        }
+                    }
+                    shadow_scopes.push(new_scope);
+                }
+                delim_depth += 1;
+                if expect_format_delim {
+                    format_macro_depths.push(delim_depth);
+                    expect_format_delim = false;
+                }
+            }
+            b')' | b']' | b'}' => {
+                if format_macro_depths
+                    .last()
+                    .is_some_and(|&d| d == delim_depth)
+                {
+                    format_macro_depths.pop();
+                }
+                delim_depth = delim_depth.saturating_sub(1);
+                if b == b'}' && shadow_scopes.len() > 1 {
+                    shadow_scopes.pop();
+                }
+                // Discard any unclosed `let` from an inner scope.
+                while pending_lets
+                    .last()
+                    .is_some_and(|l| l.start_depth > delim_depth)
+                {
+                    pending_lets.pop();
+                }
+            }
+            _ => {
+                expect_format_delim = false;
+            }
         }
-        if !pending_let_shadow.is_empty() && matches!(b, b';' | b'{') {
-            local_shadow.extend(pending_let_shadow.drain(..));
-        }
-        if b != b'(' {
-            last_ident_was_format_macro = false;
-        }
+
         prev_sig = Some(b);
         prev_was_double_colon = false;
         prev_was_move = false;
+        prev_was_cond_kw = false;
         i += 1;
     }
 
     out
 }
 
-fn scan_format_placeholders(fmt_lit: &str, shadowed: &HashSet<String>, out: &mut HashSet<String>) {
+/// Scans any immediately following dotted struct/tuple field chain (`.a`, `.inner.b`, `.0`)
+/// right after an identifier, stopping before a method call (`.foo(...)` or `.foo::<T>(...)`).
+///
+/// Returns `AccessKind::Whole` if the identifier is used directly or has a method called on it.
+fn scan_field_projection(expr: &str, mut i: usize) -> AccessKind {
+    let bytes = expr.as_bytes();
+    let mut fields: Vec<&str> = Vec::new();
+
+    loop {
+        let mut k = i;
+        while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+            k += 1;
+        }
+        // Must be a single `.` (not `..` range operator).
+        if bytes.get(k) != Some(&b'.') || bytes.get(k + 1) == Some(&b'.') {
+            break;
+        }
+        k += 1;
+        while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+            k += 1;
+        }
+        let seg_start = k;
+        if let Some(&first) = bytes.get(k) {
+            if first.is_ascii_alphabetic() || first == b'_' {
+                k += 1;
+                while k < bytes.len() && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'_') {
+                    k += 1;
+                }
+            } else if first.is_ascii_digit() {
+                k += 1;
+                while k < bytes.len() && bytes[k].is_ascii_digit() {
+                    k += 1;
+                }
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+        let seg = &expr[seg_start..k];
+        // Check if this segment is actually a method call `seg(` or `seg::<` or `.await`!
+        let mut after = k;
+        while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+            after += 1;
+        }
+        let is_method_call = bytes.get(after) == Some(&b'(')
+            || (bytes.get(after) == Some(&b':')
+                && bytes.get(after + 1) == Some(&b':')
+                && bytes.get(after + 2) == Some(&b'<'));
+        if seg == "await" || is_method_call {
+            break;
+        }
+        fields.push(seg);
+        i = k;
+    }
+
+    if fields.is_empty() {
+        AccessKind::Whole
+    } else {
+        AccessKind::Field(fields.join("."))
+    }
+}
+
+fn scan_format_placeholders(
+    fmt_lit: &str,
+    shadow_scopes: &[HashSet<String>],
+    out: &mut Vec<(String, AccessKind)>,
+) {
     let bytes = fmt_lit.as_bytes();
     let mut i = 0_usize;
     while i < bytes.len() {
@@ -687,16 +950,17 @@ fn scan_format_placeholders(fmt_lit: &str, shadowed: &HashSet<String>, out: &mut
             if !name.is_empty()
                 && is_valid_ident(name)
                 && matches!(bytes.get(i), Some(b'}' | b':'))
-                && !shadowed.contains(name)
+                && !is_shadowed(shadow_scopes, name)
             {
-                out.insert(name.to_owned());
+                out.push((name.to_owned(), AccessKind::Whole));
             }
         }
         i += 1;
     }
 }
 
-pub(super) fn skip_raw_string(bytes: &[u8], start: usize) -> Option<usize> {
+/// Scans a raw string literal `r"..."` or `r#"..."#`, returning `(inner_start, inner_end, end_after_closing)`.
+fn scan_raw_string_bounds(bytes: &[u8], start: usize) -> Option<(usize, usize, usize)> {
     let mut i = start + 1;
     let mut hashes = 0_usize;
     while i < bytes.len() && bytes[i] == b'#' {
@@ -707,6 +971,7 @@ pub(super) fn skip_raw_string(bytes: &[u8], start: usize) -> Option<usize> {
         return None;
     }
     i += 1;
+    let inner_start = i;
     while i < bytes.len() {
         if bytes[i] == b'"' {
             let mut ok = true;
@@ -717,12 +982,16 @@ pub(super) fn skip_raw_string(bytes: &[u8], start: usize) -> Option<usize> {
                 }
             }
             if ok {
-                return Some(i + 1 + hashes);
+                return Some((inner_start, i, i + 1 + hashes));
             }
         }
         i += 1;
     }
-    Some(bytes.len())
+    Some((inner_start, bytes.len(), bytes.len()))
+}
+
+pub(super) fn skip_raw_string(bytes: &[u8], start: usize) -> Option<usize> {
+    scan_raw_string_bounds(bytes, start).map(|(_, _, end)| end)
 }
 
 pub(super) fn skip_char_literal(bytes: &[u8], start: usize) -> Option<usize> {

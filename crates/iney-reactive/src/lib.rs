@@ -470,6 +470,16 @@ fn run_effect(effect_id: EffectId) {
     }
 }
 
+struct FlushGuard;
+
+impl Drop for FlushGuard {
+    fn drop(&mut self) {
+        STORE.with(|s| {
+            s.borrow_mut().flushing = false;
+        });
+    }
+}
+
 pub(crate) fn flush_dirty_effects() {
     let can_start = STORE.with(|s| {
         let mut store = s.borrow_mut();
@@ -484,6 +494,8 @@ pub(crate) fn flush_dirty_effects() {
         return;
     }
 
+    let _flush_guard = FlushGuard;
+
     loop {
         // O(1) pop of lowest-depth dirty effect (memos at depth 0/1 before side effects at depth 2)
         // so diamond dependencies settle glitch-free before user effects observe them.
@@ -493,10 +505,6 @@ pub(crate) fn flush_dirty_effects() {
         };
         run_effect(eff_id);
     }
-
-    STORE.with(|s| {
-        s.borrow_mut().flushing = false;
-    });
 }
 
 #[cfg(test)]
@@ -936,5 +944,34 @@ mod tests {
         assert_eq!(*seen.borrow(), vec![(2, 20)]);
         watched.set(3);
         assert_eq!(*seen.borrow(), vec![(2, 20), (3, 30)]);
+    }
+
+    #[test]
+    fn caught_panic_inside_effect_resets_flushing_via_raii() {
+        reset_runtime();
+        let sig = create_signal(0_i32);
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let obs_cb = Rc::clone(&observed);
+
+        create_effect(move || {
+            let v = sig.get();
+            assert!(v != 1, "simulated panic inside reactive effect");
+            obs_cb.borrow_mut().push(v);
+        });
+
+        assert_eq!(*observed.borrow(), vec![0]);
+
+        // Trigger a panic inside the effect and catch it.
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            sig.set(1);
+        }))
+        .is_err();
+        assert!(panicked);
+
+        // Subsequent signal writes MUST still flush dependent effects!
+        sig.set(2);
+        assert_eq!(*observed.borrow(), vec![0, 2]);
+        sig.set(3);
+        assert_eq!(*observed.borrow(), vec![0, 2, 3]);
     }
 }

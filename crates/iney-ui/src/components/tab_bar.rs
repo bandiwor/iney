@@ -6,7 +6,7 @@
 use std::rc::Rc;
 
 use iney_core::{Align, Justify, Role, View, col, row, scroll_x, stack, text};
-use iney_math::{Color, Edges};
+use iney_math::{Color, Edges, Point};
 use iney_platform::CursorShape;
 use iney_reactive::Signal;
 use iney_text::TextWrap;
@@ -23,6 +23,7 @@ pub struct TabItem {
     pub vector_icon: Option<Icon>,
     pub dirty: bool,
     pub closable: bool,
+    pub pinned: bool,
     pub badge: Option<String>,
 }
 
@@ -36,6 +37,7 @@ impl TabItem {
             vector_icon: None,
             dirty: false,
             closable: true,
+            pinned: false,
             badge: None,
         }
     }
@@ -65,6 +67,12 @@ impl TabItem {
     }
 
     #[must_use]
+    pub const fn with_pinned(mut self, pinned: bool) -> Self {
+        self.pinned = pinned;
+        self
+    }
+
+    #[must_use]
     pub fn with_badge(mut self, badge: Option<String>) -> Self {
         self.badge = badge;
         self
@@ -74,13 +82,15 @@ impl TabItem {
 /// Callback invoked when the user clicks the detach button on the active tab.
 pub type TabDetachHandler = Rc<dyn Fn(&str)>;
 
+/// Callback invoked when the user right-clicks a tab `(tab_id, cursor_pos)`.
+pub type TabContextHandler = Rc<dyn Fn(&str, Point)>;
+
 /// Dynamic reactive closable tab bar for multi-document editors and workspaces.
 ///
 /// - Rebuilds strictly when `tabs` changes (`View::bind_children`), while active-tab selection
 ///   and theme switches patch colors in `O(1)` without rebuilding child nodes!
-/// - Supports click to select, crisp vector close button, **middle-click** to close, and optional
-///   tab detachment into a floating OS window via `on_detach`.
-#[allow(clippy::too_many_lines)]
+/// - Supports click to select, crisp vector close button, **middle-click** to close, pinned tabs,
+///   and optional tab detachment into a floating OS window via `on_detach`.
 pub fn tab_bar(
     theme: Theme,
     tabs: Signal<Vec<TabItem>>,
@@ -88,6 +98,20 @@ pub fn tab_bar(
     on_select: impl Fn(&str) + 'static,
     on_close: impl Fn(&str) + 'static,
     on_detach: Option<TabDetachHandler>,
+) -> View {
+    tab_bar_with_context(theme, tabs, active_id, on_select, on_close, on_detach, None)
+}
+
+/// Dynamic reactive [`tab_bar`] variant supporting per-tab right-click context menus.
+#[allow(clippy::too_many_lines)]
+pub fn tab_bar_with_context(
+    theme: Theme,
+    tabs: Signal<Vec<TabItem>>,
+    active_id: Signal<Option<String>>,
+    on_select: impl Fn(&str) + 'static,
+    on_close: impl Fn(&str) + 'static,
+    on_detach: Option<TabDetachHandler>,
+    on_context_menu: Option<TabContextHandler>,
 ) -> View {
     let on_select: Rc<dyn Fn(&str)> = Rc::new(on_select);
     let on_close: Rc<dyn Fn(&str)> = Rc::new(on_close);
@@ -114,10 +138,14 @@ pub fn tab_bar(
                         let id_sel = item.id.clone();
                         let id_mid = item.id.clone();
                         let id_close = item.id.clone();
+                        let id_rc = item.id.clone();
+                        let id_pin = item.id.clone();
                         let select_cb = Rc::clone(&on_select);
                         let close_cb = Rc::clone(&on_close);
                         let close_mid_cb = Rc::clone(&on_close);
-                        let closable = item.closable;
+                        let ctx_cb = on_context_menu.clone();
+                        let pinned = item.pinned;
+                        let closable = item.closable && !pinned;
 
                         let mut inner = row().px(12.0).flex_grow(1.0).gap(7.0).align_center();
                         if let Some(vico) = item.vector_icon {
@@ -180,7 +208,20 @@ pub fn tab_bar(
                                     ),
                             );
                         }
-                        if closable {
+                        if pinned {
+                            inner = inner.child(
+                                row().w(16.0).h(16.0).align_center().justify_center().child(
+                                    icon_colored(Icon::Pin, 11.5, move || {
+                                        let t = theme.get();
+                                        if active_id.get().as_deref() == Some(id_pin.as_str()) {
+                                            t.accent
+                                        } else {
+                                            t.text_muted
+                                        }
+                                    }),
+                                ),
+                            );
+                        } else if closable {
                             inner = inner.child(
                                 row()
                                     .w(18.0)
@@ -255,6 +296,9 @@ pub fn tab_bar(
 
                         if closable {
                             tab = tab.on_middle_click(move || close_mid_cb(&id_mid));
+                        }
+                        if let Some(cb) = ctx_cb {
+                            tab = tab.on_right_click(move |pos| cb(&id_rc, pos));
                         }
                         tab
                     })

@@ -39,6 +39,7 @@ pub struct FileDialogState {
     pub sort_key: Signal<FileSortKey>,
     pub sort_order: Signal<SortOrder>,
     pub save_filename: Signal<String>,
+    pub save_focus: FocusHandle,
     pub new_folder_open: Signal<bool>,
     pub new_folder_name: Signal<String>,
     pub new_folder_focus: FocusHandle,
@@ -113,6 +114,7 @@ impl FileDialogState {
             sort_key: create_signal(FileSortKey::Name),
             sort_order: create_signal(SortOrder::Asc),
             save_filename: create_signal(cfg.default_file_name),
+            save_focus: FocusHandle::new(),
             new_folder_open: create_signal(false),
             new_folder_name: create_signal(String::new()),
             new_folder_focus: FocusHandle::new(),
@@ -325,6 +327,11 @@ impl FileDialogState {
             self.reload_current_dir_async();
         } else {
             self.reload_current_dir();
+        }
+        if mode.is_save() {
+            self.save_focus.focus();
+        } else {
+            self.list_focus.focus();
         }
     }
 

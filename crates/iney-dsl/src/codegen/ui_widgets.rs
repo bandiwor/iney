@@ -1045,10 +1045,19 @@ pub(super) fn emit_tab_bar(elem: &ElementNode, paths: &CratePaths) -> Result<Str
         } else {
             String::from("::core::option::Option::None")
         };
-    let base = format!(
-        "{}::tab_bar({theme_expr}, {tabs}, {active}, {on_select}, {on_close}, {on_detach})",
-        paths.ui
-    );
+    let on_context_menu =
+        extract_callback_prop(elem, "context_menu", "on_context_menu", &["_", "_"], paths)?;
+    let base = if let Some(ctx_cb) = on_context_menu {
+        format!(
+            "{}::tab_bar_with_context({theme_expr}, {tabs}, {active}, {on_select}, {on_close}, {on_detach}, ::core::option::Option::Some(::std::rc::Rc::new({ctx_cb})))",
+            paths.ui
+        )
+    } else {
+        format!(
+            "{}::tab_bar({theme_expr}, {tabs}, {active}, {on_select}, {on_close}, {on_detach})",
+            paths.ui
+        )
+    };
     emit_props_only(
         &base,
         elem,
@@ -1062,6 +1071,8 @@ pub(super) fn emit_tab_bar(elem: &ElementNode, paths: &CratePaths) -> Result<Str
             "on_close",
             "detach",
             "on_detach",
+            "context_menu",
+            "on_context_menu",
         ],
         paths,
     )
@@ -1101,11 +1112,25 @@ pub(super) fn emit_tree_view(
     } else {
         String::from("::core::option::Option::None")
     };
-    let fn_name = if flat { "tree_view_flat" } else { "tree_view" };
-    let base = format!(
-        "{}::{fn_name}({theme_expr}, {roots}, {state}, {on_activate}, {on_drop})",
-        paths.ui
-    );
+    let on_context_menu =
+        extract_callback_prop(elem, "context_menu", "on_context_menu", &["_", "_"], paths)?;
+    let base = if let Some(ctx_cb) = on_context_menu {
+        let fn_name = if flat {
+            "tree_view_flat_with_context"
+        } else {
+            "tree_view_with_context"
+        };
+        format!(
+            "{}::{fn_name}({theme_expr}, {roots}, {state}, {on_activate}, {on_drop}, ::core::option::Option::Some(::std::rc::Rc::new({ctx_cb})))",
+            paths.ui
+        )
+    } else {
+        let fn_name = if flat { "tree_view_flat" } else { "tree_view" };
+        format!(
+            "{}::{fn_name}({theme_expr}, {roots}, {state}, {on_activate}, {on_drop})",
+            paths.ui
+        )
+    };
     emit_props_only(
         &base,
         elem,
@@ -1116,6 +1141,8 @@ pub(super) fn emit_tree_view(
             "activate",
             "on_activate",
             "on_drop",
+            "context_menu",
+            "on_context_menu",
         ],
         paths,
     )
@@ -1156,6 +1183,13 @@ pub(super) fn emit_code_editor(elem: &ElementNode, paths: &CratePaths) -> Result
             "auto_close_signal: ::core::option::Option::Some({s}), "
         );
     }
+    if let Some(p) = find_prop(elem, "tab_spaces") {
+        let s = emit_prop_static_expr(p, paths)?;
+        let _ = write!(
+            cfg_fields,
+            "tab_spaces_signal: ::core::option::Option::Some({s}), "
+        );
+    }
     let cfg = if let Some(p) = find_prop(elem, "config") {
         emit_prop_static_expr(p, paths)?
     } else {
@@ -1164,7 +1198,16 @@ pub(super) fn emit_code_editor(elem: &ElementNode, paths: &CratePaths) -> Result
             ui = paths.ui
         )
     };
-    let base = format!("{}::code_editor({theme_expr}, {state}, {cfg})", paths.ui);
+    let on_context_menu =
+        extract_callback_prop(elem, "context_menu", "on_context_menu", &["_"], paths)?;
+    let base = if let Some(ctx_cb) = on_context_menu {
+        format!(
+            "{}::code_editor_with_context({theme_expr}, {state}, {cfg}, ::core::option::Option::Some(::std::rc::Rc::new({ctx_cb})))",
+            paths.ui
+        )
+    } else {
+        format!("{}::code_editor({theme_expr}, {state}, {cfg})", paths.ui)
+    };
     emit_props_only(
         &base,
         elem,
@@ -1175,6 +1218,9 @@ pub(super) fn emit_code_editor(elem: &ElementNode, paths: &CratePaths) -> Result
             "minimap",
             "font_size",
             "auto_close",
+            "tab_spaces",
+            "context_menu",
+            "on_context_menu",
         ],
         paths,
     )
@@ -1385,6 +1431,26 @@ pub(super) fn emit_file_dialog(elem: &ElementNode, paths: &CratePaths) -> Result
         &["theme", "config", "open", "result", "on_result"],
         paths,
     )
+}
+
+pub(super) fn emit_context_menu(
+    elem: &ElementNode,
+    paths: &CratePaths,
+) -> Result<String, DslError> {
+    let theme_expr = extract_theme_expr(elem, paths)?;
+    let state = if let Some(a) = elem.pos_args.first() {
+        emit_arg_static(a, elem.span, paths)?
+    } else if let Some(p) = find_prop(elem, "state") {
+        emit_prop_static_expr(p, paths)?
+    } else {
+        return Err(DslError::new(
+            elem.span.line,
+            elem.span.col,
+            "`context_menu` requires `state = <ContextMenuState>`",
+        ));
+    };
+    let base = format!("{}::context_menu({theme_expr}, {state})", paths.ui);
+    emit_props_only(&base, elem, &["theme", "state"], paths)
 }
 
 #[allow(dead_code)]

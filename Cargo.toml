@@ -5,6 +5,7 @@ members = [
     "crates/iney-reactive",
     "crates/iney-i18n",
     "crates/iney-storage",
+    "crates/iney-db",
     "crates/iney-router",
     "crates/iney-runtime",
     "crates/iney-platform",
@@ -59,6 +60,7 @@ iney-math = { path = "crates/iney-math" }
 iney-reactive = { path = "crates/iney-reactive" }
 iney-i18n = { path = "crates/iney-i18n" }
 iney-storage = { path = "crates/iney-storage" }
+iney-db = { path = "crates/iney-db" }
 iney-router = { path = "crates/iney-router" }
 iney-runtime = { path = "crates/iney-runtime" }
 iney-platform = { path = "crates/iney-platform" }
@@ -81,6 +83,7 @@ png = "0.18"
 symphonia = { version = "0.6", default-features = false, features = ["opt-simd", "aac", "flac", "mp3", "ogg", "isomp4", "mkv", "pcm", "vorbis", "wav"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 webpki-roots = "1.0"
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "cache", "backup", "functions"] }
 
 [profile.dev]
 opt-level = 0

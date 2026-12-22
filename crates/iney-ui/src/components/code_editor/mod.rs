@@ -241,12 +241,26 @@ fn build_line_row(
     line_row.child(code_cell)
 }
 
+/// Callback invoked when the user right-clicks inside the code editor viewport.
+pub type CodeEditorContextHandler = Rc<dyn Fn(Point)>;
+
 /// Interactive IDE code editor widget with virtualized syntax-highlighted lines, multi-cursor
 /// carets, multi-line mouse-drag selection, inline diagnostic underlines, gutter line numbers,
 /// and a GPU `Canvas` minimap.
 pub fn code_editor(theme: Theme, state: &CodeEditorState, config: CodeEditorConfig) -> View {
+    code_editor_with_context(theme, state, config, None)
+}
+
+/// Interactive IDE [`code_editor`] variant with a right-click context menu handler that preserves
+/// active selections while focusing the editor.
+pub fn code_editor_with_context(
+    theme: Theme,
+    state: &CodeEditorState,
+    config: CodeEditorConfig,
+    on_context_menu: Option<CodeEditorContextHandler>,
+) -> View {
     let state = state.clone();
-    scoped_view(move |_| code_editor_inner(theme, &state, config))
+    scoped_view(move |_| code_editor_inner(theme, &state, config, on_context_menu))
 }
 
 /// Applies `Ctrl+Wheel` zoom to `font_size_sig` (scroll up = zoom in, scroll down = zoom out).
@@ -311,7 +325,12 @@ fn metrics_for_font(font_sz: f32, config: CodeEditorConfig) -> LineMetrics {
     }
 }
 
-fn code_editor_inner(theme: Theme, state: &CodeEditorState, config: CodeEditorConfig) -> View {
+fn code_editor_inner(
+    theme: Theme,
+    state: &CodeEditorState,
+    config: CodeEditorConfig,
+    on_context_menu: Option<CodeEditorContextHandler>,
+) -> View {
     let font_size_sig = if let Some(shared) = config.font_size_signal {
         shared
     } else {
@@ -650,7 +669,7 @@ fn code_editor_inner(theme: Theme, state: &CodeEditorState, config: CodeEditorCo
 
     // Stable viewport stack owns pointer-down & drag-move capture so refreshing VirtualList rows
     // never drops drag capture — enabling seamless multi-line, word, and gutter-line drag selection!
-    let editor_viewport = stack()
+    let mut editor_viewport = stack()
         .flex_grow(1.0)
         .min_w(0.0)
         .h_full()
@@ -784,6 +803,14 @@ fn code_editor_inner(theme: Theme, state: &CodeEditorState, config: CodeEditorCo
         .child(underlay_canvas)
         .child(lines_view)
         .child(caret_canvas);
+
+    if let Some(ctx_cb) = on_context_menu {
+        let st_rc = state.clone();
+        editor_viewport = editor_viewport.on_right_click(move |pos| {
+            st_rc.focus.focus();
+            ctx_cb(pos);
+        });
+    }
 
     let minimap_view =
         minimap::build_minimap(theme, state, show_minimap_sig, line_h_sig, font_size_sig);

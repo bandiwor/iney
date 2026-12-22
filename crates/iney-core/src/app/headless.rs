@@ -18,8 +18,8 @@ use iney_runtime::{
 use iney_text::TextEngine;
 
 use super::{
-    AppScopeGuard, PerfTelemetry, WindowManager, WindowManagerCmd, WindowOpenRequest,
-    current_rss_mb,
+    AppScopeGuard, DEFAULT_UI_SCALE, MAX_UI_SCALE, MIN_UI_SCALE, PerfTelemetry, WindowManager,
+    WindowManagerCmd, WindowOpenRequest, current_rss_mb,
 };
 use crate::builder::View;
 use crate::scene::Scene;
@@ -32,6 +32,28 @@ struct HeadlessWindow {
     scope: Option<ScopeId>,
     renderer: CpuRenderer,
     clear_color: Color,
+    base_phys_size: Size,
+    base_scale_factor: f32,
+}
+
+#[inline]
+fn clamp_ui_scale(scale: f32) -> f32 {
+    if scale.is_finite() {
+        scale.clamp(MIN_UI_SCALE, MAX_UI_SCALE)
+    } else {
+        DEFAULT_UI_SCALE
+    }
+}
+
+#[inline]
+fn apply_headless_ui_scale(win: &mut HeadlessWindow, ui_scale: f32) {
+    let eff_scale = (win.base_scale_factor * ui_scale).max(0.5);
+    let eff_logical = Size::new(
+        (win.base_phys_size.width / eff_scale).max(1.0),
+        (win.base_phys_size.height / eff_scale).max(1.0),
+    );
+    win.scene.set_viewport(eff_logical, eff_scale);
+    win.renderer.resize(win.base_phys_size, eff_scale);
 }
 
 /// Deterministic multi-window headless application host powered by `CpuRenderer` for fast
@@ -49,6 +71,8 @@ pub struct HeadlessApp {
     telemetry: Signal<PerfTelemetry>,
     root_scope: ScopeId,
     window_manager: WindowManager,
+    ui_scale: f32,
+    clipboard: Option<String>,
 }
 
 impl std::fmt::Debug for HeadlessApp {
@@ -89,13 +113,13 @@ impl HeadlessApp {
             (height as f32) / scale_factor,
         );
         let primary_id = WindowId(NonZeroU32::MIN);
-        let window_manager = WindowManager::new(primary_id);
         let mut scene = Scene::new(logical, scale_factor);
 
         let (root_scope, ()) = create_scope(|_| {});
         let scope_guard = AppScopeGuard::new(root_scope);
         scene.set_event_scope(root_scope);
-        let telemetry = with_scope(root_scope, || {
+        let (window_manager, telemetry) = with_scope(root_scope, || {
+            let window_manager = WindowManager::new(primary_id);
             provide_context(window_manager.clone());
             let telemetry = create_signal(PerfTelemetry {
                 backend: "CPU Headless",
@@ -104,21 +128,27 @@ impl HeadlessApp {
             let view = build(telemetry, &scene);
             let root = view.mount(&mut scene);
             scene.set_root(root);
-            telemetry
+            (window_manager, telemetry)
         });
 
         let config = WindowConfig {
             size: logical,
             ..WindowConfig::default()
         };
-        let primary = HeadlessWindow {
+        let ui_scale = clamp_ui_scale(window_manager.ui_scale().get_untracked());
+        let mut primary = HeadlessWindow {
             id: primary_id,
             config,
             scene,
             scope: None,
             renderer: CpuRenderer::new(width, height, scale_factor),
             clear_color,
+            base_phys_size: Size::new(width as f32, height as f32),
+            base_scale_factor: scale_factor,
         };
+        if (ui_scale - DEFAULT_UI_SCALE).abs() > 1e-4 {
+            apply_headless_ui_scale(&mut primary, ui_scale);
+        }
 
         Self {
             primary_id,
@@ -129,6 +159,8 @@ impl HeadlessApp {
             telemetry,
             root_scope: scope_guard.into_scope(),
             window_manager,
+            ui_scale,
+            clipboard: None,
         }
     }
 
@@ -153,12 +185,12 @@ impl HeadlessApp {
             (height as f32) / scale_factor,
         );
         let primary_id = WindowId(NonZeroU32::MIN);
-        let window_manager = WindowManager::new(primary_id);
         let mut scene = Scene::new(logical, scale_factor);
 
         let (root_scope, ()) = create_scope(|_| {});
         let root_guard = AppScopeGuard::new(root_scope);
-        let (telemetry, state, primary_scope) = with_scope(root_scope, || {
+        let (window_manager, telemetry, state, primary_scope) = with_scope(root_scope, || {
+            let window_manager = WindowManager::new(primary_id);
             provide_context(window_manager.clone());
             let telemetry = create_signal(PerfTelemetry {
                 backend: "CPU Headless",
@@ -166,7 +198,7 @@ impl HeadlessApp {
             });
             let state = setup_root(primary_id, telemetry, &scene);
             let (primary_scope, ()) = create_scope(|_| {});
-            (telemetry, state, primary_scope)
+            (window_manager, telemetry, state, primary_scope)
         });
         let primary_guard = AppScopeGuard::new(primary_scope);
         scene.set_event_scope(primary_scope);
@@ -180,14 +212,20 @@ impl HeadlessApp {
             size: logical,
             ..WindowConfig::default()
         };
-        let primary = HeadlessWindow {
+        let ui_scale = clamp_ui_scale(window_manager.ui_scale().get_untracked());
+        let mut primary = HeadlessWindow {
             id: primary_id,
             config,
             scene,
             scope: Some(primary_guard.into_scope()),
             renderer: CpuRenderer::new(width, height, scale_factor),
             clear_color,
+            base_phys_size: Size::new(width as f32, height as f32),
+            base_scale_factor: scale_factor,
         };
+        if (ui_scale - DEFAULT_UI_SCALE).abs() > 1e-4 {
+            apply_headless_ui_scale(&mut primary, ui_scale);
+        }
 
         Self {
             primary_id,
@@ -198,6 +236,8 @@ impl HeadlessApp {
             telemetry,
             root_scope: root_guard.into_scope(),
             window_manager,
+            ui_scale,
+            clipboard: None,
         }
     }
 
@@ -273,13 +313,18 @@ impl HeadlessApp {
         self.next_window_id = raw.wrapping_add(1).max(2);
         let id = WindowId(NonZeroU32::new(raw).expect("non-zero window id"));
 
-        let scale = self.primary().scene.scale_factor();
+        let base_scale = self.primary().base_scale_factor;
+        let eff_scale = (base_scale * self.ui_scale).max(0.5);
         let prefs = self.primary().scene.preferences();
-        let logical = req.config.size;
-        let phys_w = (logical.width * scale).round().max(1.0) as u32;
-        let phys_h = (logical.height * scale).round().max(1.0) as u32;
+        let os_logical = req.config.size;
+        let phys_w = (os_logical.width * base_scale).round().max(1.0) as u32;
+        let phys_h = (os_logical.height * base_scale).round().max(1.0) as u32;
+        let eff_logical = Size::new(
+            (phys_w as f32 / eff_scale).max(1.0),
+            (phys_h as f32 / eff_scale).max(1.0),
+        );
 
-        let mut scene = Scene::new(logical, scale);
+        let mut scene = Scene::new(eff_logical, eff_scale);
         scene.set_preferences(prefs);
 
         let (child_scope, ()) = with_scope(self.root_scope, || create_scope(|_| {}));
@@ -298,8 +343,10 @@ impl HeadlessApp {
             config: req.config,
             scene,
             scope: Some(child_guard.into_scope()),
-            renderer: CpuRenderer::new(phys_w, phys_h, scale),
+            renderer: CpuRenderer::new(phys_w, phys_h, eff_scale),
             clear_color: req.clear_color,
+            base_phys_size: Size::new(phys_w as f32, phys_h as f32),
+            base_scale_factor: base_scale,
         });
         id
     }
@@ -354,9 +401,48 @@ impl HeadlessApp {
                         w.config.title = title;
                     }
                 }
+                WindowManagerCmd::SetUiScale(scale) => {
+                    let next = clamp_ui_scale(scale);
+                    if (next - self.ui_scale).abs() > 1e-4 {
+                        self.ui_scale = next;
+                        for w in &mut self.windows {
+                            apply_headless_ui_scale(w, self.ui_scale);
+                        }
+                    }
+                }
+                WindowManagerCmd::SetClipboard(text) => {
+                    self.clipboard = Some(text);
+                }
+                WindowManagerCmd::RequestPaste(win_id) => {
+                    if let Some(text) = self.clipboard.clone()
+                        && let Some(w) = self.windows.iter_mut().find(|w| w.id == win_id)
+                    {
+                        let target = w.scene.focused_node();
+                        let _ = w.scene.handle_paste_text(target, &text);
+                    }
+                }
+            }
+        }
+        let sig_scale = clamp_ui_scale(self.window_manager.ui_scale().get_untracked());
+        if (sig_scale - self.ui_scale).abs() > 1e-4 {
+            self.ui_scale = sig_scale;
+            for w in &mut self.windows {
+                apply_headless_ui_scale(w, self.ui_scale);
             }
         }
         processed
+    }
+
+    /// Returns the simulated OS clipboard text written via `WindowManager::set_clipboard_text` or
+    /// keyboard copy commands.
+    #[must_use]
+    pub fn clipboard_text(&self) -> Option<&str> {
+        self.clipboard.as_deref()
+    }
+
+    /// Seeds the simulated OS clipboard text for headless paste testing.
+    pub fn set_clipboard_text(&mut self, text: impl Into<String>) {
+        self.clipboard = Some(text.into());
     }
 
     pub fn scene(&self) -> &Scene {
@@ -546,7 +632,9 @@ impl HeadlessApp {
     }
 
     pub fn take_clipboard_write(&mut self) -> Option<String> {
-        self.scene_mut().take_clipboard_write()
+        self.scene_mut()
+            .take_clipboard_write()
+            .or_else(|| self.clipboard.take())
     }
 
     pub fn right_click(&mut self, pos: Point) {
