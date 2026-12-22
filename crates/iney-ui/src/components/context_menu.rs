@@ -26,6 +26,7 @@ use iney_runtime::{CancelHandle, sleep, spawn_local};
 use iney_text::TextWrap;
 
 use crate::icons::{Icon, icon_colored};
+use crate::skin::SurfaceRole;
 use crate::theme::Theme;
 
 /// Declarative entry inside a [`context_menu`] (or nested submenu).
@@ -345,7 +346,6 @@ pub fn context_menu(theme: Theme, state: ContextMenuState) -> View {
             .rounded(10.0)
             .role(Role::Menu)
             .aria_label("Context menu")
-            .bind_bg(move || theme.get().surface_elevated)
             .bind_style_from(
                 move || {
                     let t = theme.get();
@@ -364,12 +364,25 @@ pub fn context_menu(theme: Theme, state: ContextMenuState) -> View {
                             offset: Point::new(0.0, 8.0),
                         }
                     };
-                    (if t.high_contrast { 1.5 } else { 1.0 }, t.border, shadow)
+                    (
+                        theme.surface_recipe(SurfaceRole::Menu),
+                        t.surface_elevated,
+                        if t.high_contrast { 1.5 } else { 1.0 },
+                        t.border,
+                        shadow,
+                    )
                 },
-                |(w, border_col, shadow), s| {
-                    s.border_width = w;
-                    s.border_color = border_col;
-                    s.set_shadow(Some(shadow));
+                |(recipe, bg, w, border_col, shadow), s| {
+                    if let Some(r) = recipe {
+                        r.apply_to_style(s, bg, (w, border_col), Some(10.0), Some(shadow));
+                    } else {
+                        s.set_bg_color(bg);
+                        s.set_backdrop_blur(None);
+                        s.border_width = w;
+                        s.border_color = border_col;
+                        s.corners = iney_math::Corners::all(10.0);
+                        s.set_shadow(Some(shadow));
+                    }
                 },
             )
             .child(body)
@@ -933,7 +946,6 @@ fn build_menu_level_content(
                     .p(5.0)
                     .rounded(10.0)
                     .role(Role::Menu)
-                    .bind_bg(move || theme.get().surface_elevated)
                     .bind_style_from(
                         move || {
                             let t = theme.get();
@@ -952,12 +964,25 @@ fn build_menu_level_content(
                                     offset: Point::new(0.0, 8.0),
                                 }
                             };
-                            (if t.high_contrast { 1.5 } else { 1.0 }, t.border, shadow)
+                            (
+                                theme.surface_recipe(SurfaceRole::Menu),
+                                t.surface_elevated,
+                                if t.high_contrast { 1.5 } else { 1.0 },
+                                t.border,
+                                shadow,
+                            )
                         },
-                        |(w, border_col, shadow), s| {
-                            s.border_width = w;
-                            s.border_color = border_col;
-                            s.set_shadow(Some(shadow));
+                        |(recipe, bg, w, border_col, shadow), s| {
+                            if let Some(r) = recipe {
+                                r.apply_to_style(s, bg, (w, border_col), Some(10.0), Some(shadow));
+                            } else {
+                                s.set_bg_color(bg);
+                                s.set_backdrop_blur(None);
+                                s.border_width = w;
+                                s.border_color = border_col;
+                                s.corners = iney_math::Corners::all(10.0);
+                                s.set_shadow(Some(shadow));
+                            }
                         },
                     )
                     .child(sub_content);

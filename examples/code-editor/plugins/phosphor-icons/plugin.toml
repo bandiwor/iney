@@ -1,0 +1,10 @@
+[plugin]
+id = "phosphor-icons"
+name = "Geometric Sharp Icons"
+version = "1.0.0"
+author = "Iney Design"
+description = "Bold geometric SVG vector icon pack overriding Explorer folders, toolbar chrome, and programming language file icons (Rust, .iney, JSON, TOML, C, Python)."
+category = "icons"
+icon = "Image"
+icons = "icons.toml"
+default_enabled = false

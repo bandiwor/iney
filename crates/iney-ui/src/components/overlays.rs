@@ -16,6 +16,7 @@ use iney_runtime::{CancelHandle, sleep, spawn_local};
 use iney_text::TextWrap;
 
 use crate::components::buttons::{ButtonSize, ButtonVariant, build_loading_button, button};
+use crate::skin::{SurfaceRole, bind_skin_surface};
 use crate::theme::{Theme, ThemeTokens};
 
 pub fn dialog(
@@ -30,7 +31,7 @@ pub fn dialog(
         move || open.get(),
         move || theme.get().reduced_motion,
     );
-    modal_dialog(true, theme.get_untracked().scrim)
+    let modal = modal_dialog(true, theme.get_untracked().scrim)
         .visible_when(move || open.get())
         .bind_modal_scrim(move || {
             let scrim = theme.get().scrim;
@@ -51,19 +52,32 @@ pub fn dialog(
         .max_w(520.0)
         .p(22.0)
         .gap(14.0)
-        .rounded(16.0)
-        .shadow(26.0, 10.0, Color::BLACK.with_alpha(0.42))
-        .bind_bg(move || theme.get().surface_elevated)
-        .bind_border(1.0, move || theme.get().border)
-        .child(
-            text(title)
-                .font_size(18.0)
-                .font_weight(700)
-                .text_wrap(TextWrap::Balance)
-                .bind_text_color(move || theme.get().text),
-        )
-        .child(scroll_y().w_full().flex_grow(1.0).min_h(0.0).child(body))
-        .child(footer)
+        .rounded(16.0);
+    bind_skin_surface(
+        modal,
+        theme,
+        SurfaceRole::Modal,
+        |t| t.surface_elevated,
+        |t| (1.0, t.border),
+        Some(16.0),
+        |_| {
+            Some(ShadowStyle {
+                color: Color::BLACK.with_alpha(0.42),
+                blur_radius: 26.0,
+                spread: 0.0,
+                offset: Point::new(0.0, 10.0),
+            })
+        },
+    )
+    .child(
+        text(title)
+            .font_size(18.0)
+            .font_weight(700)
+            .text_wrap(TextWrap::Balance)
+            .bind_text_color(move || theme.get().text),
+    )
+    .child(scroll_y().w_full().flex_grow(1.0).min_h(0.0).child(body))
+    .child(footer)
 }
 
 /// Top-layer modal confirmation dialog whose confirm action runs asynchronously.

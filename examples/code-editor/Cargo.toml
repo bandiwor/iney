@@ -10,4 +10,4 @@ publish = false
 workspace = true
 
 [dependencies]
-iney = { workspace = true, features = ["db"] }
+iney = { workspace = true, features = ["db", "plugins"] }

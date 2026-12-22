@@ -1,0 +1,124 @@
+[skin]
+id = "liquid-glass"
+name = "Liquid Glass UI"
+description = "Frosted translucent surfaces with Dual-Kawase GPU backdrop blur and luminous specular borders."
+
+[tokens.dark]
+bg = "rgba(13, 18, 30, 1.0)"
+surface = "rgba(26, 35, 56, 0.78)"
+surface_elevated = "rgba(38, 50, 76, 0.80)"
+surface_hover = "rgba(58, 76, 112, 0.72)"
+surface_active = "rgba(46, 62, 94, 0.86)"
+border = "rgba(216, 234, 255, 0.30)"
+border_subtle = "rgba(210, 230, 255, 0.16)"
+accent = "rgba(104, 190, 255, 1.0)"
+accent_hover = "rgba(136, 210, 255, 1.0)"
+radius_sm = 9.0
+radius_md = 12.0
+radius_lg = 16.0
+
+[tokens.light]
+bg = "rgba(235, 243, 252, 1.0)"
+surface = "rgba(248, 251, 255, 0.74)"
+surface_elevated = "rgba(255, 255, 255, 0.84)"
+surface_hover = "rgba(222, 236, 252, 0.74)"
+surface_active = "rgba(206, 224, 248, 0.86)"
+border = "rgba(255, 255, 255, 0.85)"
+border_subtle = "rgba(68, 96, 148, 0.18)"
+radius_sm = 9.0
+radius_md = 12.0
+radius_lg = 16.0
+
+[surfaces.dark.panel]
+bg = "rgba(25, 34, 54, 0.72)"
+gradient_top = "rgba(48, 64, 98, 0.74)"
+gradient_bottom = "rgba(20, 28, 46, 0.76)"
+backdrop_blur = 18.0
+backdrop_tint = "rgba(26, 38, 62, 0.34)"
+border_width = 1.0
+border_color = "rgba(218, 236, 255, 0.22)"
+
+[surfaces.dark.modal]
+bg = "rgba(28, 40, 64, 0.76)"
+gradient_top = "rgba(58, 78, 118, 0.80)"
+gradient_bottom = "rgba(22, 32, 54, 0.84)"
+backdrop_blur = 28.0
+backdrop_tint = "rgba(30, 44, 74, 0.42)"
+border_width = 1.25
+border_color = "rgba(224, 242, 255, 0.36)"
+radius = 18.0
+shadow_blur = 36.0
+shadow_offset_y = 14.0
+shadow_color = "rgba(0, 4, 18, 0.58)"
+
+[surfaces.dark.menu]
+bg = "rgba(32, 44, 70, 0.80)"
+gradient_top = "rgba(62, 82, 122, 0.84)"
+gradient_bottom = "rgba(24, 35, 58, 0.86)"
+backdrop_blur = 24.0
+backdrop_tint = "rgba(32, 46, 76, 0.44)"
+border_width = 1.15
+border_color = "rgba(224, 242, 255, 0.34)"
+radius = 14.0
+shadow_blur = 26.0
+shadow_offset_y = 10.0
+shadow_color = "rgba(0, 4, 18, 0.54)"
+
+[surfaces.dark.button_primary]
+bg = "rgba(92, 174, 255, 0.92)"
+hover_bg = "rgba(122, 198, 255, 0.96)"
+active_bg = "rgba(70, 148, 236, 0.96)"
+gradient_top = "rgba(142, 212, 255, 0.96)"
+gradient_bottom = "rgba(72, 150, 246, 0.94)"
+backdrop_blur = 10.0
+backdrop_tint = "rgba(92, 174, 255, 0.28)"
+border_width = 1.0
+border_color = "rgba(235, 250, 255, 0.58)"
+radius = 12.0
+shadow_blur = 14.0
+shadow_offset_y = 4.0
+shadow_color = "rgba(40, 120, 245, 0.36)"
+
+[surfaces.dark.button_secondary]
+bg = "rgba(52, 68, 102, 0.66)"
+hover_bg = "rgba(74, 94, 134, 0.78)"
+active_bg = "rgba(42, 56, 86, 0.84)"
+gradient_top = "rgba(74, 96, 136, 0.70)"
+gradient_bottom = "rgba(38, 52, 82, 0.68)"
+backdrop_blur = 14.0
+backdrop_tint = "rgba(48, 64, 98, 0.32)"
+border_width = 1.0
+border_color = "rgba(224, 242, 255, 0.30)"
+radius = 12.0
+
+[surfaces.dark.badge]
+backdrop_blur = 8.0
+border_width = 1.0
+border_color = "rgba(224, 242, 255, 0.30)"
+radius = 999.0
+
+[surfaces.light.modal]
+bg = "rgba(248, 252, 255, 0.74)"
+gradient_top = "rgba(255, 255, 255, 0.88)"
+gradient_bottom = "rgba(232, 242, 255, 0.78)"
+backdrop_blur = 28.0
+backdrop_tint = "rgba(255, 255, 255, 0.45)"
+border_width = 1.25
+border_color = "rgba(255, 255, 255, 0.88)"
+radius = 18.0
+shadow_blur = 32.0
+shadow_offset_y = 12.0
+shadow_color = "rgba(24, 46, 88, 0.18)"
+
+[surfaces.light.menu]
+bg = "rgba(250, 253, 255, 0.78)"
+gradient_top = "rgba(255, 255, 255, 0.90)"
+gradient_bottom = "rgba(236, 245, 255, 0.82)"
+backdrop_blur = 24.0
+backdrop_tint = "rgba(255, 255, 255, 0.48)"
+border_width = 1.1
+border_color = "rgba(255, 255, 255, 0.88)"
+radius = 14.0
+shadow_blur = 22.0
+shadow_offset_y = 8.0
+shadow_color = "rgba(24, 46, 88, 0.16)"

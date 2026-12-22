@@ -727,19 +727,21 @@ impl CodeEditorState {
                 target.set(DEFAULT_EDITOR_FONT_SIZE);
                 true
             }
-            Key::Character('a' | 'A') if mods.ctrl && !mods.alt => {
+            Key::Character('a' | 'A') if mods.ctrl && !mods.alt && !mods.shift => {
                 self.doc.borrow_mut().select_all();
                 self.sync_cursor_only(false);
                 true
             }
-            Key::Character('c' | 'C') if mods.ctrl && !mods.alt => {
+            Key::Character('c' | 'C') if mods.ctrl && !mods.alt && !mods.shift => {
                 let selected = self.doc.borrow().selected_text();
                 if !selected.is_empty() {
                     kctx.set_clipboard(selected);
                 }
                 true
             }
-            Key::Character('x' | 'X') if mods.ctrl && !mods.alt && !cfg.read_only => {
+            Key::Character('x' | 'X')
+                if mods.ctrl && !mods.alt && !mods.shift && !cfg.read_only =>
+            {
                 let cut = self.doc.borrow_mut().cut_selected();
                 if !cut.is_empty() {
                     kctx.set_clipboard(cut);
@@ -747,7 +749,9 @@ impl CodeEditorState {
                 }
                 true
             }
-            Key::Character('v' | 'V') if mods.ctrl && !mods.alt && !cfg.read_only => {
+            Key::Character('v' | 'V')
+                if mods.ctrl && !mods.alt && !mods.shift && !cfg.read_only =>
+            {
                 if let Some(clip) = ev.clipboard_in
                     && !clip.is_empty()
                 {

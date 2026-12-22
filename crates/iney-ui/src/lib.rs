@@ -7,7 +7,9 @@
 pub mod chrome;
 pub mod components;
 pub mod icons;
+pub mod skin;
 pub mod theme;
+pub mod widgets;
 
 #[cfg(test)]
 mod tests;
@@ -37,5 +39,10 @@ pub use components::{
     tree_view_with_context, with_hover_card, with_tooltip, with_tooltip_config,
     with_tooltip_reactive, with_tooltip_shortcut,
 };
-pub use icons::{Icon, icon, icon_colored, icon_muted, icon_reactive};
+pub use icons::{
+    Icon, IconRegistry, SvgCmd, SvgIcon, SvgLayer, icon, icon_by_name, icon_colored, icon_for_file,
+    icon_muted, icon_reactive, paint_svg_icon, parse_svg_path,
+};
+pub use skin::{SurfaceRecipe, SurfaceRole, ThemeTokenOverrides, UiSkin, bind_skin_surface};
 pub use theme::{Theme, ThemeMode, ThemeTokens};
+pub use widgets::{WidgetOverrideFn, WidgetRegistry, WidgetSlotProps};

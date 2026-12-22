@@ -2,6 +2,7 @@
 
 mod bottom_panel;
 mod editor_pane;
+mod extensions;
 mod file_prompts;
 mod settings;
 mod sidebar;
@@ -21,6 +22,7 @@ pub fn build_ide_workspace(ctx: &AppContext) -> View {
     let theme = ctx.theme();
     let ws = use_context::<Workspace>();
 
+    let plugin_activity_btns = build_plugin_activity_buttons(theme, &ws);
     let activity_bar = include_ui!("../../ui/activity_bar.iney");
     let sidebar = sidebar::build_sidebar(&ws, ctx);
     let editor_and_bottom = editor_pane::build_center_stack(theme, &ws, ctx);
@@ -35,6 +37,7 @@ pub fn build_ide_workspace(ctx: &AppContext) -> View {
     create_effect(move || {
         let _ = ws_cmds.tabs_revision.get();
         let _ = ws_cmds.active_id.get();
+        let _ = ws_cmds.ext_plugins.revision.get();
         if let Some(ref i18n) = i18n_watch {
             let _ = i18n.locale();
         }
@@ -75,4 +78,96 @@ pub fn build_ide_workspace(ctx: &AppContext) -> View {
             @view file_prompt_modal
             context_menu(state = ws.context_menu)
     }
+}
+
+fn build_plugin_activity_buttons(theme: Theme, ws: &Workspace) -> View {
+    let ws_dep = ws.clone();
+    let ws_render = ws.clone();
+    dynamic_view(
+        move || ws_dep.ext_plugins.active_sidebar_panels(),
+        move |panels| {
+            let mut rail = col().gap(4.0).align_center();
+            for (plugin_id, panel) in panels {
+                let ws_click = ws_render.clone();
+                let ws_active = ws_render.clone();
+                let pid_click = plugin_id.clone();
+                let pan_click = panel.id.clone();
+                let pid_act = plugin_id.clone();
+                let pan_act = panel.id.clone();
+                let is_active = std::rc::Rc::new(move || {
+                    ws_active.sidebar_open.get()
+                        && ws_active.sidebar_mode.get() == SidebarMode::PluginPanel
+                        && ws_active
+                            .active_plugin_panel
+                            .with(|opt| opt.as_ref() == Some(&(pid_act.clone(), pan_act.clone())))
+                });
+                let a1 = std::rc::Rc::clone(&is_active);
+                let a2 = std::rc::Rc::clone(&is_active);
+                let a3 = is_active;
+                let btn = row()
+                    .w(43.0)
+                    .h(38.0)
+                    .align_center()
+                    .justify_between()
+                    .cursor(CursorShape::Pointer)
+                    .role(Role::Button)
+                    .aria_label(panel.title.clone())
+                    .bind_focus_ring(move || theme.get().focus_ring)
+                    .on_click(move || {
+                        if ws_click.sidebar_open.get_untracked()
+                            && ws_click.sidebar_mode.get_untracked() == SidebarMode::PluginPanel
+                            && ws_click.active_plugin_panel.with_untracked(|opt| {
+                                opt.as_ref() == Some(&(pid_click.clone(), pan_click.clone()))
+                            })
+                        {
+                            ws_click.sidebar_open.set(false);
+                        } else {
+                            ws_click.open_plugin_panel(&pid_click, &pan_click);
+                        }
+                    })
+                    .child(row().w(2.0).h(20.0).rounded(1.0).bind_bg(move || {
+                        if a1() {
+                            theme.get().accent
+                        } else {
+                            Color::TRANSPARENT
+                        }
+                    }))
+                    .child(
+                        row()
+                            .w(32.0)
+                            .h(32.0)
+                            .rounded(7.0)
+                            .align_center()
+                            .justify_center()
+                            .bind_bg(move || {
+                                let t = theme.get();
+                                if a2() {
+                                    t.accent.with_alpha(0.16)
+                                } else {
+                                    Color::TRANSPARENT
+                                }
+                            })
+                            .bind_hover_bg(move || theme.get().surface_hover)
+                            .child(icon_by_name(
+                                theme,
+                                panel.icon.clone(),
+                                Icon::Puzzle,
+                                17.0,
+                                move || {
+                                    let t = theme.get();
+                                    if a3() { t.accent } else { t.text_muted }
+                                },
+                            )),
+                    )
+                    .child(row().w(2.0).h(1.0));
+                rail = rail.child(with_tooltip_config(
+                    theme,
+                    btn,
+                    panel.title,
+                    TooltipConfig::new().right(),
+                ));
+            }
+            rail
+        },
+    )
 }

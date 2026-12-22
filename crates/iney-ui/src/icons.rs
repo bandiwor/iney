@@ -5,11 +5,12 @@
 //! 4x supersampled anti-aliasing, automatic GPU atlas caching (`0.0%` idle CPU), and reactive
 //! theme/state color tinting — eliminating OS emoji and Unicode fallback mismatches completely.
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use iney_core::{CanvasContext, IntoReactive, LineCap, StrokeStyle, VectorPath, View, canvas};
 use iney_math::{Color, Point, Rect};
-use iney_reactive::{Memo, ReadSignal, Signal};
+use iney_reactive::{Memo, ReadSignal, Signal, try_use_context};
 
 use crate::theme::Theme;
 
@@ -78,6 +79,320 @@ pub enum Icon {
     Code,
 }
 
+impl Icon {
+    /// Canonical variant name (also accepted as an [`IconRegistry`] override key).
+    #[must_use]
+    pub const fn canonical_name(self) -> &'static str {
+        match self {
+            Self::Files => "Files",
+            Self::Search => "Search",
+            Self::Symbols => "Symbols",
+            Self::SidebarLeft => "SidebarLeft",
+            Self::PanelBottom => "PanelBottom",
+            Self::Minimap => "Minimap",
+            Self::Minimize => "Minimize",
+            Self::Maximize => "Maximize",
+            Self::Close => "Close",
+            Self::PopOut => "PopOut",
+            Self::ChevronRight => "ChevronRight",
+            Self::ChevronDown => "ChevronDown",
+            Self::ChevronLeft => "ChevronLeft",
+            Self::ArrowLeft => "ArrowLeft",
+            Self::ArrowRight => "ArrowRight",
+            Self::ArrowUp => "ArrowUp",
+            Self::ArrowDown => "ArrowDown",
+            Self::Refresh => "Refresh",
+            Self::Eye => "Eye",
+            Self::EyeOff => "EyeOff",
+            Self::Replace => "Replace",
+            Self::Sun => "Sun",
+            Self::Moon => "Moon",
+            Self::Contrast => "Contrast",
+            Self::Globe => "Globe",
+            Self::Plus => "Plus",
+            Self::Minus => "Minus",
+            Self::Save => "Save",
+            Self::Check => "Check",
+            Self::Folder => "Folder",
+            Self::FolderOpen => "FolderOpen",
+            Self::FolderPlus => "FolderPlus",
+            Self::Home => "Home",
+            Self::Download => "Download",
+            Self::Image => "Image",
+            Self::File => "File",
+            Self::FileCode => "FileCode",
+            Self::FileRust => "FileRust",
+            Self::FileDiamond => "FileDiamond",
+            Self::FileBraces => "FileBraces",
+            Self::FileSliders => "FileSliders",
+            Self::HardDrive => "HardDrive",
+            Self::ErrorCircle => "ErrorCircle",
+            Self::WarningTriangle => "WarningTriangle",
+            Self::InfoCircle => "InfoCircle",
+            Self::Terminal => "Terminal",
+            Self::Settings => "Settings",
+            Self::Pin => "Pin",
+            Self::PinOff => "PinOff",
+            Self::Copy => "Copy",
+            Self::Cut => "Cut",
+            Self::Paste => "Paste",
+            Self::Trash => "Trash",
+            Self::Edit => "Edit",
+            Self::FilePlus => "FilePlus",
+            Self::ExternalLink => "ExternalLink",
+            Self::Sliders => "Sliders",
+            Self::Puzzle => "Puzzle",
+            Self::Database => "Database",
+            Self::Code => "Code",
+        }
+    }
+
+    /// Parses an icon name case-insensitively (supports `PascalCase`, `snake_case`, and `ui.*`).
+    #[must_use]
+    pub fn from_name(raw: &str) -> Option<Self> {
+        let norm = raw
+            .trim()
+            .strip_prefix("ui.")
+            .unwrap_or(raw.trim())
+            .to_ascii_lowercase()
+            .replace(['-', '_'], "");
+        match norm.as_str() {
+            "files" => Some(Self::Files),
+            "search" => Some(Self::Search),
+            "symbols" => Some(Self::Symbols),
+            "sidebarleft" | "sidebar" => Some(Self::SidebarLeft),
+            "panelbottom" | "panel" => Some(Self::PanelBottom),
+            "minimap" => Some(Self::Minimap),
+            "minimize" => Some(Self::Minimize),
+            "maximize" => Some(Self::Maximize),
+            "close" | "x" => Some(Self::Close),
+            "popout" => Some(Self::PopOut),
+            "chevronright" => Some(Self::ChevronRight),
+            "chevrondown" => Some(Self::ChevronDown),
+            "chevronleft" => Some(Self::ChevronLeft),
+            "arrowleft" => Some(Self::ArrowLeft),
+            "arrowright" => Some(Self::ArrowRight),
+            "arrowup" => Some(Self::ArrowUp),
+            "arrowdown" => Some(Self::ArrowDown),
+            "refresh" | "reload" => Some(Self::Refresh),
+            "eye" => Some(Self::Eye),
+            "eyeoff" => Some(Self::EyeOff),
+            "replace" => Some(Self::Replace),
+            "sun" => Some(Self::Sun),
+            "moon" => Some(Self::Moon),
+            "contrast" => Some(Self::Contrast),
+            "globe" | "locale" => Some(Self::Globe),
+            "plus" | "add" => Some(Self::Plus),
+            "minus" => Some(Self::Minus),
+            "save" => Some(Self::Save),
+            "check" => Some(Self::Check),
+            "folder" => Some(Self::Folder),
+            "folderopen" => Some(Self::FolderOpen),
+            "folderplus" => Some(Self::FolderPlus),
+            "home" => Some(Self::Home),
+            "download" => Some(Self::Download),
+            "image" => Some(Self::Image),
+            "file" => Some(Self::File),
+            "filecode" => Some(Self::FileCode),
+            "filerust" | "rust" => Some(Self::FileRust),
+            "filediamond" | "iney" => Some(Self::FileDiamond),
+            "filebraces" | "json" => Some(Self::FileBraces),
+            "filesliders" | "toml" => Some(Self::FileSliders),
+            "harddrive" => Some(Self::HardDrive),
+            "errorcircle" | "error" => Some(Self::ErrorCircle),
+            "warningtriangle" | "warning" => Some(Self::WarningTriangle),
+            "infocircle" | "info" => Some(Self::InfoCircle),
+            "terminal" => Some(Self::Terminal),
+            "settings" | "gear" => Some(Self::Settings),
+            "pin" => Some(Self::Pin),
+            "pinoff" => Some(Self::PinOff),
+            "copy" => Some(Self::Copy),
+            "cut" => Some(Self::Cut),
+            "paste" => Some(Self::Paste),
+            "trash" | "delete" => Some(Self::Trash),
+            "edit" | "rename" => Some(Self::Edit),
+            "fileplus" => Some(Self::FilePlus),
+            "externallink" => Some(Self::ExternalLink),
+            "sliders" => Some(Self::Sliders),
+            "puzzle" | "extensions" | "plugin" => Some(Self::Puzzle),
+            "database" | "db" => Some(Self::Database),
+            "code" => Some(Self::Code),
+            _ => None,
+        }
+    }
+}
+
+/// Pre-parsed SVG path command stored in normalized `view_box` coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SvgCmd {
+    MoveTo(f32, f32),
+    LineTo(f32, f32),
+    QuadTo(f32, f32, f32, f32),
+    CubicTo(f32, f32, f32, f32, f32, f32),
+    Close,
+}
+
+/// One vector path layer inside an [`SvgIcon`] (stroked or filled).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SvgLayer {
+    pub commands: Vec<SvgCmd>,
+    pub fill: bool,
+    pub stroke_width: f32,
+}
+
+/// Pure-vector custom icon parsed once from SVG path strings and cached on GPU like native icons.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SvgIcon {
+    pub view_box: f32,
+    pub layers: Vec<SvgLayer>,
+}
+
+impl SvgIcon {
+    /// Compiles a single-path stroked SVG icon (`d="..."`) on `view_box` (typically `24.0` or `16.0`).
+    #[must_use]
+    pub fn stroked(view_box: f32, stroke_width: f32, path_d: &str) -> Self {
+        Self {
+            view_box: view_box.max(1.0),
+            layers: vec![SvgLayer {
+                commands: parse_svg_path(path_d),
+                fill: false,
+                stroke_width: stroke_width.max(0.5),
+            }],
+        }
+    }
+
+    /// Compiles a single-path filled SVG icon (`d="..."`) on `view_box`.
+    #[must_use]
+    pub fn filled(view_box: f32, path_d: &str) -> Self {
+        Self {
+            view_box: view_box.max(1.0),
+            layers: vec![SvgLayer {
+                commands: parse_svg_path(path_d),
+                fill: true,
+                stroke_width: 0.0,
+            }],
+        }
+    }
+
+    /// Appends another stroked layer to this icon.
+    pub fn with_stroke_layer(mut self, stroke_width: f32, path_d: &str) -> Self {
+        self.layers.push(SvgLayer {
+            commands: parse_svg_path(path_d),
+            fill: false,
+            stroke_width: stroke_width.max(0.5),
+        });
+        self
+    }
+
+    /// Appends another filled layer to this icon.
+    pub fn with_fill_layer(mut self, path_d: &str) -> Self {
+        self.layers.push(SvgLayer {
+            commands: parse_svg_path(path_d),
+            fill: true,
+            stroke_width: 0.0,
+        });
+        self
+    }
+}
+
+/// Extensible icon pack registry supporting overrides of built-in [`Icon`] glyphs plus custom
+/// named, extension-keyed, and filename-keyed vector icons from plugins.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct IconRegistry {
+    pub pack_name: Option<String>,
+    by_name: HashMap<String, SvgIcon>,
+    by_extension: HashMap<String, SvgIcon>,
+    by_filename: HashMap<String, SvgIcon>,
+}
+
+impl IconRegistry {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn normalize_key(key: &str) -> String {
+        key.trim()
+            .strip_prefix("ui.")
+            .unwrap_or(key.trim())
+            .to_ascii_lowercase()
+            .replace(['-', '_'], "")
+    }
+
+    /// Registers a named icon (overrides any built-in [`Icon`] with matching canonical name).
+    pub fn register_name(&mut self, name: impl AsRef<str>, icon: SvgIcon) {
+        self.by_name
+            .insert(Self::normalize_key(name.as_ref()), icon);
+    }
+
+    /// Registers a file-extension icon (e.g. `"rs"`, `"py"`, `"iney"`).
+    pub fn register_extension(&mut self, ext: impl AsRef<str>, icon: SvgIcon) {
+        let key = ext
+            .as_ref()
+            .trim()
+            .trim_start_matches('.')
+            .to_ascii_lowercase();
+        if !key.is_empty() {
+            self.by_extension.insert(key, icon);
+        }
+    }
+
+    /// Registers an exact-filename icon (e.g. `"Cargo.toml"`, `"Dockerfile"`).
+    pub fn register_filename(&mut self, filename: impl AsRef<str>, icon: SvgIcon) {
+        let key = filename.as_ref().trim().to_ascii_lowercase();
+        if !key.is_empty() {
+            self.by_filename.insert(key, icon);
+        }
+    }
+
+    /// Merges another icon pack on top of `self`.
+    pub fn merge(&mut self, other: Self) {
+        if other.pack_name.is_some() {
+            self.pack_name = other.pack_name;
+        }
+        self.by_name.extend(other.by_name);
+        self.by_extension.extend(other.by_extension);
+        self.by_filename.extend(other.by_filename);
+    }
+
+    /// Looks up a plugin override for built-in [`Icon`] `kind`.
+    #[must_use]
+    pub fn resolve_icon(&self, kind: Icon) -> Option<&SvgIcon> {
+        self.by_name
+            .get(&Self::normalize_key(kind.canonical_name()))
+    }
+
+    /// Looks up a custom named icon (e.g. `"plugin.git"`, `"Folder"`, `"ui.settings"`).
+    #[must_use]
+    pub fn resolve_name(&self, name: &str) -> Option<&SvgIcon> {
+        self.by_name.get(&Self::normalize_key(name))
+    }
+
+    /// Looks up a file icon by exact filename first, then by file extension.
+    #[must_use]
+    pub fn resolve_file(&self, filename: &str) -> Option<&SvgIcon> {
+        let lower = filename.trim().to_ascii_lowercase();
+        if let Some(svg) = self.by_filename.get(&lower) {
+            return Some(svg);
+        }
+        lower
+            .rsplit_once('.')
+            .and_then(|(_, ext)| self.by_extension.get(ext))
+    }
+
+    /// Total number of registered custom icons across all maps.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.by_name.len() + self.by_extension.len() + self.by_filename.len()
+    }
+
+    /// Returns `true` when no custom icons are loaded.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 impl IntoReactive<Self> for Icon {
     #[inline]
     fn resolve_reactive(self) -> Self {
@@ -122,11 +437,15 @@ pub fn icon_colored(kind: Icon, size: f32, color: impl Fn() -> Color + 'static) 
 }
 
 /// Renders a crisp pure-vector icon whose glyph `kind` and `color` both update reactively.
+///
+/// Automatically honors any active plugin [`IconRegistry`] provided through [`Theme`] context,
+/// repainting immediately on icon-pack hot-swaps with `0.0%` idle CPU.
 pub fn icon_reactive(
     size: f32,
     kind: impl Fn() -> Icon + 'static,
     color: impl Fn() -> Color + 'static,
 ) -> View {
+    let theme_ctx = try_use_context::<Theme>();
     let kind_rc: Rc<dyn Fn() -> Icon> = Rc::new(kind);
     let color_rc: Rc<dyn Fn() -> Color> = Rc::new(color);
     let draw_kind = Rc::clone(&kind_rc);
@@ -135,14 +454,501 @@ pub fn icon_reactive(
     let track_col = color_rc;
     let sz = size.max(8.0);
     canvas(move |ctx| {
-        paint_icon(ctx, draw_kind(), draw_col());
+        let k = draw_kind();
+        let col = draw_col();
+        if let Some(t) = theme_ctx {
+            let reg = t.icons_untracked();
+            if let Some(svg) = reg.resolve_icon(k) {
+                paint_svg_icon(ctx, svg, col);
+                return;
+            }
+        }
+        paint_icon(ctx, k, col);
     })
     .w(sz)
     .h(sz)
     .invalidate_canvas_when(move || {
         let _ = track_kind();
         let _ = track_col();
+        if let Some(t) = theme_ctx {
+            let _ = t.icons_signal().get();
+        }
     })
+}
+
+/// Renders an icon by string key (checking the active [`IconRegistry`] first, then falling back
+/// to [`Icon::from_name`] or `fallback`).
+pub fn icon_by_name(
+    theme: Theme,
+    name: impl Into<String>,
+    fallback: Icon,
+    size: f32,
+    color: impl Fn() -> Color + 'static,
+) -> View {
+    let name_str = name.into();
+    let color_rc: Rc<dyn Fn() -> Color> = Rc::new(color);
+    let draw_col = Rc::clone(&color_rc);
+    let track_col = color_rc;
+    let draw_name = name_str.clone();
+    let sz = size.max(8.0);
+    canvas(move |ctx| {
+        let col = draw_col();
+        let reg = theme.icons_untracked();
+        if let Some(svg) = reg.resolve_name(&draw_name) {
+            paint_svg_icon(ctx, svg, col);
+            return;
+        }
+        let kind = Icon::from_name(&draw_name).unwrap_or(fallback);
+        if let Some(svg) = reg.resolve_icon(kind) {
+            paint_svg_icon(ctx, svg, col);
+            return;
+        }
+        paint_icon(ctx, kind, col);
+    })
+    .w(sz)
+    .h(sz)
+    .invalidate_canvas_when(move || {
+        let _ = track_col();
+        let _ = theme.icons_signal().get();
+    })
+}
+
+/// Renders a file icon matching `filename` against the active [`IconRegistry`] (exact filename
+/// or extension), falling back to `fallback` [`Icon`].
+pub fn icon_for_file(
+    theme: Theme,
+    filename: impl Into<String>,
+    fallback: Icon,
+    size: f32,
+    color: impl Fn() -> Color + 'static,
+) -> View {
+    let fname = filename.into();
+    let color_rc: Rc<dyn Fn() -> Color> = Rc::new(color);
+    let draw_col = Rc::clone(&color_rc);
+    let track_col = color_rc;
+    let sz = size.max(8.0);
+    canvas(move |ctx| {
+        let col = draw_col();
+        let reg = theme.icons_untracked();
+        if let Some(svg) = reg
+            .resolve_file(&fname)
+            .or_else(|| reg.resolve_icon(fallback))
+        {
+            paint_svg_icon(ctx, svg, col);
+            return;
+        }
+        paint_icon(ctx, fallback, col);
+    })
+    .w(sz)
+    .h(sz)
+    .invalidate_canvas_when(move || {
+        let _ = track_col();
+        let _ = theme.icons_signal().get();
+    })
+}
+
+/// Paints a pre-parsed [`SvgIcon`] into `ctx` centered and scaled to fit `ctx.size()`.
+pub fn paint_svg_icon(ctx: &mut CanvasContext<'_>, svg: &SvgIcon, color: Color) {
+    let sz = ctx.size();
+    let side = sz.width.min(sz.height);
+    if side < 4.0 || color.a <= 0.001 {
+        return;
+    }
+    let scale = side / svg.view_box.max(1.0);
+    let ox = (sz.width - side) * 0.5;
+    let oy = (sz.height - side) * 0.5;
+
+    for layer in &svg.layers {
+        let mut path = VectorPath::new();
+        for &cmd in &layer.commands {
+            match cmd {
+                SvgCmd::MoveTo(x, y) => {
+                    path.move_to(ox + x * scale, oy + y * scale);
+                }
+                SvgCmd::LineTo(x, y) => {
+                    path.line_to(ox + x * scale, oy + y * scale);
+                }
+                SvgCmd::QuadTo(cx, cy, x, y) => {
+                    path.quad_to(
+                        ox + cx * scale,
+                        oy + cy * scale,
+                        ox + x * scale,
+                        oy + y * scale,
+                    );
+                }
+                SvgCmd::CubicTo(c1x, c1y, c2x, c2y, x, y) => {
+                    path.cubic_to(
+                        ox + c1x * scale,
+                        oy + c1y * scale,
+                        ox + c2x * scale,
+                        oy + c2y * scale,
+                        ox + x * scale,
+                        oy + y * scale,
+                    );
+                }
+                SvgCmd::Close => {
+                    path.close();
+                }
+            }
+        }
+        if path.commands.is_empty() {
+            continue;
+        }
+        if layer.fill {
+            ctx.fill_path(&path, color);
+        } else {
+            let sw = (layer.stroke_width * scale).max(1.05);
+            ctx.stroke_path(&path, color, StrokeStyle::new(sw).with_cap(LineCap::Round));
+        }
+    }
+}
+
+/// Pure-Rust SVG `d="..."` path parser supporting `M/m/L/l/H/h/V/v/Q/q/T/t/C/c/S/s/A/a/Z/z`.
+#[must_use]
+pub fn parse_svg_path(d: &str) -> Vec<SvgCmd> {
+    let bytes = d.as_bytes();
+    let len = bytes.len();
+    let mut i = 0_usize;
+    let mut out = Vec::new();
+    let mut cur = (0.0_f32, 0.0_f32);
+    let mut start = (0.0_f32, 0.0_f32);
+    let mut last_ctrl: Option<(f32, f32)> = None;
+    let mut last_cmd = b'\0';
+    let mut cmd = b'\0';
+
+    let skip_sep = |pos: &mut usize| {
+        while *pos < len && (bytes[*pos].is_ascii_whitespace() || bytes[*pos] == b',') {
+            *pos += 1;
+        }
+    };
+    let next_num = |pos: &mut usize| -> Option<f32> {
+        skip_sep(pos);
+        if *pos >= len {
+            return None;
+        }
+        let start_idx = *pos;
+        if matches!(bytes[*pos], b'+' | b'-') {
+            *pos += 1;
+        }
+        let mut saw_digit = false;
+        let mut saw_dot = false;
+        while *pos < len {
+            let b = bytes[*pos];
+            if b.is_ascii_digit() {
+                saw_digit = true;
+                *pos += 1;
+            } else if b == b'.' && !saw_dot {
+                saw_dot = true;
+                *pos += 1;
+            } else {
+                break;
+            }
+        }
+        if !saw_digit {
+            *pos = start_idx;
+            return None;
+        }
+        if *pos < len && matches!(bytes[*pos], b'e' | b'E') {
+            let exp_start = *pos;
+            *pos += 1;
+            if *pos < len && matches!(bytes[*pos], b'+' | b'-') {
+                *pos += 1;
+            }
+            let mut exp_digits = false;
+            while *pos < len && bytes[*pos].is_ascii_digit() {
+                exp_digits = true;
+                *pos += 1;
+            }
+            if !exp_digits {
+                *pos = exp_start;
+            }
+        }
+        d[start_idx..*pos].parse::<f32>().ok()
+    };
+
+    while i < len {
+        skip_sep(&mut i);
+        if i >= len {
+            break;
+        }
+        if bytes[i].is_ascii_alphabetic() {
+            cmd = bytes[i];
+            i += 1;
+        } else if cmd == b'\0' {
+            break;
+        }
+
+        match cmd {
+            b'M' | b'm' => {
+                let Some(x) = next_num(&mut i) else { break };
+                let Some(y) = next_num(&mut i) else { break };
+                let (nx, ny) = if cmd == b'm' {
+                    (cur.0 + x, cur.1 + y)
+                } else {
+                    (x, y)
+                };
+                out.push(SvgCmd::MoveTo(nx, ny));
+                cur = (nx, ny);
+                start = cur;
+                last_ctrl = None;
+                last_cmd = cmd;
+                // Subsequent coordinate pairs after M/m are treated as implicit L/l.
+                cmd = if cmd == b'm' { b'l' } else { b'L' };
+            }
+            b'L' | b'l' => {
+                let Some(x) = next_num(&mut i) else { break };
+                let Some(y) = next_num(&mut i) else { break };
+                let (nx, ny) = if cmd == b'l' {
+                    (cur.0 + x, cur.1 + y)
+                } else {
+                    (x, y)
+                };
+                out.push(SvgCmd::LineTo(nx, ny));
+                cur = (nx, ny);
+                last_ctrl = None;
+                last_cmd = cmd;
+            }
+            b'H' | b'h' => {
+                let Some(x) = next_num(&mut i) else { break };
+                let nx = if cmd == b'h' { cur.0 + x } else { x };
+                out.push(SvgCmd::LineTo(nx, cur.1));
+                cur.0 = nx;
+                last_ctrl = None;
+                last_cmd = cmd;
+            }
+            b'V' | b'v' => {
+                let Some(y) = next_num(&mut i) else { break };
+                let ny = if cmd == b'v' { cur.1 + y } else { y };
+                out.push(SvgCmd::LineTo(cur.0, ny));
+                cur.1 = ny;
+                last_ctrl = None;
+                last_cmd = cmd;
+            }
+            b'Q' | b'q' => {
+                let (Some(cx), Some(cy), Some(x), Some(y)) = (
+                    next_num(&mut i),
+                    next_num(&mut i),
+                    next_num(&mut i),
+                    next_num(&mut i),
+                ) else {
+                    break;
+                };
+                let (ncx, ncy, nx, ny) = if cmd == b'q' {
+                    (cur.0 + cx, cur.1 + cy, cur.0 + x, cur.1 + y)
+                } else {
+                    (cx, cy, x, y)
+                };
+                out.push(SvgCmd::QuadTo(ncx, ncy, nx, ny));
+                last_ctrl = Some((ncx, ncy));
+                cur = (nx, ny);
+                last_cmd = cmd;
+            }
+            b'T' | b't' => {
+                let (Some(x), Some(y)) = (next_num(&mut i), next_num(&mut i)) else {
+                    break;
+                };
+                let (ncx, ncy) = if matches!(last_cmd, b'Q' | b'q' | b'T' | b't')
+                    && let Some((px, py)) = last_ctrl
+                {
+                    (2.0 * cur.0 - px, 2.0 * cur.1 - py)
+                } else {
+                    cur
+                };
+                let (nx, ny) = if cmd == b't' {
+                    (cur.0 + x, cur.1 + y)
+                } else {
+                    (x, y)
+                };
+                out.push(SvgCmd::QuadTo(ncx, ncy, nx, ny));
+                last_ctrl = Some((ncx, ncy));
+                cur = (nx, ny);
+                last_cmd = cmd;
+            }
+            b'C' | b'c' => {
+                let (Some(c1x), Some(c1y), Some(c2x), Some(c2y), Some(x), Some(y)) = (
+                    next_num(&mut i),
+                    next_num(&mut i),
+                    next_num(&mut i),
+                    next_num(&mut i),
+                    next_num(&mut i),
+                    next_num(&mut i),
+                ) else {
+                    break;
+                };
+                let (a1x, a1y, a2x, a2y, nx, ny) = if cmd == b'c' {
+                    (
+                        cur.0 + c1x,
+                        cur.1 + c1y,
+                        cur.0 + c2x,
+                        cur.1 + c2y,
+                        cur.0 + x,
+                        cur.1 + y,
+                    )
+                } else {
+                    (c1x, c1y, c2x, c2y, x, y)
+                };
+                out.push(SvgCmd::CubicTo(a1x, a1y, a2x, a2y, nx, ny));
+                last_ctrl = Some((a2x, a2y));
+                cur = (nx, ny);
+                last_cmd = cmd;
+            }
+            b'S' | b's' => {
+                let (Some(c2x), Some(c2y), Some(x), Some(y)) = (
+                    next_num(&mut i),
+                    next_num(&mut i),
+                    next_num(&mut i),
+                    next_num(&mut i),
+                ) else {
+                    break;
+                };
+                let (a1x, a1y) = if matches!(last_cmd, b'C' | b'c' | b'S' | b's')
+                    && let Some((px, py)) = last_ctrl
+                {
+                    (2.0 * cur.0 - px, 2.0 * cur.1 - py)
+                } else {
+                    cur
+                };
+                let (a2x, a2y, nx, ny) = if cmd == b's' {
+                    (cur.0 + c2x, cur.1 + c2y, cur.0 + x, cur.1 + y)
+                } else {
+                    (c2x, c2y, x, y)
+                };
+                out.push(SvgCmd::CubicTo(a1x, a1y, a2x, a2y, nx, ny));
+                last_ctrl = Some((a2x, a2y));
+                cur = (nx, ny);
+                last_cmd = cmd;
+            }
+            b'A' | b'a' => {
+                // Parse full 7-parameter elliptical arc and approximate smoothly with cubic segments.
+                let (
+                    Some(rx),
+                    Some(ry),
+                    Some(x_rot),
+                    Some(large_arc),
+                    Some(sweep),
+                    Some(x),
+                    Some(y),
+                ) = (
+                    next_num(&mut i),
+                    next_num(&mut i),
+                    next_num(&mut i),
+                    next_num(&mut i),
+                    next_num(&mut i),
+                    next_num(&mut i),
+                    next_num(&mut i),
+                )
+                else {
+                    break;
+                };
+                let (nx, ny) = if cmd == b'a' {
+                    (cur.0 + x, cur.1 + y)
+                } else {
+                    (x, y)
+                };
+                append_svg_arc(
+                    &mut out,
+                    cur,
+                    (nx, ny),
+                    rx.abs(),
+                    ry.abs(),
+                    x_rot,
+                    large_arc.abs() > 0.5,
+                    sweep.abs() > 0.5,
+                );
+                cur = (nx, ny);
+                last_ctrl = None;
+                last_cmd = cmd;
+            }
+            b'Z' | b'z' => {
+                out.push(SvgCmd::Close);
+                cur = start;
+                last_ctrl = None;
+                last_cmd = cmd;
+                cmd = b'\0';
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_svg_arc(
+    out: &mut Vec<SvgCmd>,
+    p0: (f32, f32),
+    p1: (f32, f32),
+    mut rx: f32,
+    mut ry: f32,
+    x_rot_deg: f32,
+    large_arc: bool,
+    sweep: bool,
+) {
+    if (p0.0 - p1.0).abs() < 1e-4 && (p0.1 - p1.1).abs() < 1e-4 {
+        return;
+    }
+    if rx < 1e-4 || ry < 1e-4 {
+        out.push(SvgCmd::LineTo(p1.0, p1.1));
+        return;
+    }
+    let phi = x_rot_deg.to_radians();
+    let (sin_p, cos_p) = phi.sin_cos();
+    let dx2 = (p0.0 - p1.0) * 0.5;
+    let dy2 = (p0.1 - p1.1) * 0.5;
+    let x1p = cos_p * dx2 + sin_p * dy2;
+    let y1p = -sin_p * dx2 + cos_p * dy2;
+
+    let lam = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry);
+    if lam > 1.0 {
+        let s = lam.sqrt();
+        rx *= s;
+        ry *= s;
+    }
+    let rx2 = rx * rx;
+    let ry2 = ry * ry;
+    let num = (rx2 * ry2 - rx2 * y1p * y1p - ry2 * x1p * x1p).max(0.0);
+    let den = (rx2 * y1p * y1p + ry2 * x1p * x1p).max(1e-6);
+    let coef = (num / den).sqrt() * if large_arc == sweep { -1.0 } else { 1.0 };
+    let cxp = coef * (rx * y1p / ry);
+    let cyp = coef * (-ry * x1p / rx);
+    let cx = cos_p * cxp - sin_p * cyp + f32::midpoint(p0.0, p1.0);
+    let cy = sin_p * cxp + cos_p * cyp + f32::midpoint(p0.1, p1.1);
+
+    let vec_angle = |ux: f32, uy: f32, vx: f32, vy: f32| -> f32 {
+        let dot = ux * vx + uy * vy;
+        let det = ux * vy - uy * vx;
+        det.atan2(dot)
+    };
+    let theta1 = vec_angle(1.0, 0.0, (x1p - cxp) / rx, (y1p - cyp) / ry);
+    let mut dtheta = vec_angle(
+        (x1p - cxp) / rx,
+        (y1p - cyp) / ry,
+        (-x1p - cxp) / rx,
+        (-y1p - cyp) / ry,
+    );
+    if !sweep && dtheta > 0.0 {
+        dtheta -= std::f32::consts::TAU;
+    } else if sweep && dtheta < 0.0 {
+        dtheta += std::f32::consts::TAU;
+    }
+    let segs = ((dtheta.abs() / std::f32::consts::FRAC_PI_2).ceil() as usize).max(1);
+    let step = dtheta / segs as f32;
+    let alpha = (4.0 / 3.0) * (step * 0.25).tan();
+    let map = |tx: f32, ty: f32| -> (f32, f32) {
+        (
+            cx + cos_p * (rx * tx) - sin_p * (ry * ty),
+            cy + sin_p * (rx * tx) + cos_p * (ry * ty),
+        )
+    };
+    for s in 0..segs {
+        let a0 = theta1 + step * s as f32;
+        let a1 = a0 + step;
+        let (s0, c0) = a0.sin_cos();
+        let (s1, c1) = a1.sin_cos();
+        let cp1 = map(c0 - alpha * s0, s0 + alpha * c0);
+        let cp2 = map(c1 + alpha * s1, s1 - alpha * c1);
+        let end = if s + 1 == segs { p1 } else { map(c1, s1) };
+        out.push(SvgCmd::CubicTo(cp1.0, cp1.1, cp2.0, cp2.1, end.0, end.1));
+    }
 }
 
 #[allow(clippy::too_many_lines)]

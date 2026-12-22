@@ -1,0 +1,27 @@
+[pack]
+name = "Geometric Sharp"
+view_box = 24.0
+stroke_width = 2.0
+
+[icons]
+Folder = "M3 6h6l2 2h10v11H3Z"
+FolderOpen = "M3 6h6l2 2h9v3H6l-3 8ZM6 11h15l-2.5 8H3Z"
+Files = "M6 3h9l4 4v14H6Z M15 3v4h4"
+Search = "M10.5 4a6.5 6.5 0 1 0 0 13a6.5 6.5 0 1 0 0-13Z M15.5 15.5L21 21"
+Settings = "M12 8.5a3.5 3.5 0 1 0 0 7a3.5 3.5 0 1 0 0-7Z M12 3v2.5 M12 18.5V21 M3 12h2.5 M18.5 12H21 M5.6 5.6l1.8 1.8 M16.6 16.6l1.8 1.8 M18.4 5.6l-1.8 1.8 M7.4 16.6l-1.8 1.8"
+Puzzle = "M5 5h6a2 2 0 0 1 4 0h4v6a2 2 0 0 1 0 4v4H5Z"
+Terminal = "M4 5h16v14H4Z M8 10l3 2.5L8 15 M13 15h4"
+Save = "M4 4h13l3 3v13H4Z M8 4v6h8V4 M8 20v-6h8v6"
+Pin = "M12 16v5 M7 4h10l-1.5 6l2.5 3H6l2.5-3Z"
+Trash = "M4 7h16 M9 7V4h6v3 M6 7l1 13h10l1-13"
+Edit = "M4 20l4.5-1L19.5 8l-3.5-3.5L5 15.5Z"
+
+[extensions]
+rs = "M12 3L20.5 8v8L12 21L3.5 16V8Z M9 10h4.5a2 2 0 0 1 0 4H9v-4Z M13 14l2.5 3"
+iney = "M12 2.5L21.5 12L12 21.5L2.5 12Z M12 7.5L16.5 12L12 16.5L7.5 12Z"
+toml = "M6 5h12 M12 5v14 M5 9v10 M19 9v10"
+json = "M9 4C6.5 4 6.5 6 6.5 8.5C6.5 10.5 5 12 4 12C5 12 6.5 13.5 6.5 15.5C6.5 18 6.5 20 9 20 M15 4C17.5 4 17.5 6 17.5 8.5C17.5 10.5 19 12 20 12C19 12 17.5 13.5 17.5 15.5C17.5 18 17.5 20 15 20"
+c = "M17 8a6 6 0 1 0 0 8"
+md = "M3 18V6l5 6l5-6v12 M17 10v8 M14.5 15.5L17 18l2.5-2.5"
+py = "M7 9V6h10v6H7v6h10v-3"
+rhai = "M5 4h9a4 4 0 0 1 0 8H5V4Z M11 12l6 8 M5 12v8"

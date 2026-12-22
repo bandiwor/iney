@@ -42,17 +42,19 @@ pub use crate::app::ToastController;
 pub use iney_ui::{
     ButtonSize, ButtonVariant, CodeEditorConfig, CodeEditorContextHandler, CodeEditorState,
     CommandItem, CommandPaletteLabels, ContextMenuItem, ContextMenuState, FileDialogConfig,
-    FileDialogResult, FileFilter, FileSelectionMode, Icon, SplitConfig, SplitOrientation,
-    TabContextHandler, TabDetachHandler, TabItem, Theme, ThemeMode, ThemeTokens, ToastItem,
-    ToastTone, TooltipConfig, TreeContextHandler, TreeNode, TreeViewState, badge, breadcrumb,
-    button, card, checkbox, chip, code_editor, code_editor_with_context, command_palette,
-    command_palette_dynamic, command_palette_dynamic_localized, context_menu, divider, file_dialog,
-    icon, icon_button, icon_colored, icon_muted, icon_reactive, kbd, progress, resizable_split,
-    resizable_split_collapsible, search_input, slider, switch, syntax_palette_for_theme, tab_bar,
-    tab_bar_with_context, titlebar, tool_button, tool_button_reactive, tool_button_toggle,
-    tree_view, tree_view_flat, tree_view_flat_with_context, tree_view_with_context,
-    with_hover_card, with_tooltip, with_tooltip_config, with_tooltip_reactive,
-    with_tooltip_shortcut,
+    FileDialogResult, FileFilter, FileSelectionMode, Icon, IconRegistry, SplitConfig,
+    SplitOrientation, SurfaceRecipe, SurfaceRole, SvgIcon, TabContextHandler, TabDetachHandler,
+    TabItem, Theme, ThemeMode, ThemeTokenOverrides, ThemeTokens, ToastItem, ToastTone,
+    TooltipConfig, TreeContextHandler, TreeNode, TreeViewState, UiSkin, WidgetRegistry,
+    WidgetSlotProps, badge, bind_skin_surface, breadcrumb, button, card, checkbox, chip,
+    code_editor, code_editor_with_context, command_palette, command_palette_dynamic,
+    command_palette_dynamic_localized, context_menu, divider, file_dialog, icon, icon_button,
+    icon_by_name, icon_colored, icon_for_file, icon_muted, icon_reactive, kbd, progress,
+    resizable_split, resizable_split_collapsible, search_input, slider, switch,
+    syntax_palette_for_theme, tab_bar, tab_bar_with_context, titlebar, tool_button,
+    tool_button_reactive, tool_button_toggle, tree_view, tree_view_flat,
+    tree_view_flat_with_context, tree_view_with_context, with_hover_card, with_tooltip,
+    with_tooltip_config, with_tooltip_reactive, with_tooltip_shortcut,
 };
 
 #[cfg(all(feature = "dsl", feature = "i18n"))]
@@ -80,4 +82,14 @@ pub use iney_storage::{AppDirs, DiskCache, KvStore, persisted_signal};
 pub use iney_db::{
     Database, DbConfig, DbError, DbResult, DbRow, DeleteQuery, FromRow, Fts5Table, FtsHit,
     InsertQuery, LiveQuery, Migration, OrderDir, SelectQuery, SqlValue, UpdateQuery, sql_params,
+};
+
+#[cfg(feature = "plugins")]
+pub use iney_plugins::{
+    ActionDispatcher, CommandContribution, ContextMenuContribution, ContextMenuTarget,
+    LocaleContribution, LspClient, LspCompletionItem, LspDiagnostic, LspManager, LspServerSpec,
+    LspStatus, PluginCategory, PluginInfo, PluginManager, PluginManifest, PluginPermissions,
+    PluginSource, PluginStateStore, PluginValue, RhaiScript, RuntimeTemplate, ScriptContext,
+    ScriptDiagnostic, ScriptEffects, ScriptToast, SettingKind, SettingSchema,
+    SidebarPanelContribution, StarterTemplate, StatusItemContribution, WidgetOverrideContribution,
 };

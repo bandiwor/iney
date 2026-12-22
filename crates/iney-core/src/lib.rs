@@ -40,7 +40,7 @@ pub use headless::{
     Disclosure, FieldValidation, NavOrientation, RovingAction, RovingNav, SelectionKind,
     SelectionState,
 };
-pub use iney_render::{Brush, LineCap, StrokeStyle, VectorPath};
+pub use iney_render::{Brush, LineCap, LinearGradient, StrokeStyle, VectorPath};
 pub use motion::{
     ReducedMotionBehavior, SpringConfig, SpringValue, has_active_animations, reset_animations,
     tick_animations, use_animation_loop, use_entry_spring, use_spring, use_spring_snappable,

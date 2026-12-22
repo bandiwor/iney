@@ -232,16 +232,19 @@ impl Scene {
         text: Option<&str>,
         clipboard_in: Option<String>,
     ) {
-        let is_builtin_text_shortcut = matches!(
-            key,
-            Key::Character('a' | 'A' | 'c' | 'C' | 'x' | 'X' | 'v' | 'V' | 'z' | 'Z' | 'y' | 'Y')
-                | Key::ArrowLeft
-                | Key::ArrowRight
-                | Key::Backspace
-                | Key::Delete
-                | Key::Home
-                | Key::End
-        );
+        let is_builtin_text_shortcut = match key {
+            Key::Character('a' | 'A' | 'c' | 'C' | 'x' | 'X' | 'v' | 'V' | 'y' | 'Y') => {
+                !modifiers.shift
+            }
+            Key::Character('z' | 'Z')
+            | Key::ArrowLeft
+            | Key::ArrowRight
+            | Key::Backspace
+            | Key::Delete
+            | Key::Home
+            | Key::End => true,
+            _ => false,
+        };
         let is_unclaimed_global_combo = (modifiers.ctrl && !is_builtin_text_shortcut)
             || modifiers.alt
             || modifiers.super_key

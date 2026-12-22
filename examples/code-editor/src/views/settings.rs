@@ -522,42 +522,45 @@ pub fn build_settings_modal(theme: Theme, ws: &Workspace, ctx: &AppContext) -> V
         );
     }
 
-    // 4. Language switch
-    let i18n_en = i18n_opt.clone();
-    let i18n_ru = i18n_opt.clone();
-    let i18n_is_en = i18n_opt.clone();
-    let i18n_is_ru = i18n_opt.clone();
-    let lang_control = row()
-        .gap(5.0)
-        .align_center()
-        .child(pill_button(
-            theme,
-            "English",
-            move || {
-                i18n_is_en
-                    .as_ref()
-                    .is_none_or(|i| !i.locale().as_str().starts_with("ru"))
-            },
-            move || {
-                if let Some(ref i) = i18n_en {
-                    i.set_locale("en");
+    // 4. Language switch (English, Русский + dynamically loaded Locale Pack plugins!)
+    let ws_lang = ws.clone();
+    let i18n_lang = i18n_opt.clone();
+    let lang_control = dynamic_view(
+        move || ws_lang.ext_plugins.active_extra_locales(),
+        move |extra_locales| {
+            let mut langs: Vec<(String, String)> = vec![
+                (String::from("en"), String::from("English")),
+                (String::from("ru"), String::from("Русский")),
+            ];
+            for (code, lbl) in extra_locales {
+                if !langs.iter().any(|(c, _)| c == &code) {
+                    langs.push((code, lbl));
                 }
-            },
-        ))
-        .child(pill_button(
-            theme,
-            "Русский",
-            move || {
-                i18n_is_ru
-                    .as_ref()
-                    .is_some_and(|i| i.locale().as_str().starts_with("ru"))
-            },
-            move || {
-                if let Some(ref i) = i18n_ru {
-                    i.set_locale("ru");
-                }
-            },
-        ));
+            }
+            let mut strip = row().gap(5.0).flex_wrap().align_center();
+            for (code, label) in langs {
+                let i18n_chk = i18n_lang.clone();
+                let i18n_set = i18n_lang.clone();
+                let code_chk = code.clone();
+                let code_set = code;
+                strip = strip.child(pill_button(
+                    theme,
+                    label,
+                    move || {
+                        i18n_chk
+                            .as_ref()
+                            .is_some_and(|i| i.locale().as_str().starts_with(code_chk.as_str()))
+                    },
+                    move || {
+                        if let Some(ref i) = i18n_set {
+                            i.set_locale(code_set.as_str());
+                        }
+                    },
+                ));
+            }
+            strip
+        },
+    );
 
     // 5. Reduced motion toggle
     let reduced_sig = create_signal(theme.get_untracked().reduced_motion);
@@ -748,6 +751,75 @@ pub fn build_settings_modal(theme: Theme, ws: &Workspace, ctx: &AppContext) -> V
             i18n_opt.clone(),
             search_disk_control,
         ));
+
+    // ---- Link to VS Code–style Extensions Manager for user/runtime plugins ----
+    let ws_ext_link = ws.clone();
+    let i18n_ext_vis = i18n_opt.clone();
+    let i18n_ext_lbl = i18n_opt.clone();
+    list_col = list_col.child(
+        row()
+            .w_full()
+            .p(12.0)
+            .gap(12.0)
+            .rounded(9.0)
+            .align_center()
+            .justify_between()
+            .visible_when(move || {
+                if let Some(ref i) = i18n_ext_vis {
+                    let _ = i.locale();
+                }
+                let q = query.get();
+                let c = active_cat.get();
+                matches_query(
+                    &q,
+                    c,
+                    SettingsCategory::Plugins,
+                    &t("ext.title"),
+                    "Extensions Manager Rhai Liquid Glass Icons LSP",
+                    "extensions plugins liquid glass lsp rhai icons расширения плагины",
+                )
+            })
+            .bind_bg(move || theme.get().accent.with_alpha(0.10))
+            .bind_border(1.0, move || theme.get().accent.with_alpha(0.32))
+            .child(
+                row()
+                    .gap(8.0)
+                    .align_center()
+                    .child(icon_colored(Icon::Puzzle, 15.0, move || theme.get().accent))
+                    .child(
+                        text("Extensions · Rhai · Skins · Icons · LSP")
+                            .font_size(12.5)
+                            .font_weight(650)
+                            .bind_text_color(move || theme.get().text),
+                    ),
+            )
+            .child(
+                row()
+                    .h(28.0)
+                    .px(12.0)
+                    .rounded(7.0)
+                    .align_center()
+                    .justify_center()
+                    .cursor(CursorShape::Pointer)
+                    .role(Role::Button)
+                    .aria_label("Open Extensions Manager")
+                    .bind_bg(move || theme.get().accent)
+                    .bind_hover_bg(move || theme.get().accent_hover)
+                    .on_click(move || ws_ext_link.open_extensions())
+                    .child(
+                        text_reactive(move || {
+                            if let Some(ref i) = i18n_ext_lbl {
+                                let _ = i.locale();
+                            }
+                            t("ext.manage_in_extensions")
+                        })
+                        .font_size(11.5)
+                        .font_weight(650)
+                        .trim_text_box()
+                        .bind_text_color(move || theme.get().accent_fg),
+                    ),
+            ),
+    );
 
     // ---- Dynamic Plugins section driven directly from `PluginRegistry` ----
     for plugin in ws.plugins.entries() {
@@ -1070,7 +1142,7 @@ pub fn build_settings_modal(theme: Theme, ws: &Workspace, ctx: &AppContext) -> V
                 ),
         );
 
-    modal_dialog(true, theme.get_untracked().scrim)
+    let settings_modal = modal_dialog(true, theme.get_untracked().scrim)
         .visible_when(move || open.get())
         .bind_modal_scrim(move || {
             let scrim = theme.get().scrim;
@@ -1092,37 +1164,50 @@ pub fn build_settings_modal(theme: Theme, ws: &Workspace, ctx: &AppContext) -> V
         .h(560.0)
         .p(14.0)
         .gap(12.0)
-        .rounded(12.0)
-        .shadow(32.0, 12.0, Color::BLACK.with_alpha(0.50))
-        .bind_bg(move || theme.get().surface)
-        .bind_border(1.0, move || theme.get().border)
-        .child(header)
-        .child(
-            row()
-                .w_full()
-                .h(1.0)
-                .bind_bg(move || theme.get().border_subtle),
-        )
-        .child(
-            row()
-                .w_full()
-                .flex_grow(1.0)
-                .min_h(0.0)
-                .gap(12.0)
-                .child(nav_col)
-                .child(
-                    scroll_y()
-                        .flex_grow(1.0)
-                        .min_w(0.0)
-                        .h_full()
-                        .child(list_col),
-                ),
-        )
-        .child(
-            row()
-                .w_full()
-                .h(1.0)
-                .bind_bg(move || theme.get().border_subtle),
-        )
-        .child(footer)
+        .rounded(12.0);
+    bind_skin_surface(
+        settings_modal,
+        theme,
+        SurfaceRole::Modal,
+        |t| t.surface,
+        |t| (1.0, t.border),
+        Some(12.0),
+        |_| {
+            Some(iney::core::ShadowStyle {
+                color: Color::BLACK.with_alpha(0.50),
+                blur_radius: 32.0,
+                spread: 0.0,
+                offset: Point::new(0.0, 12.0),
+            })
+        },
+    )
+    .child(header)
+    .child(
+        row()
+            .w_full()
+            .h(1.0)
+            .bind_bg(move || theme.get().border_subtle),
+    )
+    .child(
+        row()
+            .w_full()
+            .flex_grow(1.0)
+            .min_h(0.0)
+            .gap(12.0)
+            .child(nav_col)
+            .child(
+                scroll_y()
+                    .flex_grow(1.0)
+                    .min_w(0.0)
+                    .h_full()
+                    .child(list_col),
+            ),
+    )
+    .child(
+        row()
+            .w_full()
+            .h(1.0)
+            .bind_bg(move || theme.get().border_subtle),
+    )
+    .child(footer)
 }

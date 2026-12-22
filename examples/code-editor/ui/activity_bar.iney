@@ -8,6 +8,8 @@ row(w = 44px, h = 100%, bg = $surface)
             ActivityBtn(kind = Icon::Files, label = "Explorer", tooltip_key = "sidebar.explorer_tip", mode = ws.sidebar_mode, open = ws.sidebar_open, target = SidebarMode::Explorer)
             ActivityBtn(kind = Icon::Search, label = "Workspace Search", tooltip_key = "sidebar.search_tip", mode = ws.sidebar_mode, open = ws.sidebar_open, target = SidebarMode::Search)
             ActivityBtn(kind = Icon::Symbols, label = "Document Outline", tooltip_key = "sidebar.outline_tip", mode = ws.sidebar_mode, open = ws.sidebar_open, target = SidebarMode::Outline)
+            ActivityBtn(kind = Icon::Puzzle, label = "Extensions", tooltip_key = "sidebar.extensions_tip", mode = ws.sidebar_mode, open = ws.sidebar_open, target = SidebarMode::Extensions)
+            @view plugin_activity_btns
         col(gap = 4px, align = center)
             tool_button(
                 Save,

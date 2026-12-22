@@ -43,6 +43,8 @@ pub use iney_dsl as dsl;
 pub use iney_i18n as i18n;
 #[cfg(feature = "net")]
 pub use iney_net as net;
+#[cfg(feature = "plugins")]
+pub use iney_plugins as plugins;
 #[cfg(feature = "router")]
 pub use iney_router as router;
 #[cfg(feature = "storage")]
@@ -75,6 +77,8 @@ pub mod __private {
     pub use iney_dsl as dsl;
     #[cfg(feature = "i18n")]
     pub use iney_i18n as i18n;
+    #[cfg(feature = "plugins")]
+    pub use iney_plugins as plugins;
     #[cfg(feature = "router")]
     pub use iney_router as router;
     #[cfg(feature = "storage")]

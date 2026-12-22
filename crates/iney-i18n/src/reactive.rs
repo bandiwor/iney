@@ -140,6 +140,23 @@ impl I18n {
         res
     }
 
+    /// Unloads a dynamically added locale bundle at runtime; if that locale was active, smoothly
+    /// falls back to the catalog's default locale and refreshes all subscribed UI nodes.
+    pub fn remove_locale(&self, locale: impl Into<LocaleId>) -> bool {
+        let target = locale.into();
+        let (removed, fallback) = self.catalog.write(|c| {
+            let ok = c.remove_locale(&target);
+            (ok, c.default_locale().clone())
+        });
+        if removed {
+            if self.locale.get_untracked() == target {
+                self.locale.set(fallback);
+            }
+            self.bump_revision();
+        }
+        removed
+    }
+
     /// Returns a cloned handle to the thread-safe [`SharedCatalog`].
     pub fn shared_catalog(&self) -> SharedCatalog {
         self.catalog.clone()

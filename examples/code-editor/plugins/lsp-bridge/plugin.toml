@@ -1,0 +1,51 @@
+[plugin]
+id = "lsp-bridge"
+name = "Stdio LSP Language Bridge"
+version = "1.0.0"
+author = "Iney Core"
+description = "Connects standard stdin/stdout JSON-RPC Language Servers (iney-lsp, rust-analyzer, clangd, pyright) automatically with zero UI-thread blocking."
+category = "language"
+icon = "Code"
+script = "init.rhai"
+default_enabled = true
+
+[permissions]
+exec_lsp = true
+
+[[lsp]]
+id = "iney-lsp"
+command = "iney-lsp"
+args = []
+languages = ["iney"]
+extensions = ["iney"]
+root_markers = ["Cargo.toml"]
+
+[[lsp]]
+id = "rust-analyzer"
+command = "rust-analyzer"
+args = []
+languages = ["rust"]
+extensions = ["rs"]
+root_markers = ["Cargo.toml"]
+
+[[lsp]]
+id = "clangd"
+command = "clangd"
+args = []
+languages = ["c", "cpp"]
+extensions = ["c", "h", "cpp", "hpp"]
+root_markers = ["compile_commands.json", "CMakeLists.txt"]
+
+[[lsp]]
+id = "pyright"
+command = "pyright-langserver"
+args = ["--stdio"]
+languages = ["python"]
+extensions = ["py"]
+root_markers = ["pyproject.toml", "setup.py"]
+
+[[commands]]
+id = "lsp_info"
+title = "LSP Bridge: Show Configured Language Servers"
+category = "LSP"
+handler = "on_lsp_info"

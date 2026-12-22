@@ -1,0 +1,4 @@
+// Runtime .iney widget override for `badge`: frosted glass highlight pill.
+row(gap = 4px, align = center)
+    row(w = 5px, h = 5px, rounded = 3px, bg = $accent)
+    text(@props.label, size = 10.5px, semibold, nowrap, trim, color = $text)

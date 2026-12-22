@@ -17,11 +17,12 @@ router = ["dep:iney-router"]
 i18n = ["dep:iney-i18n"]
 storage = ["dep:iney-storage"]
 db = ["dep:iney-db"]
+plugins = ["ui", "i18n", "dep:iney-plugins"]
 net = ["dep:iney-net"]
 audio = ["dep:iney-audio"]
 video = ["dep:iney-video"]
 media = ["audio", "video"]
-full = ["ui", "dsl", "router", "i18n", "storage", "db", "net", "audio", "video"]
+full = ["ui", "dsl", "router", "i18n", "storage", "db", "plugins", "net", "audio", "video"]
 devtools = ["iney-core/devtools"]
 
 [dependencies]
@@ -41,6 +42,7 @@ iney-router = { workspace = true, optional = true }
 iney-i18n = { workspace = true, optional = true }
 iney-storage = { workspace = true, optional = true }
 iney-db = { workspace = true, optional = true }
+iney-plugins = { workspace = true, optional = true }
 iney-net = { workspace = true, optional = true }
 iney-audio = { workspace = true, optional = true }
 iney-video = { workspace = true, optional = true }

@@ -8,9 +8,11 @@
     "explorer": "EXPLORER",
     "search": "SEARCH",
     "outline": "OUTLINE",
+    "extensions": "EXTENSIONS",
     "explorer_tip": "File Explorer",
     "search_tip": "Workspace Search",
     "outline_tip": "Document Outline",
+    "extensions_tip": "Extensions Manager (Ctrl+Shift+X)",
     "no_folder": "No folder opened",
     "no_folder_hint": "Open a project folder or file to browse it here.",
     "search_placeholder": "Search text...",
@@ -80,12 +82,15 @@
     "toggle_theme": "Cycle Theme (Dark / Light / High Contrast)",
     "toggle_locale": "Switch Interface Language (EN / RU)",
     "command_palette": "Command Palette",
-    "open_settings": "Settings..."
+    "open_settings": "Settings...",
+    "open_extensions": "Extensions Manager...",
+    "reload_plugins": "Reload User Plugins"
   },
   "dialog": {
     "open_file_title": "Open File",
     "open_folder_title": "Open Workspace Folder",
-    "save_as_title": "Save File As"
+    "save_as_title": "Save File As",
+    "install_plugin_title": "Select Plugin Folder (containing plugin.toml)"
   },
   "ctx": {
     "open": "Open",
@@ -210,5 +215,27 @@
     "unpinned": "Unpinned tab",
     "settings_reset": "Settings reset to defaults",
     "op_failed": "Operation failed"
+  },
+  "ext": {
+    "title": "EXTENSIONS",
+    "search_placeholder": "Search extensions...",
+    "filter_all": "All",
+    "filter_active": "Active",
+    "filter_themes": "Themes",
+    "filter_tools": "Tools",
+    "install_folder": "Install...",
+    "new_plugin": "New",
+    "reload_all": "Reload",
+    "open_folder": "Edit Source",
+    "uninstall": "Uninstall",
+    "bundled": "Bundled",
+    "installed": "User",
+    "lsp_section": "LSP SERVERS (STDIO)",
+    "no_plugins": "No matching extensions found.",
+    "manage_in_extensions": "Open Extensions Manager ->",
+    "reloaded": "Reloaded all user plugins from disk",
+    "installed_ok": "Installed extension",
+    "uninstalled_ok": "Uninstalled extension",
+    "scaffolded_ok": "Created starter plugin"
   }
 }

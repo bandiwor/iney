@@ -194,7 +194,15 @@ fn code_editor_lsp_roundtrip_all_features() {
             ]),
         ),
     ])));
-    // 6. Go-to-definition from `@t("actions.new_file")` on sidebar.iney line 17 -> locales/en.json!
+    // 6. Go-to-definition from `@t("actions.new_file")` in sidebar.iney -> locales/en.json!
+    let (i18n_line, i18n_col) = sidebar_src
+        .lines()
+        .enumerate()
+        .find_map(|(i, line)| {
+            line.find("@t(\"actions.new_file\")")
+                .map(|c| (i as u32, (c + 5) as u32))
+        })
+        .expect("@t(\"actions.new_file\") in sidebar.iney");
     input.extend_from_slice(&frame(&JsonValue::object([
         ("jsonrpc", JsonValue::str("2.0")),
         ("id", JsonValue::u32(5)),
@@ -209,8 +217,8 @@ fn code_editor_lsp_roundtrip_all_features() {
                 (
                     "position",
                     JsonValue::object([
-                        ("line", JsonValue::u32(17)),
-                        ("character", JsonValue::u32(28)),
+                        ("line", JsonValue::u32(i18n_line)),
+                        ("character", JsonValue::u32(i18n_col)),
                     ]),
                 ),
             ]),

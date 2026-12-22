@@ -11,6 +11,15 @@ col(full, bg = $surface)
             SidebarMode::Explorer => t("sidebar.explorer"),
             SidebarMode::Search => t("sidebar.search"),
             SidebarMode::Outline => t("sidebar.outline"),
+            SidebarMode::Extensions => t("sidebar.extensions"),
+            SidebarMode::PluginPanel => {
+                let active_pp = ws.active_plugin_panel.get();
+                ws.ext_plugins
+                    .active_sidebar_panels()
+                    .into_iter()
+                    .find(|(pid, pan)| active_pp.as_ref() == Some(&(pid.clone(), pan.id.clone())))
+                    .map_or_else(|| t("sidebar.extensions"), |(_, pan)| pan.title)
+            }
         },
     )
         tool_button(
@@ -117,3 +126,11 @@ col(full, bg = $surface)
                 text(format!(":{}", target_line + 1), size = 11px, mono, nowrap, muted)
         empty
             text(@t("sidebar.no_symbols"), size = 12px, p = 6px, muted)
+
+    // 4. VS Code–style Extensions Manager pane (runtime Rhai/Skin/Icon/Locale/LSP plugins).
+    col(w = 100%, grow, min_h = 0px, visible = @mode == SidebarMode::Extensions)
+        @view extensions_pane
+
+    // 5. Active runtime `.iney` plugin sidebar panel.
+    col(w = 100%, grow, min_h = 0px, visible = @mode == SidebarMode::PluginPanel)
+        @view plugin_panel_pane

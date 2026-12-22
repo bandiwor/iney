@@ -42,6 +42,7 @@ cargo test -p iney-storage --no-default-features --features async
 cargo test -p iney-db --no-default-features
 cargo test -p iney-db --no-default-features --features reactive
 cargo test -p iney-db --no-default-features --features async
+cargo test -p iney-plugins --no-default-features
 cargo test -p iney-router --no-default-features
 cargo test -p iney-router --no-default-features --features reactive
 cargo test -p iney-i18n --no-default-features

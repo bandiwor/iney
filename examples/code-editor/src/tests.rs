@@ -1275,3 +1275,193 @@ fn ide_ctrl_o_enter_deep_tree_context_menus_pinning_settings_plugins_and_sqlite(
         "TrimWhitespacePlugin and FinalNewlinePlugin must run automatically on save"
     );
 }
+
+#[test]
+fn ide_extensions_manager_liquid_glass_icons_locale_rhai_panel_and_hot_reload() {
+    let proj = TempProject::new("extensions_e2e");
+    let main_rs = proj.dir.join("src/main.rs");
+    fs::write(
+        &main_rs,
+        "// TODO: ship Liquid Glass UI skin\n// FIXME: verify hot reload\npub fn main() {}\n",
+    )
+    .expect("write main.rs with TODOs");
+
+    let mut app = build_app(Some(proj.dir.clone()), vec![main_rs.clone()], true)
+        .into_headless_view(1280, 780, build_ide_workspace)
+        .expect("boot Iney Studio with runtime plugins");
+    app.render_frame().expect("frame 0");
+
+    let ws = app.use_context::<Workspace>();
+    let theme = app.theme().expect("theme");
+    let i18n = app.i18n().expect("i18n").clone();
+
+    // 1. Ctrl+Shift+X opens the Extensions Manager sidebar tab listing all 5 bundled plugins!
+    let ctrl_shift = Modifiers {
+        ctrl: true,
+        shift: true,
+        ..Modifiers::default()
+    };
+    app.press_key(Key::Character('x'), ctrl_shift, None);
+    app.render_frame().expect("extensions manager open");
+    assert_eq!(ws.sidebar_mode.get(), SidebarMode::Extensions);
+    assert!(app.has_text("Liquid Glass UI"));
+    assert!(app.has_text("Geometric Sharp Icons"));
+    assert!(app.has_text("Deutsch (German) Language Pack"));
+    assert!(app.has_text("Stdio LSP Language Bridge"));
+    assert!(app.has_text("TODO Lens & Quick Notes"));
+
+    if let Ok(dir) = std::env::var("INEY_PREVIEW_DIR") {
+        let _ = fs::create_dir_all(&dir);
+        let _ = app.save_png(format!("{dir}/ide_extensions_manager.png"));
+    }
+
+    // 2. Enable Liquid Glass UI -> skin + Dual-Kawase backdrop_blur + badge widget override + status pill!
+    ws.ext_plugins
+        .set_enabled("liquid-glass", true)
+        .expect("enable liquid-glass");
+    app.render_frame().expect("liquid glass active");
+    assert!(theme.skin().is_some());
+    assert!(
+        theme
+            .surface_recipe(SurfaceRole::Modal)
+            .is_some_and(|r| r.backdrop_blur >= 20.0),
+        "Liquid Glass modal surface must enable GPU backdrop_blur"
+    );
+    assert!(
+        theme.widgets_signal().get_untracked().has("badge"),
+        "Liquid Glass must register its runtime .iney badge widget override"
+    );
+    assert!(app.has_text("Glass · Balanced"));
+
+    if let Ok(dir) = std::env::var("INEY_PREVIEW_DIR") {
+        let _ = app.save_png(format!("{dir}/ide_liquid_glass_extensions.png"));
+        ws.open_settings();
+        app.render_frame().expect("liquid glass settings modal");
+        let _ = app.save_png(format!("{dir}/ide_liquid_glass_settings.png"));
+        ws.close_settings();
+        app.render_frame().expect("close settings");
+    }
+
+    // 3. Enable Geometric Sharp Icons -> overrides Icon::Folder & `.rs` file icons live!
+    ws.ext_plugins
+        .set_enabled("phosphor-icons", true)
+        .expect("enable icon pack");
+    app.render_frame().expect("icon pack active");
+    assert!(theme.icons_untracked().resolve_icon(Icon::Folder).is_some());
+    assert!(theme.icons_untracked().resolve_file("main.rs").is_some());
+
+    // 4. Enable Deutsch Locale Pack -> dynamically registers `de`, switches live, and unloads cleanly!
+    ws.ext_plugins
+        .set_enabled("deutsch-locale", true)
+        .expect("enable deutsch locale");
+    app.render_frame().expect("deutsch registered");
+    assert!(i18n.available_locales().iter().any(|l| l.as_str() == "de"));
+    i18n.set_locale("de");
+    app.render_frame().expect("deutsch active");
+    assert_eq!(i18n.t("settings.title"), "Einstellungen");
+
+    ws.ext_plugins
+        .set_enabled("deutsch-locale", false)
+        .expect("disable deutsch locale");
+    app.render_frame().expect("deutsch unloaded");
+    assert!(!i18n.available_locales().iter().any(|l| l.as_str() == "de"));
+    assert_eq!(i18n.t("settings.title"), "Settings");
+
+    // 5. Open TODO Lens runtime `.iney` sidebar panel and click "Scan Active File" (Rhai)!
+    ws.open_plugin_panel("todo-lens", "todos");
+    app.render_frame().expect("todo-lens panel mounted");
+    assert_eq!(ws.sidebar_mode.get(), SidebarMode::PluginPanel);
+    assert!(app.has_text("Scan Active File"));
+
+    let scan_pt = app
+        .scene()
+        .iter_nodes()
+        .find(|(_, n)| {
+            n.is_visible()
+                && n.semantics.role == Role::Button
+                && n.semantics.label() == Some("Scan Active File")
+        })
+        .map(|(id, _)| app.scene().node_rect(id).center())
+        .expect("Scan Active File button in runtime .iney panel");
+    app.click(scan_pt);
+    app.render_frame().expect("after Rhai scan");
+    assert!(app.has_text("TODO: 2"));
+    assert!(app.has_text("Found 2 marker(s) in active buffer"));
+    assert!(app.has_text("ship Liquid Glass"));
+
+    // 6. Editor right-click context menu includes plugin-contributed "Insert TODO Comment" and runs Rhai!
+    let editor_rect = app
+        .scene()
+        .iter_nodes()
+        .find(|(_, n)| {
+            n.is_visible()
+                && n.semantics.role == Role::TextInput
+                && n.semantics.label() == Some("Code editor")
+        })
+        .map(|(id, _)| app.scene().node_rect(id))
+        .expect("visible code editor");
+    app.scene_mut().handle_pointer_button(
+        iney::platform::MouseButton::Right,
+        true,
+        editor_rect.center(),
+    );
+    app.scene_mut().handle_pointer_button(
+        iney::platform::MouseButton::Right,
+        false,
+        editor_rect.center(),
+    );
+    app.render_frame()
+        .expect("editor context menu with plugin item");
+    assert!(app.has_text("Insert TODO Comment"));
+    let insert_todo_pt = app
+        .scene()
+        .iter_nodes()
+        .find(|(_, n)| {
+            n.is_visible()
+                && n.semantics.role == Role::MenuItem
+                && n.semantics.label() == Some("Insert TODO Comment")
+        })
+        .map(|(id, _)| app.scene().node_rect(id).center())
+        .expect("Insert TODO Comment menu item");
+    app.click(insert_todo_pt);
+    app.render_frame().expect("after Insert TODO Comment");
+    assert!(
+        ws.active_buffer()
+            .expect("active buf")
+            .editor
+            .text()
+            .contains("// TODO: ")
+    );
+
+    // 7. Scaffold a new user starter plugin directly from Extensions Manager, hot-reload, then uninstall!
+    ws.open_extensions();
+    app.render_frame().expect("back to extensions");
+    let new_btn_pt = app
+        .scene()
+        .iter_nodes()
+        .find(|(_, n)| n.is_visible() && n.semantics.label() == Some("Create starter plugin"))
+        .map(|(id, _)| app.scene().node_rect(id).center())
+        .expect("Create starter plugin button");
+    app.click(new_btn_pt);
+    app.render_frame().expect("starter plugin scaffolded");
+    let user_plugin_id = ws
+        .ext_plugins
+        .plugins()
+        .into_iter()
+        .find(|p| p.source == PluginSource::UserInstalled)
+        .map(|p| p.manifest.id)
+        .expect("user-installed starter plugin");
+    ws.ext_plugins
+        .uninstall(&user_plugin_id)
+        .expect("uninstall starter plugin");
+    assert!(
+        !ws.ext_plugins
+            .plugins()
+            .iter()
+            .any(|p| p.manifest.id == user_plugin_id)
+    );
+    // Clean up temporary test plugin folder
+    if let Some(udir) = ws.ext_plugins.user_dir() {
+        let _ = fs::remove_dir_all(udir);
+    }
+}

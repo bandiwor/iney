@@ -64,7 +64,18 @@ pub(crate) fn build_app(
     app.database_migrations(STUDIO_DB_MIGRATIONS)
         .i18n(move |i| i.catalog(locales).default_locale("en"))
         .provide_with(move |ctx| {
-            let ws = Workspace::new(initial_dir, initial_files);
+            let user_plugins_dir = if in_memory_storage {
+                let seq = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos());
+                Some(std::env::temp_dir().join(format!(
+                    "iney_studio_test_plugins_{}_{seq}",
+                    std::process::id()
+                )))
+            } else {
+                ctx.app_dirs().map(|d| d.config_dir.join("plugins"))
+            };
+            let ws = Workspace::new_with_plugin_dir(initial_dir, initial_files, user_plugins_dir);
             if let Some(db) = ctx.db() {
                 ws.attach_database(db.clone());
             }
@@ -72,6 +83,7 @@ pub(crate) fn build_app(
                 hydrate_preferences(&ws, ctx, store);
                 persist_preferences(&ws, ctx, store);
             }
+            ws.attach_runtime_plugins(ctx);
             ws
         })
         .shell(
@@ -131,6 +143,15 @@ fn hydrate_preferences(ws: &Workspace, ctx: &AppContext, store: &KvStore) {
             entry.enabled.set(en);
         }
     }
+    if let Some(raw) = store.get::<String>("ext_plugins.enabled") {
+        let mut map = std::collections::HashMap::new();
+        for line in raw.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                map.insert(k.to_owned(), v == "1");
+            }
+        }
+        ws.ext_plugins.import_enabled_states(map);
+    }
 }
 
 fn persist_preferences(ws: &Workspace, ctx: &AppContext, store: &KvStore) {
@@ -163,5 +184,21 @@ fn persist_preferences(ws: &Workspace, ctx: &AppContext, store: &KvStore) {
         let en_sig = entry.enabled;
         let st = store.clone();
         watch(move || en_sig.get(), move |v| st.set_deferred(&key, &v));
+    }
+    {
+        let ext_mgr = ws.ext_plugins.clone();
+        let st = store.clone();
+        watch(
+            move || ext_mgr.revision.get(),
+            move |_| {
+                let mut pairs: Vec<String> = ext_mgr
+                    .export_enabled_states()
+                    .into_iter()
+                    .map(|(k, v)| format!("{k}={}", i32::from(v)))
+                    .collect();
+                pairs.sort();
+                st.set_deferred("ext_plugins.enabled", &pairs.join("\n"));
+            },
+        );
     }
 }

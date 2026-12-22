@@ -1,0 +1,40 @@
+[plugin]
+id = "liquid-glass"
+name = "Liquid Glass UI"
+version = "1.0.0"
+author = "Iney Design"
+description = "Replaces standard surfaces and badges with frosted translucent Liquid Glass using native Dual-Kawase backdrop blur, luminous specular borders, and soft pill geometry."
+category = "theme"
+icon = "Sun"
+skin = "skin.toml"
+script = "init.rhai"
+default_enabled = false
+
+[permissions]
+ui_override = true
+
+[[settings]]
+key = "blur_intensity"
+label = "Glass Blur Preset"
+description = "Controls frosted translucency style for floating glass panes."
+type = "choice"
+options = ["Subtle", "Balanced", "Deep Frost"]
+default = "Balanced"
+
+[[widget_overrides]]
+slot = "badge"
+template = "widgets/glass_badge.iney"
+
+[[commands]]
+id = "inspect"
+title = "Liquid Glass: Show Active Material Info"
+category = "Appearance"
+handler = "on_inspect"
+
+[[status_items]]
+id = "glass_pill"
+state_key = "pill"
+text = "Glass"
+tooltip = "Liquid Glass UI Skin Active"
+icon = "Sun"
+command = "inspect"

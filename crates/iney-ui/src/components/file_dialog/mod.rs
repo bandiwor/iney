@@ -201,9 +201,34 @@ pub fn file_dialog(
             .p(12.0)
             .gap(10.0)
             .rounded(12.0)
-            .shadow(32.0, 12.0, Color::BLACK.with_alpha(0.50))
-            .bind_bg(move || theme.get().surface)
-            .bind_border(1.0, move || theme.get().border)
+            .bind_style_from(
+                move || {
+                    let t = theme.get();
+                    (
+                        theme.surface_recipe(crate::skin::SurfaceRole::Modal),
+                        t.surface,
+                        (1.0, t.border),
+                        iney_core::ShadowStyle {
+                            color: Color::BLACK.with_alpha(0.50),
+                            blur_radius: 32.0,
+                            spread: 0.0,
+                            offset: iney_math::Point::new(0.0, 12.0),
+                        },
+                    )
+                },
+                |(recipe, bg, border, shadow), s| {
+                    if let Some(r) = recipe {
+                        r.apply_to_style(s, bg, border, Some(12.0), Some(shadow));
+                    } else {
+                        s.set_bg_color(bg);
+                        s.set_backdrop_blur(None);
+                        s.border_width = border.0;
+                        s.border_color = border.1;
+                        s.corners = iney_math::Corners::all(12.0);
+                        s.set_shadow(Some(shadow));
+                    }
+                },
+            )
             .child(top_bar)
             .child(new_folder_bar)
             .child(error_bar)

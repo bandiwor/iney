@@ -1,0 +1,27 @@
+[package]
+name = "iney-plugins"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Runtime user plugin system for iney: pure-Rust Rhai scripting, UiSkin themes, SVG IconRegistry packs, dynamic Locale packs, runtime .iney templates/overrides, native stdio LSP client, and PluginManager"
+
+[features]
+default = ["rhai-script", "lsp"]
+rhai-script = ["dep:rhai"]
+lsp = []
+
+[dependencies]
+iney-math = { workspace = true }
+iney-reactive = { workspace = true }
+iney-i18n = { workspace = true }
+iney-platform = { workspace = true }
+iney-runtime = { workspace = true }
+iney-text = { workspace = true }
+iney-core = { workspace = true }
+iney-ui = { workspace = true }
+rhai = { workspace = true, optional = true }
+
+[lints]
+workspace = true

@@ -1,9 +1,15 @@
 //! OKLCH perceptual theme system with WCAG AA contrast guarantees, system preference sync,
 //! high-contrast fallback, and local subtree theme overrides.
 
+use std::rc::Rc;
+
 use iney_math::Color;
 use iney_platform::{ColorScheme, SystemPreferences};
 use iney_reactive::{Signal, create_signal};
+
+use crate::icons::IconRegistry;
+use crate::skin::{SurfaceRecipe, SurfaceRole, UiSkin};
+use crate::widgets::{WidgetRegistry, WidgetSlotProps};
 
 /// User-selected theme preference.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -191,11 +197,15 @@ impl ThemeTokens {
 
 /// Reactive theme handle passed to `iney-ui` components.
 ///
-/// Supports global theme toggling AND local subtree overrides (e.g., an always-dark media player
-/// inside a light app via [`Theme::fixed`]).
+/// Supports global theme toggling, local subtree overrides (e.g., an always-dark media player
+/// inside a light app via [`Theme::fixed`]), AND hot-swappable plugin [`UiSkin`]s (such as
+/// Liquid Glass), [`IconRegistry`] icon packs, and [`WidgetRegistry`] overrides at zero idle cost.
 #[derive(Debug, Clone, Copy)]
 pub struct Theme {
     tokens: Signal<ThemeTokens>,
+    skin: Signal<Option<Rc<UiSkin>>>,
+    icons: Signal<Rc<IconRegistry>>,
+    widgets: Signal<Rc<WidgetRegistry>>,
 }
 
 impl Theme {
@@ -203,6 +213,9 @@ impl Theme {
     pub fn new(initial: ThemeTokens) -> Self {
         Self {
             tokens: create_signal(initial),
+            skin: create_signal(None),
+            icons: create_signal(Rc::new(IconRegistry::new())),
+            widgets: create_signal(Rc::new(WidgetRegistry::new())),
         }
     }
 
@@ -211,31 +224,107 @@ impl Theme {
         Self::new(tokens)
     }
 
-    /// Reads the current `ThemeTokens` reactively (subscribes the calling `Effect`).
+    /// Reads the effective `ThemeTokens` reactively (merging any active plugin [`UiSkin`] token
+    /// overrides atop the base OKLCH palette).
     #[inline]
     pub fn get(self) -> ThemeTokens {
-        self.tokens.get()
+        let base = self.tokens.get();
+        self.skin.with(|opt| {
+            opt.as_ref()
+                .map_or(base, |skin| skin.tokens_for(base.scheme).apply(base))
+        })
     }
 
-    /// Reads the current `ThemeTokens` without tracking.
+    /// Reads the effective `ThemeTokens` without tracking.
     #[inline]
     pub fn get_untracked(self) -> ThemeTokens {
+        let base = self.tokens.get_untracked();
+        self.skin.with_untracked(|opt| {
+            opt.as_ref()
+                .map_or(base, |skin| skin.tokens_for(base.scheme).apply(base))
+        })
+    }
+
+    /// Reads the raw base `ThemeTokens` ignoring skin overrides (untracked).
+    #[inline]
+    pub fn base_tokens_untracked(self) -> ThemeTokens {
         self.tokens.get_untracked()
     }
 
-    /// Replaces the active theme tokens, triggering fine-grained updates on bound components.
+    /// Replaces the active base theme tokens, triggering fine-grained updates on bound components.
     pub fn set(self, tokens: ThemeTokens) {
         self.tokens.set(tokens);
     }
 
-    /// Updates theme tokens in place.
+    /// Updates base theme tokens in place.
     pub fn update(self, f: impl FnOnce(&mut ThemeTokens)) {
         self.tokens.update(f);
     }
 
+    /// Returns the active plugin [`UiSkin`], if any (reactively tracked).
+    #[must_use]
+    pub fn skin(self) -> Option<Rc<UiSkin>> {
+        self.skin.get()
+    }
+
+    /// Installs or clears a live [`UiSkin`] (e.g. Liquid Glass) across all subscribed components.
+    pub fn set_skin(self, skin: Option<UiSkin>) {
+        self.skin.set(skin.map(Rc::new));
+    }
+
+    /// Resolves the active [`SurfaceRecipe`] for `role` in the current color scheme (reactively tracked).
+    #[must_use]
+    pub fn surface_recipe(self, role: SurfaceRole) -> Option<SurfaceRecipe> {
+        let scheme = self.tokens.get().scheme;
+        self.skin.with(|opt| {
+            opt.as_ref()
+                .and_then(|s| s.surface_for(scheme, role))
+                .cloned()
+        })
+    }
+
+    /// Underlying reactive icon registry signal (for canvas invalidation hooks).
+    #[must_use]
+    pub const fn icons_signal(self) -> Signal<Rc<IconRegistry>> {
+        self.icons
+    }
+
+    /// Returns the active plugin [`IconRegistry`] without tracking.
+    #[must_use]
+    pub fn icons_untracked(self) -> Rc<IconRegistry> {
+        self.icons.get_untracked()
+    }
+
+    /// Replaces the active plugin [`IconRegistry`], immediately repainting all vector icons.
+    pub fn set_icons(self, registry: IconRegistry) {
+        self.icons.set(Rc::new(registry));
+    }
+
+    /// Underlying reactive widget override registry signal.
+    #[must_use]
+    pub const fn widgets_signal(self) -> Signal<Rc<WidgetRegistry>> {
+        self.widgets
+    }
+
+    /// Replaces the active plugin [`WidgetRegistry`].
+    pub fn set_widgets(self, registry: WidgetRegistry) {
+        self.widgets.set(Rc::new(registry));
+    }
+
+    /// Attempts to render a plugin-registered widget override for `slot` (untracked lookup).
+    #[must_use]
+    pub fn render_widget_override(
+        self,
+        slot: &str,
+        props: WidgetSlotProps,
+    ) -> Option<iney_core::View> {
+        self.widgets
+            .with_untracked(|reg| reg.render(slot, self, props))
+    }
+
     /// Toggles between Light and Dark while keeping high-contrast and reduced-motion flags.
     pub fn toggle_scheme(self, hue: f32) {
-        let cur = self.get_untracked();
+        let cur = self.base_tokens_untracked();
         let mut next = match cur.scheme {
             ColorScheme::Dark => ThemeTokens::light_with_hue(hue, cur.high_contrast),
             ColorScheme::Light => ThemeTokens::dark_with_hue(hue, cur.high_contrast),
@@ -246,7 +335,7 @@ impl Theme {
 
     /// Toggles high-contrast mode in place.
     pub fn toggle_high_contrast(self, hue: f32) {
-        let cur = self.get_untracked();
+        let cur = self.base_tokens_untracked();
         let hc = !cur.high_contrast;
         let mut next = match cur.scheme {
             ColorScheme::Dark => ThemeTokens::dark_with_hue(hue, hc),
@@ -258,7 +347,7 @@ impl Theme {
 
     /// Updates accent hue while preserving scheme, high-contrast, and reduced-motion flags.
     pub fn set_accent_hue(self, hue: f32) {
-        let cur = self.get_untracked();
+        let cur = self.base_tokens_untracked();
         let mut next = match cur.scheme {
             ColorScheme::Dark => ThemeTokens::dark_with_hue(hue, cur.high_contrast),
             ColorScheme::Light => ThemeTokens::light_with_hue(hue, cur.high_contrast),

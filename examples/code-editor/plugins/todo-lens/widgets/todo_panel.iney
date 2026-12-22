@@ -1,0 +1,15 @@
+// Runtime .iney sidebar UI mounted natively onto iney-core Scene nodes!
+col(w_full, p = 10px, gap = 8px)
+    row(w_full, gap = 6px, align = center)
+        button("Scan Active File", variant = primary, grow, @click = "scan")
+        button("+ TODO", variant = secondary, @click = "insert")
+    text(@state.summary, size = 11.5px, muted)
+    divider()
+    scroll_y(w_full, grow, gap = 4px)
+        @for item in state.todos
+            row(w_full, px = 8px, py = 6px, gap = 6px, rounded = 7px, align = center, hover_bg = $surface_hover, @click = "jump(item.line)")
+                badge(item.tag, accent)
+                text(item.preview, grow, size = 11.5px, mono, ellipsis, color = $text)
+                text(item.line, size = 10.5px, mono, nowrap, muted)
+        empty
+            text("No TODO markers yet. Press Scan or right-click inside code to insert one.", size = 11.5px, muted)

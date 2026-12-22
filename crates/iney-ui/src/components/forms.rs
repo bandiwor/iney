@@ -4,14 +4,16 @@ use std::rc::Rc;
 
 use iney_core::{
     AnchorPlacement, Length, LivePoliteness, NodeId, ReducedMotionBehavior, Role, SpringConfig,
-    View, col, popover, row, stack, text, text_input, text_reactive, use_entry_spring,
-    use_spring_with_reduced_motion,
+    View, col, dynamic_view, popover, row, stack, text, text_input, text_reactive,
+    use_entry_spring, use_spring_with_reduced_motion,
 };
 use iney_math::{Color, Edges, Point, Rect, Transform2D};
 use iney_platform::{CursorShape, Key};
 use iney_reactive::{Signal, create_effect, create_signal};
 
+use crate::skin::SurfaceRole;
 use crate::theme::Theme;
+use crate::widgets::WidgetSlotProps;
 
 /// Validated text field following Modern Web Guidance (`:user-invalid` / `:user-valid`):
 /// shows validation errors only after the user blurs or submits a modified field, clears
@@ -228,40 +230,51 @@ pub fn switch(theme: Theme, label: impl Into<String>, on: Signal<bool>) -> View 
         move || theme.get().reduced_motion,
         move || if on.get() { 1.0 } else { 0.0 },
     );
-    row()
-        .gap(10.0)
-        .align_center()
-        .py(4.0)
-        .hit_slop(Edges::all(4.0))
-        .cursor(CursorShape::Pointer)
-        .role(Role::Switch)
-        .aria_label(label_str.clone())
-        .bind_focus_ring(move || theme.get().focus_ring)
-        .on_click(move || on.update(|v| *v = !*v))
-        .on_key(move |key, _| {
-            if matches!(key, Key::Space | Key::Character(' ') | Key::Enter) {
-                on.update(|v| *v = !*v);
-                true
-            } else {
-                false
+    let lbl_for_vis = label_str.clone();
+    let visual = dynamic_view(
+        move || {
+            let reg = theme.widgets_signal().get();
+            (reg.revision(), reg.has("switch"))
+        },
+        move |(_, has_override)| {
+            if has_override
+                && let Some(custom) = theme.render_widget_override(
+                    "switch",
+                    WidgetSlotProps::Switch {
+                        label: lbl_for_vis.clone(),
+                        checked: on,
+                    },
+                )
+            {
+                return custom;
             }
-        })
-        .child(
-            row()
+            let track = row()
                 .w(44.0)
                 .h(24.0)
                 .px(4.0)
                 .rounded(12.0)
                 .align_center()
-                .bind_bg(move || {
-                    let t = theme.get();
-                    t.surface_elevated
-                        .mix_oklab(t.accent, pos.get().clamp(0.0, 1.0))
-                })
-                .bind_border(1.0, move || {
-                    let t = theme.get();
-                    t.border.mix_oklab(t.accent, pos.get().clamp(0.0, 1.0))
-                })
+                .bind_style_from(
+                    move || {
+                        let t = theme.get();
+                        let p = pos.get().clamp(0.0, 1.0);
+                        (
+                            theme.surface_recipe(SurfaceRole::SwitchTrack),
+                            t.surface_elevated.mix_oklab(t.accent, p),
+                            (1.0, t.border.mix_oklab(t.accent, p)),
+                        )
+                    },
+                    |(recipe, bg, border), s| {
+                        if let Some(r) = recipe {
+                            r.apply_to_style(s, bg, border, Some(12.0), None);
+                        } else {
+                            s.set_bg_color(bg);
+                            s.set_backdrop_blur(None);
+                            s.border_width = border.0;
+                            s.border_color = border.1;
+                        }
+                    },
+                )
                 .child(
                     row()
                         .w(16.0)
@@ -274,13 +287,36 @@ pub fn switch(theme: Theme, label: impl Into<String>, on: Signal<bool>) -> View 
                         .bind_transform(move || {
                             Transform2D::translate(pos.get().clamp(0.0, 1.0) * 20.0, 0.0)
                         }),
-                ),
-        )
-        .child(
-            text(label_str)
-                .font_size(14.0)
-                .bind_text_color(move || theme.get().text),
-        )
+                );
+            if lbl_for_vis.is_empty() {
+                track
+            } else {
+                row().gap(10.0).align_center().child(track).child(
+                    text(lbl_for_vis.clone())
+                        .font_size(14.0)
+                        .bind_text_color(move || theme.get().text),
+                )
+            }
+        },
+    );
+    row()
+        .align_center()
+        .py(4.0)
+        .hit_slop(Edges::all(4.0))
+        .cursor(CursorShape::Pointer)
+        .role(Role::Switch)
+        .aria_label(label_str)
+        .bind_focus_ring(move || theme.get().focus_ring)
+        .on_click(move || on.update(|v| *v = !*v))
+        .on_key(move |key, _| {
+            if matches!(key, Key::Space | Key::Character(' ') | Key::Enter) {
+                on.update(|v| *v = !*v);
+                true
+            } else {
+                false
+            }
+        })
+        .child(visual)
 }
 
 /// Accessible single-selection radio group.

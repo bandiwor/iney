@@ -8,9 +8,11 @@
     "explorer": "ПРОВОДНИК",
     "search": "ПОИСК",
     "outline": "СТРУКТУРА",
+    "extensions": "РАСШИРЕНИЯ",
     "explorer_tip": "Проводник файлов",
     "search_tip": "Поиск по буферам",
     "outline_tip": "Структура файла",
+    "extensions_tip": "Менеджер плагинов (Ctrl+Shift+X)",
     "no_folder": "Проект не открыт",
     "no_folder_hint": "Откройте папку проекта или файл — они появятся здесь.",
     "search_placeholder": "Поиск текста...",
@@ -80,12 +82,15 @@
     "toggle_theme": "Сменить тему (Тёмная / Светлая / Контрастная)",
     "toggle_locale": "Переключить язык интерфейса (EN / RU)",
     "command_palette": "Палитра команд",
-    "open_settings": "Настройки..."
+    "open_settings": "Настройки...",
+    "open_extensions": "Менеджер плагинов...",
+    "reload_plugins": "Перезагрузить плагины"
   },
   "dialog": {
     "open_file_title": "Открыть файл",
     "open_folder_title": "Открыть папку проекта",
-    "save_as_title": "Сохранить файл как"
+    "save_as_title": "Сохранить файл как",
+    "install_plugin_title": "Выберите папку плагина (с plugin.toml)"
   },
   "ctx": {
     "open": "Открыть",
@@ -210,5 +215,27 @@
     "unpinned": "Вкладка откреплена",
     "settings_reset": "Настройки сброшены по умолчанию",
     "op_failed": "Ошибка операции"
+  },
+  "ext": {
+    "title": "РАСШИРЕНИЯ",
+    "search_placeholder": "Поиск плагинов...",
+    "filter_all": "Все",
+    "filter_active": "Активные",
+    "filter_themes": "Темы",
+    "filter_tools": "Инструменты",
+    "install_folder": "Установить...",
+    "new_plugin": "Создать",
+    "reload_all": "Обновить",
+    "open_folder": "Открыть код",
+    "uninstall": "Удалить",
+    "bundled": "Встроен",
+    "installed": "Пользов.",
+    "lsp_section": "LSP-СЕРВЕРЫ (STDIO)",
+    "no_plugins": "Подходящих плагинов не найдено.",
+    "manage_in_extensions": "Открыть менеджер плагинов ->",
+    "reloaded": "Все пользовательские плагины перезагружены с диска",
+    "installed_ok": "Плагин установлен",
+    "uninstalled_ok": "Плагин удалён",
+    "scaffolded_ok": "Создан шаблон плагина"
   }
 }

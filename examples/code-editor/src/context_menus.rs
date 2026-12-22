@@ -245,6 +245,18 @@ pub fn open_tree_context_menu(ws: &Workspace, ctx: &AppContext, item_id: &str, p
         list
     };
 
+    let mut items = items;
+    append_plugin_menu_items(
+        &mut items,
+        ws,
+        ctx,
+        if is_dir {
+            ContextMenuTarget::Folder
+        } else {
+            ContextMenuTarget::File
+        },
+        Some(&path),
+    );
     ws.context_menu.open_at(pos, items);
 }
 
@@ -285,7 +297,7 @@ pub fn open_editor_context_menu(
     let ws_det = ws.clone();
     let ctx_det = ctx.clone();
 
-    let items = vec![
+    let mut items = vec![
         ContextMenuItem::action(t("ctx.cut"), move || {
             if let Some(text) = ed_cut.cut_selection_or_line() {
                 ctx_cut.copy_to_clipboard(text);
@@ -391,6 +403,14 @@ pub fn open_editor_context_menu(
         .shortcut("Ctrl+\\"),
     ];
 
+    let active_path = ws.active_buffer().and_then(|b| b.path);
+    append_plugin_menu_items(
+        &mut items,
+        ws,
+        ctx,
+        ContextMenuTarget::Editor,
+        active_path.as_deref(),
+    );
     ws.context_menu.open_at(pos, items);
 }
 
@@ -470,11 +490,11 @@ pub fn open_tab_context_menu(ws: &Workspace, ctx: &AppContext, tab_id: &str, pos
         .danger(true),
     ];
 
-    if let Some(path) = file_path {
+    if let Some(ref path) = file_path {
         let ws_rev = ws.clone();
         let path_rev = path.clone();
         items.push(ContextMenuItem::separator());
-        items.push(copy_path_submenu(ws, ctx, &path));
+        items.push(copy_path_submenu(ws, ctx, path));
         items.push(
             ContextMenuItem::action(t("ctx.reveal_in_explorer"), move || {
                 ws_rev.reveal_in_explorer(&path_rev);
@@ -483,5 +503,41 @@ pub fn open_tab_context_menu(ws: &Workspace, ctx: &AppContext, tab_id: &str, pos
         );
     }
 
+    append_plugin_menu_items(
+        &mut items,
+        ws,
+        ctx,
+        ContextMenuTarget::Tab,
+        file_path.as_deref(),
+    );
     ws.context_menu.open_at(pos, items);
+}
+
+fn append_plugin_menu_items(
+    items: &mut Vec<ContextMenuItem>,
+    ws: &Workspace,
+    ctx: &AppContext,
+    target: ContextMenuTarget,
+    target_path: Option<&Path>,
+) {
+    let extras = ws.ext_plugins.active_context_menus(target);
+    if extras.is_empty() {
+        return;
+    }
+    items.push(ContextMenuItem::separator());
+    for (plugin_id, contrib) in extras {
+        let ws_p = ws.clone();
+        let ctx_p = ctx.clone();
+        let handler = contrib.handler;
+        let path_owned = target_path.map(Path::to_path_buf);
+        let mut entry = ContextMenuItem::action(contrib.label, move || {
+            ws_p.invoke_plugin_command(&plugin_id, &handler, path_owned.as_deref(), &ctx_p);
+        });
+        if let Some(ico_name) = contrib.icon
+            && let Some(ico) = Icon::from_name(&ico_name)
+        {
+            entry = entry.icon(ico);
+        }
+        items.push(entry);
+    }
 }

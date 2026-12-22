@@ -68,6 +68,7 @@ pub enum FileDialogPurpose {
     OpenFiles,
     OpenFolder,
     SaveAs(String),
+    InstallPlugin,
 }
 
 /// Active filesystem prompt modal kind triggered from Explorer context menus.
@@ -122,6 +123,8 @@ pub enum SidebarMode {
     Explorer,
     Search,
     Outline,
+    Extensions,
+    PluginPanel,
 }
 
 /// Active bottom panel tab.
@@ -150,6 +153,7 @@ pub struct WorkspaceInner {
     pub tree_state: TreeViewState,
     pub tree_focus: FocusHandle,
     pub sidebar_mode: Signal<SidebarMode>,
+    pub active_plugin_panel: Signal<Option<(String, String)>>,
     pub sidebar_open: Signal<bool>,
     pub sidebar_width: Signal<f32>,
     pub bottom_open: Signal<bool>,
@@ -162,6 +166,7 @@ pub struct WorkspaceInner {
     pub accent_hue: Signal<f32>,
     pub editor_font_size: Signal<f32>,
     pub plugins: PluginRegistry,
+    pub ext_plugins: PluginManager,
     pub context_menu: ContextMenuState,
     pub settings_open: Signal<bool>,
     pub settings_query: Signal<String>,
@@ -226,6 +231,15 @@ impl Workspace {
     /// project opened in the Explorer (`root_dir == None`); passing a directory or file paths
     /// populates the Explorer and opens those files immediately.
     pub fn new(initial_dir: Option<PathBuf>, initial_files: Vec<PathBuf>) -> Self {
+        Self::new_with_plugin_dir(initial_dir, initial_files, None)
+    }
+
+    /// Initializes a workspace with an explicit writable `user_plugins_dir`.
+    pub fn new_with_plugin_dir(
+        initial_dir: Option<PathBuf>,
+        initial_files: Vec<PathBuf>,
+        user_plugins_dir: Option<PathBuf>,
+    ) -> Self {
         let owner_scope = current_scope();
         let resolved_root = initial_dir.map(|d| normalize_path(&d));
         let picker_start = resolved_root
@@ -243,6 +257,10 @@ impl Workspace {
 
         let auto_close_pairs = create_signal(true);
         let plugins = PluginRegistry::with_defaults(auto_close_pairs);
+        let bundled_dir = resolve_bundled_plugins_dir();
+        let ext_plugins = PluginManager::new(user_plugins_dir, bundled_dir);
+        ext_plugins.lsp.set_workspace_root(resolved_root.clone());
+
         let ws = Self(Rc::new(WorkspaceInner {
             owner_scope,
             root_dir: create_signal(resolved_root),
@@ -256,6 +274,7 @@ impl Workspace {
             tree_state: TreeViewState::new(),
             tree_focus: FocusHandle::new(),
             sidebar_mode: create_signal(SidebarMode::Explorer),
+            active_plugin_panel: create_signal(None),
             sidebar_open: create_signal(true),
             sidebar_width: create_signal(256.0),
             bottom_open: create_signal(false),
@@ -268,6 +287,7 @@ impl Workspace {
             accent_hue: create_signal(255.0_f32),
             editor_font_size: create_signal(DEFAULT_FONT_SIZE),
             plugins,
+            ext_plugins,
             context_menu: ContextMenuState::new(),
             settings_open: create_signal(false),
             settings_query: create_signal(String::new()),
@@ -416,6 +436,131 @@ impl Workspace {
     /// Closes the IDE Settings dialog.
     pub fn close_settings(&self) {
         self.settings_open.set(false);
+    }
+
+    /// Opens the Extensions Manager sidebar tab (`Ctrl+Shift+X`).
+    pub fn open_extensions(&self) {
+        self.settings_open.set(false);
+        self.sidebar_mode.set(SidebarMode::Extensions);
+        self.sidebar_open.set(true);
+    }
+
+    /// Opens a runtime plugin's custom `.iney` sidebar panel in the left sidebar.
+    pub fn open_plugin_panel(&self, plugin_id: &str, panel_id: &str) {
+        self.active_plugin_panel
+            .set(Some((plugin_id.to_owned(), panel_id.to_owned())));
+        self.sidebar_mode.set(SidebarMode::PluginPanel);
+        self.sidebar_open.set(true);
+    }
+
+    /// Attaches live `Theme`, `I18n`, and widget action dispatching to [`Self::ext_plugins`],
+    /// then scans and activates enabled runtime plugins.
+    pub fn attach_runtime_plugins(&self, ctx: &AppContext) {
+        self.ext_plugins
+            .attach_host(ctx.theme(), ctx.i18n().cloned());
+        let ws_act = self.clone();
+        let ctx_act = ctx.clone();
+        self.ext_plugins
+            .set_widget_action_hook(move |plugin_id, action, arg| {
+                ws_act.invoke_plugin_action(plugin_id, action, arg, &ctx_act);
+            });
+        self.ext_plugins.reload_all();
+    }
+
+    /// Builds a read-only [`ScriptContext`] snapshot for sandboxed Rhai plugin hooks.
+    #[must_use]
+    pub fn build_script_context(&self, target_path: Option<&Path>) -> ScriptContext {
+        let active = self.active_buffer();
+        ScriptContext {
+            plugin_id: String::new(),
+            workspace_root: self
+                .root_dir
+                .get_untracked()
+                .map(|p| p.display().to_string()),
+            active_file: active
+                .as_ref()
+                .and_then(|b| b.path.as_ref())
+                .map(|p| p.display().to_string()),
+            active_text: active.as_ref().map(|b| b.editor.text()),
+            active_selection: active
+                .as_ref()
+                .map(|b| b.editor.selected_text())
+                .filter(|s| !s.is_empty()),
+            target_path: target_path.map(|p| p.display().to_string()),
+            settings: std::collections::BTreeMap::new(),
+            state: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// Applies side-effects (`toasts`, `logs`, editor edits, jump-to-file) emitted by a Rhai hook.
+    pub fn apply_script_effects(&self, effects: ScriptEffects, ctx: &AppContext) {
+        for msg in effects.logs {
+            self.log(format!("[plugin] {msg}"));
+        }
+        if let Some(toasts) = ctx.toasts() {
+            for toast in effects.toasts {
+                match toast {
+                    ScriptToast::Info(m) => toasts.info(m),
+                    ScriptToast::Warning(m) => toasts.warning(m),
+                    ScriptToast::Danger(m) => toasts.danger(m),
+                }
+            }
+        }
+        if let Some(new_text) = effects.replace_editor_text
+            && let Some(buf) = self.active_buffer()
+        {
+            let lang = buf.editor.language.get_untracked();
+            buf.editor.set_text(new_text, lang);
+        }
+        if let Some(insert) = effects.insert_editor_text
+            && let Some(buf) = self.active_buffer()
+        {
+            buf.editor.insert_text(&insert);
+        }
+        if let Some((path_str, line_opt)) = effects.open_path {
+            let p = PathBuf::from(&path_str);
+            if p.is_file()
+                && self.open_path(&p).is_ok()
+                && let Some(line1) = line_opt
+                && let Some(buf) = self.active_buffer()
+            {
+                buf.editor.jump_to_line(line1.saturating_sub(1));
+            }
+        }
+    }
+
+    /// Invokes a runtime plugin's Rhai command / context-menu handler and applies its effects.
+    pub fn invoke_plugin_command(
+        &self,
+        plugin_id: &str,
+        handler: &str,
+        target_path: Option<&Path>,
+        ctx: &AppContext,
+    ) {
+        let sctx = self.build_script_context(target_path);
+        match self.ext_plugins.invoke_command(plugin_id, handler, sctx) {
+            Ok(eff) => self.apply_script_effects(eff, ctx),
+            Err(err) => {
+                self.log(format!("[plugin:{plugin_id}] {err}"));
+                if let Some(toasts) = ctx.toasts() {
+                    toasts.danger(err);
+                }
+            }
+        }
+    }
+
+    /// Invokes a runtime `.iney` `@click` action on `plugin_id` and applies its effects.
+    pub fn invoke_plugin_action(&self, plugin_id: &str, action: &str, arg: &str, ctx: &AppContext) {
+        let sctx = self.build_script_context(None);
+        match self.ext_plugins.invoke_action(plugin_id, action, arg, sctx) {
+            Ok(eff) => self.apply_script_effects(eff, ctx),
+            Err(err) => {
+                self.log(format!("[plugin:{plugin_id}] {err}"));
+                if let Some(toasts) = ctx.toasts() {
+                    toasts.danger(err);
+                }
+            }
+        }
     }
 
     /// Opens the inline filesystem prompt modal (Rename / New File / New Folder / Delete).
@@ -1218,7 +1363,17 @@ impl Workspace {
             return Err(format!("buffer not found: {buffer_id}"));
         };
         self.plugins.run_before_save(&old_entry.editor);
-        let content = old_entry.editor.text();
+        let mut content = old_entry.editor.text();
+        let target_str = target_path.display().to_string();
+        let sctx = self.build_script_context(Some(target_path));
+        let (transformed, _) = self
+            .ext_plugins
+            .run_before_save_hooks(&content, &target_str, &sctx);
+        if transformed != content {
+            let lang = old_entry.editor.language.get_untracked();
+            old_entry.editor.set_text(transformed.clone(), lang);
+            content = transformed;
+        }
         atomic_write_file(target_path, &content)
             .map_err(|e| format!("{}: {e}", target_path.display()))?;
 
@@ -1283,7 +1438,17 @@ impl Workspace {
 
     fn write_buffer_to_path(&self, buf: &BufferEntry, path: &Path) -> SaveOutcome {
         self.plugins.run_before_save(&buf.editor);
-        let text = buf.editor.text();
+        let mut text = buf.editor.text();
+        let path_str = path.display().to_string();
+        let sctx = self.build_script_context(Some(path));
+        let (transformed, _) = self
+            .ext_plugins
+            .run_before_save_hooks(&text, &path_str, &sctx);
+        if transformed != text {
+            let lang = buf.editor.language.get_untracked();
+            buf.editor.set_text(transformed.clone(), lang);
+            text = transformed;
+        }
         match atomic_write_file(path, &text) {
             Ok(()) => {
                 buf.editor.mark_saved();
@@ -1326,6 +1491,18 @@ impl Workspace {
         self.dialog_config.set(
             FileDialogConfig::new(FileSelectionMode::SingleFolder)
                 .title(t("dialog.open_folder_title"))
+                .initial_dir(dir),
+        );
+        self.dialog_open.set(true);
+    }
+
+    /// Opens the native Folder Picker to install an external user plugin folder (`plugin.toml`).
+    pub fn open_install_plugin_picker(&self) {
+        let dir = self.active_dir_or_root();
+        *self.dialog_purpose.borrow_mut() = FileDialogPurpose::InstallPlugin;
+        self.dialog_config.set(
+            FileDialogConfig::new(FileSelectionMode::SingleFolder)
+                .title(t("dialog.install_plugin_title"))
                 .initial_dir(dir),
         );
         self.dialog_open.set(true);
@@ -1394,6 +1571,22 @@ impl Workspace {
                                 let name =
                                     dir.file_name().and_then(|n| n.to_str()).unwrap_or_default();
                                 toasts.info(format!("{}: {name}", t("toast.folder_opened")));
+                            }
+                        }
+                        Err(err) => {
+                            if let Some(toasts) = ctx.toasts() {
+                                toasts.danger(err);
+                            }
+                        }
+                    }
+                }
+            }
+            (FileDialogPurpose::InstallPlugin, FileDialogResult::Selected(paths)) => {
+                if let Some(dir) = paths.into_iter().next() {
+                    match self.ext_plugins.install_from_dir(&dir) {
+                        Ok(id) => {
+                            if let Some(toasts) = ctx.toasts() {
+                                toasts.success(format!("{}: {id}", t("ext.installed_ok")));
                             }
                         }
                         Err(err) => {
@@ -1775,4 +1968,20 @@ impl Workspace {
             self.tabs_revision.update(|v| *v = v.wrapping_add(1));
         });
     }
+}
+
+fn resolve_bundled_plugins_dir() -> Option<PathBuf> {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("plugins");
+    if manifest_dir.is_dir() {
+        return Some(manifest_dir);
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        let sibling = parent.join("plugins");
+        if sibling.is_dir() {
+            return Some(sibling);
+        }
+    }
+    None
 }

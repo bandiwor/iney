@@ -39,6 +39,7 @@ col(w = 100%, role = footer, bg = $surface)
                 },
                 size = 11px, mono, trim, muted,
             )
+            @view plugin_status_items
         row(gap = 14px, align = center)
             text(
                 @{

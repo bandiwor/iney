@@ -5,14 +5,16 @@ use std::future::Future;
 use std::rc::Rc;
 
 use iney_core::{Role, View, row, text, text_reactive};
-use iney_math::{Color, Edges};
+use iney_math::{Color, Corners, Edges};
 use iney_platform::{ColorScheme, CursorShape};
 use iney_reactive::{AsyncAction, Signal, create_signal};
 use iney_runtime::{CancelHandle, spawn_local};
 use iney_text::TextWrap;
 
 use crate::icons::{Icon, icon_colored, icon_reactive};
+use crate::skin::SurfaceRole;
 use crate::theme::{Theme, ThemeTokens};
+use crate::widgets::WidgetSlotProps;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ButtonVariant {
@@ -117,7 +119,8 @@ impl ButtonSize {
     }
 }
 
-/// Accessible push button with distinct hover/active/focus-visible states and WCAG AA colors.
+/// Accessible push button with distinct hover/active/focus-visible states, WCAG AA colors,
+/// live [`crate::UiSkin`] surface recipes (including Liquid Glass), and optional plugin widget overrides.
 pub fn button(
     theme: Theme,
     label: impl Into<String>,
@@ -127,36 +130,98 @@ pub fn button(
 ) -> View {
     let (px, py, font_sz) = size.metrics();
     let label_str = label.into();
-    let radius = theme.get_untracked().radius_md;
+    let initial_radius = theme.get_untracked().radius_md;
+    let role_skin = match variant {
+        ButtonVariant::Primary => SurfaceRole::ButtonPrimary,
+        ButtonVariant::Secondary => SurfaceRole::ButtonSecondary,
+        ButtonVariant::Ghost => SurfaceRole::ButtonGhost,
+        ButtonVariant::Danger => SurfaceRole::ButtonDanger,
+    };
+
+    let lbl_for_content = label_str.clone();
+    let orig_corners = Cell::new(None::<Corners>);
 
     row()
         .min_h(size.min_height())
         .px(px)
         .py(py)
-        .rounded(radius)
+        .rounded(initial_radius)
         .align_center()
         .justify_center()
         .role(Role::Button)
-        .aria_label(label_str.clone())
-        .bind_hover_bg(move || variant.hover_bg(&theme.get()))
-        .bind_active_bg(move || variant.active_bg(&theme.get()))
-        .bind_bg(move || variant.bg(&theme.get()))
+        .aria_label(label_str)
+        .bind_hover_bg(move || {
+            if let Some(r) = theme.surface_recipe(role_skin)
+                && let Some(hb) = r.hover_bg
+            {
+                return hb;
+            }
+            variant.hover_bg(&theme.get())
+        })
+        .bind_active_bg(move || {
+            if let Some(r) = theme.surface_recipe(role_skin)
+                && let Some(ab) = r.active_bg
+            {
+                return ab;
+            }
+            variant.active_bg(&theme.get())
+        })
         .bind_style_from(
-            move || variant.border(&theme.get()),
-            |(w, c), s| {
-                s.border_width = w;
-                s.border_color = c;
+            move || {
+                let t = theme.get();
+                (
+                    theme.surface_recipe(role_skin),
+                    variant.bg(&t),
+                    variant.border(&t),
+                )
+            },
+            move |(recipe, bg, border), s| {
+                if let Some(r) = recipe {
+                    if r.radius.is_some() && orig_corners.get().is_none() {
+                        orig_corners.set(Some(s.corners));
+                    }
+                    r.apply_to_style(s, bg, border, None, None);
+                } else {
+                    s.set_bg_color(bg);
+                    s.set_backdrop_blur(None);
+                    s.border_width = border.0;
+                    s.border_color = border.1;
+                    if let Some(orig) = orig_corners.take() {
+                        s.corners = orig;
+                    }
+                    s.set_shadow(None);
+                }
             },
         )
         .bind_focus_ring(move || theme.get().focus_ring)
         .on_click(on_click)
-        .child(
-            text(label_str)
-                .font_size(font_sz)
-                .font_weight(600)
-                .text_wrap(TextWrap::NoWrap)
-                .trim_text_box()
-                .bind_text_color(move || variant.text_color(&theme.get())),
+        .bind_children_eq(
+            move || {
+                let reg = theme.widgets_signal().get();
+                (reg.revision(), reg.has("button"))
+            },
+            move |(_, has_override)| {
+                if has_override
+                    && let Some(custom) = theme.render_widget_override(
+                        "button",
+                        WidgetSlotProps::Button {
+                            label: lbl_for_content.clone(),
+                            variant,
+                            size,
+                        },
+                    )
+                {
+                    return vec![custom];
+                }
+                vec![
+                    text(lbl_for_content.clone())
+                        .font_size(font_sz)
+                        .font_weight(600)
+                        .text_wrap(TextWrap::NoWrap)
+                        .trim_text_box()
+                        .bind_text_color(move || variant.text_color(&theme.get())),
+                ]
+            },
         )
 }
 
@@ -531,46 +596,74 @@ pub fn tool_button_toggle(
         }))
 }
 
-/// Compact semantic status pill / badge.
+/// Compact semantic status pill / badge with [`crate::UiSkin`] and widget override support.
 pub fn badge(theme: Theme, label: impl Into<String>, accent: bool) -> View {
+    let lbl_for_content = label.into();
     row()
         .px(7.0)
         .py(4.5)
         .rounded(999.0)
         .align_center()
         .justify_center()
-        .bind_bg(move || {
-            let t = theme.get();
-            if accent {
-                t.accent.mix_oklab(t.surface_elevated, 0.80)
-            } else {
-                t.surface_elevated
-            }
-        })
         .bind_style_from(
             move || {
                 let t = theme.get();
-                if t.high_contrast {
+                let bg = if accent {
+                    t.accent.mix_oklab(t.surface_elevated, 0.80)
+                } else {
+                    t.surface_elevated
+                };
+                let border = if t.high_contrast {
                     (1.0, if accent { t.accent } else { t.border })
                 } else {
                     (0.0, Color::TRANSPARENT)
+                };
+                (theme.surface_recipe(SurfaceRole::Badge), bg, border)
+            },
+            |(recipe, bg, border), s| {
+                if let Some(r) = recipe {
+                    r.apply_to_style(s, bg, border, Some(999.0), None);
+                } else {
+                    s.set_bg_color(bg);
+                    s.set_backdrop_blur(None);
+                    s.border_width = border.0;
+                    s.border_color = border.1;
+                    s.corners = Corners::all(999.0);
+                    s.set_shadow(None);
                 }
             },
-            |(w, c), s| {
-                s.border_width = w;
-                s.border_color = c;
-            },
         )
-        .child(
-            text(label)
-                .font_size(11.0)
-                .font_weight(600)
-                .text_wrap(TextWrap::NoWrap)
-                .trim_text_box()
-                .bind_text_color(move || {
-                    let t = theme.get();
-                    if accent { t.accent } else { t.text_muted }
-                }),
+        .bind_children_eq(
+            move || {
+                let reg = theme.widgets_signal().get();
+                (reg.revision(), reg.has("badge"))
+            },
+            move |(_, has_override)| {
+                if has_override {
+                    let t = theme.get_untracked();
+                    let tone = if accent { t.accent } else { t.text_muted };
+                    if let Some(custom) = theme.render_widget_override(
+                        "badge",
+                        WidgetSlotProps::Badge {
+                            label: lbl_for_content.clone(),
+                            tone_color: tone,
+                        },
+                    ) {
+                        return vec![custom];
+                    }
+                }
+                vec![
+                    text(lbl_for_content.clone())
+                        .font_size(11.0)
+                        .font_weight(600)
+                        .text_wrap(TextWrap::NoWrap)
+                        .trim_text_box()
+                        .bind_text_color(move || {
+                            let t = theme.get();
+                            if accent { t.accent } else { t.text_muted }
+                        }),
+                ]
+            },
         )
 }
 

@@ -1,0 +1,47 @@
+[plugin]
+id = "todo-lens"
+name = "TODO Lens & Quick Notes"
+version = "1.0.0"
+author = "Iney Community"
+description = "Sandboxed Rhai + runtime .iney plugin adding a custom sidebar panel, live Status Bar counter, and Editor right-click TODO insertion without recompiling."
+category = "tool"
+icon = "Check"
+script = "init.rhai"
+default_enabled = true
+
+[permissions]
+fs_read = true
+
+[[settings]]
+key = "tag_prefix"
+label = "TODO Comment Tag"
+description = "Prefix inserted by the Editor context menu action."
+type = "choice"
+options = ["TODO", "FIXME", "NOTE"]
+default = "TODO"
+
+[[sidebar_panels]]
+id = "todos"
+title = "TODO LENS"
+icon = "Check"
+template = "widgets/todo_panel.iney"
+
+[[status_items]]
+id = "todo_count"
+state_key = "status_text"
+text = "TODO: 0"
+tooltip = "Click to scan active buffer for TODO / FIXME / NOTE"
+icon = "Check"
+command = "scan_buffer"
+
+[[commands]]
+id = "scan_buffer"
+title = "TODO Lens: Scan Active File"
+category = "TODO Lens"
+handler = "scan_buffer"
+
+[[context_menus]]
+target = "editor"
+label = "Insert TODO Comment"
+icon = "Check"
+handler = "insert_todo"

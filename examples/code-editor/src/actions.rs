@@ -167,6 +167,10 @@ pub fn handle_global_shortcut(ws: &Workspace, ctx: &AppContext, key: Key, mods: 
             ws.zoom_reset();
             true
         }
+        Key::Character('x' | 'X') if mods.shift => {
+            ws.open_extensions();
+            true
+        }
         Key::Character('\\') => {
             if let Some(id) = ws.active_id.get()
                 && ws.detach_tab_to_window(&id, ctx).is_some()
@@ -421,6 +425,37 @@ pub fn build_command_items(ws: &Workspace, ctx: &AppContext) -> Vec<CommandItem>
             ws.open_settings();
         },
     );
+    push_cmd(
+        &mut cmds,
+        t("actions.open_extensions"),
+        &cat_view,
+        Some("Ctrl+Shift+X"),
+        |ws, _| {
+            ws.open_extensions();
+        },
+    );
+    push_cmd(
+        &mut cmds,
+        t("actions.reload_plugins"),
+        &cat_view,
+        None,
+        |ws, ctx| {
+            ws.ext_plugins.reload_all();
+            if let Some(toasts) = ctx.toasts() {
+                toasts.info(t("ext.reloaded"));
+            }
+        },
+    );
+
+    // 4. Dynamic commands contributed by enabled runtime plugins (Rhai).
+    for (plugin_id, cmd) in ws.ext_plugins.active_commands() {
+        let ws_p = ws.clone();
+        let ctx_p = ctx.clone();
+        let handler = cmd.handler;
+        cmds.push(CommandItem::new(cmd.title, cmd.category, None, move || {
+            ws_p.invoke_plugin_command(&plugin_id, &handler, None, &ctx_p);
+        }));
+    }
 
     cmds
 }

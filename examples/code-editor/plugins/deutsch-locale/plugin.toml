@@ -1,0 +1,14 @@
+[plugin]
+id = "deutsch-locale"
+name = "Deutsch (German) Language Pack"
+version = "1.0.0"
+author = "Iney Community"
+description = "Dynamically registers German (Deutsch) interface localization into Settings and hot-swaps menus, dialogs, and panels without recompiling."
+category = "locale"
+icon = "Globe"
+default_enabled = false
+
+[[locales]]
+locale = "de"
+label = "Deutsch"
+file = "locales/de.json"
