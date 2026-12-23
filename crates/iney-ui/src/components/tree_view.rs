@@ -9,7 +9,7 @@ use std::sync::Arc;
 use iney_core::{Role, View, col, row, text, virtual_list};
 use iney_math::{Color, Edges, Point};
 use iney_platform::{CursorShape, Key};
-use iney_reactive::{Signal, batch, create_effect, create_signal};
+use iney_reactive::{Signal, batch, create_effect, create_memo, create_signal};
 use iney_text::TextWrap;
 
 use crate::icons::{Icon, icon_colored, icon_muted};
@@ -262,6 +262,7 @@ fn build_tree_view(
 ) -> View {
     let flat_rows = create_signal(Arc::new(Vec::<FlatTreeRow>::new()));
     let flat_count = create_signal(0_usize);
+    let has_any_branch_sig = create_signal(false);
     let version = create_signal(0_u64);
     let scroll_target = create_signal(None::<usize>);
 
@@ -272,10 +273,12 @@ fn build_tree_view(
     create_effect(move || {
         let next = roots.with(|r| exp_sig.with(|exp| TreeViewState::flatten(r, exp)));
         let len = next.len();
+        let any_branch = next.iter().any(|r| r.has_children);
         let is_init = first_run.replace(false);
         batch(|| {
             flat_rows.set(Arc::new(next));
             flat_count.set(len);
+            has_any_branch_sig.set(any_branch);
             if !is_init {
                 version.update(|v| *v = v.wrapping_add(1));
             }
@@ -292,11 +295,9 @@ fn build_tree_view(
         let Some(entry) = rows.get(idx).cloned() else {
             return row().w_full().h(32.0);
         };
-        let row_id = entry.id.clone();
-        let row_id_sel = entry.id.clone();
-        let row_id_bar = entry.id.clone();
-        let row_id_ico = entry.id.clone();
-        let row_id_click = entry.id.clone();
+        let row_id: Rc<str> = Rc::from(entry.id.as_str());
+        let row_id_memo = Rc::clone(&row_id);
+        let row_id_click = Rc::clone(&row_id);
         let label = entry.label.clone();
         let has_children = entry.has_children;
         let is_expanded = entry.is_expanded;
@@ -304,8 +305,10 @@ fn build_tree_view(
         let st_click = st_item.clone();
         let sel_cb = Rc::clone(&sel_item_cb);
         let sel_sig = st_item.selected;
+        let is_selected =
+            create_memo(move || sel_sig.with(|cur| cur.as_deref() == Some(row_id_memo.as_ref())));
 
-        let has_any_branch = rows.iter().any(|r| r.has_children);
+        let has_any_branch = has_any_branch_sig.get_untracked();
 
         // Purely visual expansion chevron — clicking anywhere on a folder row expands/collapses it.
         // Depth indentation is applied as left margin directly on the leading slot so it never
@@ -313,7 +316,7 @@ fn build_tree_view(
         let depth_indent = (entry.depth as f32) * 10.0;
         let active_bar = row().w(2.0).h(15.0).rounded(1.0).bind_bg(move || {
             let t = theme.get();
-            if sel_sig.get().as_deref() == Some(row_id_bar.as_str()) {
+            if is_selected.get() {
                 t.accent
             } else {
                 Color::TRANSPARENT
@@ -332,7 +335,7 @@ fn build_tree_view(
             .clip()
             .bind_bg(move || {
                 let t = theme.get();
-                if sel_sig.get().as_deref() == Some(row_id_sel.as_str()) {
+                if is_selected.get() {
                     t.accent
                         .with_alpha(if t.scheme == iney_platform::ColorScheme::Dark {
                             0.14
@@ -345,7 +348,7 @@ fn build_tree_view(
             })
             .bind_hover_bg(move || theme.get().surface_hover)
             .on_click(move || {
-                st_click.selected.set(Some(row_id_click.clone()));
+                st_click.selected.set(Some((*row_id_click).to_owned()));
                 if has_children {
                     st_click.toggle(&row_id_click);
                 }
@@ -356,10 +359,10 @@ fn build_tree_view(
 
         if let Some(ref ctx_cb) = on_context_menu {
             let st_rc = st_item.clone();
-            let id_rc = row_id.clone();
+            let id_rc = Rc::clone(&row_id);
             let cb = Rc::clone(ctx_cb);
             item = item.on_right_click(move |pos| {
-                st_rc.selected.set(Some(id_rc.clone()));
+                st_rc.selected.set(Some((*id_rc).to_owned()));
                 cb(&id_rc, pos);
             });
         }
@@ -395,7 +398,7 @@ fn build_tree_view(
             };
             item = item.child(icon_colored(resolved_icon, 15.5, move || {
                 let t = theme.get();
-                if sel_sig.get().as_deref() == Some(row_id_ico.as_str()) {
+                if is_selected.get() {
                     t.accent
                 } else if has_children {
                     t.text_muted
@@ -415,7 +418,6 @@ fn build_tree_view(
 
         // Clipped full-height label wrapper keeps descenders intact while guaranteeing truncated
         // labels (`…`) can never bleed into the trailing file-type badge.
-        let id_text_col = row_id.clone();
         item = item.child(
             row()
                 .flex_grow(1.0)
@@ -433,9 +435,7 @@ fn build_tree_view(
                         .trim_text_box()
                         .bind_text_color(move || {
                             let t = theme.get();
-                            if has_children
-                                || sel_sig.get().as_deref() == Some(id_text_col.as_str())
-                            {
+                            if has_children || is_selected.get() {
                                 t.text
                             } else {
                                 t.text.mix_oklab(t.text_muted, 0.16)
@@ -456,14 +456,14 @@ fn build_tree_view(
         }
 
         if let Some(drop_cb) = &on_drop_into {
-            let drag_id = row_id.clone();
+            let drag_id = (*row_id).to_owned();
             let target_id = row_id;
             let cb = Rc::clone(drop_cb);
             item = item
                 .draggable("tree/node", drag_id, label)
                 .bind_drop_bg(move || theme.get().accent.with_alpha(0.24))
                 .drop_target("tree/node", move |payload, _, _| {
-                    if payload.data != target_id {
+                    if payload.data != target_id.as_ref() {
                         cb(&payload.data, &target_id);
                     }
                 });

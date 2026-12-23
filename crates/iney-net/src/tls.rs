@@ -3,27 +3,64 @@
 
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 
 use crate::url::Url;
 
-/// Builds a shared `rustls::ClientConfig` enforcing **TLS 1.3** only with Mozilla CA roots
-/// and optional ALPN protocol list (e.g. `h2`, `http/1.1`).
+type CachedTlsConfigs = Mutex<Vec<(Vec<Vec<u8>>, Arc<ClientConfig>)>>;
+
+fn shared_roots() -> &'static Arc<RootCertStore> {
+    static ROOTS: OnceLock<Arc<RootCertStore>> = OnceLock::new();
+    ROOTS.get_or_init(|| {
+        Arc::new(RootCertStore::from_iter(
+            webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
+        ))
+    })
+}
+
+fn shared_provider() -> &'static Arc<CryptoProvider> {
+    static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
+    PROVIDER.get_or_init(|| {
+        #[allow(deprecated)]
+        Arc::new(rustls::crypto::ring::default_provider())
+    })
+}
+
+/// Returns a cached shared `rustls::ClientConfig` enforcing **TLS 1.3** only with Mozilla CA roots
+/// and optional ALPN protocol list (e.g. `h2`, `http/1.1`), enabling TLS 1.3 session resumption.
 pub fn tls13_client_config(alpn: &[&[u8]]) -> io::Result<Arc<ClientConfig>> {
-    let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut cfg = ClientConfig::builder_with_provider(provider)
+    static CACHE: OnceLock<CachedTlsConfigs> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+
+    if let Ok(guard) = cache.lock()
+        && let Some((_, existing)) = guard.iter().find(|(k, _)| {
+            k.len() == alpn.len() && k.iter().zip(alpn.iter()).all(|(a, b)| a.as_slice() == *b)
+        })
+    {
+        return Ok(Arc::clone(existing));
+    }
+
+    let mut cfg = ClientConfig::builder_with_provider(Arc::clone(shared_provider()))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| io::Error::other(format!("rustls TLS 1.3 config: {e}")))?
-        .with_root_certificates(roots)
+        .with_root_certificates(Arc::clone(shared_roots()))
         .with_no_client_auth();
-    cfg.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
-    Ok(Arc::new(cfg))
+    let key: Vec<Vec<u8>> = alpn.iter().map(|p| p.to_vec()).collect();
+    cfg.alpn_protocols.clone_from(&key);
+    let arc = Arc::new(cfg);
+
+    if let Ok(mut guard) = cache.lock() {
+        if let Some((_, existing)) = guard.iter().find(|(k, _)| *k == key) {
+            return Ok(Arc::clone(existing));
+        }
+        guard.push((key, Arc::clone(&arc)));
+    }
+    Ok(arc)
 }
 
 /// Unified plaintext TCP or TLS 1.3 network stream.

@@ -342,7 +342,14 @@ impl Rect {
 
     #[inline]
     pub fn intersects(self, other: Self) -> bool {
-        !self.intersection(other).is_empty()
+        self.size.width > 0.0
+            && self.size.height > 0.0
+            && other.size.width > 0.0
+            && other.size.height > 0.0
+            && self.left() < other.right()
+            && self.right() > other.left()
+            && self.top() < other.bottom()
+            && self.bottom() > other.top()
     }
 
     #[inline]
@@ -653,6 +660,15 @@ impl Transform2D {
     pub fn transform_rect_bbox(self, rect: Rect) -> Rect {
         if self.is_identity() {
             return rect;
+        }
+        let [m00, m10, m01, m11, tx, ty] = self.m;
+        if m10 == 0.0 && m01 == 0.0 && m00 >= 0.0 && m11 >= 0.0 {
+            return Rect::new(
+                m00 * rect.origin.x + tx,
+                m11 * rect.origin.y + ty,
+                m00 * rect.size.width,
+                m11 * rect.size.height,
+            );
         }
         let p0 = self.transform_point(Point::new(rect.left(), rect.top()));
         let p1 = self.transform_point(Point::new(rect.right(), rect.top()));

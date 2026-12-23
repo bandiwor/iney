@@ -95,6 +95,21 @@ pub(super) fn eval_nodes(
     }
 }
 
+fn nodes_contain_hash(nodes: &[MessageNode]) -> bool {
+    for node in nodes {
+        match node {
+            MessageNode::Hash | MessageNode::TermRef(_) => return true,
+            MessageNode::Select { branches, .. }
+                if branches.iter().any(|(_, b)| nodes_contain_hash(b)) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn eval_plural(
     var: &str,
@@ -115,46 +130,36 @@ fn eval_plural(
     if let Some(ev) = exact_int
         && let Some((_, body)) = exact.iter().find(|(k, _)| *k == ev)
     {
-        let hash_str = format_int(ctx.locale, ev.saturating_sub(offset));
-        eval_nodes(body, ctx, args, Some(&hash_str), depth, out);
+        if nodes_contain_hash(body) {
+            let hash_str = format_int(ctx.locale, ev.saturating_sub(offset));
+            eval_nodes(body, ctx, args, Some(&hash_str), depth, out);
+        } else {
+            eval_nodes(body, ctx, args, None, depth, out);
+        }
         return;
     }
 
-    // Adjusted numeric value for CLDR category selection & `#` substitution.
-    let (operands, hash_str) = match raw_val {
-        Some(ArgValue::Int(v)) => {
-            let adj = v.saturating_sub(offset);
-            (PluralOperands::from_i64(adj), format_int(ctx.locale, adj))
-        }
+    // Adjusted numeric value for CLDR category selection (format `#` lazily only if used!).
+    let operands = match raw_val {
+        Some(ArgValue::Int(v)) => PluralOperands::from_i64(v.saturating_sub(offset)),
         Some(ArgValue::Uint(v)) => {
             let adj = i128::from(*v) - i128::from(offset);
             if let Ok(iv) = i64::try_from(adj) {
-                (PluralOperands::from_i64(iv), format_int(ctx.locale, iv))
+                PluralOperands::from_i64(iv)
             } else if let Ok(uv) = u64::try_from(adj) {
-                (PluralOperands::from_u64(uv), uv.to_string())
+                PluralOperands::from_u64(uv)
             } else {
-                (PluralOperands::from_f64(adj as f64), adj.to_string())
+                PluralOperands::from_f64(adj as f64)
             }
         }
         Some(val) => {
-            let adj = val.as_f64().unwrap_or(0.0) - offset as f64;
-            let op = if offset == 0 {
+            if offset == 0 {
                 val.to_plural_operands()
             } else {
-                PluralOperands::from_f64(adj)
-            };
-            let s = if adj.is_finite()
-                && adj.fract() == 0.0
-                && adj >= i64::MIN as f64
-                && adj < TWO_POW_63
-            {
-                format_int(ctx.locale, adj as i64)
-            } else {
-                format_float(ctx.locale, adj, 0, 4)
-            };
-            (op, s)
+                PluralOperands::from_f64(val.as_f64().unwrap_or(0.0) - offset as f64)
+            }
         }
-        None => (PluralOperands::from_u64(0), format_int(ctx.locale, 0)),
+        None => PluralOperands::from_u64(0),
     };
 
     let cat = match kind {
@@ -171,6 +176,34 @@ fn eval_plural(
         .find(|(c, _)| *c == cat)
         .or_else(|| fallback_idx.and_then(|idx| branches.get(idx.get())))
         .map_or(&[][..], |(_, body)| body.as_slice());
+
+    if !nodes_contain_hash(chosen) {
+        eval_nodes(chosen, ctx, args, None, depth, out);
+        return;
+    }
+
+    let hash_str = match raw_val {
+        Some(ArgValue::Int(v)) => format_int(ctx.locale, v.saturating_sub(offset)),
+        Some(ArgValue::Uint(v)) => {
+            let adj = i128::from(*v) - i128::from(offset);
+            if let Ok(iv) = i64::try_from(adj) {
+                format_int(ctx.locale, iv)
+            } else if let Ok(uv) = u64::try_from(adj) {
+                uv.to_string()
+            } else {
+                adj.to_string()
+            }
+        }
+        Some(val) => {
+            let adj = val.as_f64().unwrap_or(0.0) - offset as f64;
+            if adj.is_finite() && adj.fract() == 0.0 && adj >= i64::MIN as f64 && adj < TWO_POW_63 {
+                format_int(ctx.locale, adj as i64)
+            } else {
+                format_float(ctx.locale, adj, 0, 4)
+            }
+        }
+        None => format_int(ctx.locale, 0),
+    };
     eval_nodes(chosen, ctx, args, Some(&hash_str), depth, out);
 }
 

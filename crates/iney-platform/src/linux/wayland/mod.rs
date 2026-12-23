@@ -54,6 +54,7 @@ enum ObjectKind {
     Shm,
     ShmPool,
     Buffer,
+    ShmBuffer(WindowId, u8),
     Surface(WindowId),
     Seat,
     Pointer,
@@ -114,6 +115,7 @@ struct WaylandWindow {
     xdg_toplevel_id: u32,
     decoration_id: Option<NonZeroU32>,
     viewport_id: Option<NonZeroU32>,
+    last_viewport_dst: (i32, i32),
     fractional_scale_id: Option<NonZeroU32>,
     logical_size: Size,
     pending_size: Size,
@@ -189,9 +191,10 @@ pub struct WaylandPlatform {
     busy_buffers: HashSet<u32>,
     dmabuf_formats: HashSet<u32>,
 
-    // Preferences
+    // Preferences & reusable wire event payload scratch (zero alloc per incoming event)
     preferences: SystemPreferences,
     pending_events: Vec<PlatformEvent>,
+    event_payload_scratch: Vec<u8>,
 }
 
 impl std::fmt::Debug for WaylandPlatform {
@@ -244,6 +247,7 @@ impl WaylandPlatform {
             dmabuf_formats: HashSet::new(),
             preferences: portal::query_system_preferences(),
             pending_events: Vec::new(),
+            event_payload_scratch: Vec::with_capacity(64),
         };
         platform.objects.insert(WL_DISPLAY_ID, ObjectKind::Display);
 
@@ -448,7 +452,7 @@ impl WaylandPlatform {
         physical_width: u32,
         physical_height: u32,
     ) -> io::Result<()> {
-        let (surface_id, viewport_id, logical_w, logical_h, needs_frame_cb) = {
+        let (surface_id, viewport_update, needs_frame_cb) = {
             let win = self
                 .windows
                 .get_mut(&window)
@@ -456,53 +460,73 @@ impl WaylandPlatform {
             win.redraw_requested = false;
             let lw = win.logical_size.width.round().max(1.0) as i32;
             let lh = win.logical_size.height.round().max(1.0) as i32;
+            let vp_update = win.viewport_id.and_then(|vp_id| {
+                if win.last_viewport_dst == (lw, lh) {
+                    None
+                } else {
+                    win.last_viewport_dst = (lw, lh);
+                    Some((vp_id, lw, lh))
+                }
+            });
             let need_cb = !win.frame_callback_pending;
             win.frame_callback_pending = true;
-            (win.surface_id, win.viewport_id, lw, lh, need_cb)
+            (win.surface_id, vp_update, need_cb)
         };
 
-        self.busy_buffers.insert(buffer_id);
-
-        if let Some(vp_id) = viewport_id {
-            let mut set_dst = MsgBuilder::new(vp_id.get(), 2); // wp_viewport::set_destination
-            set_dst.i32(logical_w).i32(logical_h).finish();
-            self.conn.send_msg(&set_dst);
+        if !matches!(
+            self.objects.get(&buffer_id),
+            Some(ObjectKind::ShmBuffer(..))
+        ) {
+            self.busy_buffers.insert(buffer_id);
         }
 
-        let mut attach = MsgBuilder::new(surface_id, 1); // wl_surface::attach
-        attach.u32(buffer_id).i32(0).i32(0).finish();
-        self.conn.send_msg(&attach);
+        if let Some((vp_id, logical_w, logical_h)) = viewport_update {
+            self.conn
+                .write_msg(vp_id.get(), 2) // wp_viewport::set_destination
+                .i32(logical_w)
+                .i32(logical_h)
+                .finish();
+        }
 
-        let mut damage = MsgBuilder::new(surface_id, 9); // wl_surface::damage_buffer
-        damage
+        self.conn
+            .write_msg(surface_id, 1) // wl_surface::attach
+            .u32(buffer_id)
+            .i32(0)
+            .i32(0)
+            .finish();
+
+        self.conn
+            .write_msg(surface_id, 9) // wl_surface::damage_buffer
             .i32(0)
             .i32(0)
             .i32(physical_width as i32)
             .i32(physical_height as i32)
             .finish();
-        self.conn.send_msg(&damage);
 
         if needs_frame_cb {
             let cb_id = self.conn.alloc_id();
             self.objects
                 .insert(cb_id, ObjectKind::FrameCallback(window));
-            let mut frame = MsgBuilder::new(surface_id, 3); // wl_surface::frame
-            frame.u32(cb_id).finish();
-            self.conn.send_msg(&frame);
+            self.conn
+                .write_msg(surface_id, 3) // wl_surface::frame
+                .u32(cb_id)
+                .finish();
         }
 
         if let Some(pres_id) = self.globals.presentation {
             let fb_id = self.conn.alloc_id();
             self.objects
                 .insert(fb_id, ObjectKind::PresentationFeedback(window));
-            let mut fb = MsgBuilder::new(pres_id.get(), 1); // wp_presentation::feedback
-            fb.u32(surface_id).u32(fb_id).finish();
-            self.conn.send_msg(&fb);
+            self.conn
+                .write_msg(pres_id.get(), 1) // wp_presentation::feedback
+                .u32(surface_id)
+                .u32(fb_id)
+                .finish();
         }
 
-        let mut commit = MsgBuilder::new(surface_id, 6); // wl_surface::commit
-        commit.finish();
-        self.conn.send_msg(&commit);
+        self.conn
+            .write_msg(surface_id, 6) // wl_surface::commit
+            .finish();
         self.conn.flush()
     }
 
@@ -615,7 +639,8 @@ impl WaylandPlatform {
             self.conn.send_msg(&create_pool);
 
             let buf_id = self.conn.alloc_id();
-            self.objects.insert(buf_id, ObjectKind::Buffer);
+            self.objects
+                .insert(buf_id, ObjectKind::ShmBuffer(window, slot_idx as u8));
             let mut create_buf = MsgBuilder::new(pool_id, 0); // wl_shm_pool::create_buffer
             create_buf
                 .u32(buf_id)
@@ -877,6 +902,7 @@ impl PlatformBackend for WaylandPlatform {
                 xdg_toplevel_id,
                 decoration_id,
                 viewport_id,
+                last_viewport_dst: (0, 0),
                 fractional_scale_id,
                 logical_size: config.size,
                 pending_size: config.size,

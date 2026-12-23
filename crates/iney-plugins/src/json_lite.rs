@@ -160,18 +160,30 @@ impl JsonValue {
 
 fn write_escaped_str(out: &mut String, s: &str) {
     out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
+    let bytes = s.as_bytes();
+    let mut start = 0_usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'"' => Some("\\\""),
+            b'\\' => Some("\\\\"),
+            b'\n' => Some("\\n"),
+            b'\r' => Some("\\r"),
+            b'\t' => Some("\\t"),
+            0..=0x1F => None,
+            _ => continue,
+        };
+        if start < i {
+            out.push_str(&s[start..i]);
         }
+        if let Some(lit) = esc {
+            out.push_str(lit);
+        } else {
+            let _ = write!(out, "\\u{:04x}", u32::from(b));
+        }
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
     }
     out.push('"');
 }
@@ -291,50 +303,72 @@ impl Parser<'_> {
             return Err(format!("expected `\"` at byte {}", self.pos));
         }
         self.pos += 1;
-        let mut out = String::new();
-        while self.pos < self.bytes.len() {
-            let ch = self.src[self.pos..].chars().next().ok_or("eof")?;
-            if ch == '"' {
+        let start = self.pos;
+        let bytes = self.bytes;
+        let len = bytes.len();
+        // Fast path: scan unescaped byte span until `"` or `\`.
+        while self.pos < len {
+            let b = bytes[self.pos];
+            if b == b'"' {
+                let s = self.src[start..self.pos].to_owned();
+                self.pos += 1;
+                return Ok(s);
+            }
+            if b == b'\\' {
+                break;
+            }
+            self.pos += 1;
+        }
+        if self.pos >= len {
+            return Err(String::from("unterminated JSON string"));
+        }
+        let mut out = String::with_capacity(self.pos - start + 16);
+        out.push_str(&self.src[start..self.pos]);
+        while self.pos < len {
+            let chunk_start = self.pos;
+            while self.pos < len && bytes[self.pos] != b'"' && bytes[self.pos] != b'\\' {
+                self.pos += 1;
+            }
+            if chunk_start < self.pos {
+                out.push_str(&self.src[chunk_start..self.pos]);
+            }
+            if self.pos >= len {
+                break;
+            }
+            if bytes[self.pos] == b'"' {
                 self.pos += 1;
                 return Ok(out);
             }
-            if ch == '\\' {
-                self.pos += 1;
-                let esc = self.src[self.pos..]
-                    .chars()
-                    .next()
-                    .ok_or("unterminated JSON escape")?;
-                self.pos += esc.len_utf8();
-                match esc {
-                    '"' => out.push('"'),
-                    '\\' => out.push('\\'),
-                    '/' => out.push('/'),
-                    'b' => out.push('\u{0008}'),
-                    'f' => out.push('\u{000C}'),
-                    'n' => out.push('\n'),
-                    'r' => out.push('\r'),
-                    't' => out.push('\t'),
-                    'u' => {
-                        let cp = self.parse_hex4()?;
-                        if (0xD800..=0xDBFF).contains(&cp)
-                            && self.src[self.pos..].starts_with("\\u")
-                        {
-                            self.pos += 2;
-                            let low = self.parse_hex4()?;
-                            let full = 0x10000
-                                + (((u32::from(cp) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
-                            if let Some(c) = char::from_u32(full) {
-                                out.push(c);
-                            }
-                        } else if let Some(c) = char::from_u32(u32::from(cp)) {
+            self.pos += 1;
+            let esc = self.src[self.pos..]
+                .chars()
+                .next()
+                .ok_or("unterminated JSON escape")?;
+            self.pos += esc.len_utf8();
+            match esc {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'b' => out.push('\u{0008}'),
+                'f' => out.push('\u{000C}'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'u' => {
+                    let cp = self.parse_hex4()?;
+                    if (0xD800..=0xDBFF).contains(&cp) && self.src[self.pos..].starts_with("\\u") {
+                        self.pos += 2;
+                        let low = self.parse_hex4()?;
+                        let full = 0x10000
+                            + (((u32::from(cp) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
+                        if let Some(c) = char::from_u32(full) {
                             out.push(c);
                         }
+                    } else if let Some(c) = char::from_u32(u32::from(cp)) {
+                        out.push(c);
                     }
-                    other => out.push(other),
                 }
-            } else {
-                out.push(ch);
-                self.pos += ch.len_utf8();
+                other => out.push(other),
             }
         }
         Err(String::from("unterminated JSON string"))

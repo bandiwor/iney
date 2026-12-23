@@ -8,25 +8,27 @@ use std::time::Duration;
 
 use crate::{ColorScheme, SystemPreferences};
 
-/// Queries XDG Desktop Portal for `color-scheme` and `contrast`.
+/// Queries XDG Desktop Portal for `color-scheme`, `contrast`, and `reduced-motion` over a single
+/// D-Bus session socket + pipelined `ReadOne` calls (1 handshake instead of 3).
 /// Gracefully returns defaults if no session bus or portal is available (e.g. headless CI).
 pub fn query_system_preferences() -> SystemPreferences {
     let mut prefs = SystemPreferences::default();
+    let Some((scheme, contrast, reduced)) = read_portal_appearance() else {
+        return prefs;
+    };
 
-    if let Some(scheme) = read_portal_u32("org.freedesktop.appearance", "color-scheme") {
+    if let Some(scheme) = scheme {
         // XDG portal spec: 0 = no preference, 1 = prefer dark, 2 = prefer light.
         prefs.color_scheme = match scheme {
             2 => ColorScheme::Light,
             _ => ColorScheme::Dark,
         };
     }
-
-    if let Some(contrast) = read_portal_u32("org.freedesktop.appearance", "contrast") {
+    if let Some(contrast) = contrast {
         // XDG portal spec: 0 = normal, 1 = high contrast.
         prefs.high_contrast = contrast == 1;
     }
-
-    if let Some(reduced) = read_portal_u32("org.freedesktop.appearance", "reduced-motion") {
+    if let Some(reduced) = reduced {
         prefs.reduced_motion = reduced == 1;
     }
 
@@ -47,14 +49,14 @@ fn session_bus_path() -> Option<String> {
     None
 }
 
-fn read_portal_u32(namespace: &str, key: &str) -> Option<u32> {
+fn read_portal_appearance() -> Option<(Option<u32>, Option<u32>, Option<u32>)> {
     let path = session_bus_path()?;
     let mut stream = UnixStream::connect(path).ok()?;
     let timeout = Some(Duration::from_millis(80));
     stream.set_read_timeout(timeout).ok()?;
     stream.set_write_timeout(timeout).ok()?;
 
-    // 1. D-Bus SASL EXTERNAL auth handshake.
+    // 1. D-Bus SASL EXTERNAL auth handshake (once for all keys).
     // SAFETY: geteuid has no preconditions and always succeeds.
     let uid = unsafe { libc::geteuid() };
     let mut uid_hex = String::new();
@@ -85,24 +87,68 @@ fn read_portal_u32(namespace: &str, key: &str) -> Option<u32> {
     stream.write_all(&hello).ok()?;
     let _ = read_dbus_reply(&mut stream, 1)?;
 
-    // 3. Call org.freedesktop.portal.Settings.ReadOne(namespace, key) (serial 2).
-    let mut body = Vec::new();
-    write_dbus_string(&mut body, namespace);
-    write_dbus_string(&mut body, key);
-    let call = build_dbus_call(
-        2,
-        "/org/freedesktop/portal/desktop",
-        "org.freedesktop.portal.Settings",
-        "ReadOne",
-        "org.freedesktop.portal.Desktop",
-        Some("ss"),
-        &body,
-    );
-    stream.write_all(&call).ok()?;
-    let reply_body = read_dbus_reply(&mut stream, 2)?;
+    // 3. Pipeline all three `ReadOne` requests over the same socket in one batch.
+    let keys = ["color-scheme", "contrast", "reduced-motion"];
+    let mut batch = Vec::with_capacity(512);
+    let mut body = Vec::with_capacity(64);
+    for (i, key) in keys.iter().enumerate() {
+        body.clear();
+        write_dbus_string(&mut body, "org.freedesktop.appearance");
+        write_dbus_string(&mut body, key);
+        let call = build_dbus_call(
+            (i as u32) + 2,
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.Settings",
+            "ReadOne",
+            "org.freedesktop.portal.Desktop",
+            Some("ss"),
+            &body,
+        );
+        batch.extend_from_slice(&call);
+    }
+    stream.write_all(&batch).ok()?;
 
-    // Parse variant `v` containing `u` (uint32) or nested `v(u)`.
-    parse_dbus_variant_u32(&reply_body)
+    // Collect replies for serials 2, 3, 4 (arriving in any order, ignoring bus signals).
+    let mut results: [Option<u32>; 3] = [None; 3];
+    let mut received = [false; 3];
+    let mut remaining = 3_usize;
+    for _ in 0..16 {
+        if remaining == 0 {
+            break;
+        }
+        let Some((reply_serial, msg_type, reply_body)) = read_next_dbus_msg(&mut stream) else {
+            break;
+        };
+        if (2..=4).contains(&reply_serial) {
+            let idx = (reply_serial - 2) as usize;
+            if !received[idx] {
+                received[idx] = true;
+                remaining -= 1;
+                if msg_type == 2 {
+                    results[idx] = parse_dbus_variant_u32(&reply_body);
+                }
+            }
+        }
+    }
+    Some((results[0], results[1], results[2]))
+}
+
+fn read_next_dbus_msg(stream: &mut UnixStream) -> Option<(u32, u8, Vec<u8>)> {
+    let mut fixed = [0_u8; 16];
+    stream.read_exact(&mut fixed).ok()?;
+    let msg_type = fixed[1];
+    let body_len = u32::from_le_bytes([fixed[4], fixed[5], fixed[6], fixed[7]]) as usize;
+    let fields_len = u32::from_le_bytes([fixed[12], fixed[13], fixed[14], fixed[15]]) as usize;
+    let padded_fields = (fields_len + 7) & !7;
+    if padded_fields > 65_536 || body_len > 65_536 {
+        return None;
+    }
+    let mut fields = vec![0_u8; padded_fields];
+    stream.read_exact(&mut fields).ok()?;
+    let mut body = vec![0_u8; body_len];
+    stream.read_exact(&mut body).ok()?;
+    let reply_serial = extract_reply_serial(&fields[..fields_len]).unwrap_or(0);
+    Some((reply_serial, msg_type, body))
 }
 
 fn pad_to(buf: &mut Vec<u8>, align: usize) {

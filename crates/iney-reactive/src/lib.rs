@@ -231,7 +231,7 @@ impl Drop for BatchGuard {
         let should_flush = STORE.with(|s| {
             let mut store = s.borrow_mut();
             store.batch_depth = store.batch_depth.saturating_sub(1);
-            store.batch_depth == 0 && !std::thread::panicking()
+            store.batch_depth == 0 && store.has_dirty_effects() && !std::thread::panicking()
         });
         if should_flush {
             flush_dirty_effects();
@@ -336,35 +336,57 @@ pub fn create_signal<T: 'static>(initial: T) -> Signal<T> {
     }
 }
 
+struct MemoInitGuard {
+    effect_id: EffectId,
+    committed: bool,
+}
+
+impl Drop for MemoInitGuard {
+    fn drop(&mut self) {
+        STORE.with(|s| {
+            let mut store = s.borrow_mut();
+            store.tracking_stack.pop();
+            if !self.committed {
+                store.dispose_effect(self.effect_id);
+            }
+        });
+    }
+}
+
 /// Creates a derived `Memo<T>` that recomputes only when its tracked dependencies change
 /// and notifies downstream subscribers only when `new_value != old_value`.
 pub fn create_memo<T: PartialEq + Clone + 'static>(
     mut compute: impl FnMut() -> T + 'static,
 ) -> Memo<T> {
-    // Seed with first evaluation inside an effect-depth 0 computation.
-    let signal = create_signal(Option::<T>::None);
-    let effect = create_effect_with_depth(0, move || {
-        let next = compute();
-        let changed = signal.with_untracked(|cur| cur.as_ref() != Some(&next));
-        if changed {
-            signal.set(Some(next));
+    // Single depth-0 effect + single Signal<T>: halves slot/heap overhead and eliminates the
+    // redundant Option<T> wrapper, extra clone, and second effect flush while keeping diamond
+    // dependencies glitch-free (all depth-0 memos settle before depth-2 user effects).
+    let effect_id = STORE.with(|s| {
+        let mut store = s.borrow_mut();
+        let eid = store.alloc_effect_placeholder(0);
+        store.tracking_stack.push(Some(eid));
+        eid
+    });
+    let mut guard = MemoInitGuard {
+        effect_id,
+        committed: false,
+    };
+    let initial = compute();
+    guard.committed = true;
+    drop(guard);
+
+    let signal = create_signal(initial);
+    STORE.with(|s| {
+        if let Some(eff) = s.borrow_mut().effect_slot_mut(effect_id) {
+            eff.callback = Some(Box::new(move || {
+                let next = compute();
+                let _ = signal.set_if_changed(next);
+            }));
         }
     });
-    // Store non-Option mirror so callers read `T` cleanly without Option unwrapping overhead.
-    let initial = signal.get_untracked().expect("memo initialized");
-    let public_sig = create_signal(initial);
-    let sync_effect = create_effect_with_depth(1, move || {
-        if let Some(val) = signal.get() {
-            let changed = public_sig.with_untracked(|cur| cur != &val);
-            if changed {
-                public_sig.set(val);
-            }
-        }
-    });
-    let _ = effect;
     Memo {
-        signal: public_sig.read_only(),
-        effect: sync_effect,
+        signal: signal.read_only(),
+        effect: effect_id,
     }
 }
 

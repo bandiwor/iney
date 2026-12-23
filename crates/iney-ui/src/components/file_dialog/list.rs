@@ -8,6 +8,7 @@ use iney_core::{
 };
 use iney_math::{Color, Edges};
 use iney_platform::{ColorScheme, CursorShape, Key};
+use iney_reactive::create_memo;
 use iney_text::TextWrap;
 
 use super::model::{FileDialogResult, FileEntry, FileSortKey, SortOrder};
@@ -102,6 +103,13 @@ fn build_places_sidebar(theme: Theme, state: &FileDialogState) -> View {
 
     for slot in 0..MAX_QUICK_PLACES {
         let st_click = state.clone();
+        let is_active = create_memo(move || {
+            places_sig.with(|places| {
+                places
+                    .get(slot)
+                    .is_some_and(|p| cur_dir.with(|cur| p.path == *cur))
+            })
+        });
         sidebar = sidebar.child(
             row()
                 .w_full()
@@ -112,16 +120,12 @@ fn build_places_sidebar(theme: Theme, state: &FileDialogState) -> View {
                 .align_center()
                 .cursor(CursorShape::Pointer)
                 .role(Role::Button)
-                .visible_when(move || slot < places_sig.get().len())
+                .visible_when(move || places_sig.with(|p| slot < p.len()))
                 .bind_hover_bg(move || theme.get().surface_hover)
                 .bind_active_bg(move || theme.get().surface_active)
                 .bind_bg(move || {
                     let t = theme.get();
-                    let active = places_sig
-                        .get()
-                        .get(slot)
-                        .is_some_and(|p| p.path == cur_dir.get());
-                    if active {
+                    if is_active.get() {
                         t.accent.with_alpha(if t.scheme == ColorScheme::Dark {
                             0.14
                         } else {
@@ -133,33 +137,35 @@ fn build_places_sidebar(theme: Theme, state: &FileDialogState) -> View {
                 })
                 .bind_focus_ring(move || theme.get().focus_ring)
                 .on_click(move || {
-                    if let Some(place) = places_sig.get_untracked().get(slot) {
-                        st_click.navigate_to_async(place.path.clone());
+                    let target = places_sig.with_untracked(|p| p.get(slot).map(|x| x.path.clone()));
+                    if let Some(path) = target {
+                        st_click.navigate_to_async(path);
                     }
                 })
                 .child(row().w(2.0).h(14.0).rounded(1.0).bind_bg(move || {
                     let t = theme.get();
-                    let active = places_sig
-                        .get()
-                        .get(slot)
-                        .is_some_and(|p| p.path == cur_dir.get());
-                    if active { t.accent } else { Color::TRANSPARENT }
+                    if is_active.get() {
+                        t.accent
+                    } else {
+                        Color::TRANSPARENT
+                    }
                 }))
                 .child(icon_reactive(
                     14.5,
                     move || {
-                        places_sig
-                            .get()
-                            .get(slot)
-                            .map_or(Icon::Folder, |p| place_icon(&p.label))
+                        places_sig.with(|places| {
+                            places
+                                .get(slot)
+                                .map_or(Icon::Folder, |p| place_icon(&p.label))
+                        })
                     },
                     move || {
                         let t = theme.get();
-                        let active = places_sig
-                            .get()
-                            .get(slot)
-                            .is_some_and(|p| p.path == cur_dir.get());
-                        if active { t.accent } else { t.text_muted }
+                        if is_active.get() {
+                            t.accent
+                        } else {
+                            t.text_muted
+                        }
                     },
                 ))
                 .child(
@@ -171,10 +177,11 @@ fn build_places_sidebar(theme: Theme, state: &FileDialogState) -> View {
                         .clip()
                         .child(
                             text_reactive(move || {
-                                places_sig
-                                    .get()
-                                    .get(slot)
-                                    .map_or_else(String::new, |p| p.label.clone())
+                                places_sig.with(|places| {
+                                    places
+                                        .get(slot)
+                                        .map_or_else(String::new, |p| p.label.clone())
+                                })
                             })
                             .flex_grow(1.0)
                             .min_w(0.0)
@@ -184,11 +191,7 @@ fn build_places_sidebar(theme: Theme, state: &FileDialogState) -> View {
                             .trim_text_box()
                             .bind_text_color(move || {
                                 let t = theme.get();
-                                let active = places_sig
-                                    .get()
-                                    .get(slot)
-                                    .is_some_and(|p| p.path == cur_dir.get());
-                                if active {
+                                if is_active.get() {
                                     t.text
                                 } else {
                                     t.text.mix_oklab(t.text_muted, 0.14)
@@ -399,17 +402,11 @@ fn build_entry_row(
         return row().h(32.0);
     };
 
-    let mode = state.config.get_untracked().mode;
+    let mode = state.config.with_untracked(|c| c.mode);
     let is_multi = mode.allows_multiple();
     let selectable = state.is_selectable(&entry);
     let is_dir = entry.is_dir;
-    let path_sel = entry.path.clone();
-    let path_bg = entry.path.clone();
-    let path_ico = entry.path.clone();
-    let path_txt = entry.path.clone();
-    let path_chk_bg = entry.path.clone();
-    let path_chk_border = entry.path.clone();
-    let path_chk_ico = entry.path.clone();
+    let entry_path = entry.path.clone();
     let ico_kind = entry_icon(&entry);
     let type_tag = if is_dir {
         String::new()
@@ -432,6 +429,8 @@ fn build_entry_row(
     let sel_sig = state.selected;
     let focused_sig = state.focused_index;
     let kb_nav_sig = state.keyboard_nav_active;
+    let is_sel = create_memo(move || sel_sig.with(|v| v.iter().any(|p| p == &entry_path)));
+    let is_kb_focused = create_memo(move || kb_nav_sig.get() && focused_sig.get() == Some(index));
     let st_click = state.clone();
     let st_key = state.clone();
     let cb_click = Rc::clone(&on_confirm);
@@ -450,7 +449,7 @@ fn build_entry_row(
         .clip()
         .bind_hover_bg(move || {
             let t = theme.get();
-            if sel_sig.get().iter().any(|p| p == &path_sel) {
+            if is_sel.get() {
                 t.accent.with_alpha(if t.scheme == ColorScheme::Dark {
                     0.20
                 } else {
@@ -463,21 +462,21 @@ fn build_entry_row(
         .bind_active_bg(move || theme.get().surface_active)
         .bind_bg(move || {
             let t = theme.get();
-            let is_sel = sel_sig.get().iter().any(|p| p == &path_bg);
-            let is_kb_focused = kb_nav_sig.get() && focused_sig.get() == Some(index);
-            if is_sel && is_kb_focused {
+            let selected = is_sel.get();
+            let kb_focused = is_kb_focused.get();
+            if selected && kb_focused {
                 t.accent.with_alpha(if t.scheme == ColorScheme::Dark {
                     0.22
                 } else {
                     0.18
                 })
-            } else if is_sel {
+            } else if selected {
                 t.accent.with_alpha(if t.scheme == ColorScheme::Dark {
                     0.14
                 } else {
                     0.11
                 })
-            } else if is_kb_focused {
+            } else if kb_focused {
                 t.surface_hover
             } else {
                 Color::TRANSPARENT
@@ -485,7 +484,7 @@ fn build_entry_row(
         })
         .bind_border(1.0, move || {
             let t = theme.get();
-            if kb_nav_sig.get() && focused_sig.get() == Some(index) {
+            if is_kb_focused.get() {
                 t.accent.with_alpha(0.75)
             } else {
                 Color::TRANSPARENT
@@ -541,7 +540,7 @@ fn build_entry_row(
                     .justify_center()
                     .bind_bg(move || {
                         let t = theme.get();
-                        if sel_sig.get().iter().any(|p| p == &path_chk_bg) {
+                        if is_sel.get() {
                             t.accent
                         } else {
                             Color::TRANSPARENT
@@ -549,15 +548,11 @@ fn build_entry_row(
                     })
                     .bind_border(1.0, move || {
                         let t = theme.get();
-                        if sel_sig.get().iter().any(|p| p == &path_chk_border) {
-                            t.accent
-                        } else {
-                            t.border
-                        }
+                        if is_sel.get() { t.accent } else { t.border }
                     })
                     .child(icon_colored(Icon::Check, 10.5, move || {
                         let t = theme.get();
-                        if sel_sig.get().iter().any(|p| p == &path_chk_ico) {
+                        if is_sel.get() {
                             t.accent_fg
                         } else {
                             Color::TRANSPARENT
@@ -573,7 +568,7 @@ fn build_entry_row(
     row_view
         .child(icon_colored(ico_kind, 15.0, move || {
             let t = theme.get();
-            if sel_sig.get().iter().any(|p| p == &path_ico) {
+            if is_sel.get() {
                 t.accent
             } else if is_dir {
                 t.text_muted
@@ -598,7 +593,7 @@ fn build_entry_row(
                         .trim_text_box()
                         .bind_text_color(move || {
                             let t = theme.get();
-                            if is_dir || sel_sig.get().iter().any(|p| p == &path_txt) {
+                            if is_dir || is_sel.get() {
                                 t.text
                             } else {
                                 t.text.mix_oklab(t.text_muted, 0.14)

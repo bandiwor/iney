@@ -224,7 +224,7 @@ impl Scene {
         let text_dragged = if let Some(n) = self.node_mut(cap_id) {
             match &mut n.content {
                 NodeContent::TextInput(data) => {
-                    if !data.editor.display_text().is_empty()
+                    if !data.editor.is_display_empty()
                         && let Some(shaped) = data.cached.as_ref()
                     {
                         let inner_h = (cap_rect.height() - n.style.padding.vertical_sum()).max(0.0);
@@ -327,6 +327,7 @@ impl Scene {
 
             let cur_rect = self.rect_unchecked(cur);
             let mut handled = false;
+            let mut is_virtual_scroll = false;
             let mut scroll_cb = None;
             let mut dist_cb = None;
             let mut dist_val = 0.0_f32;
@@ -343,6 +344,7 @@ impl Scene {
                     n.scroll_mut().last_dir = dir;
                     n.dirty = DirtyFlags::ALL;
                     handled = true;
+                    is_virtual_scroll = true;
                 } else if matches!(
                     n.style.overflow,
                     Overflow::ScrollY | Overflow::ScrollX | Overflow::ScrollBoth
@@ -360,11 +362,21 @@ impl Scene {
                     }
                     scroll_y_val = sc.offset.y;
                     sc.last_dir = dir;
-                    n.dirty = DirtyFlags::ALL;
+                    n.dirty.insert(DirtyFlags::PAINT);
                     handled = true;
                 }
             }
 
+            if handled {
+                if is_virtual_scroll {
+                    self.layout_dirty = true;
+                } else if !self.layout_dirty {
+                    // Regular scroll container: child sizes did not change — only reposition this
+                    // scrolled subtree instead of running a full-tree layout measure pass!
+                    self.position_node(cur, cur_rect.origin, cur_rect.size);
+                }
+                self.needs_redraw = true;
+            }
             if let Some(cb) = dist_cb {
                 self.run_in_node_scope(cur, || cb(dist_val));
             }
@@ -372,8 +384,6 @@ impl Scene {
                 self.run_in_node_scope(cur, || cb(dir, scroll_y_val));
             }
             if handled {
-                self.layout_dirty = true;
-                self.needs_redraw = true;
                 return;
             }
             // Modern Web Guidance `prevent-page-scroll-under-modal-dialog`:

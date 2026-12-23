@@ -278,15 +278,71 @@ const TAG_MAP: u8 = 7;
 
 /// Encodes `value` into a compact binary envelope (`INYS` + version + CRC32 + payload).
 pub fn encode_binary(value: &StorageValue) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(128);
-    write_bin_value(value, &mut payload);
-    let checksum = crc32(&payload);
-
-    let mut out = Vec::with_capacity(9 + payload.len());
+    let mut out = Vec::with_capacity(137);
     out.extend_from_slice(BIN_MAGIC);
     out.push(BIN_VERSION);
-    out.extend_from_slice(&checksum.to_le_bytes());
-    out.extend_from_slice(&payload);
+    out.extend_from_slice(&[0_u8; 4]);
+    write_bin_value(value, &mut out);
+    let checksum = crc32(&out[9..]);
+    out[5..9].copy_from_slice(&checksum.to_le_bytes());
+    out
+}
+
+/// Encodes a KV store envelope directly into the `INYS` binary format without cloning records.
+pub(crate) fn encode_binary_kv_envelope<'a, I>(
+    schema_version: u32,
+    record_count: usize,
+    ttl_count: usize,
+    records: I,
+) -> Vec<u8>
+where
+    I: IntoIterator<Item = (&'a str, &'a StorageValue, Option<u64>)> + Clone,
+{
+    const EXP_KEY: &[u8] = b"_expires_ms";
+    const VER_KEY: &[u8] = b"_schema_version";
+    const DATA_KEY: &[u8] = b"data";
+
+    let mut out = Vec::with_capacity(64 + record_count * 32);
+    out.extend_from_slice(BIN_MAGIC);
+    out.push(BIN_VERSION);
+    out.extend_from_slice(&[0_u8; 4]);
+
+    let root_entries = if ttl_count > 0 { 3_u64 } else { 2_u64 };
+    out.push(TAG_MAP);
+    write_varint(root_entries, &mut out);
+
+    if ttl_count > 0 {
+        write_varint(EXP_KEY.len() as u64, &mut out);
+        out.extend_from_slice(EXP_KEY);
+        out.push(TAG_MAP);
+        write_varint(ttl_count as u64, &mut out);
+        for (k, _, exp) in records.clone() {
+            if let Some(ms) = exp {
+                write_varint(k.len() as u64, &mut out);
+                out.extend_from_slice(k.as_bytes());
+                out.push(TAG_INT);
+                out.extend_from_slice(&(ms as i64).to_le_bytes());
+            }
+        }
+    }
+
+    write_varint(VER_KEY.len() as u64, &mut out);
+    out.extend_from_slice(VER_KEY);
+    out.push(TAG_INT);
+    out.extend_from_slice(&i64::from(schema_version).to_le_bytes());
+
+    write_varint(DATA_KEY.len() as u64, &mut out);
+    out.extend_from_slice(DATA_KEY);
+    out.push(TAG_MAP);
+    write_varint(record_count as u64, &mut out);
+    for (k, v, _) in records {
+        write_varint(k.len() as u64, &mut out);
+        out.extend_from_slice(k.as_bytes());
+        write_bin_value(v, &mut out);
+    }
+
+    let checksum = crc32(&out[9..]);
+    out[5..9].copy_from_slice(&checksum.to_le_bytes());
     out
 }
 
@@ -475,15 +531,30 @@ fn read_varint(data: &[u8], cur: &mut usize) -> Result<u64, CodecError> {
     }
 }
 
-/// Standard IEEE 802.3 CRC32 (table-free compact polynomial `0xEDB8_8320`).
+const fn make_crc32_table() -> [u32; 256] {
+    let mut table = [0_u32; 256];
+    let mut i = 0_usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+}
+
+const CRC32_TABLE: [u32; 256] = make_crc32_table();
+
+/// Standard IEEE 802.3 CRC32 (256-entry lookup table, polynomial `0xEDB8_8320`).
 pub fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFF_u32;
     for &b in bytes {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
+        crc = CRC32_TABLE[((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
     }
     !crc
 }
@@ -500,6 +571,57 @@ pub fn encode_json(value: &StorageValue) -> String {
     let mut out = String::with_capacity(256);
     write_json(value, 0, &mut out);
     out.push('\n');
+    out
+}
+
+/// Encodes a KV store envelope directly into pretty-printed JSON without cloning records.
+pub(crate) fn encode_json_kv_envelope<'a, I>(
+    schema_version: u32,
+    record_count: usize,
+    ttl_count: usize,
+    records: I,
+) -> String
+where
+    I: IntoIterator<Item = (&'a str, &'a StorageValue, Option<u64>)> + Clone,
+{
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(96 + record_count * 48);
+    out.push_str("{\n");
+    if ttl_count > 0 {
+        out.push_str("  \"_expires_ms\": {\n");
+        let mut seen = 0_usize;
+        for (k, _, exp) in records.clone() {
+            if let Some(ms) = exp {
+                out.push_str("    ");
+                write_json_str(k, &mut out);
+                let _ = write!(out, ": {}", ms as i64);
+                seen += 1;
+                if seen < ttl_count {
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+        }
+        out.push_str("  },\n");
+    }
+    let _ = writeln!(out, "  \"_schema_version\": {},", i64::from(schema_version));
+    if record_count == 0 {
+        out.push_str("  \"data\": {}\n");
+    } else {
+        out.push_str("  \"data\": {\n");
+        for (idx, (k, v, _)) in records.into_iter().enumerate() {
+            out.push_str("    ");
+            write_json_str(k, &mut out);
+            out.push_str(": ");
+            write_json(v, 4, &mut out);
+            if idx + 1 < record_count {
+                out.push(',');
+            }
+            out.push('\n');
+        }
+        out.push_str("  }\n");
+    }
+    out.push_str("}\n");
     out
 }
 
@@ -533,22 +655,24 @@ fn write_json(val: &StorageValue, indent: usize, out: &mut String) {
         }
         StorageValue::Str(s) => {
             if s.starts_with(BYTES_HEX_PREFIX) || s.starts_with(STR_ESC_PREFIX) {
-                let mut escaped = String::with_capacity(STR_ESC_PREFIX.len() + s.len());
-                escaped.push_str(STR_ESC_PREFIX);
-                escaped.push_str(s);
-                write_json_str(&escaped, out);
+                out.push('"');
+                out.push_str(STR_ESC_PREFIX);
+                write_json_str_body(s, out);
+                out.push('"');
             } else {
                 write_json_str(s, out);
             }
         }
         StorageValue::Bytes(bytes) => {
-            let mut tagged = String::with_capacity(BYTES_HEX_PREFIX.len() + bytes.len() * 2);
-            tagged.push_str(BYTES_HEX_PREFIX);
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            out.reserve(BYTES_HEX_PREFIX.len() + bytes.len() * 2 + 2);
+            out.push('"');
+            out.push_str(BYTES_HEX_PREFIX);
             for &b in bytes {
-                use std::fmt::Write as _;
-                let _ = write!(tagged, "{b:02x}");
+                out.push(HEX[usize::from(b >> 4)] as char);
+                out.push(HEX[usize::from(b & 0x0F)] as char);
             }
-            write_json_str(&tagged, out);
+            out.push('"');
         }
         StorageValue::List(items) => {
             if items.is_empty() {
@@ -590,29 +714,51 @@ fn write_json(val: &StorageValue, indent: usize, out: &mut String) {
     }
 }
 
-fn push_indent(n: usize, out: &mut String) {
-    for _ in 0..n {
-        out.push(' ');
+fn push_indent(mut n: usize, out: &mut String) {
+    const SPACES: &str = "                                ";
+    while n > 0 {
+        let take = n.min(SPACES.len());
+        out.push_str(&SPACES[..take]);
+        n -= take;
     }
 }
 
 fn write_json_str(s: &str, out: &mut String) {
     out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
+    write_json_str_body(s, out);
     out.push('"');
+}
+
+fn write_json_str_body(s: &str, out: &mut String) {
+    use std::fmt::Write as _;
+    let bytes = s.as_bytes();
+    let mut start = 0_usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            0x00..=0x1F => {
+                if start < i {
+                    out.push_str(&s[start..i]);
+                }
+                let _ = write!(out, "\\u{b:04x}");
+                start = i + 1;
+                continue;
+            }
+            _ => continue,
+        };
+        if start < i {
+            out.push_str(&s[start..i]);
+        }
+        out.push_str(esc);
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
+    }
 }
 
 struct JsonReader<'a> {
@@ -647,8 +793,9 @@ impl<'a> JsonReader<'a> {
         if self.pos == 0 && self.src.starts_with('\u{FEFF}') {
             self.pos += '\u{FEFF}'.len_utf8();
         }
-        while let Some(ch) = self.peek() {
-            if matches!(ch, ' ' | '\t' | '\n' | '\r') {
+        let bytes = self.src.as_bytes();
+        while let Some(&b) = bytes.get(self.pos) {
+            if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
                 self.pos += 1;
             } else {
                 break;
@@ -777,46 +924,68 @@ impl<'a> JsonReader<'a> {
     }
 
     fn parse_string(&mut self) -> Result<String, CodecError> {
-        if self.bump() != Some('"') {
+        let bytes = self.src.as_bytes();
+        if bytes.get(self.pos) != Some(&b'"') {
             return Err(CodecError::new("expected '\"'"));
         }
-        let mut out = String::new();
-        while let Some(ch) = self.bump() {
-            match ch {
-                '"' => return Ok(out),
-                '\\' => match self.bump() {
-                    Some('"') => out.push('"'),
-                    Some('\\') => out.push('\\'),
-                    Some('/') => out.push('/'),
-                    Some('b') => out.push('\u{0008}'),
-                    Some('f') => out.push('\u{000C}'),
-                    Some('n') => out.push('\n'),
-                    Some('r') => out.push('\r'),
-                    Some('t') => out.push('\t'),
-                    Some('u') => {
-                        let code = self.read_hex4()?;
-                        if (0xD800..=0xDBFF).contains(&code) {
-                            if self.bump() != Some('\\') || self.bump() != Some('u') {
-                                return Err(CodecError::new("expected low surrogate"));
-                            }
-                            let low = self.read_hex4()?;
-                            let scalar = 0x1_0000
-                                + ((u32::from(code) - 0xD800) << 10)
-                                + (u32::from(low) - 0xDC00);
-                            out.push(
-                                char::from_u32(scalar)
-                                    .ok_or_else(|| CodecError::new("invalid surrogate pair"))?,
-                            );
-                        } else {
-                            out.push(
-                                char::from_u32(u32::from(code))
-                                    .ok_or_else(|| CodecError::new("invalid \\uXXXX scalar"))?,
-                            );
+        self.pos += 1;
+        let mut chunk_start = self.pos;
+        let mut out: Option<String> = None;
+
+        while self.pos < bytes.len() {
+            match bytes[self.pos] {
+                b'"' => {
+                    let tail = &self.src[chunk_start..self.pos];
+                    self.pos += 1;
+                    return Ok(match out {
+                        None => tail.to_owned(),
+                        Some(mut buf) => {
+                            buf.push_str(tail);
+                            buf
                         }
+                    });
+                }
+                b'\\' => {
+                    let buf = out.get_or_insert_with(String::new);
+                    if chunk_start < self.pos {
+                        buf.push_str(&self.src[chunk_start..self.pos]);
                     }
-                    _ => return Err(CodecError::new("invalid escape in JSON string")),
-                },
-                c => out.push(c),
+                    self.pos += 1;
+                    match self.bump() {
+                        Some('"') => buf.push('"'),
+                        Some('\\') => buf.push('\\'),
+                        Some('/') => buf.push('/'),
+                        Some('b') => buf.push('\u{0008}'),
+                        Some('f') => buf.push('\u{000C}'),
+                        Some('n') => buf.push('\n'),
+                        Some('r') => buf.push('\r'),
+                        Some('t') => buf.push('\t'),
+                        Some('u') => {
+                            let code = self.read_hex4()?;
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                if self.bump() != Some('\\') || self.bump() != Some('u') {
+                                    return Err(CodecError::new("expected low surrogate"));
+                                }
+                                let low = self.read_hex4()?;
+                                let scalar = 0x1_0000
+                                    + ((u32::from(code) - 0xD800) << 10)
+                                    + (u32::from(low) - 0xDC00);
+                                buf.push(
+                                    char::from_u32(scalar)
+                                        .ok_or_else(|| CodecError::new("invalid surrogate pair"))?,
+                                );
+                            } else {
+                                buf.push(
+                                    char::from_u32(u32::from(code))
+                                        .ok_or_else(|| CodecError::new("invalid \\uXXXX scalar"))?,
+                                );
+                            }
+                        }
+                        _ => return Err(CodecError::new("invalid escape in JSON string")),
+                    }
+                    chunk_start = self.pos;
+                }
+                _ => self.pos += 1,
             }
         }
         Err(CodecError::new("unterminated JSON string"))
@@ -837,18 +1006,26 @@ impl<'a> JsonReader<'a> {
     }
 }
 
+#[inline]
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
-    if !hex.len().is_multiple_of(2) {
+    let bytes = hex.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
         return None;
     }
-    let mut out = Vec::with_capacity(hex.len() / 2);
-    let bytes = hex.as_bytes();
-    let mut i = 0_usize;
-    while i < bytes.len() {
-        let hi = (bytes[i] as char).to_digit(16)?;
-        let lo = (bytes[i + 1] as char).to_digit(16)?;
-        out.push(((hi << 4) | lo) as u8);
-        i += 2;
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for &[h, l] in bytes.as_chunks::<2>().0 {
+        let hi = hex_nibble(h)?;
+        let lo = hex_nibble(l)?;
+        out.push((hi << 4) | lo);
     }
     Some(out)
 }

@@ -22,20 +22,23 @@ pub fn nv12_to_rgba8(
         return;
     }
 
-    // Studio-range Y [16..235], Cb/Cr [16..240] -> sRGB [0..255] in Q10 fixed-point (* 1024).
+    // Studio-range Y [16..235], Cb/Cr [16..240] -> sRGB [0..255] in Q10 fixed-point (* 1024),
+    // with `(255 / 224) ≈ 291 / 256` pre-folded into the chroma coefficients.
     let (rv, gu, gv, bu): (i32, i32, i32, i32) = match matrix {
         YcbcrMatrix::Bt709 => (1836, -218, -546, 2163),
         YcbcrMatrix::Bt2020 => (1719, -192, -666, 2193),
         YcbcrMatrix::Bt601 => (1634, -401, -833, 2066),
     };
+    let (chroma_r, chroma_g_blue, chroma_g_red, chroma_b) =
+        (rv * 291, gu * 291, gv * 291, bu * 291);
 
     let uv_stride = width_px.div_ceil(2) * 2;
     let out_pixels = out_rgba.as_chunks_mut::<4>().0;
     let full_y = y_plane.len() >= width_px * height_px;
     let full_uv = uv_plane.len() >= height_px.div_ceil(2) * uv_stride;
 
-    // Fast path: process native 4:2:0 2x2 luma/chroma blocks with zero bounds checks so LLVM
-    // auto-vectorizes cleanly and computes chroma terms once per 4 pixels instead of 4 times.
+    // Fast path: process native 4:2:0 2x2 luma/chroma blocks with zipped slices so LLVM
+    // eliminates bounds checks, auto-vectorizes cleanly, and computes chroma terms once per 4 pixels.
     if full_y && full_uv && width_px.is_multiple_of(2) && height_px.is_multiple_of(2) {
         let pair_cols = width_px / 2;
         for row_pair in 0..(height_px / 2) {
@@ -43,25 +46,29 @@ pub fn nv12_to_rgba8(
             let y1_off = y0_off + width_px;
             let uv_off = row_pair * uv_stride;
 
-            let y0_pairs = y_plane[y0_off..y0_off + width_px].as_chunks::<2>().0;
-            let y1_pairs = y_plane[y1_off..y1_off + width_px].as_chunks::<2>().0;
-            let uv_pairs = uv_plane[uv_off..uv_off + uv_stride].as_chunks::<2>().0;
+            let y0_pairs = &y_plane[y0_off..y0_off + width_px].as_chunks::<2>().0[..pair_cols];
+            let y1_pairs = &y_plane[y1_off..y1_off + width_px].as_chunks::<2>().0[..pair_cols];
+            let uv_pairs = &uv_plane[uv_off..uv_off + uv_stride].as_chunks::<2>().0[..pair_cols];
             let (dst0, dst1) = out_pixels[y0_off..y0_off + width_px * 2].split_at_mut(width_px);
-            let dst0_pairs = dst0.as_chunks_mut::<2>().0;
-            let dst1_pairs = dst1.as_chunks_mut::<2>().0;
+            let dst0_pairs = &mut dst0.as_chunks_mut::<2>().0[..pair_cols];
+            let dst1_pairs = &mut dst1.as_chunks_mut::<2>().0[..pair_cols];
 
-            for i in 0..pair_cols {
-                let [u, v] = uv_pairs[i];
+            for ((((&[u, v], &[y00, y01]), &[y10, y11]), d0), d1) in uv_pairs
+                .iter()
+                .zip(y0_pairs.iter())
+                .zip(y1_pairs.iter())
+                .zip(dst0_pairs.iter_mut())
+                .zip(dst1_pairs.iter_mut())
+            {
                 let cb = i32::from(u) - 128;
                 let cr = i32::from(v) - 128;
-                let r_add = ((rv * 291 * cr) >> 8) + 512;
-                let g_add = ((gu * 291 * cb + gv * 291 * cr) >> 8) + 512;
-                let b_add = ((bu * 291 * cb) >> 8) + 512;
+                let r_add = ((chroma_r * cr) >> 8) + 512;
+                let g_add = ((chroma_g_blue * cb + chroma_g_red * cr) >> 8) + 512;
+                let b_add = ((chroma_b * cb) >> 8) + 512;
 
-                let [y00, y01] = y0_pairs[i];
                 let l00 = (i32::from(y00) - 16).max(0) * Y_SCALE;
                 let l01 = (i32::from(y01) - 16).max(0) * Y_SCALE;
-                dst0_pairs[i] = [
+                *d0 = [
                     [
                         ((l00 + r_add) >> 10).clamp(0, 255) as u8,
                         ((l00 + g_add) >> 10).clamp(0, 255) as u8,
@@ -76,10 +83,9 @@ pub fn nv12_to_rgba8(
                     ],
                 ];
 
-                let [y10, y11] = y1_pairs[i];
                 let l10 = (i32::from(y10) - 16).max(0) * Y_SCALE;
                 let l11 = (i32::from(y11) - 16).max(0) * Y_SCALE;
-                dst1_pairs[i] = [
+                *d1 = [
                     [
                         ((l10 + r_add) >> 10).clamp(0, 255) as u8,
                         ((l10 + g_add) >> 10).clamp(0, 255) as u8,
@@ -112,10 +118,9 @@ pub fn nv12_to_rgba8(
                 let cb = i32::from(uvs[ci]) - 128;
                 let cr = i32::from(uvs[ci + 1]) - 128;
 
-                // Multiply by (255/224) folded into the Q10 factors via `(coeff * 291) >> 8`.
-                let red = (luma + ((rv * 291 * cr) >> 8) + 512) >> 10;
-                let green = (luma + ((gu * 291 * cb + gv * 291 * cr) >> 8) + 512) >> 10;
-                let blue = (luma + ((bu * 291 * cb) >> 8) + 512) >> 10;
+                let red = (luma + ((chroma_r * cr) >> 8) + 512) >> 10;
+                let green = (luma + ((chroma_g_blue * cb + chroma_g_red * cr) >> 8) + 512) >> 10;
+                let blue = (luma + ((chroma_b * cb) >> 8) + 512) >> 10;
                 *dst_px = [
                     red.clamp(0, 255) as u8,
                     green.clamp(0, 255) as u8,
@@ -130,9 +135,9 @@ pub fn nv12_to_rgba8(
                 let cb = i32::from(*uv_plane.get(ci).unwrap_or(&128)) - 128;
                 let cr = i32::from(*uv_plane.get(ci + 1).unwrap_or(&128)) - 128;
                 let luma = (yb - 16).max(0) * Y_SCALE;
-                let red = (luma + ((rv * 291 * cr) >> 8) + 512) >> 10;
-                let green = (luma + ((gu * 291 * cb + gv * 291 * cr) >> 8) + 512) >> 10;
-                let blue = (luma + ((bu * 291 * cb) >> 8) + 512) >> 10;
+                let red = (luma + ((chroma_r * cr) >> 8) + 512) >> 10;
+                let green = (luma + ((chroma_g_blue * cb + chroma_g_red * cr) >> 8) + 512) >> 10;
+                let blue = (luma + ((chroma_b * cb) >> 8) + 512) >> 10;
                 *dst_px = [
                     red.clamp(0, 255) as u8,
                     green.clamp(0, 255) as u8,
@@ -155,27 +160,27 @@ pub fn generate_animated_nv12_frame(width: u32, height: u32, time_sec: f32) -> (
     let mut uv_plane = vec![128_u8; uv_w * 2 * uv_h];
 
     let bar_x = ((time_sec * 220.0) as usize) % w.max(1);
+    let bar_lo = bar_x.saturating_sub(3);
+    let bar_hi = (bar_x + 4).min(w);
     let phase = time_sec * 2.2;
     let inv_w = 1.0 / (w.max(1) as f32);
     let inv_h = 1.0 / (h.max(1) as f32);
 
-    let x_wave: Vec<f32> = (0..w)
-        .map(|x| ((x as f32) * inv_w * 6.0 + phase).sin())
+    // Pre-scale `wave = 0.25 * (wx + wy) + 0.5`, `luma = 36 + 155 * wave = 113.5 + 38.75*wx + 38.75*wy`
+    // (strictly within [36..191], eliminating per-pixel branching and clamping).
+    let x_scaled: Vec<f32> = (0..w)
+        .map(|x| ((x as f32) * inv_w * 6.0 + phase).sin() * 38.75)
         .collect();
-    let y_wave: Vec<f32> = (0..h)
-        .map(|y| ((y as f32) * inv_h * 4.5 - phase * 0.7).cos())
+    let y_base: Vec<f32> = (0..h)
+        .map(|y| 113.5 + ((y as f32) * inv_h * 4.5 - phase * 0.7).cos() * 38.75)
         .collect();
 
-    for (y, &wy) in y_wave.iter().enumerate() {
-        let row = &mut y_plane[y * w..(y + 1) * w];
-        for (x, (&wx, dst)) in x_wave.iter().zip(row.iter_mut()).enumerate() {
-            let luma = if x.abs_diff(bar_x) < 4 {
-                228.0
-            } else {
-                let wave = f32::midpoint(wx, wy) * 0.5 + 0.5;
-                36.0 + wave * 155.0
-            };
-            *dst = luma.clamp(16.0, 235.0) as u8;
+    for (row, &row_base) in y_plane.chunks_exact_mut(w).zip(y_base.iter()) {
+        for (&xs, dst) in x_scaled.iter().zip(row.iter_mut()) {
+            *dst = (row_base + xs) as u8;
+        }
+        if bar_lo < bar_hi {
+            row[bar_lo..bar_hi].fill(228);
         }
     }
 
@@ -187,13 +192,11 @@ pub fn generate_animated_nv12_frame(width: u32, height: u32, time_sec: f32) -> (
             (128.0 + (nx * 4.0 + phase * 0.6).cos() * 58.0).clamp(16.0, 240.0) as u8
         })
         .collect();
-    for cy in 0..uv_h {
+    for (cy, row) in uv_plane.chunks_exact_mut(uv_w * 2).enumerate() {
         let ny = (cy as f32) * chroma_inv_rows;
         let v_byte = (128.0 + (ny * 4.0 - phase * 0.8).sin() * 58.0).clamp(16.0, 240.0) as u8;
-        let row = &mut uv_plane[cy * uv_w * 2..(cy + 1) * uv_w * 2];
-        for (cx, &u_byte) in u_row.iter().enumerate() {
-            row[cx * 2] = u_byte;
-            row[cx * 2 + 1] = v_byte;
+        for (&u_byte, pair) in u_row.iter().zip(row.as_chunks_mut::<2>().0.iter_mut()) {
+            *pair = [u_byte, v_byte];
         }
     }
 

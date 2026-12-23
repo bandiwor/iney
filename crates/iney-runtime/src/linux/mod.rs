@@ -6,6 +6,7 @@ mod io_uring;
 use std::io;
 use std::os::fd::RawFd;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::{Event, Interest, ReactorKind, Token, WakeBackend, WakerHandle};
@@ -14,6 +15,7 @@ use io_uring::IoUringBackend;
 
 pub(super) struct EventFd {
     fd: RawFd,
+    signaled: AtomicBool,
 }
 
 impl EventFd {
@@ -23,7 +25,10 @@ impl EventFd {
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(Arc::new(Self { fd }))
+        Ok(Arc::new(Self {
+            fd,
+            signaled: AtomicBool::new(false),
+        }))
     }
 
     fn drain(&self) {
@@ -32,11 +37,17 @@ impl EventFd {
         unsafe {
             let _ = libc::read(self.fd, (&raw mut buf).cast(), size_of::<u64>());
         }
+        // Clear after draining so any wake that coalesced prior to this point is served by the
+        // current poll's `woke = true` return, and any subsequent wake writes a fresh notification.
+        self.signaled.store(false, Ordering::SeqCst);
     }
 }
 
 impl WakeBackend for EventFd {
     fn wake(&self) {
+        if self.signaled.swap(true, Ordering::SeqCst) {
+            return;
+        }
         let one = 1_u64;
         // SAFETY: writing an 8-byte increment to a live eventfd is thread-safe and lock-free.
         unsafe {

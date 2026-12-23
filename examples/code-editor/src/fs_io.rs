@@ -136,8 +136,9 @@ pub fn display_rel_path(root: &Path, path: &Path) -> String {
 /// Recursively collects regular non-hidden text-candidate files under `root` for workspace search,
 /// skipping build/VCS folders and files larger than 2 MiB.
 pub fn walk_workspace_files(root: &Path, max_files: usize) -> Vec<PathBuf> {
+    let canonical_root = normalize_path(root);
     let mut out = Vec::new();
-    walk_search_dir(root, 0, max_files, &mut out);
+    walk_search_dir(&canonical_root, 0, max_files, &mut out);
     out
 }
 
@@ -171,14 +172,16 @@ fn walk_search_dir(dir: &Path, depth: usize, max_files: usize, out: &mut Vec<Pat
             files.push((name, path));
         }
     }
-    dirs.sort_by_key(|a| a.0.to_lowercase());
-    files.sort_by_key(|a| a.0.to_lowercase());
+    dirs.sort_by_cached_key(|a| a.0.to_lowercase());
+    files.sort_by_cached_key(|a| a.0.to_lowercase());
 
     for (_, path) in files {
         if out.len() >= max_files {
             return;
         }
-        out.push(normalize_path(&path));
+        // `dir` is already canonical and `ft.is_file()` does not follow symlinks, so `path` is
+        // already normalized without an extra `canonicalize()` syscall per file.
+        out.push(path);
     }
     for (_, path) in dirs {
         if out.len() >= max_files {
@@ -232,8 +235,8 @@ fn scan_dir_children(dir: &Path, depth: usize, budget: &mut usize) -> Vec<TreeNo
             files.push((name, path));
         }
     }
-    dirs.sort_by_key(|a| a.0.to_lowercase());
-    files.sort_by_key(|a| a.0.to_lowercase());
+    dirs.sort_by_cached_key(|a| a.0.to_lowercase());
+    files.sort_by_cached_key(|a| a.0.to_lowercase());
 
     let mut out = Vec::with_capacity(dirs.len() + files.len());
     for (name, path) in dirs {

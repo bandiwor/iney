@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use iney_core::View;
 use iney_i18n::I18n;
-use iney_reactive::{Signal, create_signal};
+use iney_reactive::{Signal, batch, create_signal};
 use iney_ui::{IconRegistry, Theme, UiSkin, WidgetRegistry};
 
 #[cfg(feature = "lsp")]
@@ -84,6 +84,11 @@ struct HostBindings {
     theme: Theme,
     i18n: Option<I18n>,
     loaded_plugin_locales: HashSet<String>,
+    skin_synced: bool,
+    applied_skin: Option<String>,
+    applied_icons: Option<Vec<String>>,
+    applied_widgets: Option<Vec<String>>,
+    applied_locales: Option<Vec<(String, String)>>,
 }
 
 type WidgetActionHook = Rc<dyn Fn(&str, &str, &str)>;
@@ -172,6 +177,11 @@ impl PluginManager {
             theme,
             i18n,
             loaded_plugin_locales: HashSet::new(),
+            skin_synced: false,
+            applied_skin: None,
+            applied_icons: None,
+            applied_widgets: None,
+            applied_locales: None,
         });
         self.sync_host();
     }
@@ -230,14 +240,25 @@ impl PluginManager {
             inner.saved_enabled = prev_enabled;
             inner.saved_settings = prev_settings;
             inner.plugins = plugins;
+            // Invalidate cached host fingerprints so on-disk edits to skin/icons/widgets/locales
+            // are always re-applied after `reload_all()`.
+            if let Some(ref mut host) = inner.host {
+                host.skin_synced = false;
+                host.applied_skin = None;
+                host.applied_icons = None;
+                host.applied_widgets = None;
+                host.applied_locales = None;
+            }
         }
 
         for pid in to_init {
             let _ = self.run_lifecycle_hook(&pid, true);
         }
 
-        self.sync_host();
-        self.revision.update(|r| *r = r.wrapping_add(1));
+        batch(|| {
+            self.sync_host();
+            self.revision.update(|r| *r = r.wrapping_add(1));
+        });
     }
 
     fn run_lifecycle_hook(&self, plugin_id: &str, is_load: bool) -> Result<ScriptEffects, String> {
@@ -293,95 +314,182 @@ impl PluginManager {
         };
         let effects = if let Some(sig) = enabled_sig {
             let eff = self.run_lifecycle_hook(id, enable).unwrap_or_default();
-            // Mutate the signal strictly outside any `self.inner` borrow so reactive observers
-            // calling `active_status_items()` / `plugins()` never trigger RefCell reentrancy.
-            sig.set(enable);
+            // Mutate signals strictly outside any `self.inner` borrow inside a single reactive
+            // batch so toggling one plugin triggers one unified UI flush instead of 4+ flushes.
+            batch(|| {
+                sig.set(enable);
+                self.sync_host();
+                self.revision.update(|r| *r = r.wrapping_add(1));
+            });
             eff
         } else {
+            batch(|| {
+                self.sync_host();
+                self.revision.update(|r| *r = r.wrapping_add(1));
+            });
             ScriptEffects::default()
         };
-        self.sync_host();
-        self.revision.update(|r| *r = r.wrapping_add(1));
         Ok(effects)
     }
 
     /// Synchronizes all enabled plugins' skins, icons, widget overrides, locale packs, and LSP
     /// servers onto the live `Theme`, `I18n`, and [`LspManager`].
     pub fn sync_host(&self) {
-        let mut active_skin: Option<UiSkin> = None;
-        let mut merged_icons = IconRegistry::new();
-        let mut merged_widgets = WidgetRegistry::new();
-        let mut desired_locales: Vec<(String, String)> = Vec::new();
+        let mut active_skin_id: Option<String> = None;
+        let mut icon_ids: Vec<String> = Vec::new();
+        let mut widget_ids: Vec<String> = Vec::new();
+        let mut locale_keys: Vec<(String, String)> = Vec::new();
         let mut active_lsp_specs = Vec::new();
 
-        let host_snapshot = {
+        let (
+            need_skin,
+            need_icons,
+            need_widgets,
+            need_locales,
+            active_skin,
+            merged_icons,
+            merged_widgets,
+            desired_locales,
+            host_snapshot,
+        ) = {
             let inner = self.inner.borrow();
-            let action_hook = inner.action_hook.clone();
             for p in &inner.plugins {
                 if !p.enabled.get_untracked() {
                     continue;
                 }
-                if let Some(ref skin) = p.skin {
-                    active_skin = Some(skin.clone());
+                if p.skin.is_some() {
+                    active_skin_id = Some(p.manifest.id.clone());
                 }
-                if let Some(ref ic) = p.icons {
-                    merged_icons.merge(ic.clone());
+                if p.icons.is_some() {
+                    icon_ids.push(p.manifest.id.clone());
                 }
-                for (slot, tpl) in &p.widget_templates {
-                    let tpl_c = tpl.clone();
-                    let st_c = p.state.clone();
-                    let pid = p.manifest.id.clone();
-                    let hook = action_hook.clone();
-                    merged_widgets.register(slot.clone(), move |theme, props| {
-                        let pid_act = pid.clone();
-                        let hook_act = hook.clone();
-                        let disp: ActionDispatcher = Rc::new(move |action, arg| {
-                            if let Some(ref h) = hook_act {
-                                h(&pid_act, action, arg);
-                            }
-                        });
-                        Some(tpl_c.mount_widget_override(theme, &st_c, &disp, props))
-                    });
+                if !p.widget_templates.is_empty() {
+                    widget_ids.push(p.manifest.id.clone());
                 }
-                for (loc, _lbl, json) in &p.locale_bundles {
-                    desired_locales.push((loc.clone(), json.clone()));
+                for (loc, _lbl, _json) in &p.locale_bundles {
+                    locale_keys.push((p.manifest.id.clone(), loc.clone()));
                 }
                 active_lsp_specs.extend(p.manifest.lsp_servers.iter().cloned());
             }
-            inner
+
+            let need_skin = inner
                 .host
                 .as_ref()
-                .map(|h| (h.theme, h.i18n.clone(), h.loaded_plugin_locales.clone()))
+                .is_some_and(|h| !h.skin_synced || h.applied_skin != active_skin_id);
+            let need_icons = inner
+                .host
+                .as_ref()
+                .is_some_and(|h| h.applied_icons.as_ref() != Some(&icon_ids));
+            let need_widgets = inner
+                .host
+                .as_ref()
+                .is_some_and(|h| h.applied_widgets.as_ref() != Some(&widget_ids));
+            let need_locales = inner
+                .host
+                .as_ref()
+                .is_some_and(|h| h.applied_locales.as_ref() != Some(&locale_keys));
+
+            let mut active_skin: Option<UiSkin> = None;
+            let mut merged_icons = IconRegistry::new();
+            let mut merged_widgets = WidgetRegistry::new();
+            let mut desired_locales: Vec<(String, String)> = Vec::new();
+            let action_hook = inner.action_hook.clone();
+
+            if need_skin || need_icons || need_widgets || need_locales {
+                for p in &inner.plugins {
+                    if !p.enabled.get_untracked() {
+                        continue;
+                    }
+                    if need_skin && let Some(ref skin) = p.skin {
+                        active_skin = Some(skin.clone());
+                    }
+                    if need_icons && let Some(ref ic) = p.icons {
+                        merged_icons.merge(ic.clone());
+                    }
+                    if need_widgets {
+                        for (slot, tpl) in &p.widget_templates {
+                            let tpl_c = tpl.clone();
+                            let st_c = p.state.clone();
+                            let pid = p.manifest.id.clone();
+                            let hook = action_hook.clone();
+                            merged_widgets.register(slot.clone(), move |theme, props| {
+                                let pid_act = pid.clone();
+                                let hook_act = hook.clone();
+                                let disp: ActionDispatcher = Rc::new(move |action, arg| {
+                                    if let Some(ref h) = hook_act {
+                                        h(&pid_act, action, arg);
+                                    }
+                                });
+                                Some(tpl_c.mount_widget_override(theme, &st_c, &disp, props))
+                            });
+                        }
+                    }
+                    if need_locales {
+                        for (loc, _lbl, json) in &p.locale_bundles {
+                            desired_locales.push((loc.clone(), json.clone()));
+                        }
+                    }
+                }
+            }
+
+            let snap = inner
+                .host
+                .as_ref()
+                .map(|h| (h.theme, h.i18n.clone(), h.loaded_plugin_locales.clone()));
+            (
+                need_skin,
+                need_icons,
+                need_widgets,
+                need_locales,
+                active_skin,
+                merged_icons,
+                merged_widgets,
+                desired_locales,
+                snap,
+            )
         };
 
         // Apply Theme + I18n updates completely outside any `self.inner` borrow to avoid
         // RefCell reentrancy when reactive effects fire synchronously.
         if let Some((theme, i18n_opt, mut loaded_locales)) = host_snapshot {
-            theme.set_skin(active_skin);
-            theme.set_icons(merged_icons);
-            theme.set_widgets(merged_widgets);
-
-            if let Some(ref i18n) = i18n_opt {
-                let desired_set: HashSet<String> =
-                    desired_locales.iter().map(|(l, _)| l.clone()).collect();
-                let to_remove: Vec<String> = loaded_locales
-                    .iter()
-                    .filter(|l| !desired_set.contains(*l))
-                    .cloned()
-                    .collect();
-                for loc in to_remove {
-                    let _ = i18n.remove_locale(loc.as_str());
-                    loaded_locales.remove(&loc);
+            batch(|| {
+                if need_skin {
+                    theme.set_skin(active_skin);
                 }
-                for (loc, json) in desired_locales {
-                    if i18n.load_json_str(loc.as_str(), None, &json).is_ok() {
-                        loaded_locales.insert(loc);
+                if need_icons {
+                    theme.set_icons(merged_icons);
+                }
+                if need_widgets {
+                    theme.set_widgets(merged_widgets);
+                }
+
+                if need_locales && let Some(ref i18n) = i18n_opt {
+                    let desired_set: HashSet<String> =
+                        desired_locales.iter().map(|(l, _)| l.clone()).collect();
+                    let to_remove: Vec<String> = loaded_locales
+                        .iter()
+                        .filter(|l| !desired_set.contains(*l))
+                        .cloned()
+                        .collect();
+                    for loc in to_remove {
+                        let _ = i18n.remove_locale(loc.as_str());
+                        loaded_locales.remove(&loc);
+                    }
+                    for (loc, json) in desired_locales {
+                        if i18n.load_json_str(loc.as_str(), None, &json).is_ok() {
+                            loaded_locales.insert(loc);
+                        }
                     }
                 }
-            }
+            });
 
             if let Some(ref mut host) = self.inner.borrow_mut().host {
                 host.loaded_plugin_locales = loaded_locales;
+                host.skin_synced = true;
+                host.applied_skin = active_skin_id;
+                host.applied_icons = Some(icon_ids);
+                host.applied_widgets = Some(widget_ids);
+                host.applied_locales = Some(locale_keys);
             }
         }
 

@@ -68,14 +68,23 @@ impl ChangeBus {
 
     fn notify(&self, tables: &[&str]) {
         let mut callbacks: Vec<(u64, ChangeListener)> = Vec::new();
-        if let Ok(wild) = self.wildcard.lock() {
+        if let Ok(wild) = self.wildcard.lock()
+            && !wild.is_empty()
+        {
             callbacks.extend(wild.iter().cloned());
         }
         if !tables.is_empty()
             && let Ok(map) = self.by_table.lock()
+            && !map.is_empty()
         {
             for &tbl in tables {
-                if let Some(list) = map.get(&tbl.to_ascii_lowercase()) {
+                let maybe_list = if tbl.bytes().any(|b| b.is_ascii_uppercase()) {
+                    let lower = tbl.to_ascii_lowercase();
+                    map.get(&lower)
+                } else {
+                    map.get(tbl)
+                };
+                if let Some(list) = maybe_list {
                     for (id, cb) in list {
                         if !callbacks.iter().any(|(seen, _)| seen == id) {
                             callbacks.push((*id, Arc::clone(cb)));
@@ -139,6 +148,7 @@ impl std::fmt::Debug for Database {
 
 fn configure_connection(conn: &Connection, cfg: &DbConfig, is_writer: bool) -> DbResult<()> {
     conn.busy_timeout(cfg.busy_timeout)?;
+    conn.set_prepared_statement_cache_capacity(128);
     if is_writer {
         let mut pragmas = format!(
             "PRAGMA journal_mode = {};\nPRAGMA synchronous = {};\nPRAGMA foreign_keys = {};\nPRAGMA cache_size = -{};",
@@ -436,7 +446,7 @@ impl Database {
 
     /// Ensures the [`Fts5Table`] virtual table exists.
     pub fn ensure_fts5(&self, fts: &Fts5Table) -> DbResult<()> {
-        self.execute_batch(&fts.create_sql())
+        self.execute_batch(fts.create_sql_str())
     }
 
     /// Upserts a document into `fts` atomically (`DELETE` + `INSERT` in one transaction).
@@ -447,12 +457,12 @@ impl Database {
         title: &str,
         body: &str,
     ) -> DbResult<()> {
-        let del_sql = fts.delete_sql();
-        let ins_sql = fts.insert_sql();
+        let del_sql = fts.delete_sql_str();
+        let ins_sql = fts.insert_sql_str();
         self.write_tx_on(&[fts.name()], |tx| {
-            tx.execute(&del_sql, &[SqlValue::from(doc_id)])?;
+            tx.execute(del_sql, &[SqlValue::from(doc_id)])?;
             tx.execute(
-                &ins_sql,
+                ins_sql,
                 &[
                     SqlValue::from(doc_id),
                     SqlValue::from(title),
@@ -465,7 +475,11 @@ impl Database {
 
     /// Removes a document from `fts`.
     pub fn fts5_delete(&self, fts: &Fts5Table, doc_id: &str) -> DbResult<usize> {
-        self.execute_on(&[fts.name()], &fts.delete_sql(), &[SqlValue::from(doc_id)])
+        self.execute_on(
+            &[fts.name()],
+            fts.delete_sql_str(),
+            &[SqlValue::from(doc_id)],
+        )
     }
 
     /// Runs a BM25-ranked FTS5 search returning up to `limit` hits.
@@ -474,9 +488,8 @@ impl Database {
         if trimmed.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        let sql = fts.search_sql();
         self.query_map(
-            &sql,
+            fts.search_sql_str(),
             &[SqlValue::from(trimmed), SqlValue::from(limit)],
             |row| {
                 Ok(FtsHit {

@@ -194,17 +194,32 @@ pub fn encode_semantic_tokens(src: &str, analysis: &DocumentAnalysis) -> Vec<u32
     let mut prev_line = 0_u32;
     let mut prev_start = 0_u32;
 
+    // Monotonic O(N) streaming UTF-16 position cursor (avoids O(T * line_len) rescans).
+    let src_bytes = src.as_bytes();
+    let mut cur_byte = 0_usize;
+    let mut cur_line = 0_u32;
+    let mut cur_utf16 = 0_u32;
+    let mut header_cursor = 0_usize;
+
     for (idx, tok) in tokens.iter().enumerate() {
         if tok.kind == TokenKind::Newline || tok.start >= tok.end {
             continue;
         }
+        while header_cursor < comp_header_ranges.len()
+            && comp_header_ranges[header_cursor].1 <= tok.start
+        {
+            header_cursor += 1;
+        }
+        let in_comp_header = comp_header_ranges
+            .get(header_cursor)
+            .is_some_and(|&(s, e)| tok.start >= s && tok.end <= e);
         let Some((ty, mods)) = classify_token(
             src,
             tokens,
             idx,
             tok,
             &exact_roles,
-            &comp_header_ranges,
+            in_comp_header,
             &param_names,
             &signal_names,
             &computed_names,
@@ -217,22 +232,49 @@ pub fn encode_semantic_tokens(src: &str, analysis: &DocumentAnalysis) -> Vec<u32
         let mut chunk_start = tok.start;
         for part in text.split('\n') {
             if !part.is_empty() {
-                let pos = analysis.lines.offset_to_position(src, chunk_start);
-                let utf16_len: u32 = part.chars().map(|c| c.len_utf16() as u32).sum();
-                if utf16_len > 0 {
-                    let delta_line = pos.line - prev_line;
-                    let delta_start = if delta_line == 0 {
-                        pos.character - prev_start
+                // Advance streaming cursor from `cur_byte` to `chunk_start` in O(delta).
+                if chunk_start > cur_byte && chunk_start <= src_bytes.len() {
+                    let gap = &src[cur_byte..chunk_start];
+                    if gap.is_ascii() {
+                        for &b in gap.as_bytes() {
+                            if b == b'\n' {
+                                cur_line += 1;
+                                cur_utf16 = 0;
+                            } else {
+                                cur_utf16 += 1;
+                            }
+                        }
                     } else {
-                        pos.character
+                        for ch in gap.chars() {
+                            if ch == '\n' {
+                                cur_line += 1;
+                                cur_utf16 = 0;
+                            } else {
+                                cur_utf16 += ch.len_utf16() as u32;
+                            }
+                        }
+                    }
+                    cur_byte = chunk_start;
+                }
+                let utf16_len: u32 = if part.is_ascii() {
+                    part.len() as u32
+                } else {
+                    part.chars().map(|c| c.len_utf16() as u32).sum()
+                };
+                if utf16_len > 0 {
+                    let delta_line = cur_line - prev_line;
+                    let delta_start = if delta_line == 0 {
+                        cur_utf16 - prev_start
+                    } else {
+                        cur_utf16
                     };
                     data.push(delta_line);
                     data.push(delta_start);
                     data.push(utf16_len);
                     data.push(ty);
                     data.push(mods);
-                    prev_line = pos.line;
-                    prev_start = pos.character;
+                    prev_line = cur_line;
+                    prev_start = cur_utf16;
                 }
             }
             chunk_start += part.len() + 1;
@@ -249,7 +291,7 @@ fn classify_token(
     idx: usize,
     tok: &Token,
     exact_roles: &HashMap<usize, (u32, u32)>,
-    comp_header_ranges: &[(usize, usize)],
+    in_comp_header: bool,
     param_names: &HashSet<&str>,
     signal_names: &HashSet<&str>,
     computed_names: &HashSet<&str>,
@@ -257,10 +299,6 @@ fn classify_token(
     if let Some(&role) = exact_roles.get(&tok.start) {
         return Some(role);
     }
-
-    let text = tok.slice(src);
-    let prev = prev_non_nl(tokens, idx);
-    let next = next_non_nl(tokens, idx);
 
     match tok.kind {
         TokenKind::Comment => Some((TY_COMMENT, 0)),
@@ -273,6 +311,7 @@ fn classify_token(
             Some((TY_OPERATOR, 0))
         }
         TokenKind::Ident => {
+            let text = tok.slice(src);
             // Lifetimes like `'static`
             if text.starts_with('\'') {
                 return Some((TY_TYPE, MOD_STATIC));
@@ -316,14 +355,13 @@ fn classify_token(
             if text == "transparent" {
                 return Some((TY_ENUM_MEMBER, MOD_DEFAULT_LIB));
             }
+            let prev = prev_non_nl(tokens, idx);
+            let next = next_non_nl(tokens, idx);
             // Rust macros like `format!`, `matches!`, `vec!`
             if next.is_some_and(|n| n.kind == TokenKind::Op && n.slice(src) == "!") {
                 return Some((TY_MACRO, 0));
             }
             // Inside component parameter header -> highlight Rust types nicely
-            let in_comp_header = comp_header_ranges
-                .iter()
-                .any(|&(s, e)| tok.start >= s && tok.end <= e);
             if in_comp_header
                 && (is_rust_primitive(text)
                     || text.as_bytes().first().is_some_and(u8::is_ascii_uppercase))

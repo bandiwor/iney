@@ -5,6 +5,7 @@ use iney_math::{Color, Corners, Point, Rect, Transform2D};
 
 use crate::{BoxShadow, LinearGradient};
 
+use super::effects::needs_rounded_clip;
 use super::{ColorLuts, CpuCanvas, clip_pixel_bounds, color_luts, lin_f32_to_u16, lin16_to_srgb8};
 
 struct SolidEdgeParams<'a> {
@@ -55,7 +56,7 @@ impl CpuCanvas {
         };
 
         let luts = color_luts();
-        let has_clip_radius = clip_corners.max_radius() > 0.01;
+        let has_clip_radius = needs_rounded_clip(visible, clip_rect, clip_corners);
         let max_r = corners.max_radius();
         let has_border = bw > 0.01 && solid_fill.is_some() && border_color.a > 0.001;
 
@@ -347,7 +348,7 @@ impl CpuCanvas {
             bounds.height() * 0.5 + spread,
         );
         let center = bounds.center();
-        let has_clip_radius = clip_corners.max_radius() > 0.01;
+        let has_clip_radius = needs_rounded_clip(visible, clip_rect, clip_corners);
         let clip_half = (clip_rect.width() * 0.5, clip_rect.height() * 0.5);
         let clip_center = clip_rect.center();
         let inv_sigma_sqrt2 = 1.0 / (blur * 0.5 * core::f32::consts::SQRT_2);

@@ -1,6 +1,7 @@
 //! Interactive single-line / multi-line text editing state machine supporting selection,
 //! word navigation, clipboard, IME preedit/commit, and memory-bounded delta undo/redo history.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::ops::Range;
 
@@ -62,18 +63,31 @@ impl TextEditor {
         &self.text
     }
 
-    /// Returns the display string including active IME preedit composition at the caret.
-    pub fn display_text(&self) -> String {
+    /// Returns `true` when both the committed text and any active IME preedit are empty
+    /// (zero heap allocation).
+    #[inline]
+    pub fn is_display_empty(&self) -> bool {
+        self.text.is_empty() && self.preedit.as_deref().is_none_or(str::is_empty)
+    }
+
+    /// Borrows the display string without allocating when no IME preedit is active.
+    #[inline]
+    pub fn display_text_cow(&self) -> Cow<'_, str> {
         match &self.preedit {
             Some(comp) if !comp.is_empty() => {
                 let mut out = String::with_capacity(self.text.len() + comp.len());
                 out.push_str(&self.text[..self.caret]);
                 out.push_str(comp);
                 out.push_str(&self.text[self.caret..]);
-                out
+                Cow::Owned(out)
             }
-            _ => self.text.clone(),
+            _ => Cow::Borrowed(&self.text),
         }
+    }
+
+    /// Returns the display string including active IME preedit composition at the caret.
+    pub fn display_text(&self) -> String {
+        self.display_text_cow().into_owned()
     }
 
     pub fn caret(&self) -> usize {

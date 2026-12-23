@@ -38,15 +38,14 @@ pub use state::{
 
 use crate::theme::Theme;
 
-/// Computes (and caches) the theme-synchronized `OKLCH` [`SyntaxPalette`] matching `theme`.
-#[must_use]
-pub fn syntax_palette_for_theme(theme: Theme) -> SyntaxPalette {
+/// Computes (and caches) the theme-synchronized `OKLCH` [`SyntaxPalette`] matching `tokens`.
+#[inline]
+fn syntax_palette_for_tokens(t: &crate::theme::ThemeTokens) -> SyntaxPalette {
     static DARK: OnceLock<SyntaxPalette> = OnceLock::new();
     static LIGHT: OnceLock<SyntaxPalette> = OnceLock::new();
     static HC_DARK: OnceLock<SyntaxPalette> = OnceLock::new();
     static HC_LIGHT: OnceLock<SyntaxPalette> = OnceLock::new();
 
-    let t = theme.get_untracked();
     if t.high_contrast {
         if t.scheme == ColorScheme::Dark {
             *HC_DARK.get_or_init(|| SyntaxPalette::high_contrast(true))
@@ -58,6 +57,13 @@ pub fn syntax_palette_for_theme(theme: Theme) -> SyntaxPalette {
     } else {
         *LIGHT.get_or_init(SyntaxPalette::light)
     }
+}
+
+/// Computes (and caches) the theme-synchronized `OKLCH` [`SyntaxPalette`] matching `theme`.
+#[must_use]
+pub fn syntax_palette_for_theme(theme: Theme) -> SyntaxPalette {
+    let t = theme.get_untracked();
+    syntax_palette_for_tokens(&t)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -105,18 +111,21 @@ fn build_line_row(
     m: LineMetrics,
 ) -> View {
     let t = theme.get_untracked();
-    let palette = syntax_palette_for_theme(theme);
+    let palette = syntax_palette_for_tokens(&t);
     let lang = st_item.language.get_untracked();
 
-    let (line_text, line_start, line_end, diags_local, worst_diag) = st_item.with_doc(|doc| {
+    // Borrow the line slice directly inside `with_doc` — zero per-line `String` clone!
+    let (rich, worst_diag) = st_item.with_doc(|doc| {
         let range = doc.line_range(line_idx).unwrap_or(0..0);
-        let txt = doc.text().get(range.clone()).unwrap_or("").to_owned();
-        let mut diags = Vec::new();
+        let line_start = range.start;
+        let line_end = range.end;
+        let line_text = doc.text().get(range.clone()).unwrap_or("");
+        let mut diags_local = Vec::new();
         let mut worst: Option<DiagnosticSeverity> = None;
         doc.for_each_diagnostic_on_line(line_idx, |d| {
-            let lo = d.range.start.max(range.start).min(range.end);
-            let hi = d.range.end.max(lo).min(range.end);
-            diags.push(((lo - range.start)..(hi - range.start), d.severity));
+            let lo = d.range.start.max(line_start).min(line_end);
+            let hi = d.range.end.max(lo).min(line_end);
+            diags_local.push(((lo - line_start)..(hi - line_start), d.severity));
             worst = Some(match (worst, d.severity) {
                 (Some(DiagnosticSeverity::Error), _) | (_, DiagnosticSeverity::Error) => {
                     DiagnosticSeverity::Error
@@ -127,71 +136,78 @@ fn build_line_row(
                 _ => d.severity,
             });
         });
-        (txt, range.start, range.end, diags, worst)
-    });
 
-    // Borrow search matches in O(log M) via `partition_point` — zero Vec cloning per line!
-    let mut search_local = Vec::new();
-    let active_local = st_item.search_matches.with_untracked(|matches| {
-        if matches.is_empty() {
-            return None;
-        }
-        let active_idx = st_item.active_match.get_untracked();
-        let first = matches.partition_point(|hit| hit.end <= line_start);
-        for hit in &matches[first..] {
-            if hit.start >= line_end {
-                break;
+        // Borrow search matches in O(log M) via `partition_point` — zero Vec cloning per line!
+        let mut search_local = Vec::new();
+        let active_local = st_item.search_matches.with_untracked(|matches| {
+            if matches.is_empty() {
+                return None;
             }
-            let lo = hit.start.max(line_start) - line_start;
-            let hi = hit.end.min(line_end) - line_start;
-            if lo < hi {
-                search_local.push(lo..hi);
-            }
-        }
-        matches.get(active_idx).and_then(|hit| {
-            if hit.end > line_start && hit.start < line_end {
+            let active_idx = st_item.active_match.get_untracked();
+            let first = matches.partition_point(|hit| hit.end <= line_start);
+            for hit in &matches[first..] {
+                if hit.start >= line_end {
+                    break;
+                }
                 let lo = hit.start.max(line_start) - line_start;
                 let hi = hit.end.min(line_end) - line_start;
-                (lo < hi).then_some(lo..hi)
-            } else {
-                None
+                if lo < hi {
+                    search_local.push(lo..hi);
+                }
             }
-        })
-    });
+            matches.get(active_idx).and_then(|hit| {
+                if hit.end > line_start && hit.start < line_end {
+                    let lo = hit.start.max(line_start) - line_start;
+                    let hi = hit.end.min(line_end) - line_start;
+                    (lo < hi).then_some(lo..hi)
+                } else {
+                    None
+                }
+            })
+        });
 
-    let rich = line_to_rich_text(
-        &line_text,
-        lang,
-        &palette,
-        &[],
-        &search_local,
-        active_local.as_ref(),
-        &diags_local,
-    );
+        let rich = line_to_rich_text(
+            line_text,
+            lang,
+            &palette,
+            &[],
+            &search_local,
+            active_local.as_ref(),
+            &diags_local,
+        );
+        (rich, worst)
+    });
     let rich_pal = RichTextPalette {
         text: palette.text,
         selection: palette.selection_bg,
         ..RichTextPalette::default()
     };
 
-    let scroll_x = st_item.scroll_x.get_untracked().max(0.0);
+    let scroll_x_sig = st_item.scroll_x;
     let left_pad = if m.show_line_numbers {
         // Reserve 1px for the shared vertical gutter hairline drawn once in `underlay_canvas`.
         m.code_pad_x + 1.0
     } else {
         m.code_pad_x
     };
-    let mut rich_view = rich_text(rich)
+    // Bind horizontal scroll as a paint-only transform so scrolling long lines never rebuilds
+    // or re-shapes `VirtualList` rows!
+    let rich_view = rich_text(rich)
         .non_selectable()
         .rich_palette(rich_pal)
         .font_family("monospace")
         .font_size(m.font_sz)
         .line_height(1.25)
         .text_wrap(TextWrap::NoWrap)
-        .trim_text_box();
-    if scroll_x > 0.25 {
-        rich_view = rich_view.transform(Transform2D::translate(-scroll_x, 0.0));
-    }
+        .trim_text_box()
+        .bind_transform(move || {
+            let sx = scroll_x_sig.get().max(0.0);
+            if sx > 0.25 {
+                Transform2D::translate(-sx, 0.0)
+            } else {
+                Transform2D::IDENTITY
+            }
+        });
 
     let code_cell = stack()
         .flex_grow(1.0)
@@ -396,9 +412,6 @@ fn code_editor_inner(
         };
         if (next_sx - cur_sx).abs() > 0.5 {
             st_horiz.scroll_x.set(next_sx);
-            st_horiz
-                .full_lines_version
-                .update(|v| *v = v.wrapping_add(1));
         }
     });
 
@@ -743,7 +756,8 @@ fn code_editor_inner(
             let (changed, auto_scroll_line) = st_move.with_doc_mut(|doc| {
                 let total = doc.line_count().max(1);
                 let (line_idx, byte, _, cur_line_h) = map_point(doc, scroll_x, scroll_y, pos, rect);
-                let prev_cursors = doc.cursors().to_vec();
+                let prev_single = (doc.cursors().len() == 1).then(|| doc.cursors()[0]);
+                let prev_multi = prev_single.is_none().then(|| doc.cursors().to_vec());
 
                 match drag_mode_move.get() {
                     DragSelectMode::Char { anchor } => {
@@ -790,7 +804,14 @@ fn code_editor_inner(
                     None
                 };
 
-                (doc.cursors() != prev_cursors.as_slice(), auto_scroll)
+                let cursors_changed = if let Some(prev) = prev_single {
+                    doc.cursors().len() != 1 || doc.cursors()[0] != prev
+                } else {
+                    prev_multi
+                        .as_deref()
+                        .is_none_or(|prev| doc.cursors() != prev)
+                };
+                (cursors_changed, auto_scroll)
             });
 
             if changed {

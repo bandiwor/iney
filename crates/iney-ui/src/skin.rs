@@ -49,6 +49,28 @@ pub enum SurfaceRole {
 }
 
 impl SurfaceRole {
+    /// Total number of semantic [`SurfaceRole`] variants.
+    pub const COUNT: usize = 15;
+
+    /// All semantic [`SurfaceRole`] variants in discriminant order.
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::Panel,
+        Self::Elevated,
+        Self::Modal,
+        Self::Menu,
+        Self::ButtonPrimary,
+        Self::ButtonSecondary,
+        Self::ButtonGhost,
+        Self::ButtonDanger,
+        Self::Input,
+        Self::SwitchTrack,
+        Self::SwitchThumb,
+        Self::TabActive,
+        Self::Tooltip,
+        Self::Badge,
+        Self::Card,
+    ];
+
     /// Parses a skin config key (case-insensitive, `-` or `_`) into a [`SurfaceRole`].
     #[must_use]
     pub fn parse(name: &str) -> Option<Self> {
@@ -99,7 +121,7 @@ impl SurfaceRole {
 ///
 /// Any `None` field preserves the widget's standard theme fallback, allowing skins to override
 /// only what they need (e.g. frosted `backdrop_blur` + luminous specular rim for Liquid Glass).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SurfaceRecipe {
     pub bg: Option<Color>,
     pub hover_bg: Option<Color>,
@@ -461,10 +483,10 @@ impl UiSkin {
         };
 
         skin = skin
-            .with_dark_surface(SurfaceRole::Panel, dark_glass_panel.clone())
-            .with_dark_surface(SurfaceRole::Elevated, dark_glass_menu.clone())
+            .with_dark_surface(SurfaceRole::Panel, dark_glass_panel)
+            .with_dark_surface(SurfaceRole::Elevated, dark_glass_menu)
             .with_dark_surface(SurfaceRole::Modal, dark_glass_modal)
-            .with_dark_surface(SurfaceRole::Menu, dark_glass_menu.clone())
+            .with_dark_surface(SurfaceRole::Menu, dark_glass_menu)
             .with_dark_surface(SurfaceRole::Tooltip, dark_glass_menu)
             .with_dark_surface(SurfaceRole::ButtonPrimary, dark_glass_btn_primary)
             .with_dark_surface(SurfaceRole::ButtonSecondary, dark_glass_btn_secondary)
@@ -517,10 +539,10 @@ impl UiSkin {
             radius: Some(14.0),
             shadow_blur: Some(22.0),
             shadow_offset_y: Some(8.0),
-            ..light_glass_modal.clone()
+            ..light_glass_modal
         };
         skin.with_light_surface(SurfaceRole::Modal, light_glass_modal)
-            .with_light_surface(SurfaceRole::Menu, light_glass_menu.clone())
+            .with_light_surface(SurfaceRole::Menu, light_glass_menu)
             .with_light_surface(SurfaceRole::Tooltip, light_glass_menu)
     }
 }

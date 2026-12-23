@@ -29,7 +29,7 @@ pub(super) fn build_save_bar(
     col()
         .w_full()
         .gap(5.0)
-        .visible_when(move || cfg_sig.get().mode.is_save())
+        .visible_when(move || cfg_sig.with(|c| c.mode.is_save()))
         .child(
             row()
                 .w_full()
@@ -73,8 +73,7 @@ pub(super) fn build_save_bar(
                 .gap(6.0)
                 .align_center()
                 .visible_when(move || {
-                    cfg_sig.get().mode.is_save()
-                        && st_warn.resolved_save_path().is_some_and(|p| p.is_file())
+                    cfg_sig.with(|c| c.mode.is_save()) && st_warn.save_target_exists()
                 })
                 .child(icon_colored(Icon::WarningTriangle, 13.0, move || {
                     theme.get().warning
@@ -99,7 +98,7 @@ pub(super) fn build_filter_bar(theme: Theme, state: &FileDialogState) -> View {
         .gap(6.0)
         .flex_wrap()
         .align_center()
-        .visible_when(move || cfg_sig.get().resolved_filters().len() > 1)
+        .visible_when(move || cfg_sig.with(|c| c.resolved_filters().len() > 1))
         .child(
             text("Filter:")
                 .font_size(11.5)
@@ -119,7 +118,7 @@ pub(super) fn build_filter_bar(theme: Theme, state: &FileDialogState) -> View {
                 .align_center()
                 .cursor(CursorShape::Pointer)
                 .role(Role::Button)
-                .visible_when(move || slot < cfg_sig.get().resolved_filters().len())
+                .visible_when(move || cfg_sig.with(|c| slot < c.resolved_filters().len()))
                 .bind_hover_bg(move || {
                     let t = theme.get();
                     if active_idx.get() == slot {
@@ -149,11 +148,11 @@ pub(super) fn build_filter_bar(theme: Theme, state: &FileDialogState) -> View {
                 .on_click(move || st_click.set_filter_index(slot))
                 .child(
                     text_reactive(move || {
-                        cfg_sig
-                            .get()
-                            .resolved_filters()
-                            .get(slot)
-                            .map_or_else(String::new, FileFilter::display_label)
+                        cfg_sig.with(|c| {
+                            c.resolved_filters()
+                                .get(slot)
+                                .map_or_else(String::new, FileFilter::display_label)
+                        })
                     })
                     .font_size(11.5)
                     .font_weight(600)
@@ -201,47 +200,48 @@ pub(super) fn build_footer(
                 .clip()
                 .child(
                     text_reactive(move || {
-                        let cfg = cfg_sig.get();
-                        let mode = cfg.mode;
+                        let (mode, allow_empty) =
+                            cfg_sig.with(|c| (c.mode, c.allow_empty_dir_confirm));
                         if mode.is_save() {
                             return st_summary.resolved_save_path().map_or_else(
                                 || String::from("Enter a file name to save"),
                                 |p| format!("Save to: {}", p.display()),
                             );
                         }
-                        let sel = sel_sig.get();
-                        if sel.is_empty() {
-                            if mode == FileSelectionMode::SingleFolder
-                                || cfg.allow_empty_dir_confirm
-                            {
-                                let name = cur_dir.get().file_name().map_or_else(
-                                    || String::from("/"),
+                        sel_sig.with(|sel| {
+                            if sel.is_empty() {
+                                if mode == FileSelectionMode::SingleFolder || allow_empty {
+                                    let name = cur_dir.with(|d| {
+                                        d.file_name().map_or_else(
+                                            || String::from("/"),
+                                            |n| n.to_string_lossy().into_owned(),
+                                        )
+                                    });
+                                    format!("Current folder: {name}")
+                                } else {
+                                    String::from("No items selected")
+                                }
+                            } else if sel.len() == 1 {
+                                let name = sel[0].file_name().map_or_else(
+                                    || sel[0].display().to_string(),
                                     |n| n.to_string_lossy().into_owned(),
                                 );
-                                format!("Current folder: {name}")
+                                format!("Selected: {name}")
                             } else {
-                                String::from("No items selected")
+                                let preview: Vec<String> = sel
+                                    .iter()
+                                    .take(3)
+                                    .map(|p| {
+                                        p.file_name().map_or_else(
+                                            || p.display().to_string(),
+                                            |n| n.to_string_lossy().into_owned(),
+                                        )
+                                    })
+                                    .collect();
+                                let suffix = if sel.len() > 3 { ", …" } else { "" };
+                                format!("{} selected: {}{suffix}", sel.len(), preview.join(", "))
                             }
-                        } else if sel.len() == 1 {
-                            let name = sel[0].file_name().map_or_else(
-                                || sel[0].display().to_string(),
-                                |n| n.to_string_lossy().into_owned(),
-                            );
-                            format!("Selected: {name}")
-                        } else {
-                            let preview: Vec<String> = sel
-                                .iter()
-                                .take(3)
-                                .map(|p| {
-                                    p.file_name().map_or_else(
-                                        || p.display().to_string(),
-                                        |n| n.to_string_lossy().into_owned(),
-                                    )
-                                })
-                                .collect();
-                            let suffix = if sel.len() > 3 { ", …" } else { "" };
-                            format!("{} selected: {}{suffix}", sel.len(), preview.join(", "))
-                        }
+                        })
                     })
                     .flex_grow(1.0)
                     .min_w(0.0)

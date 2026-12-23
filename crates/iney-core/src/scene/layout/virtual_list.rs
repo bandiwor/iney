@@ -132,7 +132,8 @@ impl Scene {
             .unwrap_or_default();
         let mut to_remove = Vec::new();
         for key in current_keys {
-            if !needed.contains(&key)
+            // `needed` is strictly sorted (built from `settled_positions`) -> O(log V) lookup.
+            if needed.binary_search(&key).is_err()
                 && let Some(n) = self.node_mut(id)
                 && let NodeContent::VirtualList(vl) = &mut n.content
                 && let Some(cid) = vl.visible_slots.remove(&key)

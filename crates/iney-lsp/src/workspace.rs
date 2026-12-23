@@ -102,6 +102,17 @@ pub struct WorkspaceIndex {
     pub crate_root: PathBuf,
 }
 
+impl WorkspaceIndex {
+    /// Incrementally refreshes indexed components declared in a single `.iney` file without
+    /// walking disk directories or re-parsing `locales/*.json`.
+    pub fn update_iney_file(&mut self, file: &Path, src: &str) {
+        self.components.retain(|_, sym| sym.file != file);
+        for sym in parse_iney_components(file, src) {
+            self.components.insert(sym.name.clone(), sym);
+        }
+    }
+}
+
 /// Finds the nearest crate/project root (directory with `Cargo.toml`, `locales/`, or `ui/`)
 /// starting from `doc_path` and walking upward up to `workspace_root`.
 pub fn resolve_crate_root(workspace_root: &Path, doc_path: Option<&Path>) -> PathBuf {
@@ -239,10 +250,14 @@ pub fn load_locales(root: &Path) -> LocaleIndex {
 
     let default_name = json_files[0].0.clone();
     let mut catalog = Catalog::new(default_name.as_str());
-    let _ = catalog.load_dir(&locales_dir);
-
     let mut index = LocaleIndex::default();
+
+    // Read each `locales/*.json` file ONCE for both Catalog compilation and exact line/col scan.
     for (locale_name, path) in &json_files {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let _ = catalog.add_json_str(locale_name.as_str(), None, &text);
         if let Ok(locale_id) = iney_i18n::LocaleId::parse(locale_name) {
             for key in catalog.keys_for_locale(&locale_id) {
                 let val = catalog.translate(&locale_id, &key);
@@ -253,12 +268,8 @@ pub fn load_locales(root: &Path) -> LocaleIndex {
                     .push((locale_name.clone(), val));
             }
         }
-
-        // Index exact JSON key line/col locations (prefer primary locale).
-        if let Ok(text) = std::fs::read_to_string(path) {
-            for (key, loc) in scan_json_key_locations(path, &text) {
-                index.locations.entry(key).or_insert(loc);
-            }
+        for (key, loc) in scan_json_key_locations(path, &text) {
+            index.locations.entry(key).or_insert(loc);
         }
     }
 

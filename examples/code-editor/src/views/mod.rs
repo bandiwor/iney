@@ -33,15 +33,24 @@ pub fn build_ide_workspace(ctx: &AppContext) -> View {
     let palette_labels = create_signal(CommandPaletteLabels::default());
     let ws_cmds = ws.clone();
     let ctx_cmds = ctx.clone();
-    let i18n_watch = ctx.i18n().cloned();
+    let i18n_cmds = ctx.i18n().cloned();
     create_effect(move || {
+        // Defer rebuilding the command list until the Command Palette is actually open!
+        if !ws_cmds.palette_open.get() {
+            return;
+        }
         let _ = ws_cmds.tabs_revision.get();
-        let _ = ws_cmds.active_id.get();
         let _ = ws_cmds.ext_plugins.revision.get();
-        if let Some(ref i18n) = i18n_watch {
+        if let Some(ref i18n) = i18n_cmds {
             let _ = i18n.locale();
         }
         commands_sig.set(build_command_items(&ws_cmds, &ctx_cmds));
+    });
+    let i18n_labels = ctx.i18n().cloned();
+    create_effect(move || {
+        if let Some(ref i18n) = i18n_labels {
+            let _ = i18n.locale();
+        }
         palette_labels.set(CommandPaletteLabels {
             title: t("palette.title"),
             placeholder: t("palette.placeholder"),

@@ -231,7 +231,9 @@ impl<T> Future for TaskHandle<T> {
         if self.cancel.is_cancelled() {
             return Poll::Ready(Err(TaskCancelled));
         }
-        if let Ok(mut slot) = self.join.waker.lock() {
+        if let Ok(mut slot) = self.join.waker.lock()
+            && !slot.as_ref().is_some_and(|w| w.will_wake(cx.waker()))
+        {
             *slot = Some(cx.waker().clone());
         }
         // Re-check after registering waker to close any race with completion/cancellation.

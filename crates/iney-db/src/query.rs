@@ -146,8 +146,17 @@ impl SelectQuery {
         if vals.is_empty() {
             self.wheres.push(String::from("1 = 0"));
         } else {
-            let placeholders = vec!["?"; vals.len()].join(", ");
-            self.wheres.push(format!("{col} IN ({placeholders})"));
+            let mut clause = String::with_capacity(col.len() + 6 + vals.len() * 3);
+            clause.push_str(col);
+            clause.push_str(" IN (");
+            for i in 0..vals.len() {
+                if i > 0 {
+                    clause.push_str(", ");
+                }
+                clause.push('?');
+            }
+            clause.push(')');
+            self.wheres.push(clause);
             self.params.extend(vals);
         }
         self
@@ -189,36 +198,62 @@ impl SelectQuery {
     /// Validates identifiers and renders `(sql, params)`.
     pub fn build(&self) -> DbResult<(String, Vec<SqlValue>)> {
         let table = validate_ident(&self.table)?;
-        let cols = if self.columns.is_empty() {
-            String::from("*")
+        for c in &self.columns {
+            validate_ident(c)?;
+        }
+        for (col, _) in &self.orders {
+            validate_ident(col)?;
+        }
+
+        let mut sql = String::with_capacity(
+            32 + table.len()
+                + self.columns.len() * 12
+                + self.wheres.len() * 16
+                + self.orders.len() * 16,
+        );
+        sql.push_str("SELECT ");
+        if self.columns.is_empty() {
+            sql.push('*');
         } else {
-            for c in &self.columns {
-                validate_ident(c)?;
+            for (i, c) in self.columns.iter().enumerate() {
+                if i > 0 {
+                    sql.push_str(", ");
+                }
+                sql.push_str(c);
             }
-            self.columns.join(", ")
-        };
-        let mut sql = format!("SELECT {cols} FROM {table}");
+        }
+        sql.push_str(" FROM ");
+        sql.push_str(table);
         if !self.wheres.is_empty() {
             sql.push_str(" WHERE ");
-            sql.push_str(&self.wheres.join(" AND "));
+            for (i, w) in self.wheres.iter().enumerate() {
+                if i > 0 {
+                    sql.push_str(" AND ");
+                }
+                sql.push_str(w);
+            }
         }
         if !self.orders.is_empty() {
             sql.push_str(" ORDER BY ");
             for (i, (col, dir)) in self.orders.iter().enumerate() {
-                validate_ident(col)?;
                 if i > 0 {
                     sql.push_str(", ");
                 }
                 let _ = write!(sql, "{col} {}", dir.as_sql());
             }
         }
+        let extra = usize::from(self.limit.is_some()) + usize::from(self.offset.is_some());
+        let mut params = Vec::with_capacity(self.params.len() + extra);
+        params.extend(self.params.iter().cloned());
         if let Some(lim) = self.limit {
-            let _ = write!(sql, " LIMIT {lim}");
+            sql.push_str(" LIMIT ?");
+            params.push(SqlValue::from(lim));
         }
         if let Some(off) = self.offset {
-            let _ = write!(sql, " OFFSET {off}");
+            sql.push_str(" OFFSET ?");
+            params.push(SqlValue::from(off));
         }
-        Ok((sql, self.params.clone()))
+        Ok((sql, params))
     }
 }
 
@@ -271,12 +306,27 @@ impl InsertQuery {
         for c in &self.columns {
             validate_ident(c)?;
         }
-        let cols = self.columns.join(", ");
-        let placeholders = vec!["?"; self.columns.len()].join(", ");
-        let sql = format!(
-            "INSERT{} INTO {table} ({cols}) VALUES ({placeholders})",
-            self.conflict
-        );
+        let mut sql =
+            String::with_capacity(32 + self.conflict.len() + table.len() + self.columns.len() * 14);
+        sql.push_str("INSERT");
+        sql.push_str(self.conflict);
+        sql.push_str(" INTO ");
+        sql.push_str(table);
+        sql.push_str(" (");
+        for (i, c) in self.columns.iter().enumerate() {
+            if i > 0 {
+                sql.push_str(", ");
+            }
+            sql.push_str(c);
+        }
+        sql.push_str(") VALUES (");
+        for i in 0..self.columns.len() {
+            if i > 0 {
+                sql.push_str(", ");
+            }
+            sql.push('?');
+        }
+        sql.push(')');
         Ok((sql, self.params.clone()))
     }
 }
@@ -318,23 +368,36 @@ impl UpdateQuery {
                 "UPDATE requires at least one SET column",
             )));
         }
-        let mut params = Vec::with_capacity(self.sets.len() + self.wheres.len());
-        let mut set_parts = Vec::with_capacity(self.sets.len());
-        for (col, val) in &self.sets {
+        for (col, _) in &self.sets {
             validate_ident(col)?;
-            set_parts.push(format!("{col} = ?"));
+        }
+        for (col, _) in &self.wheres {
+            validate_ident(col)?;
+        }
+        let mut params = Vec::with_capacity(self.sets.len() + self.wheres.len());
+        let mut sql =
+            String::with_capacity(24 + table.len() + (self.sets.len() + self.wheres.len()) * 16);
+        sql.push_str("UPDATE ");
+        sql.push_str(table);
+        sql.push_str(" SET ");
+        for (i, (col, val)) in self.sets.iter().enumerate() {
+            if i > 0 {
+                sql.push_str(", ");
+            }
+            sql.push_str(col);
+            sql.push_str(" = ?");
             params.push(val.clone());
         }
-        let mut sql = format!("UPDATE {table} SET {}", set_parts.join(", "));
         if !self.wheres.is_empty() {
-            let mut where_parts = Vec::with_capacity(self.wheres.len());
-            for (col, val) in &self.wheres {
-                validate_ident(col)?;
-                where_parts.push(format!("{col} = ?"));
+            sql.push_str(" WHERE ");
+            for (i, (col, val)) in self.wheres.iter().enumerate() {
+                if i > 0 {
+                    sql.push_str(" AND ");
+                }
+                sql.push_str(col);
+                sql.push_str(" = ?");
                 params.push(val.clone());
             }
-            sql.push_str(" WHERE ");
-            sql.push_str(&where_parts.join(" AND "));
         }
         Ok((sql, params))
     }
@@ -364,17 +427,23 @@ impl DeleteQuery {
 
     pub fn build(&self) -> DbResult<(String, Vec<SqlValue>)> {
         let table = validate_ident(&self.table)?;
-        let mut sql = format!("DELETE FROM {table}");
+        for (col, _) in &self.wheres {
+            validate_ident(col)?;
+        }
+        let mut sql = String::with_capacity(20 + table.len() + self.wheres.len() * 16);
+        sql.push_str("DELETE FROM ");
+        sql.push_str(table);
         let mut params = Vec::with_capacity(self.wheres.len());
         if !self.wheres.is_empty() {
-            let mut parts = Vec::with_capacity(self.wheres.len());
-            for (col, val) in &self.wheres {
-                validate_ident(col)?;
-                parts.push(format!("{col} = ?"));
+            sql.push_str(" WHERE ");
+            for (i, (col, val)) in self.wheres.iter().enumerate() {
+                if i > 0 {
+                    sql.push_str(" AND ");
+                }
+                sql.push_str(col);
+                sql.push_str(" = ?");
                 params.push(val.clone());
             }
-            sql.push_str(" WHERE ");
-            sql.push_str(&parts.join(" AND "));
         }
         Ok((sql, params))
     }
@@ -393,6 +462,10 @@ pub struct FtsHit {
 #[derive(Debug, Clone)]
 pub struct Fts5Table {
     name: String,
+    create_sql: String,
+    delete_sql: String,
+    insert_sql: String,
+    search_sql: String,
 }
 
 impl Fts5Table {
@@ -400,7 +473,22 @@ impl Fts5Table {
     pub fn new(name: impl Into<String>) -> DbResult<Self> {
         let name = name.into();
         validate_ident(&name)?;
-        Ok(Self { name })
+        let create_sql = format!(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS {name} USING fts5(doc_id UNINDEXED, title, body, tokenize='unicode61')"
+        );
+        let delete_sql = format!("DELETE FROM {name} WHERE doc_id = ?1");
+        let insert_sql = format!("INSERT INTO {name} (doc_id, title, body) VALUES (?1, ?2, ?3)");
+        let search_sql = format!(
+            "SELECT doc_id, bm25({name}) AS rank, snippet({name}, 2, '[', ']', '…', 12) \
+             FROM {name} WHERE {name} MATCH ?1 ORDER BY rank LIMIT ?2"
+        );
+        Ok(Self {
+            name,
+            create_sql,
+            delete_sql,
+            insert_sql,
+            search_sql,
+        })
     }
 
     /// Table name.
@@ -409,37 +497,47 @@ impl Fts5Table {
         &self.name
     }
 
+    #[must_use]
+    pub(crate) fn create_sql_str(&self) -> &str {
+        &self.create_sql
+    }
+
+    #[must_use]
+    pub(crate) fn delete_sql_str(&self) -> &str {
+        &self.delete_sql
+    }
+
+    #[must_use]
+    pub(crate) fn insert_sql_str(&self) -> &str {
+        &self.insert_sql
+    }
+
+    #[must_use]
+    pub(crate) fn search_sql_str(&self) -> &str {
+        &self.search_sql
+    }
+
     /// DDL statement creating the FTS5 virtual table (`doc_id UNINDEXED`, `title`, `body`).
     #[must_use]
     pub fn create_sql(&self) -> String {
-        format!(
-            "CREATE VIRTUAL TABLE IF NOT EXISTS {} USING fts5(doc_id UNINDEXED, title, body, tokenize='unicode61')",
-            self.name
-        )
+        self.create_sql.clone()
     }
 
     /// SQL statement deleting an indexed document by `doc_id`.
     #[must_use]
     pub fn delete_sql(&self) -> String {
-        format!("DELETE FROM {} WHERE doc_id = ?1", self.name)
+        self.delete_sql.clone()
     }
 
     /// SQL statement inserting an indexed document `(doc_id, title, body)`.
     #[must_use]
     pub fn insert_sql(&self) -> String {
-        format!(
-            "INSERT INTO {} (doc_id, title, body) VALUES (?1, ?2, ?3)",
-            self.name
-        )
+        self.insert_sql.clone()
     }
 
     /// SQL statement executing a BM25-ranked search returning `(doc_id, rank, snippet)`.
     #[must_use]
     pub fn search_sql(&self) -> String {
-        format!(
-            "SELECT doc_id, bm25({t}) AS rank, snippet({t}, 2, '[', ']', '…', 12) \
-             FROM {t} WHERE {t} MATCH ?1 ORDER BY rank LIMIT ?2",
-            t = self.name
-        )
+        self.search_sql.clone()
     }
 }

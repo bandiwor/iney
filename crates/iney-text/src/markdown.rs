@@ -504,11 +504,25 @@ pub fn parse_inline_markdown_with_limits(src: &str, limits: &MarkdownLimits) -> 
 }
 
 fn is_hr(line: &str) -> bool {
-    let stripped: String = line.chars().filter(|c| !c.is_whitespace()).collect();
-    stripped.len() >= 3
-        && (stripped.chars().all(|c| c == '-')
-            || stripped.chars().all(|c| c == '*')
-            || stripped.chars().all(|c| c == '_'))
+    let mut marker: Option<char> = None;
+    let mut count = 0_usize;
+    for c in line.chars() {
+        if c.is_whitespace() {
+            continue;
+        }
+        if !matches!(c, '-' | '*' | '_') {
+            return false;
+        }
+        match marker {
+            None => {
+                marker = Some(c);
+                count = 1;
+            }
+            Some(m) if m == c => count += 1,
+            Some(_) => return false,
+        }
+    }
+    count >= 3
 }
 
 fn parse_heading(line: &str) -> Option<(u8, &str)> {

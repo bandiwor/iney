@@ -98,12 +98,17 @@ impl RingProducer {
         if count == 0 {
             return 0;
         }
-        let mask = self.shared.mask;
-        for (i, &sample) in src[..count].iter().enumerate() {
-            let slot = (w.wrapping_add(i)) & mask;
-            // SAFETY: slot is strictly within producer's free region `[w..r+cap)`.
-            unsafe {
-                *self.shared.buf[slot].get() = sample;
+        let start = w & self.shared.mask;
+        let first = count.min(cap - start);
+        let second = count - first;
+        // SAFETY: SPSC protocol guarantees `[w..w+count)` maps to disjoint segments
+        // `[start..start+first)` and `[0..second)` exclusively writable by the producer,
+        // and `UnsafeCell<f32>` is `#[repr(transparent)]` over `f32`.
+        unsafe {
+            let base = self.shared.buf.as_ptr().cast::<f32>().cast_mut();
+            std::ptr::copy_nonoverlapping(src.as_ptr(), base.add(start), first);
+            if second > 0 {
+                std::ptr::copy_nonoverlapping(src.as_ptr().add(first), base, second);
             }
         }
         self.shared
@@ -138,11 +143,19 @@ impl RingConsumer {
         if count == 0 {
             return 0;
         }
-        let mask = self.shared.mask;
-        for (i, out) in dst[..count].iter_mut().enumerate() {
-            let slot = (r.wrapping_add(i)) & mask;
-            // SAFETY: slot is strictly within consumer's readable region `[r..w)`.
-            *out = unsafe { *self.shared.buf[slot].get() };
+        let cap = self.capacity();
+        let start = r & self.shared.mask;
+        let first = count.min(cap - start);
+        let second = count - first;
+        // SAFETY: SPSC protocol guarantees `[r..r+count)` maps to disjoint segments
+        // `[start..start+first)` and `[0..second)` exclusively readable by the consumer
+        // after the Acquire load of `write_idx`, and `UnsafeCell<f32>` is transparent over `f32`.
+        unsafe {
+            let base = self.shared.buf.as_ptr().cast::<f32>();
+            std::ptr::copy_nonoverlapping(base.add(start), dst.as_mut_ptr(), first);
+            if second > 0 {
+                std::ptr::copy_nonoverlapping(base, dst.as_mut_ptr().add(first), second);
+            }
         }
         self.shared
             .read_idx

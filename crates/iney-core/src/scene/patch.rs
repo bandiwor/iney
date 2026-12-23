@@ -28,6 +28,7 @@ pub enum NodePatch {
     SetBorder(NodeId, Color, f32),
     SetOpacity(NodeId, f32),
     SetTransform(NodeId, Transform2D),
+    SetFocusRing(NodeId, Color),
     SetModalScrim(NodeId, Color),
     SetVirtualCount(NodeId, usize),
     ScrollVirtualToBottom(NodeId),
@@ -81,6 +82,7 @@ impl std::fmt::Debug for NodePatch {
                 .finish(),
             Self::SetOpacity(id, a) => f.debug_tuple("SetOpacity").field(id).field(a).finish(),
             Self::SetTransform(id, t) => f.debug_tuple("SetTransform").field(id).field(t).finish(),
+            Self::SetFocusRing(id, c) => f.debug_tuple("SetFocusRing").field(id).field(c).finish(),
             Self::SetModalScrim(id, c) => {
                 f.debug_tuple("SetModalScrim").field(id).field(c).finish()
             }
@@ -190,14 +192,44 @@ impl Scene {
     pub fn apply_patches(&mut self) -> u32 {
         let mut count = 0_u32;
         for _ in 0..8 {
-            let patches = self.patches.drain();
+            let mut patches = self.patches.drain();
             if patches.is_empty() {
                 break;
             }
-            for patch in patches {
-                count += 1;
-                self.needs_redraw = true;
-                self.apply_single_patch(patch);
+            // Coalesce superseded `ReplaceChildren(id, ..)` patches for the same container in one
+            // pass so intermediate unmounted subtrees are never mounted only to be destroyed.
+            let replace_count = patches
+                .iter()
+                .filter(|p| matches!(p, NodePatch::ReplaceChildren(..)))
+                .count();
+            if replace_count > 1 {
+                let mut seen_replace: Vec<NodeId> = Vec::with_capacity(replace_count);
+                let mut keep = vec![true; patches.len()];
+                for idx in (0..patches.len()).rev() {
+                    if let NodePatch::ReplaceChildren(id, _, _) = &patches[idx] {
+                        if seen_replace.contains(id) {
+                            keep[idx] = false;
+                        } else {
+                            seen_replace.push(*id);
+                        }
+                    }
+                }
+                for (idx, patch) in patches.drain(..).enumerate() {
+                    if keep[idx] {
+                        count += 1;
+                        self.needs_redraw = true;
+                        self.apply_single_patch(patch);
+                    } else if let NodePatch::ReplaceChildren(_, child_scope, views) = patch {
+                        drop(views);
+                        iney_reactive::dispose_scope(child_scope);
+                    }
+                }
+            } else {
+                for patch in patches {
+                    count += 1;
+                    self.needs_redraw = true;
+                    self.apply_single_patch(patch);
+                }
             }
         }
         self.dirty_node_count = count;
@@ -298,11 +330,13 @@ impl Scene {
             NodePatch::SetTextColor(id, color) => {
                 if let Some(n) = self.node_mut(id) {
                     match &mut n.content {
-                        NodeContent::Text(data) => {
+                        NodeContent::Text(data) if data.style.color != color => {
                             data.style.color = color;
                             n.dirty.insert(DirtyFlags::PAINT);
                         }
-                        NodeContent::RichText(data) => {
+                        NodeContent::RichText(data)
+                            if data.style.color != color || data.palette.text != color =>
+                        {
                             data.style.color = color;
                             data.palette.text = color;
                             data.cached = None;
@@ -310,7 +344,7 @@ impl Scene {
                             n.dirty = DirtyFlags::ALL;
                             self.layout_dirty = true;
                         }
-                        NodeContent::TextInput(data) => {
+                        NodeContent::TextInput(data) if data.style.color != color => {
                             data.style.color = color;
                             n.dirty.insert(DirtyFlags::PAINT);
                         }
@@ -338,7 +372,9 @@ impl Scene {
                 }
             }
             NodePatch::SetBg(id, bg) => {
-                if let Some(n) = self.node_mut(id) {
+                if let Some(n) = self.node_mut(id)
+                    && n.style.background() != bg
+                {
                     n.style.set_background(bg);
                     n.dirty.insert(DirtyFlags::PAINT);
                 }
@@ -362,21 +398,36 @@ impl Scene {
                 }
             }
             NodePatch::SetBorder(id, color, width) => {
-                if let Some(n) = self.node_mut(id) {
+                if let Some(n) = self.node_mut(id)
+                    && (n.style.border_color != color
+                        || (n.style.border_width - width).abs() > 1e-4)
+                {
                     n.style.border_color = color;
                     n.style.border_width = width;
                     n.dirty.insert(DirtyFlags::PAINT);
                 }
             }
             NodePatch::SetOpacity(id, opacity) => {
-                if let Some(n) = self.node_mut(id) {
+                if let Some(n) = self.node_mut(id)
+                    && (n.style.opacity - opacity).abs() > 1e-5
+                {
                     n.style.opacity = opacity;
                     n.dirty.insert(DirtyFlags::PAINT);
                 }
             }
             NodePatch::SetTransform(id, transform) => {
-                if let Some(n) = self.node_mut(id) {
+                if let Some(n) = self.node_mut(id)
+                    && n.style.transform() != transform
+                {
                     n.style.extras_mut().transform = transform;
+                    n.dirty.insert(DirtyFlags::PAINT);
+                }
+            }
+            NodePatch::SetFocusRing(id, color) => {
+                if let Some(n) = self.node_mut(id)
+                    && n.style.focus_ring_color() != Some(color)
+                {
+                    n.style.set_focus_ring_color(Some(color));
                     n.dirty.insert(DirtyFlags::PAINT);
                 }
             }

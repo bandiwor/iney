@@ -245,12 +245,40 @@ impl VectorPath {
         Some(Rect::new(min_x, min_y, max_x - min_x, max_y - min_y))
     }
 
+    /// Appends a fast adaptive regular polygon approximating a round cap/join disc (8–16 edges
+    /// instead of 4 cubics = 64 flattened edges).
+    fn add_round_disc(&mut self, cx: f32, cy: f32, r: f32) {
+        let segs = if r <= 2.0 {
+            8_usize
+        } else if r <= 6.0 {
+            12_usize
+        } else {
+            16_usize
+        };
+        let step = std::f32::consts::TAU / (segs as f32);
+        self.move_to(cx + r, cy);
+        for i in 1..segs {
+            let (s, c) = ((i as f32) * step).sin_cos();
+            self.line_to(cx + r * c, cy + r * s);
+        }
+        self.close();
+    }
+
     /// Expands this path's segments into a filled outline polygon with thickness `style.width`.
     #[must_use]
     pub fn stroke_to_path(&self, style: StrokeStyle) -> Self {
-        let half = (style.width * 0.5).max(0.25);
-        let edges = self.flatten(1.0);
         let mut out = Self::new();
+        self.stroke_into_path(style, &mut out);
+        out
+    }
+
+    fn stroke_into_path(&self, style: StrokeStyle, out: &mut Self) {
+        let half = (style.width * 0.5).max(0.25);
+        let mut edges = Vec::with_capacity(self.commands.len() * 2);
+        self.flatten_into(1.0, &mut edges);
+        out.commands.clear();
+        out.commands.reserve(edges.len() * 8);
+        let mut prev_end: Option<Point> = None;
         for &(a, b) in &edges {
             let dx = b.x - a.x;
             let dy = b.y - a.y;
@@ -275,16 +303,27 @@ impl VectorPath {
                 .line_to(p0.x - nx, p0.y - ny)
                 .close();
             if style.cap == LineCap::Round {
-                out.add_circle(a.x, a.y, half);
-                out.add_circle(b.x, b.y, half);
+                // Skip duplicate cap disc at shared interior polyline vertices!
+                let joined_prev = prev_end
+                    .is_some_and(|pe| (pe.x - a.x).abs() < 1e-3 && (pe.y - a.y).abs() < 1e-3);
+                if !joined_prev {
+                    out.add_round_disc(a.x, a.y, half);
+                }
+                out.add_round_disc(b.x, b.y, half);
             }
+            prev_end = Some(b);
         }
-        out
     }
 
     /// Flattens curves into line segments suitable for fast scanline rasterization.
     fn flatten(&self, scale: f32) -> Vec<(Point, Point)> {
-        let mut edges = Vec::new();
+        let mut edges = Vec::with_capacity(self.commands.len() * 2);
+        self.flatten_into(scale, &mut edges);
+        edges
+    }
+
+    fn flatten_into(&self, scale: f32, edges: &mut Vec<(Point, Point)>) {
+        edges.clear();
         let mut start = Point::ZERO;
         let mut cur = Point::ZERO;
 
@@ -351,7 +390,6 @@ impl VectorPath {
                 }
             }
         }
-        edges
     }
 
     /// Rasterizes the filled path with 4x vertical supersampling (non-zero winding rule) into RGBA8
@@ -376,6 +414,15 @@ impl VectorPath {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ActiveEdge {
+    y0: f32,
+    y1: f32,
+    x0: f32,
+    dx_dy: f32,
+    dir: i8,
+}
+
 /// Reusable RGBA8 offscreen drawing surface supporting Porter-Duff `SrcOver` compositing of
 /// vector fills, strokes, rectangles, and lines (zero re-allocation across redraws of equal size).
 #[derive(Debug, Clone)]
@@ -385,6 +432,10 @@ pub struct CanvasBuffer {
     pixels: Vec<u8>,
     row_cov: Vec<f32>,
     crossings: Vec<(f32, i32)>,
+    raw_edges: Vec<(Point, Point)>,
+    active_edges: Vec<ActiveEdge>,
+    stroke_scratch: VectorPath,
+    line_scratch: VectorPath,
 }
 
 impl CanvasBuffer {
@@ -399,6 +450,10 @@ impl CanvasBuffer {
             pixels: vec![0_u8; len],
             row_cov: Vec::with_capacity(width as usize),
             crossings: Vec::with_capacity(32),
+            raw_edges: Vec::with_capacity(64),
+            active_edges: Vec::with_capacity(64),
+            stroke_scratch: VectorPath::new(),
+            line_scratch: VectorPath::new(),
         }
     }
 
@@ -449,8 +504,50 @@ impl CanvasBuffer {
     pub fn fill_path(&mut self, path: &VectorPath, scale: f32, color: Color) {
         let w = self.width as usize;
         let h = self.height as usize;
-        let edges = path.flatten(scale);
-        if edges.is_empty() || w == 0 || h == 0 {
+        if w == 0 || h == 0 {
+            return;
+        }
+        path.flatten_into(scale, &mut self.raw_edges);
+        if self.raw_edges.is_empty() {
+            return;
+        }
+
+        // Precompute non-horizontal sorted edges + tight Y bounds (eliminates per-scanline division
+        // and skips empty top/bottom scanlines completely).
+        let h_f = h as f32;
+        self.active_edges.clear();
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for &(a, b) in &self.raw_edges {
+            if (a.y - b.y).abs() < 1e-6 {
+                continue;
+            }
+            let (y0, y1, x0, x1, dir) = if a.y < b.y {
+                (a.y, b.y, a.x, b.x, 1_i8)
+            } else {
+                (b.y, a.y, b.x, a.x, -1_i8)
+            };
+            if y1 <= 0.0 || y0 >= h_f {
+                continue;
+            }
+            min_y = min_y.min(y0);
+            max_y = max_y.max(y1);
+            self.active_edges.push(ActiveEdge {
+                y0,
+                y1,
+                x0,
+                dx_dy: (x1 - x0) / (y1 - y0),
+                dir,
+            });
+        }
+        if self.active_edges.is_empty() {
+            return;
+        }
+        self.active_edges.sort_by(|a, b| a.y0.total_cmp(&b.y0));
+
+        let py_start = (min_y.floor().max(0.0) as usize).min(h);
+        let py_end = (max_y.ceil().min(h_f) as usize).min(h);
+        if py_start >= py_end {
             return;
         }
 
@@ -458,21 +555,39 @@ impl CanvasBuffer {
         let src_a = f32::from(rgba[3]) / 255.0;
         self.row_cov.resize(w, 0.0);
 
-        for py in 0..h {
-            self.row_cov.fill(0.0);
+        let mut active_lo = 0_usize;
+        let edge_count = self.active_edges.len();
+        let mut active_max_y1 = 0.0_f32;
+        let mut active_hi = 0_usize;
+
+        for py in py_start..py_end {
+            let row_top = py as f32;
+            let row_bot = (py + 1) as f32;
+            while active_hi < edge_count && self.active_edges[active_hi].y0 < row_bot {
+                active_max_y1 = active_max_y1.max(self.active_edges[active_hi].y1);
+                active_hi += 1;
+            }
+            while active_lo < active_hi && self.active_edges[active_lo].y1 <= row_top {
+                active_lo += 1;
+            }
+            if active_lo >= active_hi || active_max_y1 <= row_top {
+                continue;
+            }
+
+            let mut dirty_x0 = w;
+            let mut dirty_x1 = 0_usize;
+
             for sub in 0..4 {
-                let sy = (py as f32) + ((sub as f32) + 0.5) * 0.25;
+                let sy = row_top + ((sub as f32) + 0.5) * 0.25;
                 self.crossings.clear();
-                for &(a, b) in &edges {
-                    let (y0, y1, x0, x1, dir) = if a.y < b.y {
-                        (a.y, b.y, a.x, b.x, 1)
-                    } else {
-                        (b.y, a.y, b.x, a.x, -1)
-                    };
-                    if sy >= y0 && sy < y1 {
-                        let t = (sy - y0) / (y1 - y0);
-                        self.crossings.push((x0 + t * (x1 - x0), dir));
+                for edge in &self.active_edges[active_lo..active_hi] {
+                    if sy >= edge.y0 && sy < edge.y1 {
+                        self.crossings
+                            .push((edge.x0 + (sy - edge.y0) * edge.dx_dy, i32::from(edge.dir)));
                     }
+                }
+                if self.crossings.len() < 2 {
+                    continue;
                 }
                 self.crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
 
@@ -490,60 +605,137 @@ impl CanvasBuffer {
                         if x1 > x0 {
                             let first = x0.floor() as usize;
                             let last = (x1.ceil() as usize).min(w);
-                            for (px, cov_cell) in
-                                self.row_cov.iter_mut().enumerate().take(last).skip(first)
-                            {
-                                let left = (px as f32).max(x0);
-                                let right = ((px + 1) as f32).min(x1);
-                                *cov_cell += (right - left).max(0.0) * 0.25;
+                            dirty_x0 = dirty_x0.min(first);
+                            dirty_x1 = dirty_x1.max(last);
+                            let full_lo = (x0.ceil() as usize).min(last);
+                            let full_hi = (x1.floor() as usize).max(full_lo).min(last);
+                            if first < full_lo {
+                                let left = (first as f32).max(x0);
+                                let right = ((first + 1) as f32).min(x1);
+                                self.row_cov[first] += (right - left).max(0.0) * 0.25;
+                            }
+                            for cov_cell in &mut self.row_cov[full_lo..full_hi] {
+                                *cov_cell += 0.25;
+                            }
+                            if full_hi < last {
+                                let left = (full_hi as f32).max(x0);
+                                let right = ((full_hi + 1) as f32).min(x1);
+                                self.row_cov[full_hi] += (right - left).max(0.0) * 0.25;
                             }
                         }
                     }
                 }
             }
 
-            for (px, &cov) in self.row_cov.iter().enumerate() {
-                if cov > 0.001 {
-                    let a = (src_a * cov.clamp(0.0, 1.0)).clamp(0.0, 1.0);
-                    blend_pixel(&mut self.pixels, (py * w + px) * 4, rgba, a);
+            if dirty_x0 < dirty_x1 {
+                let row_base = py * w;
+                for px in dirty_x0..dirty_x1 {
+                    let cov = self.row_cov[px];
+                    self.row_cov[px] = 0.0;
+                    if cov > 0.001 {
+                        let a = (src_a * cov.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                        blend_pixel(&mut self.pixels, (row_base + px) * 4, rgba, a);
+                    }
                 }
             }
         }
     }
 
-    /// Composites a stroked [`VectorPath`] onto this buffer.
+    /// Composites a stroked [`VectorPath`] onto this buffer (reusing internal path scratch).
     pub fn stroke_path(&mut self, path: &VectorPath, scale: f32, color: Color, style: StrokeStyle) {
-        let outline = path.stroke_to_path(style);
-        self.fill_path(&outline, scale, color);
+        let mut scratch = std::mem::take(&mut self.stroke_scratch);
+        path.stroke_into_path(style, &mut scratch);
+        self.fill_path(&scratch, scale, color);
+        self.stroke_scratch = scratch;
     }
 
-    /// Composites an anti-aliased line segment from `a` to `b`.
+    /// Composites an anti-aliased line segment from `a` to `b` (zero heap allocation after warmup).
     pub fn draw_line(&mut self, a: Point, b: Point, width: f32, scale: f32, color: Color) {
-        let mut p = VectorPath::new();
+        let mut p = std::mem::take(&mut self.line_scratch);
+        p.commands.clear();
         p.move_to(a.x, a.y).line_to(b.x, b.y);
         self.stroke_path(&p, scale, color, StrokeStyle::new(width));
+        self.line_scratch = p;
     }
 
-    /// Composites a solid axis-aligned rectangle onto this buffer.
+    /// Composites a solid axis-aligned rectangle directly onto pixel bounds (zero `VectorPath` overhead).
     pub fn fill_rect(&mut self, rect: Rect, scale: f32, color: Color) {
-        let mut p = VectorPath::new();
-        p.add_rect(rect);
-        self.fill_path(&p, scale, color);
+        let w = self.width as usize;
+        let h = self.height as usize;
+        if w == 0 || h == 0 || rect.is_empty() {
+            return;
+        }
+        let x0 = (rect.left() * scale).max(0.0);
+        let y0 = (rect.top() * scale).max(0.0);
+        let x1 = (rect.right() * scale).min(w as f32);
+        let y1 = (rect.bottom() * scale).min(h as f32);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let rgba = color.to_rgba8();
+        let src_a = f32::from(rgba[3]) / 255.0;
+        let px0 = x0.floor() as usize;
+        let py0 = y0.floor() as usize;
+        let px1 = (x1.ceil() as usize).min(w);
+        let py1 = (y1.ceil() as usize).min(h);
+        for py in py0..py1 {
+            let cy = (((py + 1) as f32).min(y1) - (py as f32).max(y0)).max(0.0);
+            if cy <= 0.001 {
+                continue;
+            }
+            let row_base = py * w;
+            for px in px0..px1 {
+                let cx = (((px + 1) as f32).min(x1) - (px as f32).max(x0)).max(0.0);
+                let cov = cx * cy;
+                if cov > 0.001 {
+                    let a = (src_a * cov).clamp(0.0, 1.0);
+                    blend_pixel(&mut self.pixels, (row_base + px) * 4, rgba, a);
+                }
+            }
+        }
     }
 }
 
 #[inline]
 fn blend_pixel(dst: &mut [u8], idx: usize, src: [u8; 4], src_alpha: f32) {
-    let dst_a = f32::from(dst[idx + 3]) / 255.0;
-    let out_a = src_alpha + dst_a * (1.0 - src_alpha);
+    if src_alpha <= 1e-5 {
+        return;
+    }
+    let dst_a_u8 = dst[idx + 3];
+    if dst_a_u8 == 0 {
+        dst[idx] = src[0];
+        dst[idx + 1] = src[1];
+        dst[idx + 2] = src[2];
+        dst[idx + 3] = (src_alpha * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        return;
+    }
+    if src_alpha >= 0.998 {
+        dst[idx] = src[0];
+        dst[idx + 1] = src[1];
+        dst[idx + 2] = src[2];
+        dst[idx + 3] = 255;
+        return;
+    }
+    if dst_a_u8 == 255 {
+        let inv = 1.0 - src_alpha;
+        for c in 0..3 {
+            let out_c = f32::from(src[c]) * src_alpha + f32::from(dst[idx + c]) * inv;
+            dst[idx + c] = (out_c + 0.5).clamp(0.0, 255.0) as u8;
+        }
+        return;
+    }
+    let dst_a = f32::from(dst_a_u8) / 255.0;
+    let inv = 1.0 - src_alpha;
+    let dst_contrib = dst_a * inv;
+    let out_a = src_alpha + dst_contrib;
     if out_a <= 1e-5 {
         return;
     }
-    let inv = 1.0 - src_alpha;
+    let inv_out_a = 1.0 / out_a;
     for c in 0..3 {
         let s = f32::from(src[c]);
         let d = f32::from(dst[idx + c]);
-        let out_c = (s * src_alpha + d * dst_a * inv) / out_a;
+        let out_c = (s * src_alpha + d * dst_contrib) * inv_out_a;
         dst[idx + c] = (out_c + 0.5).clamp(0.0, 255.0) as u8;
     }
     dst[idx + 3] = (out_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;

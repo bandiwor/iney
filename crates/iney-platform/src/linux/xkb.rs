@@ -55,6 +55,7 @@ pub struct XkbState {
     fn_state_key_get_one_sym: FnStateKeyGetOneSym,
     fn_state_key_get_utf8: FnStateKeyGetUtf8,
     fn_state_mod_name_is_active: FnStateModNameIsActive,
+    cached_modifiers: Modifiers,
 }
 
 impl std::fmt::Debug for XkbState {
@@ -122,6 +123,7 @@ impl XkbState {
                 fn_state_key_get_one_sym,
                 fn_state_key_get_utf8,
                 fn_state_mod_name_is_active,
+                cached_modifiers: Modifiers::default(),
             })
         };
         if res.is_none() {
@@ -186,6 +188,7 @@ impl XkbState {
         }
         self.keymap = keymap;
         self.state = state;
+        self.cached_modifiers = self.query_modifiers();
         true
     }
 
@@ -198,9 +201,10 @@ impl XkbState {
         unsafe {
             (self.fn_state_update_mask)(self.state, depressed, latched, locked, 0, 0, group);
         }
+        self.cached_modifiers = self.query_modifiers();
     }
 
-    pub fn modifiers(&self) -> Modifiers {
+    fn query_modifiers(&self) -> Modifiers {
         if self.state.is_null() {
             return Modifiers::default();
         }
@@ -222,33 +226,43 @@ impl XkbState {
         }
     }
 
+    #[inline]
+    pub const fn modifiers(&self) -> Modifiers {
+        self.cached_modifiers
+    }
+
     /// Translates a Wayland evdev scancode (`key`) into `(Key, Option<String>)`.
     /// Wayland evdev keycodes are offset by `+8` in XKB.
-    pub fn translate_key(&self, evdev_key: u32) -> (Key, Option<String>) {
+    /// Pass `want_text = false` on key-up events to skip UTF-8 FFI extraction and `String` allocation.
+    pub fn translate_key(&self, evdev_key: u32, want_text: bool) -> (Key, Option<String>) {
         if self.state.is_null() {
             return (Key::Unknown(evdev_key), None);
         }
         let xkb_code = evdev_key + 8;
         // SAFETY: `self.state` is valid.
         let sym = unsafe { (self.fn_state_key_get_one_sym)(self.state, xkb_code) };
+        let mods = self.cached_modifiers;
 
-        let mut buf = [0_u8; 32];
-        // SAFETY: passing writable 32-byte buffer to xkb_state_key_get_utf8.
-        let len = unsafe {
-            (self.fn_state_key_get_utf8)(
-                self.state,
-                xkb_code,
-                buf.as_mut_ptr().cast::<c_char>(),
-                buf.len(),
-            )
-        };
-        let mods = self.modifiers();
-        let text = if len > 0 && !mods.ctrl && !mods.alt && !mods.super_key {
-            let slice = &buf[..(len as usize).min(buf.len() - 1)];
-            std::str::from_utf8(slice)
-                .ok()
-                .filter(|s| !s.is_empty() && !s.chars().all(char::is_control))
-                .map(ToOwned::to_owned)
+        let text = if want_text && !mods.ctrl && !mods.alt && !mods.super_key {
+            let mut buf = [0_u8; 32];
+            // SAFETY: passing writable 32-byte buffer to xkb_state_key_get_utf8.
+            let len = unsafe {
+                (self.fn_state_key_get_utf8)(
+                    self.state,
+                    xkb_code,
+                    buf.as_mut_ptr().cast::<c_char>(),
+                    buf.len(),
+                )
+            };
+            if len > 0 {
+                let slice = &buf[..(len as usize).min(buf.len() - 1)];
+                std::str::from_utf8(slice)
+                    .ok()
+                    .filter(|s| !s.is_empty() && !s.chars().all(char::is_control))
+                    .map(ToOwned::to_owned)
+            } else {
+                None
+            }
         } else {
             None
         };

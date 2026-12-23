@@ -254,6 +254,7 @@ impl Scene {
             return;
         }
 
+        let mut text_mutated = false;
         let mut changed_text: Option<String> = None;
         let mut submitted_text: Option<String> = None;
         let mut copy_out: Option<String> = None;
@@ -336,15 +337,21 @@ impl Scene {
                 }
             }
             if mutated {
+                text_mutated = true;
                 data.cached = None;
                 data.cached_width = -1.0;
                 n.dirty = DirtyFlags::ALL;
-                changed_text = Some(data.editor.text().to_owned());
+                if n.rare
+                    .as_deref()
+                    .is_some_and(|r| r.on_text_change.is_some())
+                {
+                    changed_text = Some(data.editor.text().to_owned());
+                }
             } else {
                 n.dirty.insert(DirtyFlags::PAINT);
             }
         }
-        if changed_text.is_some() {
+        if text_mutated {
             self.layout_dirty = true;
         }
 
@@ -369,19 +376,18 @@ impl Scene {
 
     fn dispatch_shortcut(&self, focused: Option<NodeId>, key: Key, modifiers: Modifiers) -> bool {
         let modal_root = self.active_modal();
-        if let Some(fid) = focused {
-            for cid in self.ancestor_chain(Some(fid)) {
-                if let Some(cb) = self
-                    .node(cid)
-                    .and_then(|n| n.rare.as_deref().and_then(|r| r.on_shortcut.clone()))
-                    && self.run_in_node_scope(cid, || cb(key, modifiers))
-                {
-                    return true;
-                }
-                if modal_root == Some(cid) {
-                    return false;
-                }
+        let mut cur = focused;
+        while let Some(cid) = cur {
+            let Some(n) = self.node(cid) else { break };
+            if let Some(cb) = n.rare.as_deref().and_then(|r| r.on_shortcut.clone())
+                && self.run_in_node_scope(cid, || cb(key, modifiers))
+            {
+                return true;
             }
+            if modal_root == Some(cid) {
+                return false;
+            }
+            cur = n.parent;
         }
         let Some(scope_root) = modal_root.or(self.root) else {
             return false;

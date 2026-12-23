@@ -1,6 +1,7 @@
 //! RFC 7541 Appendix B canonical HPACK Huffman encoder and decoder.
 
 use std::io;
+use std::sync::OnceLock;
 
 /// RFC 7541 Appendix B canonical Huffman codes `(code, bit_len)` for bytes `0..=255`.
 #[allow(clippy::unreadable_literal)]
@@ -286,41 +287,148 @@ pub fn hpack_huffman_encode(input: &[u8]) -> Vec<u8> {
     out
 }
 
+#[derive(Clone, Copy)]
+struct TrieNode {
+    child: [u16; 2],
+    sym: i16,
+}
+
+#[derive(Clone, Copy)]
+struct FastEntry {
+    /// When `bits > 0`, decoded byte (`0..=255`). When `bits == 0`, trie node index after 8 bits.
+    val: u16,
+    bits: u8,
+}
+
+struct HuffmanDecoderTables {
+    fast_root: [FastEntry; 256],
+    nodes: Box<[TrieNode]>,
+}
+
+fn decoder_tables() -> &'static HuffmanDecoderTables {
+    static TABLES: OnceLock<HuffmanDecoderTables> = OnceLock::new();
+    TABLES.get_or_init(|| {
+        let mut nodes = Vec::with_capacity(560);
+        nodes.push(TrieNode {
+            child: [0, 0],
+            sym: -1,
+        });
+        for (sym, &(code, len)) in HUFFMAN_TABLE.iter().enumerate() {
+            let mut cur = 0_usize;
+            for shift in (0..len).rev() {
+                let bit = ((code >> shift) & 1) as usize;
+                let mut next = usize::from(nodes[cur].child[bit]);
+                if next == 0 {
+                    next = nodes.len();
+                    nodes[cur].child[bit] = next as u16;
+                    nodes.push(TrieNode {
+                        child: [0, 0],
+                        sym: -1,
+                    });
+                }
+                cur = next;
+            }
+            nodes[cur].sym = sym as i16;
+        }
+
+        let mut fast_root = [FastEntry { val: 0, bits: 0 }; 256];
+        for (byte_val, slot) in fast_root.iter_mut().enumerate() {
+            let mut cur = 0_usize;
+            let mut found = None;
+            for step in 0..8_u8 {
+                let bit = (byte_val >> (7 - step)) & 1;
+                let next = usize::from(nodes[cur].child[bit]);
+                debug_assert!(next != 0, "RFC 7541 Huffman tree covers all 8-bit prefixes");
+                cur = next;
+                if nodes[cur].sym >= 0 {
+                    found = Some((nodes[cur].sym as u16, step + 1));
+                    break;
+                }
+            }
+            *slot = match found {
+                Some((sym, bits)) => FastEntry { val: sym, bits },
+                None => FastEntry {
+                    val: cur as u16,
+                    bits: 0,
+                },
+            };
+        }
+
+        HuffmanDecoderTables {
+            fast_root,
+            nodes: nodes.into_boxed_slice(),
+        }
+    })
+}
+
 /// Decodes RFC 7541 Appendix B Huffman-coded bytes into raw octets.
 pub fn hpack_huffman_decode(encoded: &[u8]) -> io::Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(encoded.len() * 2);
+    let tables = decoder_tables();
+    let mut out = Vec::with_capacity(encoded.len() + encoded.len() / 2);
     let mut acc: u64 = 0;
     let mut bits: u8 = 0;
 
     for &byte in encoded {
         acc = (acc << 8) | u64::from(byte);
         bits += 8;
-        while bits >= 5 {
+
+        while bits >= 8 {
+            let top8 = ((acc >> (bits - 8)) & 0xFF) as usize;
+            let entry = tables.fast_root[top8];
+            if entry.bits != 0 {
+                out.push(entry.val as u8);
+                bits -= entry.bits;
+                continue;
+            }
+
+            // Code length > 8 bits: resume walking the binary trie from `entry.val`.
+            let mut node = usize::from(entry.val);
+            let mut consumed = 8_u8;
             let mut matched = false;
-            for (sym, &(code, len)) in HUFFMAN_TABLE.iter().enumerate() {
-                if len <= bits {
-                    let shift = bits - len;
-                    let candidate = ((acc >> shift) & ((1_u64 << len) - 1)) as u32;
-                    if candidate == code {
-                        out.push(sym as u8);
-                        bits -= len;
-                        acc &= (1_u64 << bits).wrapping_sub(1);
-                        matched = true;
-                        break;
-                    }
+            while consumed < bits {
+                let bit = ((acc >> (bits - 1 - consumed)) & 1) as usize;
+                let next = usize::from(tables.nodes[node].child[bit]);
+                if next == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid HPACK Huffman sequence",
+                    ));
                 }
+                consumed += 1;
+                let sym = tables.nodes[next].sym;
+                if sym >= 0 {
+                    out.push(sym as u8);
+                    bits -= consumed;
+                    matched = true;
+                    break;
+                }
+                node = next;
             }
             if !matched {
+                if bits >= 30 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid HPACK Huffman sequence",
+                    ));
+                }
                 break;
             }
         }
-        if bits > 30 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid HPACK Huffman sequence",
-            ));
+    }
+
+    // Drain any final 5..=7-bit symbol sitting before trailing 1-padding.
+    while (5..8).contains(&bits) {
+        let mask = (1_u64 << bits) - 1;
+        let top8 = ((acc & mask) << (8 - bits)) as usize;
+        let entry = tables.fast_root[top8];
+        if entry.bits != 0 && entry.bits <= bits {
+            out.push(entry.val as u8);
+            bits -= entry.bits;
+        } else {
+            break;
         }
     }
+
     // RFC 7541 §5.2: trailing padding must be <= 7 bits and all 1s.
     if bits > 7 {
         return Err(io::Error::new(

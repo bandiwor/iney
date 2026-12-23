@@ -165,18 +165,24 @@ impl PluginValue {
         if let Ok(f) = d.as_float() {
             return Self::Float(f);
         }
-        if let Ok(s) = d.clone().into_immutable_string() {
-            return Self::Str(s.into_owned());
+        if d.is_string() {
+            return d
+                .into_immutable_string()
+                .map_or(Self::Null, |s| Self::Str(s.into_owned()));
         }
-        if let Some(arr) = d.clone().try_cast::<rhai::Array>() {
-            return Self::List(arr.into_iter().map(Self::from_rhai).collect());
+        if d.is_array() {
+            return d.try_cast::<rhai::Array>().map_or(Self::Null, |arr| {
+                Self::List(arr.into_iter().map(Self::from_rhai).collect())
+            });
         }
-        if let Some(map) = d.try_cast::<rhai::Map>() {
-            return Self::Map(
-                map.into_iter()
-                    .map(|(k, v)| (k.to_string(), Self::from_rhai(v)))
-                    .collect(),
-            );
+        if d.is_map() {
+            return d.try_cast::<rhai::Map>().map_or(Self::Null, |map| {
+                Self::Map(
+                    map.into_iter()
+                        .map(|(k, v)| (k.to_string(), Self::from_rhai(v)))
+                        .collect(),
+                )
+            });
         }
         Self::Null
     }
@@ -237,7 +243,7 @@ impl PluginStateStore {
     pub fn set(&self, key: impl Into<String>, value: PluginValue) {
         let k = key.into();
         let sig = self.signal(&k);
-        if sig.get_untracked() != value {
+        if sig.with_untracked(|cur| *cur != value) {
             sig.set(value);
         }
     }

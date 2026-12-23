@@ -5,6 +5,7 @@
 //! insert/delete/scroll-region operations, OSC window titles, and CPR (`CSI 6 n`) replies.
 
 use std::collections::VecDeque;
+use std::sync::OnceLock;
 
 use iney::prelude::*;
 use iney::text::{RichSpan, RichText};
@@ -46,13 +47,12 @@ pub struct TermPalette {
 impl TermPalette {
     #[must_use]
     pub fn for_theme(t: &ThemeTokens) -> Self {
-        if t.scheme == ColorScheme::Light {
-            Self {
-                default_fg: t.text,
-                default_bg: t.bg,
-                cursor_bg: t.accent,
-                cursor_fg: t.accent_fg,
-                ansi: [
+        static LIGHT_ANSI: OnceLock<[Color; 16]> = OnceLock::new();
+        static DARK_ANSI: OnceLock<[Color; 16]> = OnceLock::new();
+
+        let ansi = if t.scheme == ColorScheme::Light {
+            *LIGHT_ANSI.get_or_init(|| {
+                [
                     Color::oklch(0.24, 0.015, 255.0), // 0 black
                     Color::oklch(0.52, 0.20, 24.0),   // 1 red
                     Color::oklch(0.48, 0.16, 148.0),  // 2 green
@@ -69,15 +69,11 @@ impl TermPalette {
                     Color::oklch(0.58, 0.22, 315.0),  // 13 bright magenta
                     Color::oklch(0.55, 0.16, 205.0),  // 14 bright cyan
                     Color::oklch(0.20, 0.010, 255.0), // 15 bright white
-                ],
-            }
+                ]
+            })
         } else {
-            Self {
-                default_fg: t.text,
-                default_bg: t.bg,
-                cursor_bg: t.accent,
-                cursor_fg: t.accent_fg,
-                ansi: [
+            *DARK_ANSI.get_or_init(|| {
+                [
                     Color::oklch(0.28, 0.014, 255.0), // 0 black
                     Color::oklch(0.68, 0.19, 24.0),   // 1 red
                     Color::oklch(0.74, 0.16, 148.0),  // 2 green
@@ -94,8 +90,15 @@ impl TermPalette {
                     Color::oklch(0.80, 0.19, 315.0),  // 13 bright magenta
                     Color::oklch(0.84, 0.14, 205.0),  // 14 bright cyan
                     Color::oklch(0.96, 0.006, 255.0), // 15 bright white
-                ],
-            }
+                ]
+            })
+        };
+        Self {
+            default_fg: t.text,
+            default_bg: t.bg,
+            cursor_bg: t.accent,
+            cursor_fg: t.accent_fg,
+            ansi,
         }
     }
 
@@ -346,7 +349,7 @@ impl TerminalScreen {
                 if !self.grid.is_empty() {
                     let top = self.grid.remove(0);
                     if self.alt_backup.is_none() {
-                        self.push_scrollback(top);
+                        let _ = self.push_scrollback_recycle(top);
                     }
                     self.cursor_row = self.cursor_row.saturating_sub(1);
                 }
@@ -581,7 +584,8 @@ impl TerminalScreen {
         } else {
             raw
         };
-        let params = parse_csi_params(slice);
+        let (param_buf, param_len) = parse_csi_params(slice);
+        let params = &param_buf[..param_len];
         let p0 = params.first().copied().unwrap_or(0);
         let p0_nz = if p0 == 0 { 1 } else { p0 };
         let p1 = params.get(1).copied().unwrap_or(0);
@@ -591,7 +595,7 @@ impl TerminalScreen {
             match final_byte {
                 b'h' | b'l' => {
                     let enable = final_byte == b'h';
-                    for &mode in &params {
+                    for &mode in params {
                         self.set_dec_private_mode(mode, enable);
                     }
                 }
@@ -676,7 +680,7 @@ impl TerminalScreen {
                 self.cursor_col = self.saved_cursor.1.min(self.cols - 1);
                 self.pending_wrap = false;
             }
-            b'm' => self.apply_sgr(&params),
+            b'm' => self.apply_sgr(params),
             b'n' if p0 == 6 => {
                 // Report cursor position (1-based) so shells/fzf/prompts stay responsive.
                 let reply = format!("\x1b[{};{}R", self.cursor_row + 1, self.cursor_col + 1);
@@ -824,25 +828,38 @@ impl TerminalScreen {
         }
     }
 
-    fn push_scrollback(&mut self, line: Vec<TermCell>) {
-        if self.scrollback.len() >= MAX_SCROLLBACK {
-            self.scrollback.pop_front();
-        }
+    fn push_scrollback_recycle(&mut self, line: Vec<TermCell>) -> Option<Vec<TermCell>> {
+        let recycled = if self.scrollback.len() >= MAX_SCROLLBACK {
+            self.scrollback.pop_front()
+        } else {
+            None
+        };
         self.scrollback.push_back(line);
+        recycled
     }
 
     fn scroll_up_region(&mut self, n: usize) {
         let count = n.min(self.scroll_bottom - self.scroll_top + 1);
         let blank = self.attrs.blank_cell();
+        let save_scrollback = self.scroll_top == 0
+            && self.scroll_bottom == self.rows - 1
+            && self.alt_backup.is_none();
         for _ in 0..count {
-            let evicted = self.grid.remove(self.scroll_top);
-            if self.scroll_top == 0
-                && self.scroll_bottom == self.rows - 1
-                && self.alt_backup.is_none()
-            {
-                self.push_scrollback(evicted);
-            }
-            self.grid.insert(self.scroll_bottom, vec![blank; self.cols]);
+            let mut evicted = self.grid.remove(self.scroll_top);
+            let next_row = if save_scrollback {
+                if let Some(mut recycled) = self.push_scrollback_recycle(evicted) {
+                    recycled.resize(self.cols, blank);
+                    recycled.fill(blank);
+                    recycled
+                } else {
+                    vec![blank; self.cols]
+                }
+            } else {
+                evicted.resize(self.cols, blank);
+                evicted.fill(blank);
+                evicted
+            };
+            self.grid.insert(self.scroll_bottom, next_row);
         }
     }
 
@@ -850,8 +867,10 @@ impl TerminalScreen {
         let count = n.min(self.scroll_bottom - self.scroll_top + 1);
         let blank = self.attrs.blank_cell();
         for _ in 0..count {
-            self.grid.remove(self.scroll_bottom);
-            self.grid.insert(self.scroll_top, vec![blank; self.cols]);
+            let mut evicted = self.grid.remove(self.scroll_bottom);
+            evicted.resize(self.cols, blank);
+            evicted.fill(blank);
+            self.grid.insert(self.scroll_top, evicted);
         }
     }
 
@@ -862,8 +881,10 @@ impl TerminalScreen {
         let count = n.min(self.scroll_bottom - self.cursor_row + 1);
         let blank = self.attrs.blank_cell();
         for _ in 0..count {
-            self.grid.remove(self.scroll_bottom);
-            self.grid.insert(self.cursor_row, vec![blank; self.cols]);
+            let mut evicted = self.grid.remove(self.scroll_bottom);
+            evicted.resize(self.cols, blank);
+            evicted.fill(blank);
+            self.grid.insert(self.cursor_row, evicted);
         }
     }
 
@@ -874,29 +895,36 @@ impl TerminalScreen {
         let count = n.min(self.scroll_bottom - self.cursor_row + 1);
         let blank = self.attrs.blank_cell();
         for _ in 0..count {
-            self.grid.remove(self.cursor_row);
-            self.grid.insert(self.scroll_bottom, vec![blank; self.cols]);
+            let mut evicted = self.grid.remove(self.cursor_row);
+            evicted.resize(self.cols, blank);
+            evicted.fill(blank);
+            self.grid.insert(self.scroll_bottom, evicted);
         }
     }
 
     fn insert_chars(&mut self, n: usize) {
         let row = &mut self.grid[self.cursor_row];
         let count = n.min(self.cols - self.cursor_col);
-        let blank = self.attrs.blank_cell();
-        for _ in 0..count {
-            row.pop();
-            row.insert(self.cursor_col, blank);
+        if count == 0 {
+            return;
         }
+        let blank = self.attrs.blank_cell();
+        row.copy_within(
+            self.cursor_col..(self.cols - count),
+            self.cursor_col + count,
+        );
+        row[self.cursor_col..(self.cursor_col + count)].fill(blank);
     }
 
     fn delete_chars(&mut self, n: usize) {
         let row = &mut self.grid[self.cursor_row];
         let count = n.min(self.cols - self.cursor_col);
-        let blank = self.attrs.blank_cell();
-        for _ in 0..count {
-            row.remove(self.cursor_col);
-            row.push(blank);
+        if count == 0 {
+            return;
         }
+        let blank = self.attrs.blank_cell();
+        row.copy_within((self.cursor_col + count)..self.cols, self.cursor_col);
+        row[(self.cols - count)..self.cols].fill(blank);
     }
 
     fn erase_in_display(&mut self, mode: usize) {
@@ -991,11 +1019,14 @@ impl TerminalScreen {
     }
 }
 
-fn parse_csi_params(slice: &[u8]) -> Vec<usize> {
+const MAX_CSI_PARAMS: usize = 16;
+
+fn parse_csi_params(slice: &[u8]) -> ([usize; MAX_CSI_PARAMS], usize) {
+    let mut out = [0_usize; MAX_CSI_PARAMS];
     if slice.is_empty() {
-        return Vec::new();
+        return (out, 0);
     }
-    let mut out = Vec::with_capacity(6);
+    let mut len = 0_usize;
     let mut cur: usize = 0;
     let mut has_digit = false;
     for &b in slice {
@@ -1003,13 +1034,19 @@ fn parse_csi_params(slice: &[u8]) -> Vec<usize> {
             cur = cur.saturating_mul(10).saturating_add(usize::from(b - b'0'));
             has_digit = true;
         } else if b == b';' || b == b':' {
-            out.push(if has_digit { cur } else { 0 });
+            if len < MAX_CSI_PARAMS {
+                out[len] = if has_digit { cur } else { 0 };
+                len += 1;
+            }
             cur = 0;
             has_digit = false;
         }
     }
-    out.push(if has_digit { cur } else { 0 });
-    out
+    if len < MAX_CSI_PARAMS {
+        out[len] = if has_digit { cur } else { 0 };
+        len += 1;
+    }
+    (out, len)
 }
 
 fn parse_extended_color(rest: &[usize]) -> Option<(TermColor, usize)> {

@@ -31,6 +31,7 @@ pub struct BufferEntry {
     pub path: Option<PathBuf>,
     pub language: SyntaxLanguage,
     pub editor: CodeEditorState,
+    pub scope: ScopeId,
 }
 
 impl std::fmt::Debug for BufferEntry {
@@ -144,6 +145,7 @@ pub struct WorkspaceInner {
     pub owner_scope: ScopeId,
     pub root_dir: Signal<Option<PathBuf>>,
     pub buffers: RefCell<HashMap<String, BufferEntry>>,
+    pub pending_dispose_scopes: RefCell<Vec<ScopeId>>,
     pub detached_ids: RefCell<HashSet<String>>,
     pub pinned_ids: RefCell<HashSet<String>>,
     pub dock: RefCell<DockTree>,
@@ -265,6 +267,7 @@ impl Workspace {
             owner_scope,
             root_dir: create_signal(resolved_root),
             buffers: RefCell::new(HashMap::new()),
+            pending_dispose_scopes: RefCell::new(Vec::new()),
             detached_ids: RefCell::new(HashSet::new()),
             pinned_ids: RefCell::new(HashSet::new()),
             dock: RefCell::new(dock),
@@ -1025,103 +1028,109 @@ impl Workspace {
         path: Option<PathBuf>,
         content: &str,
     ) -> BufferEntry {
-        with_scope(self.owner_scope, || {
-            let lang = SyntaxLanguage::from_path(title);
-            let editor = CodeEditorState::new(content, lang);
+        // Allocate each buffer in its own child scope under `self.owner_scope` so closing a tab
+        // reclaims all 20+ buffer signals, watchers, and pending diagnostic tasks (`0` leaks!).
+        let (_buf_scope, entry) = with_scope(self.owner_scope, || {
+            iney::reactive::create_scope(|buf_scope| {
+                let lang = SyntaxLanguage::from_path(title);
+                let editor = CodeEditorState::new(content, lang);
 
-            let entry = BufferEntry {
-                id: id.to_owned(),
-                title: title.to_owned(),
-                path,
-                language: lang,
-                editor: editor.clone(),
-            };
-            self.buffers
-                .borrow_mut()
-                .insert(id.to_owned(), entry.clone());
+                let entry = BufferEntry {
+                    id: id.to_owned(),
+                    title: title.to_owned(),
+                    path,
+                    language: lang,
+                    editor: editor.clone(),
+                    scope: buf_scope,
+                };
+                self.buffers
+                    .borrow_mut()
+                    .insert(id.to_owned(), entry.clone());
 
-            let latest_rev = Rc::new(std::cell::Cell::new(0_u64));
-            let active_job: Rc<RefCell<Option<CancelHandle>>> = Rc::new(RefCell::new(None));
+                let latest_rev = Rc::new(std::cell::Cell::new(0_u64));
+                let active_job: Rc<RefCell<Option<CancelHandle>>> = Rc::new(RefCell::new(None));
 
-            let schedule_diagnostics = {
-                let ws_sched = self.clone();
-                let ed_sched = editor.clone();
-                let buf_id = id.to_owned();
-                let rev_cell = Rc::clone(&latest_rev);
-                let job_slot = Rc::clone(&active_job);
-                move || {
-                    let rev = rev_cell.get().wrapping_add(1);
-                    rev_cell.set(rev);
-                    if let Some(prev) = job_slot.borrow_mut().take() {
+                let schedule_diagnostics = {
+                    let ws_sched = self.clone();
+                    let ed_sched = editor.clone();
+                    let buf_id = id.to_owned();
+                    let rev_cell = Rc::clone(&latest_rev);
+                    let job_slot = Rc::clone(&active_job);
+                    move || {
+                        let rev = rev_cell.get().wrapping_add(1);
+                        rev_cell.set(rev);
+                        if let Some(prev) = job_slot.borrow_mut().take() {
+                            prev.cancel();
+                        }
+                        let active_plugins = ws_sched.plugins.enabled_plugins_snapshot();
+                        let cur_lang = ed_sched.language.get_untracked();
+                        let content_ver = ed_sched.content_version.get_untracked();
+                        let snapshot = ed_sched.with_doc(|doc| doc.text().to_owned());
+
+                        let ws_apply = ws_sched.clone();
+                        let ed_apply = ed_sched.clone();
+                        let buf_id_apply = buf_id.clone();
+                        let rev_check = Rc::clone(&rev_cell);
+                        let job_clear = Rc::clone(&job_slot);
+
+                        let handle = spawn_local(async move {
+                            let bg = spawn_blocking(move || {
+                                let mut diags = Vec::new();
+                                for plugin in &active_plugins {
+                                    diags.extend(plugin.analyze(&snapshot, cur_lang));
+                                }
+                                diags
+                            });
+                            let bg_cancel = bg.cancel_handle().cancel_on_drop();
+                            let Ok(next_diags) = bg.await else {
+                                return;
+                            };
+                            bg_cancel.detach();
+                            // Discard stale results if the buffer was closed or superseded by a newer edit.
+                            if rev_check.get() != rev
+                                || ed_apply.content_version.get_untracked() != content_ver
+                                || !ws_apply.buffers.borrow().contains_key(&buf_id_apply)
+                            {
+                                return;
+                            }
+                            let changed =
+                                ed_apply.with_doc(|doc| doc.diagnostics() != next_diags.as_slice());
+                            if changed {
+                                ed_apply.set_diagnostics(next_diags);
+                                ws_apply.sync_tabs();
+                            }
+                            if rev_check.get() == rev {
+                                *job_clear.borrow_mut() = None;
+                            }
+                        });
+                        *job_slot.borrow_mut() = Some(handle.cancel_handle());
+                    }
+                };
+
+                let cancel_on_dispose = Rc::clone(&active_job);
+                on_cleanup(move || {
+                    if let Some(prev) = cancel_on_dispose.borrow_mut().take() {
                         prev.cancel();
                     }
-                    let active_plugins = ws_sched.plugins.enabled_plugins_snapshot();
-                    let cur_lang = ed_sched.language.get_untracked();
-                    let content_ver = ed_sched.content_version.get_untracked();
-                    let snapshot = ed_sched.with_doc(|doc| doc.text().to_owned());
+                });
 
-                    let ws_apply = ws_sched.clone();
-                    let ed_apply = ed_sched.clone();
-                    let buf_id_apply = buf_id.clone();
-                    let rev_check = Rc::clone(&rev_cell);
-                    let job_clear = Rc::clone(&job_slot);
+                // Run initial diagnostics off the UI thread immediately upon buffer registration.
+                schedule_diagnostics();
 
-                    let handle = spawn_local(async move {
-                        let bg = spawn_blocking(move || {
-                            let mut diags = Vec::new();
-                            for plugin in &active_plugins {
-                                diags.extend(plugin.analyze(&snapshot, cur_lang));
-                            }
-                            diags
-                        });
-                        let bg_cancel = bg.cancel_handle().cancel_on_drop();
-                        let Ok(next_diags) = bg.await else {
-                            return;
-                        };
-                        bg_cancel.detach();
-                        // Discard stale results if the buffer was closed or superseded by a newer edit.
-                        if rev_check.get() != rev
-                            || ed_apply.content_version.get_untracked() != content_ver
-                            || !ws_apply.buffers.borrow().contains_key(&buf_id_apply)
-                        {
-                            return;
-                        }
-                        let changed =
-                            ed_apply.with_doc(|doc| doc.diagnostics() != next_diags.as_slice());
-                        if changed {
-                            ed_apply.set_diagnostics(next_diags);
-                            ws_apply.sync_tabs();
-                        }
-                        if rev_check.get() == rev {
-                            *job_clear.borrow_mut() = None;
-                        }
-                    });
-                    *job_slot.borrow_mut() = Some(handle.cancel_handle());
-                }
-            };
+                let ed_watch = editor.clone();
+                let plugins_watch = self.plugins.clone();
+                watch(
+                    move || (ed_watch.content_version.get(), plugins_watch.enabled_mask()),
+                    move |_| schedule_diagnostics(),
+                );
 
-            let cancel_on_dispose = Rc::clone(&active_job);
-            on_cleanup(move || {
-                if let Some(prev) = cancel_on_dispose.borrow_mut().take() {
-                    prev.cancel();
-                }
-            });
+                let ws_dirty = self.clone();
+                watch(move || editor.dirty.get(), move |_| ws_dirty.sync_tabs());
 
-            // Run initial diagnostics off the UI thread immediately upon buffer registration.
-            schedule_diagnostics();
-
-            let ed_watch = editor.clone();
-            let plugins_watch = self.plugins.clone();
-            watch(
-                move || (ed_watch.content_version.get(), plugins_watch.enabled_mask()),
-                move |_| schedule_diagnostics(),
-            );
-
-            let ws_dirty = self.clone();
-            watch(move || editor.dirty.get(), move |_| ws_dirty.sync_tabs());
-
-            entry
-        })
+                entry
+            })
+        });
+        entry
     }
 
     /// Returns the currently active [`BufferEntry`], if any.
@@ -1313,6 +1322,9 @@ impl Workspace {
     /// Closes tab `id` from `DockTree`, drops non-detached buffer state so closed files no longer
     /// linger in Open-Buffer search, and focuses the Explorer tree if no tabs remain open.
     pub fn close_tab(&self, id: &str) {
+        let was_active = self
+            .active_id
+            .with_untracked(|cur| cur.as_deref() == Some(id));
         let next_active = {
             let mut dock = self.dock.borrow_mut();
             let _ = dock.close_tab(id);
@@ -1329,17 +1341,41 @@ impl Workspace {
                 .any(|p| dock.tabs_in(p).iter().any(|t| t.id == id));
             in_dock || self.detached_ids.borrow().contains(id)
         };
-        self.active_id.set(next_active.clone());
-        self.tree_state.selected.set(next_active.clone());
-        if !is_still_open {
-            self.buffers.borrow_mut().remove(id);
+        let removed_scope = if is_still_open {
+            None
+        } else {
+            self.buffers
+                .borrow_mut()
+                .remove(id)
+                .map(|entry| entry.scope)
+        };
+        batch(|| {
+            self.active_id.set(next_active.clone());
+            self.tree_state.selected.set(next_active.clone());
+            self.sync_tabs();
+            self.sync_open_files_tree();
+        });
+        if let Some(scope) = removed_scope {
+            if was_active {
+                // Defer disposal until `editor_slot` unmounts the old `code_editor` view during
+                // `apply_patches()`, preventing any live view effect from reading a disposed signal.
+                self.pending_dispose_scopes.borrow_mut().push(scope);
+            } else {
+                iney::reactive::dispose_scope(scope);
+            }
         }
-        self.sync_tabs();
-        self.sync_open_files_tree();
         if next_active.is_none() {
             self.focus_explorer_if_idle();
         }
         self.log(format!("Closed tab {id}"));
+    }
+
+    /// Disposes buffer scopes whose views have finished unmounting from the center editor pane.
+    pub fn drain_pending_buffer_disposals(&self) {
+        let scopes: Vec<ScopeId> = std::mem::take(&mut *self.pending_dispose_scopes.borrow_mut());
+        for scope in scopes {
+            iney::reactive::dispose_scope(scope);
+        }
     }
 
     /// Atomically saves the active buffer to disk, or signals `NeedsSaveAs` if it has no path yet.
@@ -1398,6 +1434,7 @@ impl Workspace {
             path: Some(normalized.clone()),
             language: new_lang,
             editor: old_entry.editor,
+            scope: old_entry.scope,
         };
 
         {
@@ -1837,7 +1874,13 @@ impl Workspace {
             && hits.len() < MAX_TOTAL_HITS
             && let Some(root) = self.root_dir.get_untracked()
         {
-            let q_lower = q.to_lowercase();
+            let q_ascii = q.is_ascii();
+            let q_lower = if q_ascii {
+                q.to_ascii_lowercase()
+            } else {
+                q.to_lowercase()
+            };
+            let q_bytes = q_lower.as_bytes();
             for path in walk_workspace_files(&root, 2000) {
                 if hits.len() >= MAX_TOTAL_HITS {
                     break;
@@ -1848,6 +1891,10 @@ impl Workspace {
                 let Ok(bytes) = std::fs::read(&path) else {
                     continue;
                 };
+                // Fast-path reject files containing zero matches before UTF-8 validation/line split.
+                if q_ascii && find_ascii_ci_byte(&bytes, q_bytes).is_none() {
+                    continue;
+                }
                 let Ok(content) = String::from_utf8(bytes) else {
                     continue;
                 };
@@ -1857,32 +1904,63 @@ impl Workspace {
                 let mut line_start_byte = 0_usize;
                 for (line_idx, raw_line) in content.split('\n').enumerate() {
                     let line_clean = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-                    let line_lower = line_clean.to_lowercase();
-                    let mut search_from = 0_usize;
-                    while search_from < line_lower.len()
-                        && file_hits < MAX_HITS_PER_FILE
-                        && hits.len() < MAX_TOTAL_HITS
-                    {
-                        let Some(rel_pos) = line_lower[search_from..].find(&q_lower) else {
-                            break;
-                        };
-                        let match_lower_byte = search_from + rel_pos;
-                        let col_chars = line_lower[..match_lower_byte].chars().count();
-                        let orig_col_byte = line_clean
-                            .char_indices()
-                            .nth(col_chars)
-                            .map_or(line_clean.len(), |(b, _)| b);
-                        hits.push(SearchHit {
-                            buffer_id: buf_id.clone(),
-                            buffer_title: rel_title.clone(),
-                            path: Some(path.clone()),
-                            line: line_idx,
-                            col: col_chars,
-                            byte_offset: line_start_byte + orig_col_byte,
-                            preview: line_clean.trim().to_owned(),
-                        });
-                        file_hits += 1;
-                        search_from = match_lower_byte + q_lower.len().max(1);
+                    if q_ascii {
+                        let lb = line_clean.as_bytes();
+                        let mut search_from = 0_usize;
+                        while search_from < lb.len()
+                            && file_hits < MAX_HITS_PER_FILE
+                            && hits.len() < MAX_TOTAL_HITS
+                        {
+                            let Some(rel_pos) = find_ascii_ci_byte(&lb[search_from..], q_bytes)
+                            else {
+                                break;
+                            };
+                            let match_byte = search_from + rel_pos;
+                            let col_chars = if line_clean.is_ascii() {
+                                match_byte
+                            } else {
+                                line_clean[..match_byte].chars().count()
+                            };
+                            hits.push(SearchHit {
+                                buffer_id: buf_id.clone(),
+                                buffer_title: rel_title.clone(),
+                                path: Some(path.clone()),
+                                line: line_idx,
+                                col: col_chars,
+                                byte_offset: line_start_byte + match_byte,
+                                preview: line_clean.trim().to_owned(),
+                            });
+                            file_hits += 1;
+                            search_from = match_byte + q_bytes.len().max(1);
+                        }
+                    } else {
+                        let line_lower = line_clean.to_lowercase();
+                        let mut search_from = 0_usize;
+                        while search_from < line_lower.len()
+                            && file_hits < MAX_HITS_PER_FILE
+                            && hits.len() < MAX_TOTAL_HITS
+                        {
+                            let Some(rel_pos) = line_lower[search_from..].find(&q_lower) else {
+                                break;
+                            };
+                            let match_lower_byte = search_from + rel_pos;
+                            let col_chars = line_lower[..match_lower_byte].chars().count();
+                            let orig_col_byte = line_clean
+                                .char_indices()
+                                .nth(col_chars)
+                                .map_or(line_clean.len(), |(b, _)| b);
+                            hits.push(SearchHit {
+                                buffer_id: buf_id.clone(),
+                                buffer_title: rel_title.clone(),
+                                path: Some(path.clone()),
+                                line: line_idx,
+                                col: col_chars,
+                                byte_offset: line_start_byte + orig_col_byte,
+                                preview: line_clean.trim().to_owned(),
+                            });
+                            file_hits += 1;
+                            search_from = match_lower_byte + q_lower.len().max(1);
+                        }
                     }
                     line_start_byte += raw_line.len() + 1;
                     if file_hits >= MAX_HITS_PER_FILE || hits.len() >= MAX_TOTAL_HITS {
@@ -1968,6 +2046,32 @@ impl Workspace {
             self.tabs_revision.update(|v| *v = v.wrapping_add(1));
         });
     }
+}
+
+fn find_ascii_ci_byte(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
+    let nlen = needle_lower.len();
+    if nlen == 0 {
+        return Some(0);
+    }
+    if nlen > haystack.len() {
+        return None;
+    }
+    let first = needle_lower[0];
+    let limit = haystack.len() - nlen;
+    let mut i = 0;
+    while i <= limit {
+        if haystack[i].to_ascii_lowercase() == first {
+            let mut j = 1;
+            while j < nlen && haystack[i + j].to_ascii_lowercase() == needle_lower[j] {
+                j += 1;
+            }
+            if j == nlen {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 fn resolve_bundled_plugins_dir() -> Option<PathBuf> {

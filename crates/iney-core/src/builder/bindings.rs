@@ -128,12 +128,20 @@ impl View {
     }
 
     pub fn bind_text(mut self, f: impl Fn() -> String + 'static) -> Self {
-        if let NodeContent::Text(d) = &mut self.content {
-            d.text = f();
+        match &mut self.content {
+            NodeContent::Text(d) => d.text = f(),
+            NodeContent::TextInput(d) => d.editor.set_text(f()),
+            _ => {}
         }
         self.post_mount.push(Box::new(move |id, patches| {
+            let mut initialized = false;
             create_effect(move || {
-                patches.push(NodePatch::SetText(id, f()));
+                let val = f();
+                if initialized {
+                    patches.push(NodePatch::SetText(id, val));
+                } else {
+                    initialized = true;
+                }
             });
         }));
         self
@@ -142,8 +150,14 @@ impl View {
     pub fn bind_bg(mut self, f: impl Fn() -> Color + 'static) -> Self {
         self.style.set_bg_color(f());
         self.post_mount.push(Box::new(move |id, patches| {
+            let mut initialized = false;
             create_effect(move || {
-                patches.push(NodePatch::SetBg(id, Some(Brush::Solid(f()))));
+                let val = f();
+                if initialized {
+                    patches.push(NodePatch::SetBg(id, Some(Brush::Solid(val))));
+                } else {
+                    initialized = true;
+                }
             });
         }));
         self
@@ -153,8 +167,14 @@ impl View {
     pub fn bind_hover_bg(mut self, f: impl Fn() -> Color + 'static) -> Self {
         self.rare_mut().hover_bg = Some(Brush::Solid(f()));
         self.post_mount.push(Box::new(move |id, patches| {
+            let mut initialized = false;
             create_effect(move || {
-                patches.push(NodePatch::SetHoverBg(id, Some(Brush::Solid(f()))));
+                let val = f();
+                if initialized {
+                    patches.push(NodePatch::SetHoverBg(id, Some(Brush::Solid(val))));
+                } else {
+                    initialized = true;
+                }
             });
         }));
         self
@@ -164,8 +184,14 @@ impl View {
     pub fn bind_active_bg(mut self, f: impl Fn() -> Color + 'static) -> Self {
         self.rare_mut().active_bg = Some(Brush::Solid(f()));
         self.post_mount.push(Box::new(move |id, patches| {
+            let mut initialized = false;
             create_effect(move || {
-                patches.push(NodePatch::SetActiveBg(id, Some(Brush::Solid(f()))));
+                let val = f();
+                if initialized {
+                    patches.push(NodePatch::SetActiveBg(id, Some(Brush::Solid(val))));
+                } else {
+                    initialized = true;
+                }
             });
         }));
         self
@@ -174,8 +200,14 @@ impl View {
     pub fn bind_drop_bg(mut self, f: impl Fn() -> Color + 'static) -> Self {
         self.rare_mut().drop_bg = Some(Brush::Solid(f()));
         self.post_mount.push(Box::new(move |id, patches| {
+            let mut initialized = false;
             create_effect(move || {
-                patches.push(NodePatch::SetDropBg(id, Some(Brush::Solid(f()))));
+                let val = f();
+                if initialized {
+                    patches.push(NodePatch::SetDropBg(id, Some(Brush::Solid(val))));
+                } else {
+                    initialized = true;
+                }
             });
         }));
         self
@@ -185,8 +217,14 @@ impl View {
     pub fn bind_transform(mut self, f: impl Fn() -> Transform2D + 'static) -> Self {
         self.style.extras_mut().transform = f();
         self.post_mount.push(Box::new(move |id, patches| {
+            let mut initialized = false;
             create_effect(move || {
-                patches.push(NodePatch::SetTransform(id, f()));
+                let val = f();
+                if initialized {
+                    patches.push(NodePatch::SetTransform(id, val));
+                } else {
+                    initialized = true;
+                }
             });
         }));
         self
@@ -200,8 +238,14 @@ impl View {
             *scrim = f();
         }
         self.post_mount.push(Box::new(move |id, patches| {
+            let mut initialized = false;
             create_effect(move || {
-                patches.push(NodePatch::SetModalScrim(id, f()));
+                let val = f();
+                if initialized {
+                    patches.push(NodePatch::SetModalScrim(id, val));
+                } else {
+                    initialized = true;
+                }
             });
         }));
         self
@@ -219,8 +263,14 @@ impl View {
             _ => {}
         }
         self.post_mount.push(Box::new(move |id, patches| {
+            let mut initialized = false;
             create_effect(move || {
-                patches.push(NodePatch::SetTextColor(id, f()));
+                let val = f();
+                if initialized {
+                    patches.push(NodePatch::SetTextColor(id, val));
+                } else {
+                    initialized = true;
+                }
             });
         }));
         self
@@ -231,8 +281,14 @@ impl View {
             d.rich = f();
         }
         self.post_mount.push(Box::new(move |id, patches| {
+            let mut initialized = false;
             create_effect(move || {
-                patches.push(NodePatch::SetRichText(id, f()));
+                let val = f();
+                if initialized {
+                    patches.push(NodePatch::SetRichText(id, val));
+                } else {
+                    initialized = true;
+                }
             });
         }));
         self
@@ -245,8 +301,14 @@ impl View {
             d.style.color = p.text;
         }
         self.post_mount.push(Box::new(move |id, patches| {
+            let mut initialized = false;
             create_effect(move || {
-                patches.push(NodePatch::SetRichPalette(id, f()));
+                let val = f();
+                if initialized {
+                    patches.push(NodePatch::SetRichPalette(id, val));
+                } else {
+                    initialized = true;
+                }
             });
         }));
         self
@@ -261,8 +323,14 @@ impl View {
             _ => {}
         }
         self.post_mount.push(Box::new(move |id, patches| {
+            let mut initialized = false;
             create_effect(move || {
-                patches.push(NodePatch::SetSelectionColor(id, f()));
+                let val = f();
+                if initialized {
+                    patches.push(NodePatch::SetSelectionColor(id, val));
+                } else {
+                    initialized = true;
+                }
             });
         }));
         self
@@ -272,8 +340,14 @@ impl View {
         self.style.border_width = width;
         self.style.border_color = f();
         self.post_mount.push(Box::new(move |id, patches| {
+            let mut initialized = false;
             create_effect(move || {
-                patches.push(NodePatch::SetBorder(id, f(), width));
+                let val = f();
+                if initialized {
+                    patches.push(NodePatch::SetBorder(id, val, width));
+                } else {
+                    initialized = true;
+                }
             });
         }));
         self
@@ -425,8 +499,14 @@ impl View {
     pub fn bind_opacity(mut self, f: impl Fn() -> f32 + 'static) -> Self {
         self.style.opacity = f();
         self.post_mount.push(Box::new(move |id, patches| {
+            let mut initialized = false;
             create_effect(move || {
-                patches.push(NodePatch::SetOpacity(id, f()));
+                let val = f();
+                if initialized {
+                    patches.push(NodePatch::SetOpacity(id, val));
+                } else {
+                    initialized = true;
+                }
             });
         }));
         self
@@ -436,8 +516,14 @@ impl View {
     pub fn bind_invalid(mut self, f: impl Fn() -> bool + 'static) -> Self {
         self.semantics.set_invalid(f());
         self.post_mount.push(Box::new(move |id, patches| {
+            let mut initialized = false;
             create_effect(move || {
-                patches.push(NodePatch::SetInvalid(id, f()));
+                let val = f();
+                if initialized {
+                    patches.push(NodePatch::SetInvalid(id, val));
+                } else {
+                    initialized = true;
+                }
             });
         }));
         self
@@ -447,8 +533,14 @@ impl View {
     pub fn bind_disabled(mut self, f: impl Fn() -> bool + 'static) -> Self {
         self.semantics.set_disabled(f());
         self.post_mount.push(Box::new(move |id, patches| {
+            let mut initialized = false;
             create_effect(move || {
-                patches.push(NodePatch::SetDisabled(id, f()));
+                let val = f();
+                if initialized {
+                    patches.push(NodePatch::SetDisabled(id, val));
+                } else {
+                    initialized = true;
+                }
             });
         }));
         self
@@ -458,8 +550,14 @@ impl View {
     pub fn bind_cursor(mut self, f: impl Fn() -> CursorShape + 'static) -> Self {
         self.cursor = f();
         self.post_mount.push(Box::new(move |id, patches| {
+            let mut initialized = false;
             create_effect(move || {
-                patches.push(NodePatch::SetCursor(id, f()));
+                let val = f();
+                if initialized {
+                    patches.push(NodePatch::SetCursor(id, val));
+                } else {
+                    initialized = true;
+                }
             });
         }));
         self
@@ -468,12 +566,14 @@ impl View {
     pub fn bind_focus_ring(mut self, f: impl Fn() -> Color + 'static) -> Self {
         self.style.set_focus_ring_color(Some(f()));
         self.post_mount.push(Box::new(move |id, patches| {
+            let mut initialized = false;
             create_effect(move || {
                 let col = f();
-                patches.push(NodePatch::SetStyleFn(
-                    id,
-                    Box::new(move |s| s.set_focus_ring_color(Some(col))),
-                ));
+                if initialized {
+                    patches.push(NodePatch::SetFocusRing(id, col));
+                } else {
+                    initialized = true;
+                }
             });
         }));
         self
@@ -490,13 +590,18 @@ impl View {
         let apply = Rc::new(apply);
         self.post_mount.push(Box::new(move |id, patches| {
             let apply = Rc::clone(&apply);
+            let mut initialized = false;
             create_effect(move || {
                 let value = compute();
-                let apply_inner = Rc::clone(&apply);
-                patches.push(NodePatch::SetStyleFn(
-                    id,
-                    Box::new(move |s| apply_inner(value, s)),
-                ));
+                if initialized {
+                    let apply_inner = Rc::clone(&apply);
+                    patches.push(NodePatch::SetStyleFn(
+                        id,
+                        Box::new(move |s| apply_inner(value, s)),
+                    ));
+                } else {
+                    initialized = true;
+                }
             });
         }));
         self

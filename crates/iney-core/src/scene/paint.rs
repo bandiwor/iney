@@ -39,10 +39,11 @@ impl Scene {
         if self.image_nodes.is_empty() {
             return;
         }
-        let ids = self.image_nodes.clone();
         for _pass in 0..2 {
             let start_gen = text_engine.rgba_atlas_generation();
-            for &id in &ids {
+            let count = self.image_nodes.len();
+            for i in 0..count {
+                let id = self.image_nodes[i];
                 let rect = self.rects[id.index as usize];
                 let dpi_scale = self.scale_factor;
                 let Some(n) = self.node_mut(id) else {
@@ -447,7 +448,7 @@ impl Scene {
             );
             let corners = style.corners;
 
-            let virtual_children: Option<Vec<NodeId>> = match &mut n.content {
+            let virtual_children: Option<usize> = match &mut n.content {
                 NodeContent::Container => None,
                 NodeContent::Text(data) => {
                     if let Some(shaped) = &data.cached {
@@ -492,7 +493,7 @@ impl Scene {
                 }
                 NodeContent::TextInput(data) => {
                     if let Some(shaped) = &data.cached {
-                        let is_empty = data.editor.display_text().is_empty();
+                        let is_empty = data.editor.is_display_empty();
                         let inner_h = (rect.height() - style.padding.vertical_sum()).max(0.0);
                         let y_off = text_input_y_offset(
                             inner_h,
@@ -574,12 +575,7 @@ impl Scene {
                     }
                     None
                 }
-                NodeContent::VirtualList(vl) => Some(
-                    vl.last_positions
-                        .iter()
-                        .filter_map(|&(idx, _)| vl.visible_slots.get(&idx).copied())
-                        .collect(),
-                ),
+                NodeContent::VirtualList(vl) => Some(vl.last_positions.len()),
                 NodeContent::Image(img) => {
                     if img.has_valid_pixels() {
                         if img.dirty || img.atlas_slot.is_none() {
@@ -635,9 +631,20 @@ impl Scene {
             )
         };
 
-        if let Some(vchildren) = virtual_children {
-            for cid in vchildren {
-                self.paint_node(cid, child_clip, text_engine, list, overlays);
+        if let Some(vcount) = virtual_children {
+            for i in 0..vcount {
+                let cid = self.node(id).and_then(|n| {
+                    if let NodeContent::VirtualList(vl) = &n.content {
+                        vl.last_positions
+                            .get(i)
+                            .and_then(|&(idx, _)| vl.visible_slots.get(&idx).copied())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(cid) = cid {
+                    self.paint_node(cid, child_clip, text_engine, list, overlays);
+                }
             }
         } else {
             for i in 0..child_count {

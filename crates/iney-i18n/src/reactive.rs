@@ -82,19 +82,21 @@ impl I18n {
 
     /// Active script direction (`Ltr` or `Rtl`), reactively tracked.
     pub fn direction(&self) -> TextDirection {
-        self.locale.get().direction()
+        self.locale.with(LocaleId::direction)
     }
 
     /// Returns `true` when the active locale is right-to-left (reactively tracked).
     pub fn is_rtl(&self) -> bool {
-        self.locale.get().is_rtl()
+        self.locale.with(LocaleId::is_rtl)
     }
 
     /// Toggles QA pseudo-localization live across every translated widget!
     pub fn set_pseudo_locale(&self, enabled: bool) {
         self.catalog.write(|c| c.set_pseudo_locale(enabled));
-        self.pseudo.set(enabled);
-        self.bump_revision();
+        iney_reactive::batch(|| {
+            self.pseudo.set(enabled);
+            self.bump_revision();
+        });
     }
 
     /// Returns whether pseudo-localization mode is active (reactively tracked).
@@ -149,10 +151,12 @@ impl I18n {
             (ok, c.default_locale().clone())
         });
         if removed {
-            if self.locale.get_untracked() == target {
-                self.locale.set(fallback);
-            }
-            self.bump_revision();
+            iney_reactive::batch(|| {
+                if self.locale.with_untracked(|cur| *cur == target) {
+                    self.locale.set(fallback);
+                }
+                self.bump_revision();
+            });
         }
         removed
     }
@@ -164,16 +168,16 @@ impl I18n {
 
     /// Reactively translates `key` using the active locale.
     pub fn t(&self, key: &str) -> String {
-        let loc = self.locale.get();
         let _ = self.revision.get();
-        self.catalog.read(|c| c.translate(&loc, key))
+        self.locale
+            .with(|loc| self.catalog.read(|c| c.translate(loc, key)))
     }
 
     /// Reactively translates `key` with typed interpolation arguments.
     pub fn t_args(&self, key: &str, args: &Args<'_>) -> String {
-        let loc = self.locale.get();
         let _ = self.revision.get();
-        self.catalog.read(|c| c.translate_args(&loc, key, args))
+        self.locale
+            .with(|loc| self.catalog.read(|c| c.translate_args(loc, key, args)))
     }
 
     /// Builds a reactive closure `impl Fn() -> String + 'static` ready to pass directly to `text_reactive(...)`.
@@ -194,31 +198,34 @@ impl I18n {
     // ---- Reactive locale-aware formatters ----
 
     pub fn format_int(&self, value: i64) -> String {
-        format_int(&self.locale.get(), value)
+        self.locale.with(|loc| format_int(loc, value))
     }
 
     pub fn format_float(&self, value: f64, min_frac: usize, max_frac: usize) -> String {
-        format_float(&self.locale.get(), value, min_frac, max_frac)
+        self.locale
+            .with(|loc| format_float(loc, value, min_frac, max_frac))
     }
 
     pub fn format_percent(&self, ratio: f64, max_frac: usize) -> String {
-        format_percent(&self.locale.get(), ratio, max_frac)
+        self.locale.with(|loc| format_percent(loc, ratio, max_frac))
     }
 
     pub fn format_currency(&self, amount: f64, currency_code: &str) -> String {
-        format_currency(&self.locale.get(), amount, currency_code)
+        self.locale
+            .with(|loc| format_currency(loc, amount, currency_code))
     }
 
     pub fn format_bytes(&self, bytes: u64) -> String {
-        format_bytes(&self.locale.get(), bytes)
+        self.locale.with(|loc| format_bytes(loc, bytes))
     }
 
     pub fn format_list(&self, items: &[&str], style: ListStyle) -> String {
-        format_list(&self.locale.get(), items, style)
+        self.locale.with(|loc| format_list(loc, items, style))
     }
 
     pub fn format_relative_time(&self, delta_seconds: i64, style: RelativeStyle) -> String {
-        format_relative_time(&self.locale.get(), delta_seconds, style)
+        self.locale
+            .with(|loc| format_relative_time(loc, delta_seconds, style))
     }
 
     fn bump_revision(&self) {

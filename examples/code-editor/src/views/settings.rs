@@ -922,6 +922,9 @@ pub fn build_settings_modal(theme: Theme, ws: &Workspace, ctx: &AppContext) -> V
         }))
         .child(
             text_reactive(move || {
+                if !open.get() {
+                    return String::new();
+                }
                 let recents = ws_db.recent_projects_count();
                 let pinned = ws_db.pinned_count();
                 format!("WAL · {recents} projects · {pinned} pinned")

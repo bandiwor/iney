@@ -238,27 +238,15 @@ impl VulkanRenderer {
                 return Err(err);
             }
         };
-        // Previous submission already completed on its fence; transition only the new blur images
-        // so existing glyph/image atlases remain untouched.
+        // Previous submission already completed on its fence; leave the new blur targets in
+        // UNDEFINED layout so the first `cmd_blur_pass` transitions them inside the render pass
+        // command buffer without an extra synchronous `record_and_submit` fence stall!
         destroy_gpu_image(self.device, &self.fns, &self.blur_ping);
         destroy_gpu_image(self.device, &self.fns, &self.blur_pong);
         self.blur_ping = down_img;
         self.blur_pong = up_img;
         self.sdf_desc_dirty = true;
         self.blur_up_desc_dirty = true;
-        self.record_and_submit(|fns, cmd| {
-            for img in [&self.blur_ping, &self.blur_pong] {
-                cmd_transition(
-                    fns,
-                    cmd,
-                    img.image,
-                    VK_IMAGE_LAYOUT_UNDEFINED,
-                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                );
-            }
-        })?;
-        self.blur_ping.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        self.blur_pong.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         Ok(())
     }
 

@@ -77,9 +77,26 @@ impl NumberSymbols {
 pub fn format_int(locale: &LocaleId, value: i64) -> String {
     let sym = NumberSymbols::for_locale(locale);
     let neg = value < 0;
-    let digits = value.unsigned_abs().to_string();
-    let grouped = group_digits(&digits, sym.group, sym.indian_grouping);
-    if neg { format!("-{grouped}") } else { grouped }
+    let mut buf = [0u8; 20];
+    let mut n = value.unsigned_abs();
+    let mut start = buf.len();
+    if n == 0 {
+        start -= 1;
+        buf[start] = b'0';
+    } else {
+        while n > 0 {
+            start -= 1;
+            buf[start] = b'0' + (n % 10) as u8;
+            n /= 10;
+        }
+    }
+    let digits = &buf[start..];
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3 + usize::from(neg));
+    if neg {
+        out.push('-');
+    }
+    push_grouped_ascii_digits(&mut out, digits, sym.group, sym.indian_grouping);
+    out
 }
 
 /// Formats a floating-point number with locale decimal/group separators and bounded precision.
@@ -97,7 +114,6 @@ pub fn format_float(locale: &LocaleId, value: f64, min_frac: usize, max_frac: us
     let (int_part, frac_part) = raw
         .split_once('.')
         .map_or((raw.as_str(), ""), |(l, r)| (l, r));
-    let grouped_int = group_digits(int_part, sym.group, sym.indian_grouping);
 
     // Trim trailing zeros while preserving at least `min_f` digits.
     let mut frac_len = frac_part.len();
@@ -105,11 +121,16 @@ pub fn format_float(locale: &LocaleId, value: f64, min_frac: usize, max_frac: us
         frac_len -= 1;
     }
 
-    let mut out = String::with_capacity(grouped_int.len() + frac_len + 2);
+    let mut out = String::with_capacity(int_part.len() + int_part.len() / 3 + frac_len + 3);
     if neg {
         out.push('-');
     }
-    out.push_str(&grouped_int);
+    push_grouped_ascii_digits(
+        &mut out,
+        int_part.as_bytes(),
+        sym.group,
+        sym.indian_grouping,
+    );
     if frac_len > 0 {
         out.push(sym.decimal);
         out.push_str(&frac_part[..frac_len]);
@@ -678,13 +699,15 @@ const fn localize_time_unit(
     }
 }
 
-fn group_digits(digits: &str, sep: char, indian: bool) -> String {
+fn push_grouped_ascii_digits(out: &mut String, digits: &[u8], sep: char, indian: bool) {
     let len = digits.len();
     if len <= 3 {
-        return digits.to_owned();
+        for &b in digits {
+            out.push(char::from(b));
+        }
+        return;
     }
-    let mut out = String::with_capacity(len + len / 3);
-    for (idx, ch) in digits.chars().enumerate() {
+    for (idx, &b) in digits.iter().enumerate() {
         let from_right = len - idx;
         if idx > 0 {
             let need_sep = if indian {
@@ -696,7 +719,6 @@ fn group_digits(digits: &str, sep: char, indian: bool) -> String {
                 out.push(sep);
             }
         }
-        out.push(ch);
+        out.push(char::from(b));
     }
-    out
 }

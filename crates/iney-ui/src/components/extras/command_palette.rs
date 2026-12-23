@@ -10,7 +10,7 @@ use iney_core::{
 };
 use iney_math::{Color, Transform2D};
 use iney_platform::{CursorShape, Key};
-use iney_reactive::{Signal, create_effect, create_signal};
+use iney_reactive::{Signal, create_effect, create_memo, create_signal};
 use iney_text::TextWrap;
 
 use super::display::{divider, kbd};
@@ -53,18 +53,58 @@ impl std::fmt::Debug for CommandItem {
     }
 }
 
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle_lower_ascii: &[u8]) -> bool {
+    let hb = haystack.as_bytes();
+    let nlen = needle_lower_ascii.len();
+    if nlen == 0 {
+        return true;
+    }
+    if nlen > hb.len() {
+        return false;
+    }
+    let first = needle_lower_ascii[0];
+    let limit = hb.len() - nlen;
+    let mut i = 0;
+    while i <= limit {
+        if hb[i].to_ascii_lowercase() == first {
+            let mut j = 1;
+            while j < nlen && hb[i + j].to_ascii_lowercase() == needle_lower_ascii[j] {
+                j += 1;
+            }
+            if j == nlen {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 fn filter_command_indices(commands: &[CommandItem], raw_query: &str) -> Vec<usize> {
-    let q = raw_query.trim().to_lowercase();
-    if q.is_empty() {
+    let trimmed = raw_query.trim();
+    if trimmed.is_empty() {
         return (0..commands.len()).collect();
     }
+    if trimmed.is_ascii() {
+        let q = trimmed.to_ascii_lowercase();
+        let qb = q.as_bytes();
+        return commands
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, c)| {
+                (contains_ascii_ci(&c.title, qb) || contains_ascii_ci(&c.category, qb))
+                    .then_some(idx)
+            })
+            .collect();
+    }
+    let q = trimmed.to_lowercase();
     commands
         .iter()
         .enumerate()
         .filter_map(|(idx, c)| {
-            let t = c.title.to_lowercase();
-            let cat = c.category.to_lowercase();
-            (t.contains(&q) || cat.contains(&q)).then_some(idx)
+            (c.title.to_lowercase().contains(&q) || c.category.to_lowercase().contains(&q))
+                .then_some(idx)
         })
         .collect()
 }
@@ -121,6 +161,13 @@ pub fn command_palette_dynamic_localized(
         let mounted = Rc::new(Cell::new(false));
         let mounted_cap = Rc::clone(&mounted);
 
+        let filtered = create_memo(move || {
+            if !open.get() {
+                return Rc::new(Vec::new());
+            }
+            query.with(|q| commands.with(|cmds| Rc::new(filter_command_indices(cmds, q))))
+        });
+
         create_effect(move || {
             if open.get() {
                 selected.set(0);
@@ -137,8 +184,7 @@ pub fn command_palette_dynamic_localized(
             scroll_target.set(Some(0));
         });
         create_effect(move || {
-            let count =
-                commands.with(|cmds| filter_command_indices(cmds, &query.get_untracked()).len());
+            let count = filtered.with(|m| m.len());
             let max_idx = count.saturating_sub(1);
             if selected.get_untracked() > max_idx {
                 selected.set(max_idx);
@@ -168,20 +214,19 @@ pub fn command_palette_dynamic_localized(
                     if !open.get() {
                         return None;
                     }
-                    Some((commands.get(), query.get()))
+                    Some(filtered.get())
                 },
                 move |state| {
-                    let Some((cmds, q)) = state else {
+                    let Some(matches) = state else {
                         return Vec::new();
                     };
-                    let matches = filter_command_indices(&cmds, &q);
                     if matches.is_empty() {
                         return vec![
                             row().w_full().py(14.0).justify_center().child(
                                 text_reactive(move || {
                                     labels.map_or_else(
                                         || String::from("No matching commands"),
-                                        |l| l.get().empty,
+                                        |l| l.with(|v| v.empty.clone()),
                                     )
                                 })
                                 .font_size(13.0)
@@ -189,66 +234,71 @@ pub fn command_palette_dynamic_localized(
                             ),
                         ];
                     }
-                    matches
-                        .into_iter()
-                        .enumerate()
-                        .map(|(vis_idx, cmd_idx)| {
-                            let item = cmds[cmd_idx].clone();
-                            let on_run = Rc::clone(&item.on_run);
-                            let mut row_view = row()
-                                .w_full()
-                                .px(11.0)
-                                .py(8.0)
-                                .gap(12.0)
-                                .rounded(9.0)
-                                .align_center()
-                                .justify_between()
-                                .cursor(CursorShape::Pointer)
-                                .role(Role::MenuItem)
-                                .aria_label(item.title.clone())
-                                .bind_bg(move || {
-                                    let t = theme.get();
-                                    if selected.get() == vis_idx {
-                                        t.accent.with_alpha(0.18)
-                                    } else {
-                                        Color::TRANSPARENT
-                                    }
-                                })
-                                .bind_hover_bg(move || theme.get().surface_hover)
-                                .bind_active_bg(move || theme.get().surface_active)
-                                .bind_focus_ring(move || theme.get().focus_ring)
-                                .on_click(move || {
-                                    open.set(false);
-                                    on_run();
-                                })
-                                .child(
-                                    row()
-                                        .gap(8.0)
-                                        .align_center()
-                                        .child(
-                                            text(item.title)
-                                                .font_size(13.5)
-                                                .font_weight(600)
-                                                .bind_text_color(move || theme.get().text),
-                                        )
-                                        .child(
-                                            text(item.category)
-                                                .font_size(11.5)
-                                                .bind_text_color(move || theme.get().text_muted),
-                                        ),
-                                );
-                            if let Some(sc) = item.shortcut {
-                                row_view = row_view.child(kbd(theme, sc));
-                            }
-                            row_view
-                        })
-                        .collect()
+                    commands.with_untracked(|cmds| {
+                        matches
+                            .iter()
+                            .copied()
+                            .enumerate()
+                            .filter_map(|(vis_idx, cmd_idx)| {
+                                let item = cmds.get(cmd_idx)?;
+                                let on_run = Rc::clone(&item.on_run);
+                                let mut row_view = row()
+                                    .w_full()
+                                    .px(11.0)
+                                    .py(8.0)
+                                    .gap(12.0)
+                                    .rounded(9.0)
+                                    .align_center()
+                                    .justify_between()
+                                    .cursor(CursorShape::Pointer)
+                                    .role(Role::MenuItem)
+                                    .aria_label(item.title.clone())
+                                    .bind_bg(move || {
+                                        let t = theme.get();
+                                        if selected.get() == vis_idx {
+                                            t.accent.with_alpha(0.18)
+                                        } else {
+                                            Color::TRANSPARENT
+                                        }
+                                    })
+                                    .bind_hover_bg(move || theme.get().surface_hover)
+                                    .bind_active_bg(move || theme.get().surface_active)
+                                    .bind_focus_ring(move || theme.get().focus_ring)
+                                    .on_click(move || {
+                                        open.set(false);
+                                        on_run();
+                                    })
+                                    .child(
+                                        row()
+                                            .gap(8.0)
+                                            .align_center()
+                                            .child(
+                                                text(item.title.clone())
+                                                    .font_size(13.5)
+                                                    .font_weight(600)
+                                                    .bind_text_color(move || theme.get().text),
+                                            )
+                                            .child(
+                                                text(item.category.clone())
+                                                    .font_size(11.5)
+                                                    .bind_text_color(move || {
+                                                        theme.get().text_muted
+                                                    }),
+                                            ),
+                                    );
+                                if let Some(ref sc) = item.shortcut {
+                                    row_view = row_view.child(kbd(theme, sc.clone()));
+                                }
+                                Some(row_view)
+                            })
+                            .collect()
+                    })
                 },
             );
 
         let initial_placeholder = labels.map_or_else(
             || String::from("Type a command, file, or category..."),
-            |l| l.get_untracked().placeholder,
+            |l| l.with_untracked(|v| v.placeholder.clone()),
         );
         let search_bar = row()
             .w_full()
@@ -272,9 +322,7 @@ pub fn command_palette_dynamic_localized(
                     .on_text_change(move |txt| query.set(txt.to_owned()))
                     .on_key(move |key, _| match key {
                         Key::ArrowDown => {
-                            let count = commands.with_untracked(|cmds| {
-                                filter_command_indices(cmds, &query.get_untracked()).len()
-                            });
+                            let count = filtered.with_untracked(|m| m.len());
                             if count > 0 {
                                 selected.update(|s| {
                                     let cur = (*s).min(count - 1);
@@ -284,9 +332,7 @@ pub fn command_palette_dynamic_localized(
                             true
                         }
                         Key::ArrowUp => {
-                            let count = commands.with_untracked(|cmds| {
-                                filter_command_indices(cmds, &query.get_untracked()).len()
-                            });
+                            let count = filtered.with_untracked(|m| m.len());
                             if count > 0 {
                                 selected.update(|s| {
                                     let cur = (*s).min(count - 1);
@@ -298,12 +344,14 @@ pub fn command_palette_dynamic_localized(
                         _ => false,
                     })
                     .on_submit(move |_| {
-                        let runner = commands.with_untracked(|cmds| {
-                            let matches = filter_command_indices(cmds, &query.get_untracked());
+                        let runner = filtered.with_untracked(|matches| {
                             let idx = selected
                                 .get_untracked()
                                 .min(matches.len().saturating_sub(1));
-                            matches.get(idx).map(|&ci| Rc::clone(&cmds[ci].on_run))
+                            let cmd_idx = *matches.get(idx)?;
+                            commands.with_untracked(|cmds| {
+                                cmds.get(cmd_idx).map(|c| Rc::clone(&c.on_run))
+                            })
                         });
                         if let Some(cb) = runner {
                             open.set(false);

@@ -21,6 +21,7 @@ layout(set = 0, binding = 3) uniform sampler2D u_blur_tex;
 
 layout(location = 0) flat in uint v_instance_id;
 layout(location = 1) in vec2 v_pixel_pos;
+layout(location = 2) in vec2 v_local_uv;
 
 layout(location = 0) out vec4 out_color;
 
@@ -32,18 +33,7 @@ float sd_rounded_box(vec2 p, vec2 half_size, vec4 r) {
     return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - radius;
 }
 
-// Fast OKLab conversions for perceptually smooth gradient interpolation in shader.
-vec3 linear_srgb_to_oklab(vec3 c) {
-    float l = pow(max(0.0, 0.4122214708 * c.r + 0.5363325363 * c.g + 0.0514459929 * c.b), 1.0 / 3.0);
-    float m = pow(max(0.0, 0.2119034982 * c.r + 0.6806995451 * c.g + 0.1073969566 * c.b), 1.0 / 3.0);
-    float s = pow(max(0.0, 0.0883024619 * c.r + 0.2817188376 * c.g + 0.6299787005 * c.b), 1.0 / 3.0);
-    return vec3(
-        0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
-        1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
-        0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s
-    );
-}
-
+// Fast OKLab -> linear sRGB conversion (endpoints are pre-converted to OKLab on CPU).
 vec3 oklab_to_linear_srgb(vec3 lab) {
     float l_ = lab.x + 0.3963377774 * lab.y + 0.2158037573 * lab.z;
     float m_ = lab.x - 0.1055613458 * lab.y - 0.0638541728 * lab.z;
@@ -108,12 +98,10 @@ void main() {
 
             vec4 fill = inst.color0;
             if (kind == 1) {
-                vec2 g_start = inst.uv_rect.xy;
-                vec2 g_end = inst.uv_rect.zw;
-                vec2 dir = g_end - g_start;
-                float denom = max(dot(dir, dir), 1e-5);
-                float t = clamp(dot(v_pixel_pos - g_start, dir) / denom, 0.0, 1.0);
-                vec3 lab = mix(linear_srgb_to_oklab(inst.color0.rgb), linear_srgb_to_oklab(inst.color1.rgb), t);
+                // `color0`/`color1` carry pre-converted OKLab endpoints + alpha, and
+                // `uv_rect.zw` carries `dir / max(dot(dir, dir), 1e-5)` — zero pow/div per pixel!
+                float t = clamp(dot(v_pixel_pos - inst.uv_rect.xy, inst.uv_rect.zw), 0.0, 1.0);
+                vec3 lab = mix(inst.color0.rgb, inst.color1.rgb, t);
                 fill = vec4(oklab_to_linear_srgb(lab), mix(inst.color0.a, inst.color1.a, t));
             }
 
@@ -128,16 +116,14 @@ void main() {
             }
         }
     } else if (kind == 2) {
-        // Analytical Gaussian rounded-box shadow.
-        float blur = max(inst.params.y, 0.5);
+        // Analytical Gaussian rounded-box shadow (`uv_rect.x` = precomputed `1 / (sigma * sqrt(2))`).
         float spread = inst.params.w;
         float dist = sd_rounded_box(local_p, half_size + vec2(spread), inst.corners);
-        float sigma = blur * 0.5;
-        float shadow = 0.5 - 0.5 * erf_approx(dist / (sigma * 1.41421356));
+        float shadow = 0.5 - 0.5 * erf_approx(dist * inst.uv_rect.x);
         color = vec4(inst.color0.rgb * inst.color0.a, inst.color0.a) * clamp(shadow, 0.0, 1.0);
     } else if (kind == 3) {
         // Grayscale R8 alpha-mask glyph from 1:1 nearest-sampled subpixel-baked glyph atlas.
-        vec2 local_uv = (v_pixel_pos - inst.bounds.xy) / max(inst.bounds.zw, vec2(1.0));
+        vec2 local_uv = v_local_uv;
         if (any(lessThan(local_uv, vec2(0.0))) || any(greaterThan(local_uv, vec2(1.0)))) {
             discard;
         }
@@ -156,7 +142,7 @@ void main() {
         // RGBA8 textured quad (images, icons, color emoji) with rounded-corner clipping.
         float dist = sd_rounded_box(local_p, half_size, inst.corners);
         float cov = clamp(0.5 - dist, 0.0, 1.0);
-        vec2 local_uv = clamp((v_pixel_pos - inst.bounds.xy) / max(inst.bounds.zw, vec2(1.0)), 0.0, 1.0);
+        vec2 local_uv = clamp(v_local_uv, 0.0, 1.0);
         vec2 atlas_uv = inst.uv_rect.xy + local_uv * inst.uv_rect.zw;
         vec4 tex = texture(u_rgba_atlas, atlas_uv);
         vec4 tinted = tex * inst.color0;
@@ -165,7 +151,7 @@ void main() {
         // Dual-Kawase backdrop blur composite with tint and rounded corners.
         float dist = sd_rounded_box(local_p, half_size, inst.corners);
         float cov = clamp(0.5 - dist, 0.0, 1.0);
-        vec2 uv = inst.uv_rect.xy + ((v_pixel_pos - inst.bounds.xy) / max(inst.bounds.zw, vec2(1.0))) * inst.uv_rect.zw;
+        vec2 uv = inst.uv_rect.xy + v_local_uv * inst.uv_rect.zw;
         vec4 blurred = texture(u_blur_tex, clamp(uv, 0.0, 1.0));
         vec4 tint = inst.color0;
         vec3 mixed = mix(blurred.rgb, tint.rgb, tint.a);

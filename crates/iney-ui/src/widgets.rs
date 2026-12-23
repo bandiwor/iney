@@ -118,8 +118,14 @@ impl WidgetRegistry {
     /// Returns `true` if a plugin currently overrides `slot`.
     #[must_use]
     pub fn has(&self, slot: &str) -> bool {
-        self.overrides
-            .contains_key(&slot.trim().to_ascii_lowercase())
+        if self.overrides.is_empty() {
+            return false;
+        }
+        let trimmed = slot.trim();
+        if trimmed.bytes().all(|b| !b.is_ascii_uppercase()) {
+            return self.overrides.contains_key(trimmed);
+        }
+        self.overrides.contains_key(&trimmed.to_ascii_lowercase())
     }
 
     /// Monotonic revision incremented on every registration change.
@@ -131,8 +137,16 @@ impl WidgetRegistry {
     /// Invokes the registered override for `slot`, if any.
     #[must_use]
     pub fn render(&self, slot: &str, theme: Theme, props: WidgetSlotProps) -> Option<View> {
-        let key = slot.trim().to_ascii_lowercase();
-        self.overrides.get(&key).and_then(|f| f(theme, props))
+        if self.overrides.is_empty() {
+            return None;
+        }
+        let trimmed = slot.trim();
+        let builder = if trimmed.bytes().all(|b| !b.is_ascii_uppercase()) {
+            self.overrides.get(trimmed)
+        } else {
+            self.overrides.get(&trimmed.to_ascii_lowercase())
+        };
+        builder.and_then(|f| f(theme, props))
     }
 
     /// Number of active widget overrides.

@@ -10,7 +10,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::atomic::{Durability, read_opt, write_atomic};
 use crate::value::{
-    CodecError, StorageCodec, StorageValue, decode_binary, decode_json, encode_binary, encode_json,
+    CodecError, StorageCodec, StorageValue, decode_binary, decode_json, encode_binary_kv_envelope,
+    encode_json_kv_envelope,
 };
 
 /// Unified error type for `iney-storage` operations.
@@ -112,10 +113,49 @@ impl StoreCore {
     fn flush(&self) -> Result<(), StorageError> {
         let _flush_guard = self.flush_lock.lock().expect("kv flush lock poisoned");
         loop {
-            let now = now_epoch_ms();
+            let mut needs_prune = false;
             let snapshot = {
+                let guard = self.inner.read().expect("kv store lock poisoned");
+                if guard.revision == guard.flushed_revision
+                    || matches!(guard.format, StorageFormat::Memory)
+                {
+                    return Ok(());
+                }
+                let mut ttl_count = 0_usize;
+                let mut now_opt = None;
+                for rec in guard.records.values() {
+                    if let Some(exp) = rec.expires_at_ms {
+                        let now = *now_opt.get_or_insert_with(now_epoch_ms);
+                        if now >= exp.get() {
+                            needs_prune = true;
+                            break;
+                        }
+                        ttl_count += 1;
+                    }
+                }
+                if needs_prune {
+                    None
+                } else if let Some(path) = guard.path.clone() {
+                    let bytes = encode_records_bytes(
+                        guard.format,
+                        guard.schema_version,
+                        &guard.records,
+                        ttl_count,
+                    );
+                    Some((path, bytes, guard.durability, guard.revision))
+                } else {
+                    None
+                }
+            };
+
+            let snapshot = if let Some(snap) = snapshot {
+                snap
+            } else {
                 let mut guard = self.inner.write().expect("kv store lock poisoned");
-                guard.records.retain(|_, rec| !rec.is_expired(now));
+                if needs_prune {
+                    let now = now_epoch_ms();
+                    guard.records.retain(|_, rec| !rec.is_expired(now));
+                }
                 if guard.revision == guard.flushed_revision
                     || matches!(guard.format, StorageFormat::Memory)
                 {
@@ -125,12 +165,17 @@ impl StoreCore {
                     guard.flushed_revision = guard.revision;
                     return Ok(());
                 };
-                let envelope = pack_envelope(guard.schema_version, &guard.records);
-                let bytes = match guard.format {
-                    StorageFormat::Json => encode_json(&envelope).into_bytes(),
-                    StorageFormat::Binary => encode_binary(&envelope),
-                    StorageFormat::Memory => Vec::new(),
-                };
+                let ttl_count = guard
+                    .records
+                    .values()
+                    .filter(|r| r.expires_at_ms.is_some())
+                    .count();
+                let bytes = encode_records_bytes(
+                    guard.format,
+                    guard.schema_version,
+                    &guard.records,
+                    ttl_count,
+                );
                 (path, bytes, guard.durability, guard.revision)
             };
 
@@ -361,8 +406,10 @@ impl KvStore {
             unpack_envelope(&root, &mut schema_version, &mut records);
         }
 
-        let now = now_epoch_ms();
-        records.retain(|_, rec| !rec.is_expired(now));
+        if records.values().any(|rec| rec.expires_at_ms.is_some()) {
+            let now = now_epoch_ms();
+            records.retain(|_, rec| !rec.is_expired(now));
+        }
 
         Ok(Self::from_inner(StoreInner {
             path: Some(path.to_path_buf()),
@@ -471,8 +518,13 @@ impl KvStore {
             .expect("staging kv lock poisoned")
             .records
             .clone();
-        let now = now_epoch_ms();
-        final_records.retain(|_, rec| !rec.is_expired(now));
+        if final_records
+            .values()
+            .any(|rec| rec.expires_at_ms.is_some())
+        {
+            let now = now_epoch_ms();
+            final_records.retain(|_, rec| !rec.is_expired(now));
+        }
 
         let _flush_guard = self
             .shared
@@ -498,12 +550,12 @@ impl KvStore {
         if !matches!(guard.format, StorageFormat::Memory)
             && let Some(path) = guard.path.clone()
         {
-            let envelope = pack_envelope(target_version, &final_records);
-            let bytes = match guard.format {
-                StorageFormat::Json => encode_json(&envelope).into_bytes(),
-                StorageFormat::Binary => encode_binary(&envelope),
-                StorageFormat::Memory => Vec::new(),
-            };
+            let ttl_count = final_records
+                .values()
+                .filter(|r| r.expires_at_ms.is_some())
+                .count();
+            let bytes =
+                encode_records_bytes(guard.format, target_version, &final_records, ttl_count);
             write_atomic(&path, &bytes, guard.durability)?;
         }
 
@@ -516,7 +568,6 @@ impl KvStore {
 
     /// Retrieves and decodes a typed value by key, returning `None` if absent, expired, or mismatched type.
     pub fn get<T: StorageCodec>(&self, key: &str) -> Option<T> {
-        let now = now_epoch_ms();
         let guard = self
             .shared
             .core
@@ -524,7 +575,9 @@ impl KvStore {
             .read()
             .expect("kv store lock poisoned");
         let rec = guard.records.get(key)?;
-        if rec.is_expired(now) {
+        if let Some(exp) = rec.expires_at_ms
+            && now_epoch_ms() >= exp.get()
+        {
             return None;
         }
         T::from_storage(&rec.value)
@@ -596,7 +649,6 @@ impl KvStore {
 
     /// Removes `key`, returning `true` only if a live (non-expired) entry was removed.
     pub fn remove(&self, key: &str) -> Result<bool, StorageError> {
-        let now = now_epoch_ms();
         let (was_live, should_flush) = {
             let mut guard = self
                 .shared
@@ -605,7 +657,10 @@ impl KvStore {
                 .write()
                 .expect("kv store lock poisoned");
             let removed = guard.records.remove(key);
-            let live = removed.as_ref().is_some_and(|rec| !rec.is_expired(now));
+            let live = removed.as_ref().is_some_and(|rec| {
+                rec.expires_at_ms
+                    .is_none_or(|exp| now_epoch_ms() < exp.get())
+            });
             if removed.is_some() {
                 guard.revision = guard.revision.wrapping_add(1);
             }
@@ -619,34 +674,44 @@ impl KvStore {
 
     /// Returns `true` if `key` exists and is not expired.
     pub fn contains(&self, key: &str) -> bool {
-        let now = now_epoch_ms();
         let guard = self
             .shared
             .core
             .inner
             .read()
             .expect("kv store lock poisoned");
-        guard
-            .records
-            .get(key)
-            .is_some_and(|rec| !rec.is_expired(now))
+        guard.records.get(key).is_some_and(|rec| {
+            rec.expires_at_ms
+                .is_none_or(|exp| now_epoch_ms() < exp.get())
+        })
     }
 
     /// Returns all non-expired keys matching `prefix` in sorted order.
     pub fn keys_with_prefix(&self, prefix: &str) -> Vec<String> {
-        let now = now_epoch_ms();
         let guard = self
             .shared
             .core
             .inner
             .read()
             .expect("kv store lock poisoned");
-        guard
-            .records
-            .iter()
-            .filter(|(k, rec)| k.starts_with(prefix) && !rec.is_expired(now))
-            .map(|(k, _)| k.clone())
-            .collect()
+        let mut now_opt = None;
+        let mut out = Vec::new();
+        for (k, rec) in guard.records.range::<str, _>((
+            std::ops::Bound::Included(prefix),
+            std::ops::Bound::Unbounded,
+        )) {
+            if !k.starts_with(prefix) {
+                break;
+            }
+            if let Some(exp) = rec.expires_at_ms {
+                let now = *now_opt.get_or_insert_with(now_epoch_ms);
+                if now >= exp.get() {
+                    continue;
+                }
+            }
+            out.push(k.clone());
+        }
+        out
     }
 
     /// Removes all entries in the store.
@@ -772,25 +837,28 @@ impl NamespaceView {
     }
 }
 
-fn pack_envelope(schema_version: u32, records: &BTreeMap<String, StoredRecord>) -> StorageValue {
-    let mut values_map = BTreeMap::new();
-    let mut ttl_map = BTreeMap::new();
-    for (k, rec) in records {
-        values_map.insert(k.clone(), rec.value.clone());
-        if let Some(exp) = rec.expires_at_ms {
-            ttl_map.insert(k.clone(), StorageValue::Int(exp.get() as i64));
+fn encode_records_bytes(
+    format: StorageFormat,
+    schema_version: u32,
+    records: &BTreeMap<String, StoredRecord>,
+    ttl_count: usize,
+) -> Vec<u8> {
+    let iter = records.iter().map(|(k, rec)| {
+        (
+            k.as_str(),
+            &rec.value,
+            rec.expires_at_ms.map(NonZeroU64::get),
+        )
+    });
+    match format {
+        StorageFormat::Json => {
+            encode_json_kv_envelope(schema_version, records.len(), ttl_count, iter).into_bytes()
         }
+        StorageFormat::Binary => {
+            encode_binary_kv_envelope(schema_version, records.len(), ttl_count, iter)
+        }
+        StorageFormat::Memory => Vec::new(),
     }
-    let mut root = BTreeMap::new();
-    root.insert(
-        String::from("_schema_version"),
-        StorageValue::Int(i64::from(schema_version)),
-    );
-    root.insert(String::from("data"), StorageValue::Map(values_map));
-    if !ttl_map.is_empty() {
-        root.insert(String::from("_expires_ms"), StorageValue::Map(ttl_map));
-    }
-    StorageValue::Map(root)
 }
 
 fn unpack_envelope(

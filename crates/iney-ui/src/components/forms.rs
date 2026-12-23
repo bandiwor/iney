@@ -9,7 +9,7 @@ use iney_core::{
 };
 use iney_math::{Color, Edges, Point, Rect, Transform2D};
 use iney_platform::{CursorShape, Key};
-use iney_reactive::{Signal, create_effect, create_signal};
+use iney_reactive::{Signal, create_effect, create_memo, create_signal};
 
 use crate::skin::SurfaceRole;
 use crate::theme::Theme;
@@ -28,11 +28,12 @@ pub fn field_input(
 ) -> View {
     let touched = create_signal(false);
     let committed = create_signal(false);
-    let validator = Rc::new(validator);
-    let validator_err = Rc::clone(&validator);
-    let validator_border = Rc::clone(&validator);
-    let validator_vis = Rc::clone(&validator);
-    let validator_invalid = Rc::clone(&validator);
+    let validation_error = create_memo(move || {
+        if !committed.get() {
+            return None;
+        }
+        value.with(|s| validator(s))
+    });
     let label_str = label.into();
 
     let mut wrapper = col().w_full().gap(5.0).child(
@@ -58,7 +59,7 @@ pub fn field_input(
         .font_size(14.0)
         .aria_label(label_str)
         .bind_text(move || value.get())
-        .bind_invalid(move || committed.get() && validator_invalid(&value.get()).is_some())
+        .bind_invalid(move || validation_error.with(Option::is_some))
         .bind_bg(move || theme.get().surface_elevated)
         .bind_text_color(move || theme.get().text)
         .bind_focus_ring(move || theme.get().focus_ring)
@@ -67,7 +68,7 @@ pub fn field_input(
                 let t = theme.get();
                 let is_committed = committed.get();
                 let is_touched = touched.get();
-                let has_err = validator_border(&value.get()).is_some();
+                let has_err = validation_error.with(Option::is_some);
                 if is_committed && has_err {
                     (1.5, t.danger)
                 } else if is_committed && is_touched && !has_err {
@@ -96,14 +97,13 @@ pub fn field_input(
         });
 
     let err_view = text_reactive(move || {
-        if !committed.get() {
-            return String::new();
-        }
-        validator_err(&value.get())
-            .map(|msg| format!("⚠ {msg}"))
-            .unwrap_or_default()
+        validation_error.with(|opt| {
+            opt.as_ref()
+                .map(|msg| format!("⚠ {msg}"))
+                .unwrap_or_default()
+        })
     })
-    .visible_when(move || committed.get() && validator_vis(&value.get()).is_some())
+    .visible_when(move || validation_error.with(Option::is_some))
     .font_size(12.0)
     .live(LivePoliteness::Polite)
     .bind_text_color(move || theme.get().danger);

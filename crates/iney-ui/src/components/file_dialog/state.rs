@@ -2,6 +2,7 @@
 //! single/multi selection (files, folders, mixed, save), sorting, search, and folder creation.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -253,14 +254,18 @@ impl FileDialogState {
 
     /// Re-filters and re-sorts already-scanned entries in memory without hitting the filesystem.
     pub fn recompute_filtered(&self) {
-        let cfg = self.config.get_untracked();
-        let mode = cfg.mode;
+        let mode = self.config.with_untracked(|c| c.mode);
         let filter = self.active_filter();
         let show_hidden = self.show_hidden.get_untracked();
         let query = self.search_query.get_untracked();
         let query_trimmed = query.trim();
         let query_is_glob = query_trimmed.contains('*') || query_trimmed.contains('?');
-        let query_lc = query_trimmed.to_lowercase();
+        let query_ascii = query_trimmed.is_ascii();
+        let query_lc = if query_ascii {
+            query_trimmed.to_ascii_lowercase()
+        } else {
+            query_trimmed.to_lowercase()
+        };
         let sort_key = self.sort_key.get_untracked();
         let sort_order = self.sort_order.get_untracked();
 
@@ -274,6 +279,8 @@ impl FileDialogState {
                     if !query_trimmed.is_empty() {
                         let matched = if query_is_glob {
                             glob_matches(query_trimmed, &entry.name, false)
+                        } else if query_ascii {
+                            contains_ascii_ci(&entry.name, query_lc.as_bytes())
                         } else {
                             entry.name.to_lowercase().contains(&query_lc)
                         };
@@ -572,19 +579,21 @@ impl FileDialogState {
 
     /// Selects every eligible item currently visible in the directory listing (multi-select modes only).
     pub fn select_all_visible(&self) {
-        let mode = self.config.get_untracked().mode;
+        let mode = self.config.with_untracked(|c| c.mode);
         if !mode.allows_multiple() {
             return;
         }
         self.filtered_entries.with_untracked(|entries| {
             self.selected.update(|sel| {
+                let mut existing: HashSet<PathBuf> = sel.iter().cloned().collect();
+                sel.reserve(entries.len());
                 for entry in entries {
                     let ok = if entry.is_dir {
                         mode.allows_folders()
                     } else {
                         mode.allows_files()
                     };
-                    if ok && !sel.contains(&entry.path) {
+                    if ok && existing.insert(entry.path.clone()) {
                         sel.push(entry.path.clone());
                     }
                 }
@@ -758,23 +767,46 @@ impl FileDialogState {
 
     /// Resolves the target save path when in `SaveFile` mode (auto-appending active extension if omitted).
     pub fn resolved_save_path(&self) -> Option<PathBuf> {
-        let raw = self.save_filename.get();
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        let mut path = self.current_dir.get().join(trimmed);
+        let mut path = self.save_filename.with(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(self.current_dir.with(|dir| dir.join(trimmed)))
+            }
+        })?;
         if path.extension().is_none() {
-            let filters = self.config.get().resolved_filters();
-            let idx = self
-                .active_filter_idx
-                .get()
-                .min(filters.len().saturating_sub(1));
-            if let Some(ext) = filters.get(idx).and_then(FileFilter::primary_extension) {
+            let idx = self.active_filter_idx.get();
+            let ext = self.config.with(|cfg| {
+                let filters = cfg.resolved_filters();
+                let clamped = idx.min(filters.len().saturating_sub(1));
+                filters
+                    .get(clamped)
+                    .and_then(FileFilter::primary_extension)
+                    .map(str::to_owned)
+            });
+            if let Some(ext) = ext {
                 path.set_extension(ext);
             }
         }
         Some(path)
+    }
+
+    /// Checks whether the resolved save path already exists as a file without running a blocking
+    /// filesystem `stat` syscall per keystroke whenever the target is in `current_dir`.
+    pub(super) fn save_target_exists(&self) -> bool {
+        let Some(target) = self.resolved_save_path() else {
+            return false;
+        };
+        let in_current_dir = self
+            .current_dir
+            .with(|dir| target.parent() == Some(dir.as_path()));
+        if in_current_dir {
+            self.raw_entries
+                .with(|entries| entries.iter().any(|e| !e.is_dir && e.path == target))
+        } else {
+            target.is_file()
+        }
     }
 
     /// Returns `true` if confirming right now produces a valid non-empty selection.
@@ -925,4 +957,32 @@ impl FileDialogState {
             out
         }
     }
+}
+
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle_lower_ascii: &[u8]) -> bool {
+    let hb = haystack.as_bytes();
+    let nlen = needle_lower_ascii.len();
+    if nlen == 0 {
+        return true;
+    }
+    if nlen > hb.len() {
+        return false;
+    }
+    let first = needle_lower_ascii[0];
+    let limit = hb.len() - nlen;
+    let mut i = 0;
+    while i <= limit {
+        if hb[i].to_ascii_lowercase() == first {
+            let mut j = 1;
+            while j < nlen && hb[i + j].to_ascii_lowercase() == needle_lower_ascii[j] {
+                j += 1;
+            }
+            if j == nlen {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
 }

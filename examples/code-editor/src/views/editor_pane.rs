@@ -16,6 +16,8 @@ pub fn build_center_stack(theme: Theme, ws: &Workspace, ctx: &AppContext) -> Vie
     let editor_slot = dynamic_view(
         move || active_sig.get(),
         move |active| {
+            let ws_cleanup = ws_editor.clone();
+            on_cleanup(move || ws_cleanup.drain_pending_buffer_disposals());
             let Some(buf) = active.and_then(|id| ws_editor.buffers.borrow().get(&id).cloned())
             else {
                 return include_ui!("../../ui/welcome.iney");

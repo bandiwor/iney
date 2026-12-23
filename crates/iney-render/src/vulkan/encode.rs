@@ -6,6 +6,27 @@ use iney_math::{Corners, Edges, OptF32, Rect, Transform2D};
 use super::{GpuInstance, VulkanRenderer};
 use crate::{DisplayList, QuadFill, RenderCmd};
 
+/// Returns `Corners::ZERO` when `vis` lies strictly inside the sharp central cross of `clip_rect`
+/// (away from all 4 rounded clip corners), allowing the shader to take the warp-uniform zero-`sqrt`
+/// clip fast path.
+#[inline]
+fn effective_clip_corners(vis: Rect, clip_rect: Rect, clip_corners: Corners) -> [f32; 4] {
+    let max_r = clip_corners.max_radius();
+    if max_r <= 0.01 {
+        return [0.0; 4];
+    }
+    let margin = max_r + 1.0;
+    let in_horiz_strip =
+        vis.left() >= clip_rect.left() + margin && vis.right() <= clip_rect.right() - margin;
+    let in_vert_strip =
+        vis.top() >= clip_rect.top() + margin && vis.bottom() <= clip_rect.bottom() - margin;
+    if in_horiz_strip || in_vert_strip {
+        [0.0; 4]
+    } else {
+        clip_corners.to_array()
+    }
+}
+
 impl VulkanRenderer {
     pub(super) fn encode_display_list(&mut self, list: &DisplayList) {
         self.staged_instances.clear();
@@ -13,6 +34,7 @@ impl VulkanRenderer {
         self.transform_stack.clear();
         self.opacity_stack.clear();
         self.batches.clear();
+        self.blur_group_rects.clear();
 
         let s = self.scale_factor;
         let full_clip = Rect::new(0.0, 0.0, self.width as f32, self.height as f32);
@@ -24,7 +46,10 @@ impl VulkanRenderer {
         let mut batch_start = 0_u32;
         let mut pending_blur = OptF32::NONE;
         // Consecutive non-overlapping backdrop blurs with the same radius share one Kawase pass.
-        let mut blur_group: Option<(f32, Vec<Rect>)> = None;
+        let mut blur_group_radius: Option<f32> = None;
+        // Cache last glyph luminance -> stem gamma across runs of identically colored glyphs.
+        let mut last_glyph_lum_bits = u32::MAX;
+        let mut last_glyph_gamma = 1.0_f32;
 
         for cmd in &list.commands {
             let (clip_rect, clip_corners) = *self.clip_stack.last().expect("clip");
@@ -66,7 +91,8 @@ impl VulkanRenderer {
                         continue;
                     }
                     let b = transform.transform_rect_bbox(bounds).scale(s);
-                    if b.is_empty() || !b.outset(Edges::all(1.0)).intersects(clip_rect) {
+                    let vis_rect = b.outset(Edges::all(1.0));
+                    if b.is_empty() || !vis_rect.intersects(clip_rect) {
                         continue;
                     }
                     let (border_color, border_width) = border
@@ -92,18 +118,26 @@ impl VulkanRenderer {
                             if let Some(g) = list.gradient(gid) {
                                 let gs = transform.transform_point(g.start);
                                 let ge = transform.transform_point(g.end);
+                                let sx = gs.x * s;
+                                let sy = gs.y * s;
+                                let dx = ge.x * s - sx;
+                                let dy = ge.y * s - sy;
+                                let inv_denom = 1.0 / (dx * dx + dy * dy).max(1e-5);
+                                let lab0 = g.color_start.to_oklab();
+                                let lab1 = g.color_end.to_oklab();
                                 (
                                     1.0,
-                                    g.color_start.to_linear_array(),
-                                    g.color_end.to_linear_array(),
-                                    [gs.x * s, gs.y * s, ge.x * s, ge.y * s],
+                                    [lab0.l, lab0.a, lab0.b, lab0.alpha],
+                                    [lab1.l, lab1.a, lab1.b, lab1.alpha],
+                                    [sx, sy, dx * inv_denom, dy * inv_denom],
                                 )
                             } else {
                                 continue;
                             }
                         }
                     };
-                    blur_group = None;
+                    blur_group_radius = None;
+                    let eff_clip = effective_clip_corners(vis_rect, clip_rect, clip_corners);
                     self.staged_instances.push(GpuInstance {
                         bounds: [b.x(), b.y(), b.width(), b.height()],
                         corners: c.to_array(),
@@ -113,7 +147,7 @@ impl VulkanRenderer {
                             clip_rect.width(),
                             clip_rect.height(),
                         ],
-                        clip_corners: clip_corners.to_array(),
+                        clip_corners: eff_clip,
                         color0,
                         color1,
                         uv_rect,
@@ -140,11 +174,14 @@ impl VulkanRenderer {
                     let blur_px = sh.blur_radius * s;
                     let spread_px = sh.spread * s;
                     let pad = blur_px * 2.5 + spread_px.abs() + 2.0;
-                    if !b.outset(Edges::all(pad)).intersects(clip_rect) {
+                    let vis_rect = b.outset(Edges::all(pad));
+                    if !vis_rect.intersects(clip_rect) {
                         continue;
                     }
-                    blur_group = None;
+                    blur_group_radius = None;
                     let c = sh.corners.scale(s).clamp_to_size(b.size);
+                    let inv_sigma_sqrt2 = 1.0 / (blur_px.max(0.5) * 0.5 * std::f32::consts::SQRT_2);
+                    let eff_clip = effective_clip_corners(vis_rect, clip_rect, clip_corners);
                     self.staged_instances.push(GpuInstance {
                         bounds: [b.x(), b.y(), b.width(), b.height()],
                         corners: c.to_array(),
@@ -154,10 +191,10 @@ impl VulkanRenderer {
                             clip_rect.width(),
                             clip_rect.height(),
                         ],
-                        clip_corners: clip_corners.to_array(),
+                        clip_corners: eff_clip,
                         color0: sh.color.to_linear_array(),
                         color1: [0.0; 4],
-                        uv_rect: [0.0; 4],
+                        uv_rect: [inv_sigma_sqrt2, 0.0, 0.0, 0.0],
                         params: [2.0, blur_px, opacity, spread_px],
                     });
                 }
@@ -194,7 +231,7 @@ impl VulkanRenderer {
                     if !vis_rect.intersects(clip_rect) {
                         continue;
                     }
-                    blur_group = None;
+                    blur_group_radius = None;
                     let c = if is_alpha_mask {
                         Corners::ZERO
                     } else {
@@ -204,16 +241,21 @@ impl VulkanRenderer {
                             .clamp_to_size(b.size)
                     };
                     let color0 = tint.to_linear_array();
-                    // Precompute perceptual stem contrast gamma once per glyph instance on CPU
-                    // (eliminates per-fragment luminance `dot` + `pow(lum, 1/2.2)` + `mix` on GPU).
+                    // Precompute perceptual stem contrast gamma with a 1-slot luminance cache
+                    // (eliminates thousands of redundant `powf` calls per frame across text runs).
                     let (kind, param_y) = if is_alpha_mask {
                         let lum = (color0[0] * 0.2126 + color0[1] * 0.7152 + color0[2] * 0.0722)
                             .clamp(0.0, 1.0);
-                        let srgb_lum = lum.powf(1.0 / 2.2);
-                        (3.0, 0.58 + (1.85 - 0.58) * srgb_lum)
+                        let lum_bits = lum.to_bits();
+                        if lum_bits != last_glyph_lum_bits {
+                            last_glyph_lum_bits = lum_bits;
+                            last_glyph_gamma = 0.58 + (1.85 - 0.58) * lum.powf(1.0 / 2.2);
+                        }
+                        (3.0, last_glyph_gamma)
                     } else {
                         (4.0, 0.0)
                     };
+                    let eff_clip = effective_clip_corners(vis_rect, clip_rect, clip_corners);
                     self.staged_instances.push(GpuInstance {
                         bounds: [bx, by, bw, bh],
                         corners: c.to_array(),
@@ -223,7 +265,7 @@ impl VulkanRenderer {
                             clip_rect.width(),
                             clip_rect.height(),
                         ],
-                        clip_corners: clip_corners.to_array(),
+                        clip_corners: eff_clip,
                         color0,
                         color1: [0.0; 4],
                         uv_rect: [uv.x(), uv.y(), uv.width(), uv.height()],
@@ -235,18 +277,19 @@ impl VulkanRenderer {
                         continue;
                     }
                     let b = transform.transform_rect_bbox(blur.bounds).scale(s);
-                    if b.is_empty() || !b.outset(Edges::all(1.0)).intersects(clip_rect) {
+                    let vis_rect = b.outset(Edges::all(1.0));
+                    if b.is_empty() || !vis_rect.intersects(clip_rect) {
                         continue;
                     }
                     let c = blur.corners.scale(s).clamp_to_size(b.size);
                     let radius = (blur.radius * s * 0.5).clamp(1.0, 16.0);
 
-                    let can_share_blur = blur_group.as_ref().is_some_and(|(r, rects)| {
-                        (*r - radius).abs() <= 0.25
-                            && rects.iter().all(|prev| prev.intersection(b).is_empty())
+                    let can_share_blur = blur_group_radius.is_some_and(|r| {
+                        (r - radius).abs() <= 0.25
+                            && self.blur_group_rects.iter().all(|prev| !prev.intersects(b))
                     });
-                    if let Some((_, rects)) = blur_group.as_mut().filter(|_| can_share_blur) {
-                        rects.push(b);
+                    if can_share_blur {
+                        self.blur_group_rects.push(b);
                     } else {
                         // Flush instances before the blur pass so the Kawase shader samples them.
                         let staged_len = u32::try_from(self.staged_instances.len())
@@ -261,11 +304,14 @@ impl VulkanRenderer {
                             batch_start = staged_len;
                         }
                         pending_blur = OptF32::some(radius);
-                        blur_group = Some((radius, vec![b]));
+                        blur_group_radius = Some(radius);
+                        self.blur_group_rects.clear();
+                        self.blur_group_rects.push(b);
                     }
 
                     let inv_w = 1.0 / (self.width as f32);
                     let inv_h = 1.0 / (self.height as f32);
+                    let eff_clip = effective_clip_corners(vis_rect, clip_rect, clip_corners);
                     self.staged_instances.push(GpuInstance {
                         bounds: [b.x(), b.y(), b.width(), b.height()],
                         corners: c.to_array(),
@@ -275,7 +321,7 @@ impl VulkanRenderer {
                             clip_rect.width(),
                             clip_rect.height(),
                         ],
-                        clip_corners: clip_corners.to_array(),
+                        clip_corners: eff_clip,
                         color0: blur.tint.to_linear_array(),
                         color1: [0.0; 4],
                         uv_rect: [

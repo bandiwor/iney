@@ -27,7 +27,7 @@ struct LocalTask {
     queued: Arc<AtomicBool>,
     cancelled: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
-    id: usize,
+    waker: Waker,
     generation: u64,
 }
 
@@ -93,7 +93,10 @@ impl LocalExecutorInner {
     }
 
     fn active_task_count(&self) -> usize {
-        self.tasks.borrow().iter().filter(|t| t.is_some()).count()
+        self.tasks
+            .borrow()
+            .len()
+            .saturating_sub(self.free_slots.borrow().len())
     }
 
     fn has_ready_tasks(&self) -> bool {
@@ -138,23 +141,26 @@ impl LocalExecutorInner {
             join_done.complete(res);
         };
 
+        let task_waker = Arc::new(TaskWaker {
+            task_id: id,
+            generation,
+            queued: Arc::clone(&queued),
+            ready_queue: Arc::clone(&self.ready),
+            reactor_waker: Arc::clone(&self.reactor_waker),
+        });
+        let cached_waker = Waker::from(Arc::clone(&task_waker));
+
         let task = Rc::new(LocalTask {
             future: RefCell::new(Some(Box::pin(wrapped))),
-            queued: Arc::clone(&queued),
+            queued,
             cancelled: Arc::clone(&cancelled),
             finished: Arc::clone(&finished),
-            id,
+            waker: cached_waker,
             generation,
         });
         self.tasks.borrow_mut()[id] = Some(task);
 
-        let waker_for_cancel = Arc::new(TaskWaker {
-            task_id: id,
-            generation,
-            queued,
-            ready_queue: Arc::clone(&self.ready),
-            reactor_waker: Arc::clone(&self.reactor_waker),
-        });
+        let waker_for_cancel = task_waker;
         let join_waker_cancel = Arc::clone(&join.waker);
         let cancel = CancelHandle {
             cancelled,
@@ -290,14 +296,7 @@ impl LocalExecutorInner {
                 continue;
             };
 
-            let waker = Waker::from(Arc::new(TaskWaker {
-                task_id: task.id,
-                generation: task.generation,
-                queued: Arc::clone(&task.queued),
-                ready_queue: Arc::clone(&self.ready),
-                reactor_waker: Arc::clone(&self.reactor_waker),
-            }));
-            let mut cx = Context::from_waker(&waker);
+            let mut cx = Context::from_waker(&task.waker);
             polled += 1;
 
             let poll_res = fut.as_mut().poll(&mut cx);
@@ -323,6 +322,9 @@ impl LocalExecutorInner {
     }
 
     fn fire_due_timers(&self) {
+        if self.timers.borrow().is_empty() {
+            return;
+        }
         let now = Instant::now();
         let mut due = Vec::new();
         {

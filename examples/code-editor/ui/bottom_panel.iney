@@ -45,11 +45,15 @@ col(full, bg = $surface)
     row(w = 100%, grow, p = 12px, gap = 16px, wrap, align = center, visible = @tab == BottomTab::Metrics)
         text(
             @{
-                let m = telemetry.get();
-                format!(
-                    "Backend: {}   |   FPS: {:.0}   |   Frame: {:.2} ms   |   Draw calls: {}   |   Instances: {}   |   Nodes: {}   |   RSS: {:.1} MiB",
-                    m.backend, m.fps, m.frame_ms, m.draw_calls, m.instances, m.live_nodes, m.rss_mb
-                )
+                if !bottom_open || tab != BottomTab::Metrics {
+                    String::new()
+                } else {
+                    let m = telemetry.get();
+                    format!(
+                        "Backend: {}   |   FPS: {:.0}   |   Frame: {:.2} ms   |   Draw calls: {}   |   Instances: {}   |   Nodes: {}   |   RSS: {:.1} MiB",
+                        m.backend, m.fps, m.frame_ms, m.draw_calls, m.instances, m.live_nodes, m.rss_mb
+                    )
+                }
             },
             size = 12.5px, mono, color = $text,
         )

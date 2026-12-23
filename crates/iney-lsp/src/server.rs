@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use crate::analyzer::{DocumentAnalysis, analyze_document};
 use crate::features;
@@ -17,10 +18,10 @@ use crate::workspace::{WorkspaceIndex, index_workspace, resolve_crate_root};
 #[derive(Debug)]
 pub struct IneyLspServer {
     workspace_root: PathBuf,
-    documents: HashMap<String, String>,
-    analyses: HashMap<String, DocumentAnalysis>,
+    documents: HashMap<String, Arc<String>>,
+    analyses: HashMap<String, Arc<DocumentAnalysis>>,
     /// Cached workspace index keyed by nearest crate root directory.
-    indexes: HashMap<PathBuf, WorkspaceIndex>,
+    indexes: HashMap<PathBuf, Arc<WorkspaceIndex>>,
     shutdown_requested: bool,
 }
 
@@ -66,8 +67,9 @@ impl IneyLspServer {
                             td.get("text").and_then(JsonValue::as_str),
                         )
                     {
-                        self.documents.insert(uri.to_owned(), text.to_owned());
-                        self.invalidate_index_for_uri(uri);
+                        self.documents
+                            .insert(uri.to_owned(), Arc::new(text.to_owned()));
+                        self.update_index_for_uri(uri);
                         self.reanalyze_and_publish(uri, writer)?;
                     }
                 }
@@ -80,7 +82,7 @@ impl IneyLspServer {
                         && let Some(changes) = p.get("contentChanges").and_then(JsonValue::as_array)
                     {
                         self.apply_content_changes(uri, changes);
-                        self.invalidate_index_for_uri(uri);
+                        self.update_index_for_uri(uri);
                         self.reanalyze_and_publish(uri, writer)?;
                     }
                 }
@@ -374,7 +376,11 @@ impl IneyLspServer {
                 continue;
             };
             if let Some(range) = change.get("range").and_then(parse_range) {
-                let doc = self.documents.entry(uri.to_owned()).or_default();
+                let doc = Arc::make_mut(
+                    self.documents
+                        .entry(uri.to_owned())
+                        .or_insert_with(|| Arc::new(String::new())),
+                );
                 let idx = LineIndex::new(doc);
                 let start = idx.position_to_offset(doc, range.start);
                 let end = idx.position_to_offset(doc, range.end);
@@ -382,7 +388,8 @@ impl IneyLspServer {
                     doc.replace_range(start..end, new_text);
                 }
             } else {
-                self.documents.insert(uri.to_owned(), new_text.to_owned());
+                self.documents
+                    .insert(uri.to_owned(), Arc::new(new_text.to_owned()));
             }
         }
     }
@@ -390,52 +397,77 @@ impl IneyLspServer {
     fn open_path_buffers(&self) -> HashMap<PathBuf, String> {
         self.documents
             .iter()
-            .filter_map(|(u, text)| uri_to_path(u).map(|p| (p, text.clone())))
+            .filter_map(|(u, text)| uri_to_path(u).map(|p| (p, (**text).clone())))
             .collect()
     }
 
-    fn invalidate_index_for_uri(&mut self, uri: &str) {
+    /// Incrementally refreshes an already-cached `.iney` file in `self.indexes` without re-walking
+    /// disk directories or re-parsing `locales/*.json` on every keystroke.
+    fn update_index_for_uri(&mut self, uri: &str) {
         let doc_path = uri_to_path(uri);
         let crate_root = resolve_crate_root(&self.workspace_root, doc_path.as_deref());
+        if let (Some(path), Some(src), Some(idx_arc)) = (
+            doc_path.as_deref(),
+            self.documents.get(uri),
+            self.indexes.get_mut(&crate_root),
+        ) && path.extension().is_some_and(|e| e == "iney")
+        {
+            Arc::make_mut(idx_arc).update_iney_file(path, src);
+            return;
+        }
         self.indexes.remove(&crate_root);
     }
 
-    fn workspace_for_uri(&mut self, uri: &str) -> &WorkspaceIndex {
+    fn workspace_for_uri(&mut self, uri: &str) -> Arc<WorkspaceIndex> {
         let doc_path = uri_to_path(uri);
         let crate_root = resolve_crate_root(&self.workspace_root, doc_path.as_deref());
-        if !self.indexes.contains_key(&crate_root) {
-            let open = self.open_path_buffers();
-            let idx = index_workspace(&self.workspace_root, doc_path.as_deref(), &open);
-            self.indexes.insert(crate_root.clone(), idx);
+        if let Some(existing) = self.indexes.get(&crate_root) {
+            return Arc::clone(existing);
         }
-        &self.indexes[&crate_root]
+        let open = self.open_path_buffers();
+        let idx = Arc::new(index_workspace(
+            &self.workspace_root,
+            doc_path.as_deref(),
+            &open,
+        ));
+        self.indexes.insert(crate_root, Arc::clone(&idx));
+        idx
     }
 
-    fn default_workspace(&mut self) -> &WorkspaceIndex {
+    fn default_workspace(&mut self) -> Arc<WorkspaceIndex> {
         let root = self.workspace_root.clone();
-        if !self.indexes.contains_key(&root) {
-            let open = self.open_path_buffers();
-            let idx = index_workspace(&root, None, &open);
-            self.indexes.insert(root.clone(), idx);
+        if let Some(existing) = self.indexes.get(&root) {
+            return Arc::clone(existing);
         }
-        &self.indexes[&root]
+        let open = self.open_path_buffers();
+        let idx = Arc::new(index_workspace(&root, None, &open));
+        self.indexes.insert(root, Arc::clone(&idx));
+        idx
     }
 
-    fn ensure_analyzed(&mut self, uri: &str) -> (String, DocumentAnalysis) {
-        let src = self.documents.get(uri).cloned().unwrap_or_default();
+    fn ensure_analyzed(&mut self, uri: &str) -> (Arc<String>, Arc<DocumentAnalysis>) {
+        let src = self
+            .documents
+            .get(uri)
+            .cloned()
+            .unwrap_or_else(|| Arc::new(String::new()));
         if let Some(a) = self.analyses.get(uri) {
-            return (src, a.clone());
+            return (src, Arc::clone(a));
         }
-        let ws = self.workspace_for_uri(uri).clone();
-        let analysis = analyze_document(&src, Some(&ws));
-        self.analyses.insert(uri.to_owned(), analysis.clone());
+        let ws = self.workspace_for_uri(uri);
+        let analysis = Arc::new(analyze_document(&src, Some(&ws)));
+        self.analyses.insert(uri.to_owned(), Arc::clone(&analysis));
         (src, analysis)
     }
 
     fn reanalyze_and_publish<W: Write>(&mut self, uri: &str, writer: &mut W) -> io::Result<()> {
-        let src = self.documents.get(uri).cloned().unwrap_or_default();
-        let ws = self.workspace_for_uri(uri).clone();
-        let analysis = analyze_document(&src, Some(&ws));
+        let src = self
+            .documents
+            .get(uri)
+            .cloned()
+            .unwrap_or_else(|| Arc::new(String::new()));
+        let ws = self.workspace_for_uri(uri);
+        let analysis = Arc::new(analyze_document(&src, Some(&ws)));
         let diags: Vec<JsonValue> = analysis
             .diagnostics
             .iter()

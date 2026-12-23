@@ -69,6 +69,31 @@ fn hpack_huffman_and_dynamic_table_match_rfc7541_vectors() {
     );
     let d2 = dec.decode(&b2).expect("decode 2");
     assert_eq!(d2, d1);
+
+    // Exhaustive roundtrip for all 256 byte values (both combined and individually) + RFC 7541 §5.2 errors.
+    let all_bytes: Vec<u8> = (0..=255_u8).collect();
+    assert_eq!(
+        hpack_huffman_decode(&hpack_huffman_encode(&all_bytes)).expect("decode all 256 bytes"),
+        all_bytes
+    );
+    for b in 0..=255_u8 {
+        assert_eq!(
+            hpack_huffman_decode(&hpack_huffman_encode(&[b])).expect("decode single byte"),
+            vec![b]
+        );
+    }
+    assert!(
+        hpack_huffman_decode(&[0xff]).is_err(),
+        "8-bit padding must fail"
+    );
+    assert!(
+        hpack_huffman_decode(&[0xff, 0xff, 0xff, 0xff]).is_err(),
+        "EOS symbol must fail"
+    );
+    assert!(
+        hpack_huffman_decode(&[0x00]).is_err(),
+        "non-1 trailing padding must fail"
+    );
 }
 
 #[test]

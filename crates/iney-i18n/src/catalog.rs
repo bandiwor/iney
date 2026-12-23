@@ -499,6 +499,14 @@ impl Catalog {
             return self.handle_missing(locale, key);
         };
 
+        if let Some(static_str) = tpl.as_static_str() {
+            return if self.pseudo_locale {
+                pseudo_localize(static_str)
+            } else {
+                static_str.to_owned()
+            };
+        }
+
         let term_lookup = |term_name: &str| self.resolve_term(locale, term_name);
         let ctx = FormatContext {
             locale: resolved_locale,
@@ -595,11 +603,25 @@ impl Catalog {
         locale: &LocaleId,
         key: &str,
     ) -> Option<(&LocaleId, &MessageTemplate)> {
-        // Fast path: direct hit on requested locale without allocating fallback Vec.
+        // Fast path 1: direct hit on requested locale without allocating fallback Vec.
         if let Some((stored_loc, bundle)) = self.bundles.get_key_value(locale)
             && let Some(tpl) = bundle.get(key)
         {
             return Some((stored_loc, tpl));
+        }
+        // Fast path 2: simple base language locale with no explicit fallbacks -> try default directly.
+        if locale.script().is_none()
+            && locale.region().is_none()
+            && !self.explicit_fallbacks.contains_key(locale)
+        {
+            if let Some((stored_loc, bundle)) = self.bundles.get_key_value(&self.default_locale)
+                && let Some(tpl) = bundle.get(key)
+            {
+                return Some((stored_loc, tpl));
+            }
+            if self.default_locale.script().is_none() && self.default_locale.region().is_none() {
+                return None;
+            }
         }
         for candidate in self.resolution_order(locale) {
             if let Some((stored_loc, bundle)) = self.bundles.get_key_value(&candidate)

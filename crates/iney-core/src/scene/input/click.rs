@@ -288,7 +288,7 @@ impl Scene {
             if let Some(n) = self.node_mut(fid)
                 && let NodeContent::TextInput(data) = &mut n.content
             {
-                let idx = if !data.editor.display_text().is_empty()
+                let idx = if !data.editor.is_display_empty()
                     && let Some(shaped) = data.cached.as_ref()
                 {
                     let inner_h = (frect.height() - n.style.padding.vertical_sum()).max(0.0);

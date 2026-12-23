@@ -583,6 +583,33 @@ impl CodeDocument {
         self.push_undo_entry(edits, before_cursors, after_cursors);
     }
 
+    /// Applies sorted, non-overlapping edits in a single `O(N)` forward pass when `edits.len() > 1`
+    /// (avoiding `O(M * N)` repeated `memmove`s in `replace_all` / multi-cursor `insert_all`).
+    fn apply_sorted_edits_forward(&mut self, edits: &[TextEdit]) {
+        if edits.is_empty() {
+            return;
+        }
+        if edits.len() == 1 {
+            let e = &edits[0];
+            self.text
+                .replace_range(e.start..(e.start + e.removed.len()), &e.inserted);
+            return;
+        }
+        let mut new_len = self.text.len() as isize;
+        for e in edits {
+            new_len += (e.inserted.len() as isize) - (e.removed.len() as isize);
+        }
+        let mut out = String::with_capacity(new_len.max(0) as usize);
+        let mut cursor = 0_usize;
+        for e in edits {
+            out.push_str(&self.text[cursor..e.start]);
+            out.push_str(&e.inserted);
+            cursor = e.start + e.removed.len();
+        }
+        out.push_str(&self.text[cursor..]);
+        self.text = out;
+    }
+
     /// Replaces all occurrences of `query` with `replacement` in one atomic undo entry.
     /// Returns the number of replaced occurrences.
     pub fn replace_all(&mut self, query: &str, replacement: &str, case_sensitive: bool) -> usize {
@@ -601,10 +628,7 @@ impl CodeDocument {
                 inserted: replacement.to_owned(),
             });
         }
-        for e in edits.iter().rev() {
-            self.text
-                .replace_range(e.start..(e.start + e.removed.len()), &e.inserted);
-        }
+        self.apply_sorted_edits_forward(&edits);
         let end_pos = matches[0].start + replacement.len();
         self.cursors.clear();
         self.cursors
@@ -643,11 +667,8 @@ impl CodeDocument {
             return;
         }
 
-        // Apply edits back-to-front so earlier byte offsets stay valid while mutating `self.text`.
-        for e in edits.iter().rev() {
-            self.text
-                .replace_range(e.start..(e.start + e.removed.len()), &e.inserted);
-        }
+        // Single-pass O(N) splice when multiple non-overlapping sorted edits are applied.
+        self.apply_sorted_edits_forward(&edits);
 
         // Update every cursor position cumulatively left-to-right.
         let mut cumulative: isize = 0;

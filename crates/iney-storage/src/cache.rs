@@ -2,8 +2,9 @@
 //!
 //! Ideal for caching avatars, video thumbnails, media chunks, and HTTP responses without blowing up disk space.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -29,6 +30,8 @@ struct CacheInner {
     total_bytes: u64,
     access_seq: u64,
     entries: HashMap<String, CacheMeta>,
+    /// Monotonic `last_access_seq -> hash_key` index enabling O(k log N) LRU eviction.
+    lru_order: BTreeMap<u64, String>,
 }
 
 /// Thread-safe, bounded-size LRU disk cache for binary blobs.
@@ -44,6 +47,7 @@ impl DiskCache {
         fs::create_dir_all(&dir)?;
 
         let mut entries = HashMap::new();
+        let mut lru_order = BTreeMap::new();
         let mut total_bytes = 0_u64;
         let mut access_seq = 0_u64;
         let now = now_epoch_ms();
@@ -78,8 +82,10 @@ impl DiskCache {
             }
             access_seq += 1;
             total_bytes = total_bytes.saturating_add(len);
+            let stem_owned = stem.to_owned();
+            lru_order.insert(access_seq, stem_owned.clone());
             entries.insert(
-                stem.to_owned(),
+                stem_owned,
                 CacheMeta {
                     file_name: name.to_owned(),
                     size_bytes: len,
@@ -96,6 +102,7 @@ impl DiskCache {
                 total_bytes,
                 access_seq,
                 entries,
+                lru_order,
             })),
         };
         cache.evict_to_budget()?;
@@ -106,24 +113,38 @@ impl DiskCache {
     /// Returns `Ok(None)` on cache miss or TTL expiration.
     pub fn get(&self, key: &str) -> Result<Option<Vec<u8>>, StorageError> {
         let hash_key = fnv1a_128_hex(key);
-        let now = now_epoch_ms();
+        let mut now_opt = None;
         let path_and_limit = {
             let mut guard = self.inner.lock().expect("disk cache lock poisoned");
-            if let Some(meta) = guard.entries.get(&hash_key).cloned() {
-                if meta.expires_at_ms != 0 && now >= meta.expires_at_ms {
-                    let path = guard.dir.join(&meta.file_name);
-                    if remove_file_if_exists(&path).is_ok() {
-                        guard.entries.remove(&hash_key);
-                        guard.total_bytes = guard.total_bytes.saturating_sub(meta.size_bytes);
+            let meta_info = guard.entries.get(&hash_key).map(|m| {
+                (
+                    m.expires_at_ms,
+                    m.last_access_seq,
+                    m.size_bytes,
+                    m.file_name.clone(),
+                )
+            });
+            if let Some((expires_at_ms, old_seq, size_bytes, file_name)) = meta_info {
+                if expires_at_ms != 0 {
+                    let now = *now_opt.get_or_insert_with(now_epoch_ms);
+                    if now >= expires_at_ms {
+                        let path = guard.dir.join(&file_name);
+                        if remove_file_if_exists(&path).is_ok() {
+                            guard.entries.remove(&hash_key);
+                            guard.lru_order.remove(&old_seq);
+                            guard.total_bytes = guard.total_bytes.saturating_sub(size_bytes);
+                        }
+                        return Ok(None);
                     }
-                    return Ok(None);
                 }
                 guard.access_seq += 1;
                 let seq = guard.access_seq;
                 if let Some(m) = guard.entries.get_mut(&hash_key) {
                     m.last_access_seq = seq;
                 }
-                Some((guard.dir.join(&meta.file_name), guard.max_bytes))
+                guard.lru_order.remove(&old_seq);
+                guard.lru_order.insert(seq, hash_key.clone());
+                Some((guard.dir.join(&file_name), guard.max_bytes))
             } else {
                 None
             }
@@ -132,9 +153,10 @@ impl DiskCache {
         let Some((path, max_bytes)) = path_and_limit else {
             return Ok(None);
         };
-        let Some(raw) = read_opt_bounded(&path, max_bytes)? else {
+        let Some(mut raw) = read_opt_bounded(&path, max_bytes)? else {
             let mut guard = self.inner.lock().expect("disk cache lock poisoned");
             if let Some(m) = guard.entries.remove(&hash_key) {
+                guard.lru_order.remove(&m.last_access_seq);
                 guard.total_bytes = guard.total_bytes.saturating_sub(m.size_bytes);
             }
             return Ok(None);
@@ -145,11 +167,17 @@ impl DiskCache {
         let exp = u64::from_le_bytes([
             raw[4], raw[5], raw[6], raw[7], raw[8], raw[9], raw[10], raw[11],
         ]);
-        if exp != 0 && now >= exp {
-            let _ = self.remove(key);
-            return Ok(None);
+        if exp != 0 {
+            let now = *now_opt.get_or_insert_with(now_epoch_ms);
+            if now >= exp {
+                let _ = self.remove(key);
+                return Ok(None);
+            }
         }
-        Ok(Some(raw[HEADER_LEN..].to_vec()))
+        let payload_len = raw.len() - HEADER_LEN;
+        raw.copy_within(HEADER_LEN.., 0);
+        raw.truncate(payload_len);
+        Ok(Some(raw))
     }
 
     /// Inserts or replaces a blob under `key` with optional `ttl`, evicting LRU entries if over budget.
@@ -178,11 +206,13 @@ impl DiskCache {
         {
             let mut guard = self.inner.lock().expect("disk cache lock poisoned");
             if let Some(old) = guard.entries.remove(&hash_key) {
+                guard.lru_order.remove(&old.last_access_seq);
                 guard.total_bytes = guard.total_bytes.saturating_sub(old.size_bytes);
             }
             guard.access_seq += 1;
             let seq = guard.access_seq;
             guard.total_bytes = guard.total_bytes.saturating_add(written_len);
+            guard.lru_order.insert(seq, hash_key.clone());
             guard.entries.insert(
                 hash_key,
                 CacheMeta {
@@ -210,6 +240,7 @@ impl DiskCache {
         let path = guard.dir.join(&meta.file_name);
         remove_file_if_exists(&path)?;
         if let Some(removed) = guard.entries.remove(&hash_key) {
+            guard.lru_order.remove(&removed.last_access_seq);
             guard.total_bytes = guard.total_bytes.saturating_sub(removed.size_bytes);
         }
         Ok(true)
@@ -224,29 +255,34 @@ impl DiskCache {
         if guard.total_bytes <= guard.max_bytes {
             return Ok(());
         }
-        let mut ordered: Vec<(String, u64, u64, String)> = guard
-            .entries
-            .iter()
-            .map(|(k, m)| {
-                (
-                    k.clone(),
-                    m.last_access_seq,
-                    m.size_bytes,
-                    m.file_name.clone(),
-                )
-            })
-            .collect();
-        ordered.sort_by_key(|(_, seq, _, _)| *seq);
-
         let dir = guard.dir.clone();
         let mut first_err: Option<std::io::Error> = None;
-        for (key, _, sz, fname) in ordered {
-            if guard.total_bytes <= guard.max_bytes {
+        let mut cursor_seq = 0_u64;
+
+        while guard.total_bytes > guard.max_bytes {
+            let Some((seq, key)) = guard
+                .lru_order
+                .range((Bound::Excluded(cursor_seq), Bound::Unbounded))
+                .next()
+                .map(|(&s, k)| (s, k.clone()))
+            else {
                 break;
-            }
+            };
+            cursor_seq = seq;
+
+            let Some((sz, fname)) = guard
+                .entries
+                .get(&key)
+                .map(|m| (m.size_bytes, m.file_name.clone()))
+            else {
+                guard.lru_order.remove(&seq);
+                continue;
+            };
+
             match remove_file_if_exists(&dir.join(&fname)) {
                 Ok(()) => {
                     guard.entries.remove(&key);
+                    guard.lru_order.remove(&seq);
                     guard.total_bytes = guard.total_bytes.saturating_sub(sz);
                 }
                 Err(err) => {
@@ -278,7 +314,9 @@ impl DiskCache {
         for (key, sz, fname) in snapshot {
             match remove_file_if_exists(&dir.join(&fname)) {
                 Ok(()) => {
-                    guard.entries.remove(&key);
+                    if let Some(removed) = guard.entries.remove(&key) {
+                        guard.lru_order.remove(&removed.last_access_seq);
+                    }
                     guard.total_bytes = guard.total_bytes.saturating_sub(sz);
                 }
                 Err(err) => {
@@ -344,10 +382,17 @@ fn read_expiry_header(path: &Path) -> Option<u64> {
 pub fn fnv1a_128_hex(input: &str) -> String {
     const OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
     const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut h = OFFSET;
     for &b in input.as_bytes() {
         h ^= u128::from(b);
         h = h.wrapping_mul(PRIME);
     }
-    format!("{h:032x}")
+    let bytes = h.to_be_bytes();
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        out.push(HEX[usize::from(b >> 4)] as char);
+        out.push(HEX[usize::from(b & 0x0F)] as char);
+    }
+    out
 }

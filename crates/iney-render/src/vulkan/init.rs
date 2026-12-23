@@ -182,9 +182,7 @@ impl VulkanRenderer {
             enum_phys(instance, &raw mut dev_count, phys_devs.as_mut_ptr())
         })?;
 
-        let mut chosen_phys = None;
-        let mut graphics_family = 0_u32;
-        let mut timestamp_valid_bits = 0_u32;
+        let mut chosen: Option<(VkPhysicalDevice, u32, u32, u8)> = None;
         for &phys in &phys_devs {
             let mut qcount = 0_u32;
             // SAFETY: querying queue family count.
@@ -197,13 +195,22 @@ impl VulkanRenderer {
                 .enumerate()
                 .find(|(_, q)| (q.queue_flags & VK_QUEUE_GRAPHICS_BIT) != 0)
             {
-                chosen_phys = Some(phys);
-                graphics_family = idx as u32;
-                timestamp_valid_bits = q.timestamp_valid_bits;
-                break;
+                let mut props = VkPhysicalDeviceProperties::default();
+                // SAFETY: querying physical device type to rank hardware GPUs ahead of software CPU.
+                unsafe { phys_props_fn(phys, &raw mut props) };
+                let rank = match props.device_type {
+                    VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU => 4,
+                    VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU => 3,
+                    VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU => 2,
+                    VK_PHYSICAL_DEVICE_TYPE_CPU => 1,
+                    _ => 0,
+                };
+                if chosen.is_none_or(|(_, _, _, best)| rank > best) {
+                    chosen = Some((phys, idx as u32, q.timestamp_valid_bits, rank));
+                }
             }
         }
-        let Some(phys) = chosen_phys else {
+        let Some((phys, graphics_family, timestamp_valid_bits, _)) = chosen else {
             // SAFETY: destroying instance on failure.
             unsafe { destroy_instance(instance, ptr::null()) };
             return Err(io::Error::new(
@@ -487,11 +494,12 @@ impl VulkanRenderer {
             )
         })?;
 
-        let target_format = if (export_dmabuf && dmabuf_export_supported) || swapchain_supported {
-            VK_FORMAT_B8G8R8A8_SRGB
-        } else {
-            VK_FORMAT_R8G8B8A8_SRGB
-        };
+        let target_format =
+            if on_demand || (export_dmabuf && dmabuf_export_supported) || swapchain_supported {
+                VK_FORMAT_B8G8R8A8_SRGB
+            } else {
+                VK_FORMAT_R8G8B8A8_SRGB
+            };
 
         let (sdf_pipeline_layout, sdf_pipeline) = create_graphics_pipeline(
             device,
@@ -709,8 +717,10 @@ impl VulkanRenderer {
             transform_stack: Vec::with_capacity(16),
             opacity_stack: Vec::with_capacity(16),
             batches: Vec::with_capacity(8),
+            blur_group_rects: Vec::with_capacity(8),
             staged_uploads_scratch: Vec::with_capacity(8),
             pending_uploads: Vec::new(),
+            pending_upload_data: Vec::new(),
             #[cfg(test)]
             fail_next_atlas_alloc: false,
         };

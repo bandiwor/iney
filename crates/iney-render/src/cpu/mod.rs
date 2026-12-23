@@ -109,6 +109,7 @@ struct CpuTexture {
     pixels: Vec<u8>,
 }
 
+/// Reusable 3-channel linear u32 row/column scratch and 8-slot glyph gamma LUT cache.
 #[derive(Debug)]
 struct CpuCanvas {
     width: u32,
@@ -116,25 +117,25 @@ struct CpuCanvas {
     scale_factor: f32,
     /// Single-buffer sRGB RGBA8 pixel output (`width * height * 4` bytes, `4 B/px`).
     rgba8: Vec<u8>,
-    /// Reusable sliding-window blur scratch buffers (linear u32 per channel).
-    blur_a: Vec<[u32; 4]>,
-    blur_b: Vec<[u32; 4]>,
+    /// Reusable sliding-window blur scratch buffers (linear u32 RGB per pixel).
+    blur_a: Vec<[u32; 3]>,
+    blur_b: Vec<[u32; 3]>,
+    /// Reusable row-major vertical blur column accumulator (eliminates column-major cache misses).
+    blur_col_sums: Vec<[u32; 3]>,
     /// Reusable 1D shadow edge alpha scratch (eliminates per-row `erf` on left/right edges).
     shadow_edge_l: Vec<u32>,
     shadow_edge_r: Vec<u32>,
-    /// Cached 256-entry glyph gamma curve so `powf()` runs once per unique text luminance, not per pixel.
-    cached_gamma_bits: u32,
-    glyph_gamma_lut: [u16; 256],
+    /// 8-slot LRU-ish cache of 256-entry glyph gamma LUTs keyed by `lum.to_bits()` (eliminates
+    /// 512B stack copies per glyph and 254-`powf` thrashing across multi-colored syntax tokens).
+    glyph_lut_keys: [u32; 8],
+    glyph_luts: Box<[[u16; 256]; 8]>,
+    glyph_lut_next: usize,
 }
 
 impl CpuCanvas {
     fn new(width: u32, height: u32, scale_factor: f32) -> Self {
         let w = width.max(1);
         let h = height.max(1);
-        let mut lut = [0_u16; 256];
-        for (i, slot) in lut.iter_mut().enumerate() {
-            *slot = ((i as u32) * 257) as u16;
-        }
         Self {
             width: w,
             height: h,
@@ -142,25 +143,36 @@ impl CpuCanvas {
             rgba8: vec![0_u8; (w as usize) * (h as usize) * 4],
             blur_a: Vec::new(),
             blur_b: Vec::new(),
+            blur_col_sums: Vec::new(),
             shadow_edge_l: Vec::new(),
             shadow_edge_r: Vec::new(),
-            cached_gamma_bits: 1.0_f32.to_bits(),
-            glyph_gamma_lut: lut,
+            glyph_lut_keys: [u32::MAX; 8],
+            glyph_luts: Box::new([[0_u16; 256]; 8]),
+            glyph_lut_next: 0,
         }
     }
 
-    fn glyph_lut(&mut self, gamma: f32) -> &[u16; 256] {
-        let bits = gamma.to_bits();
-        if self.cached_gamma_bits != bits {
-            self.cached_gamma_bits = bits;
-            self.glyph_gamma_lut[0] = 0;
-            for i in 1..255_usize {
-                let cov = ((i as f32) / 255.0).powf(gamma);
-                self.glyph_gamma_lut[i] = (cov.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
+    /// Returns the cache slot index for text luminance `lum`, computing `powf` only on cache miss.
+    fn glyph_lut_slot(&mut self, lum: f32) -> usize {
+        let bits = lum.to_bits();
+        for (i, &k) in self.glyph_lut_keys.iter().enumerate() {
+            if k == bits {
+                return i;
             }
-            self.glyph_gamma_lut[255] = 65535;
         }
-        &self.glyph_gamma_lut
+        let slot = self.glyph_lut_next & 7;
+        self.glyph_lut_next = self.glyph_lut_next.wrapping_add(1);
+        self.glyph_lut_keys[slot] = bits;
+        let srgb_lum = lum.powf(1.0 / 2.2);
+        let gamma = 0.58 + (1.85 - 0.58) * srgb_lum;
+        let lut = &mut self.glyph_luts[slot];
+        lut[0] = 0;
+        for (i, entry) in lut.iter_mut().enumerate().take(255).skip(1) {
+            let cov = ((i as f32) / 255.0).powf(gamma);
+            *entry = (cov.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
+        }
+        lut[255] = 65535;
+        slot
     }
 
     #[inline]
@@ -390,7 +402,7 @@ impl RenderBackend for CpuRenderer {
         tid
     }
 
-    fn upload_texture_subrect(
+    fn try_upload_texture_subrect(
         &mut self,
         id: TextureId,
         atlas_width: u32,
@@ -401,13 +413,13 @@ impl RenderBackend for CpuRenderer {
         height: u32,
         format: PixelFormat,
         atlas_pixels: &[u8],
-    ) {
+    ) -> io::Result<()> {
         if width == 0 || height == 0 {
-            return;
+            return Ok(());
         }
         let Some(existing) = self.textures.get_mut(&id) else {
             let _ = self.upload_texture(Some(id), atlas_width, atlas_height, format, atlas_pixels);
-            return;
+            return Ok(());
         };
         if existing.width != atlas_width
             || existing.height != atlas_height
@@ -416,17 +428,17 @@ impl RenderBackend for CpuRenderer {
             || y.saturating_add(height) > atlas_height
         {
             let _ = self.upload_texture(Some(id), atlas_width, atlas_height, format, atlas_pixels);
-            return;
+            return Ok(());
         }
         let bpp: usize = match format {
             PixelFormat::R8 | PixelFormat::Nv12 => 1,
             PixelFormat::Rgba8 => 4,
         };
         let Some(row_bytes) = (width as usize).checked_mul(bpp) else {
-            return;
+            return Ok(());
         };
         let Some(stride) = (atlas_width as usize).checked_mul(bpp) else {
-            return;
+            return Ok(());
         };
         for row in 0..(height as usize) {
             let off = ((y as usize) + row) * stride + (x as usize) * bpp;
@@ -437,6 +449,7 @@ impl RenderBackend for CpuRenderer {
                     .copy_from_slice(&atlas_pixels[off..off + row_bytes]);
             }
         }
+        Ok(())
     }
 
     fn render(&mut self, list: &DisplayList) -> io::Result<FrameStats> {
@@ -479,6 +492,7 @@ impl RenderBackend for CpuRenderer {
         self.opacity_stack.clear();
         self.opacity_stack.push(1.0_f32);
         let mut instances = 0_u32;
+        let mut last_tex: Option<(TextureId, &CpuTexture)> = None;
 
         for (cmd_idx, cmd) in list.commands.iter().enumerate() {
             let (clip_rect, clip_corners) = *self.clip_stack.last().expect("clip stack");
@@ -608,7 +622,17 @@ impl RenderBackend for CpuRenderer {
                     corners,
                     is_alpha_mask,
                 } => {
-                    if let Some(tex) = self.textures.get(&texture) {
+                    let tex = match last_tex {
+                        Some((tid, t)) if tid == texture => Some(t),
+                        _ => {
+                            let found = self.textures.get(&texture);
+                            if let Some(t) = found {
+                                last_tex = Some((texture, t));
+                            }
+                            found
+                        }
+                    };
+                    if let Some(tex) = tex {
                         let tq = TexturedQuad {
                             bounds,
                             uv,

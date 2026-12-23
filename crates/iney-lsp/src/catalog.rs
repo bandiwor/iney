@@ -4,6 +4,9 @@
 //! highlighting, and diagnostics: tags, properties, enum values, bare flags, short
 //! events, Sass `$theme` tokens, keywords/directives, and vector `Icon` variants.
 
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
 /// Tag category (pure `iney-core` vs themed `iney-ui`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TagCategory {
@@ -3675,41 +3678,64 @@ pub const ICONS: &[IconSpec] = &[
 // =========================================================================
 
 pub fn find_tag(name: &str) -> Option<&'static TagSpec> {
-    TAGS.iter().find(|t| t.name == name)
+    static MAP: OnceLock<HashMap<&'static str, &'static TagSpec>> = OnceLock::new();
+    MAP.get_or_init(|| TAGS.iter().map(|t| (t.name, t)).collect())
+        .get(name)
+        .copied()
 }
 
 pub fn find_theme_token(name: &str) -> Option<&'static ThemeTokenSpec> {
-    THEME_TOKENS.iter().find(|t| t.name == name)
+    static MAP: OnceLock<HashMap<&'static str, &'static ThemeTokenSpec>> = OnceLock::new();
+    MAP.get_or_init(|| THEME_TOKENS.iter().map(|t| (t.name, t)).collect())
+        .get(name)
+        .copied()
 }
 
 pub fn find_flag(name: &str) -> Option<&'static FlagSpec> {
-    BARE_FLAGS.iter().find(|f| f.name == name)
+    static MAP: OnceLock<HashMap<&'static str, &'static FlagSpec>> = OnceLock::new();
+    MAP.get_or_init(|| BARE_FLAGS.iter().map(|f| (f.name, f)).collect())
+        .get(name)
+        .copied()
 }
 
 pub fn find_icon(name: &str) -> Option<&'static IconSpec> {
-    ICONS.iter().find(|i| i.name == name)
+    static MAP: OnceLock<HashMap<&'static str, &'static IconSpec>> = OnceLock::new();
+    MAP.get_or_init(|| ICONS.iter().map(|i| (i.name, i)).collect())
+        .get(name)
+        .copied()
 }
 
 pub fn find_keyword(name: &str) -> Option<&'static KeywordSpec> {
-    KEYWORDS.iter().find(|k| k.name == name)
+    static MAP: OnceLock<HashMap<&'static str, &'static KeywordSpec>> = OnceLock::new();
+    MAP.get_or_init(|| KEYWORDS.iter().map(|k| (k.name, k)).collect())
+        .get(name)
+        .copied()
 }
 
 pub fn find_event(tag: Option<&str>, name: &str) -> Option<&'static EventSpec> {
+    static COMMON: OnceLock<HashMap<&'static str, &'static EventSpec>> = OnceLock::new();
     if let Some(t) = tag.and_then(find_tag)
         && let Some(ev) = t.extra_events.iter().find(|e| e.name == name)
     {
         return Some(ev);
     }
-    SHORT_EVENTS.iter().find(|e| e.name == name)
+    COMMON
+        .get_or_init(|| SHORT_EVENTS.iter().map(|e| (e.name, e)).collect())
+        .get(name)
+        .copied()
 }
 
 pub fn find_prop(tag: Option<&str>, name: &str) -> Option<&'static PropSpec> {
+    static COMMON: OnceLock<HashMap<&'static str, &'static PropSpec>> = OnceLock::new();
     if let Some(t) = tag.and_then(find_tag)
         && let Some(p) = t.specific_props.iter().find(|p| p.name == name)
     {
         return Some(p);
     }
-    COMMON_PROPS.iter().find(|p| p.name == name)
+    COMMON
+        .get_or_init(|| COMMON_PROPS.iter().map(|p| (p.name, p)).collect())
+        .get(name)
+        .copied()
 }
 
 /// Returns whether `flag` is valid as a bare positional flag on `tag`.
@@ -3728,27 +3754,51 @@ pub fn find_closest<'a>(
 ) -> Option<&'a str> {
     let mut best: Option<(&'a str, usize)> = None;
     let max_dist = if needle.len() <= 3 { 1 } else { 2 };
+    let needle_chars: Vec<char> = needle.chars().collect();
+    let mut prev = Vec::new();
+    let mut curr = Vec::new();
     for cand in candidates {
-        let d = edit_distance(needle, cand);
+        // Fast lower-bound prune by byte/char length difference before running DP.
+        let cand_len = if cand.is_ascii() {
+            cand.len()
+        } else {
+            cand.chars().count()
+        };
+        if needle_chars.len().abs_diff(cand_len) > max_dist {
+            continue;
+        }
+        let d = edit_distance_chars(&needle_chars, cand, &mut prev, &mut curr);
         if d <= max_dist && best.is_none_or(|(_, bd)| d < bd) {
             best = Some((cand, d));
+            if d == 0 {
+                break;
+            }
         }
     }
     best.map(|(c, _)| c)
 }
 
-fn edit_distance(a: &str, b: &str) -> usize {
-    let a: Vec<char> = a.chars().collect();
-    let b: Vec<char> = b.chars().collect();
-    let mut prev: Vec<usize> = (0..=b.len()).collect();
-    let mut curr = vec![0; b.len() + 1];
+fn edit_distance_chars(
+    a: &[char],
+    b_str: &str,
+    prev: &mut Vec<usize>,
+    curr: &mut Vec<usize>,
+) -> usize {
+    let b_len = if b_str.is_ascii() {
+        b_str.len()
+    } else {
+        b_str.chars().count()
+    };
+    prev.clear();
+    prev.extend(0..=b_len);
+    curr.resize(b_len + 1, 0);
     for (i, &ca) in a.iter().enumerate() {
         curr[0] = i + 1;
-        for (j, &cb) in b.iter().enumerate() {
+        for (j, cb) in b_str.chars().enumerate() {
             let cost = usize::from(ca != cb);
             curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
         }
-        std::mem::swap(&mut prev, &mut curr);
+        std::mem::swap(prev, curr);
     }
-    prev[b.len()]
+    prev[b_len]
 }

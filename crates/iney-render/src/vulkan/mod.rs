@@ -121,7 +121,8 @@ pub(super) struct PendingAtlasUpload {
     y: u32,
     width: u32,
     height: u32,
-    bytes: Vec<u8>,
+    data_offset: usize,
+    data_len: usize,
 }
 
 /// Direct Vulkan 1.3+ GPU renderer supporting both zero-copy Wayland DMA-BUF presentation and
@@ -197,8 +198,10 @@ pub struct VulkanRenderer {
     transform_stack: Vec<Transform2D>,
     opacity_stack: Vec<f32>,
     batches: Vec<(u32, u32, OptF32)>,
+    blur_group_rects: Vec<Rect>,
     staged_uploads_scratch: Vec<(bool, u64, u32, u32, u32, u32)>,
     pending_uploads: Vec<PendingAtlasUpload>,
+    pending_upload_data: Vec<u8>,
     #[cfg(test)]
     fail_next_atlas_alloc: bool,
 }

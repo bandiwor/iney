@@ -37,22 +37,60 @@ impl LinearResampler {
             return;
         }
 
-        while self.phase < in_frames as f64 {
-            let idx_f = self.phase.floor();
-            let frac = (self.phase - idx_f) as f32;
-            let idx = idx_f as isize;
-            for c in 0..ch {
-                let s0 = if idx <= 0 {
-                    self.prev_frame[c]
-                } else {
-                    input[((idx - 1) as usize) * ch + c]
-                };
-                let s1 = input[(idx.max(0) as usize).min(in_frames - 1) * ch + c];
+        let in_frames_f = in_frames as f64;
+        let est_frames = (((in_frames_f - self.phase).max(0.0) / self.ratio).ceil() as usize) + 1;
+        output.reserve(est_frames * ch);
+
+        // Peel the initial boundary (`self.phase < 1.0`) where `s0` reads from `prev_frame`.
+        let prev = &self.prev_frame[..ch];
+        let first_in = &input[..ch];
+        while self.phase < 1.0 && self.phase < in_frames_f {
+            let frac = self.phase as f32;
+            for (&s0, &s1) in prev.iter().zip(first_in.iter()) {
                 output.push(s0 + (s1 - s0) * frac);
             }
             self.phase += self.ratio;
         }
-        self.phase -= in_frames as f64;
+
+        // Main loop: `1.0 <= self.phase < in_frames_f`, so `idx - 1` and `idx` are always in bounds.
+        let ratio = self.ratio;
+        let mut phase = self.phase;
+        match ch {
+            1 => {
+                while phase < in_frames_f {
+                    let idx = phase as usize;
+                    let frac = (phase - idx as f64) as f32;
+                    let s0 = input[idx - 1];
+                    let s1 = input[idx];
+                    output.push(s0 + (s1 - s0) * frac);
+                    phase += ratio;
+                }
+            }
+            2 => {
+                while phase < in_frames_f {
+                    let idx = phase as usize;
+                    let frac = (phase - idx as f64) as f32;
+                    let base = (idx - 1) * 2;
+                    let seg = &input[base..base + 4];
+                    output.push(seg[0] + (seg[2] - seg[0]) * frac);
+                    output.push(seg[1] + (seg[3] - seg[1]) * frac);
+                    phase += ratio;
+                }
+            }
+            _ => {
+                while phase < in_frames_f {
+                    let idx = phase as usize;
+                    let frac = (phase - idx as f64) as f32;
+                    let f0 = &input[(idx - 1) * ch..idx * ch];
+                    let f1 = &input[idx * ch..(idx + 1) * ch];
+                    for (&s0, &s1) in f0.iter().zip(f1.iter()) {
+                        output.push(s0 + (s1 - s0) * frac);
+                    }
+                    phase += ratio;
+                }
+            }
+        }
+        self.phase = phase - in_frames_f;
         self.prev_frame
             .copy_from_slice(&input[(in_frames - 1) * ch..in_frames * ch]);
     }
@@ -78,13 +116,23 @@ impl AtomicLevelMeter {
         if samples.is_empty() {
             return;
         }
-        let mut sum_sq = 0.0_f32;
-        let mut peak = 0.0_f32;
-        for &s in samples {
-            let a = s.abs();
-            if a > peak {
-                peak = a;
+        let (chunks, tail) = samples.as_chunks::<8>();
+        let mut sq_acc = [0.0_f32; 8];
+        let mut pk_acc = [0.0_f32; 8];
+        for chunk in chunks {
+            for i in 0..8 {
+                let s = chunk[i];
+                sq_acc[i] += s * s;
+                pk_acc[i] = pk_acc[i].max(s.abs());
             }
+        }
+        let mut sum_sq = (sq_acc[0] + sq_acc[1])
+            + (sq_acc[2] + sq_acc[3])
+            + (sq_acc[4] + sq_acc[5])
+            + (sq_acc[6] + sq_acc[7]);
+        let mut peak = pk_acc.into_iter().fold(0.0_f32, f32::max);
+        for &s in tail {
+            peak = peak.max(s.abs());
             sum_sq += s * s;
         }
         let rms = (sum_sq / (samples.len() as f32)).sqrt().clamp(0.0, 1.0);

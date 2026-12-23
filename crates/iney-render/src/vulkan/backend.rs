@@ -10,7 +10,8 @@ use iney_math::Size;
 use crate::{DisplayList, FrameStats, PixelFormat, RenderBackend, TextureId};
 
 use super::resources::{
-    begin_dynamic_render, cmd_transition, create_gpu_image, destroy_gpu_buffer, destroy_gpu_image,
+    begin_dynamic_render, begin_dynamic_render_dont_care, cmd_transition, create_gpu_image,
+    destroy_gpu_buffer, destroy_gpu_image,
 };
 use super::sys::*;
 use super::{
@@ -75,10 +76,10 @@ fn cmd_blur_pass(
         fns,
         cmd,
         dst_img,
-        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        VK_IMAGE_LAYOUT_UNDEFINED,
         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
     );
-    begin_dynamic_render(fns, cmd, dst_view, blur_w, blur_h, None);
+    begin_dynamic_render_dont_care(fns, cmd, dst_view, blur_w, blur_h);
     // SAFETY: binding blur pipeline & drawing fullscreen triangle.
     unsafe {
         (fns.cmd_bind_pipeline)(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
@@ -227,16 +228,20 @@ impl RenderBackend for VulkanRenderer {
             self.sdf_desc_dirty = true;
         }
 
-        // Stage full atlas upload so it executes in the same single command-buffer submit as
-        // the upcoming frame render pass (avoiding separate per-atlas fence stalls).
+        // Stage full atlas upload into the shared byte arena so it executes in the same single
+        // command-buffer submit as the upcoming frame render pass (zero per-upload Vec allocation).
         self.pending_uploads.retain(|u| u.is_r8 != is_r8);
+        let data_offset = self.pending_upload_data.len();
+        self.pending_upload_data
+            .extend_from_slice(&pixels[..expected_bytes]);
         self.pending_uploads.push(PendingAtlasUpload {
             is_r8,
             x: 0,
             y: 0,
             width: w,
             height: h,
-            bytes: pixels[..expected_bytes].to_vec(),
+            data_offset,
+            data_len: expected_bytes,
         });
         Ok(tid)
     }
@@ -282,13 +287,16 @@ impl RenderBackend for VulkanRenderer {
         let atlas_stride = (atlas_width as usize)
             .checked_mul(bpp)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "atlas stride overflow"))?;
-        let mut packed = vec![0_u8; sub_total];
+        let data_offset = self.pending_upload_data.len();
+        self.pending_upload_data.reserve(sub_total);
         for row in 0..(height as usize) {
             let src_off = ((y as usize) + row) * atlas_stride + (x as usize) * bpp;
             if src_off.saturating_add(sub_row_bytes) <= atlas_pixels.len() {
-                let dst_off = row * sub_row_bytes;
-                packed[dst_off..dst_off + sub_row_bytes]
-                    .copy_from_slice(&atlas_pixels[src_off..src_off + sub_row_bytes]);
+                self.pending_upload_data
+                    .extend_from_slice(&atlas_pixels[src_off..src_off + sub_row_bytes]);
+            } else {
+                self.pending_upload_data
+                    .resize(self.pending_upload_data.len() + sub_row_bytes, 0);
             }
         }
         self.pending_uploads.push(PendingAtlasUpload {
@@ -297,7 +305,8 @@ impl RenderBackend for VulkanRenderer {
             y,
             width,
             height,
-            bytes: packed,
+            data_offset,
+            data_len: sub_total,
         });
         Ok(())
     }
@@ -377,7 +386,7 @@ impl VulkanRenderer {
                     u.width,
                     u.height,
                 ));
-                upload_bytes += u.bytes.len() as u64;
+                upload_bytes += u.data_len as u64;
             }
         }
         let required_staging = upload_bytes.max(readback_bytes);
@@ -390,13 +399,13 @@ impl VulkanRenderer {
                 .iter()
                 .zip(self.staged_uploads_scratch.iter())
             {
-                if !u.bytes.is_empty() {
+                if u.data_len > 0 {
                     // SAFETY: `staging_buf.mapped` is valid for at least `upload_bytes`.
                     unsafe {
                         ptr::copy_nonoverlapping(
-                            u.bytes.as_ptr(),
+                            self.pending_upload_data.as_ptr().add(u.data_offset),
                             self.staging_buf.mapped.add(offset as usize),
-                            u.bytes.len(),
+                            u.data_len,
                         );
                     }
                 }
@@ -535,7 +544,7 @@ impl VulkanRenderer {
                             fns,
                             cmd,
                             target_image,
-                            cur_layout,
+                            VK_IMAGE_LAYOUT_UNDEFINED,
                             VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                         );
                         cur_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -592,7 +601,11 @@ impl VulkanRenderer {
                     fns,
                     cmd,
                     target_image,
-                    cur_layout,
+                    if first_pass {
+                        VK_IMAGE_LAYOUT_UNDEFINED
+                    } else {
+                        cur_layout
+                    },
                     VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                 );
                 cur_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -703,13 +716,6 @@ impl VulkanRenderer {
                         &raw const copy,
                     );
                 }
-                cmd_transition(
-                    fns,
-                    cmd,
-                    target_image,
-                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                    VK_IMAGE_LAYOUT_GENERAL,
-                );
             } else {
                 // Transition final frame to GENERAL so Wayland DMA-BUF compositor can scan it out directly.
                 cmd_transition(fns, cmd, target_image, cur_layout, VK_IMAGE_LAYOUT_GENERAL);
@@ -730,8 +736,17 @@ impl VulkanRenderer {
 
         self.r8_atlas_img.layout = r8_layout;
         self.rgba_atlas_img.layout = rgba_layout;
+        if has_blur {
+            self.blur_ping.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            self.blur_pong.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        }
         self.pending_uploads.clear();
-        self.targets[self.active_target].layout = VK_IMAGE_LAYOUT_GENERAL;
+        self.pending_upload_data.clear();
+        self.targets[self.active_target].layout = if readback_to_staging {
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+        } else {
+            VK_IMAGE_LAYOUT_GENERAL
+        };
         if readback_to_staging {
             self.invalidate_staging()?;
         }

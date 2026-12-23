@@ -482,6 +482,7 @@ impl<T: Send + 'static, F: Future<Output = T> + Send + 'static> Future for Cance
         }
         if let Some(slot) = this.task_waker.upgrade()
             && let Ok(mut tw) = slot.lock()
+            && !tw.as_ref().is_some_and(|w| w.will_wake(cx.waker()))
         {
             *tw = Some(cx.waker().clone());
         }

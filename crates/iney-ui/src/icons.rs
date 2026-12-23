@@ -80,6 +80,9 @@ pub enum Icon {
 }
 
 impl Icon {
+    /// Total number of built-in [`Icon`] variants (for O(1) direct array indexing).
+    pub const COUNT: usize = 60;
+
     /// Canonical variant name (also accepted as an [`IconRegistry`] override key).
     #[must_use]
     pub const fn canonical_name(self) -> &'static str {
@@ -300,6 +303,9 @@ impl SvgIcon {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct IconRegistry {
     pub pack_name: Option<String>,
+    /// O(1) direct-indexed overrides for built-in [`Icon`] variants (lazy-allocated so an empty
+    /// registry incurs zero heap allocation).
+    builtins: Option<Box<[Option<SvgIcon>; Icon::COUNT]>>,
     by_name: HashMap<String, SvgIcon>,
     by_extension: HashMap<String, SvgIcon>,
     by_filename: HashMap<String, SvgIcon>,
@@ -312,17 +318,31 @@ impl IconRegistry {
     }
 
     fn normalize_key(key: &str) -> String {
-        key.trim()
-            .strip_prefix("ui.")
-            .unwrap_or(key.trim())
-            .to_ascii_lowercase()
-            .replace(['-', '_'], "")
+        let trimmed = key.trim();
+        let trimmed = trimmed.strip_prefix("ui.").unwrap_or(trimmed);
+        let mut out = String::with_capacity(trimmed.len());
+        for b in trimmed.bytes() {
+            if b != b'-' && b != b'_' {
+                out.push(b.to_ascii_lowercase() as char);
+            }
+        }
+        out
+    }
+
+    fn insert_builtin(&mut self, kind: Icon, icon: SvgIcon) {
+        let table = self
+            .builtins
+            .get_or_insert_with(|| Box::new(std::array::from_fn(|_| None)));
+        table[kind as usize] = Some(icon);
     }
 
     /// Registers a named icon (overrides any built-in [`Icon`] with matching canonical name).
     pub fn register_name(&mut self, name: impl AsRef<str>, icon: SvgIcon) {
-        self.by_name
-            .insert(Self::normalize_key(name.as_ref()), icon);
+        let norm = Self::normalize_key(name.as_ref());
+        if let Some(kind) = Icon::from_name(&norm) {
+            self.insert_builtin(kind, icon.clone());
+        }
+        self.by_name.insert(norm, icon);
     }
 
     /// Registers a file-extension icon (e.g. `"rs"`, `"py"`, `"iney"`).
@@ -350,28 +370,63 @@ impl IconRegistry {
         if other.pack_name.is_some() {
             self.pack_name = other.pack_name;
         }
+        if let Some(other_builtins) = other.builtins {
+            let table = self
+                .builtins
+                .get_or_insert_with(|| Box::new(std::array::from_fn(|_| None)));
+            for (dst, src) in table.iter_mut().zip(other_builtins) {
+                if src.is_some() {
+                    *dst = src;
+                }
+            }
+        }
         self.by_name.extend(other.by_name);
         self.by_extension.extend(other.by_extension);
         self.by_filename.extend(other.by_filename);
     }
 
-    /// Looks up a plugin override for built-in [`Icon`] `kind`.
+    /// Looks up a plugin override for built-in [`Icon`] `kind` in O(1) without allocating.
     #[must_use]
+    #[inline]
     pub fn resolve_icon(&self, kind: Icon) -> Option<&SvgIcon> {
-        self.by_name
-            .get(&Self::normalize_key(kind.canonical_name()))
+        self.builtins
+            .as_deref()
+            .and_then(|table| table[kind as usize].as_ref())
     }
 
     /// Looks up a custom named icon (e.g. `"plugin.git"`, `"Folder"`, `"ui.settings"`).
     #[must_use]
     pub fn resolve_name(&self, name: &str) -> Option<&SvgIcon> {
-        self.by_name.get(&Self::normalize_key(name))
+        if self.by_name.is_empty() {
+            return None;
+        }
+        let trimmed = name.trim();
+        let trimmed = trimmed.strip_prefix("ui.").unwrap_or(trimmed);
+        if trimmed
+            .bytes()
+            .all(|b| !b.is_ascii_uppercase() && b != b'-' && b != b'_')
+        {
+            return self.by_name.get(trimmed);
+        }
+        self.by_name.get(&Self::normalize_key(trimmed))
     }
 
     /// Looks up a file icon by exact filename first, then by file extension.
     #[must_use]
     pub fn resolve_file(&self, filename: &str) -> Option<&SvgIcon> {
-        let lower = filename.trim().to_ascii_lowercase();
+        if self.by_filename.is_empty() && self.by_extension.is_empty() {
+            return None;
+        }
+        let trimmed = filename.trim();
+        if trimmed.bytes().all(|b| !b.is_ascii_uppercase()) {
+            if let Some(svg) = self.by_filename.get(trimmed) {
+                return Some(svg);
+            }
+            return trimmed
+                .rsplit_once('.')
+                .and_then(|(_, ext)| self.by_extension.get(ext));
+        }
+        let lower = trimmed.to_ascii_lowercase();
         if let Some(svg) = self.by_filename.get(&lower) {
             return Some(svg);
         }
@@ -485,25 +540,24 @@ pub fn icon_by_name(
     size: f32,
     color: impl Fn() -> Color + 'static,
 ) -> View {
-    let name_str = name.into();
+    let raw_name = name.into();
+    let norm_name = IconRegistry::normalize_key(&raw_name);
+    let resolved_builtin = Icon::from_name(&norm_name).unwrap_or(fallback);
     let color_rc: Rc<dyn Fn() -> Color> = Rc::new(color);
     let draw_col = Rc::clone(&color_rc);
     let track_col = color_rc;
-    let draw_name = name_str.clone();
     let sz = size.max(8.0);
     canvas(move |ctx| {
         let col = draw_col();
         let reg = theme.icons_untracked();
-        if let Some(svg) = reg.resolve_name(&draw_name) {
+        if let Some(svg) = reg
+            .resolve_name(&norm_name)
+            .or_else(|| reg.resolve_icon(resolved_builtin))
+        {
             paint_svg_icon(ctx, svg, col);
             return;
         }
-        let kind = Icon::from_name(&draw_name).unwrap_or(fallback);
-        if let Some(svg) = reg.resolve_icon(kind) {
-            paint_svg_icon(ctx, svg, col);
-            return;
-        }
-        paint_icon(ctx, kind, col);
+        paint_icon(ctx, resolved_builtin, col);
     })
     .w(sz)
     .h(sz)
@@ -522,7 +576,7 @@ pub fn icon_for_file(
     size: f32,
     color: impl Fn() -> Color + 'static,
 ) -> View {
-    let fname = filename.into();
+    let fname = filename.into().trim().to_ascii_lowercase();
     let color_rc: Rc<dyn Fn() -> Color> = Rc::new(color);
     let draw_col = Rc::clone(&color_rc);
     let track_col = color_rc;
@@ -560,6 +614,7 @@ pub fn paint_svg_icon(ctx: &mut CanvasContext<'_>, svg: &SvgIcon, color: Color) 
 
     for layer in &svg.layers {
         let mut path = VectorPath::new();
+        path.commands.reserve(layer.commands.len());
         for &cmd in &layer.commands {
             match cmd {
                 SvgCmd::MoveTo(x, y) => {

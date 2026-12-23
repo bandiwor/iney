@@ -29,7 +29,7 @@ impl Drop for SignalLoanGuard {
                 store.notify_signal(self.id);
             }
             store.batch_depth = store.batch_depth.saturating_sub(1);
-            store.batch_depth == 0 && !std::thread::panicking()
+            store.batch_depth == 0 && store.has_dirty_effects() && !std::thread::panicking()
         });
         if should_flush {
             flush_dirty_effects();
@@ -136,15 +136,28 @@ impl<T: 'static> Signal<T> {
 
     /// Replaces the signal's value and schedules dependent memos/effects.
     pub fn set(self, value: T) {
-        let should_flush = STORE.with(|s| {
+        let (old_in_place, old_boxed, should_flush) = STORE.with(|s| {
             let mut store = s.borrow_mut();
             let Some(slot) = store.signal_slot_mut(self.id) else {
-                return false;
+                return (None, None, false);
             };
-            slot.value = Some(Box::new(value));
+            let (old_in_place, old_boxed) = if let Some(existing) = slot
+                .value
+                .as_deref_mut()
+                .and_then(<dyn Any>::downcast_mut::<T>)
+            {
+                (Some(std::mem::replace(existing, value)), None)
+            } else {
+                (None, slot.value.replace(Box::new(value)))
+            };
             store.notify_signal(self.id);
-            store.batch_depth == 0
+            let flush = store.batch_depth == 0 && store.has_dirty_effects();
+            (old_in_place, old_boxed, flush)
         });
+        // Drop the previous value strictly outside the `STORE` mutable borrow so any `Drop` impl
+        // can safely touch signals or scopes.
+        drop(old_in_place);
+        drop(old_boxed);
         if should_flush {
             flush_dirty_effects();
         }

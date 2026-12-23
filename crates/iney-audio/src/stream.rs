@@ -176,8 +176,15 @@ impl AudioStreamBuffer {
             return 0;
         };
         let count = dst.len().min(guard.samples.len());
-        for slot in &mut dst[..count] {
-            *slot = guard.samples.pop_front().unwrap_or(0.0);
+        if count > 0 {
+            let (front, back) = guard.samples.as_slices();
+            let first = count.min(front.len());
+            dst[..first].copy_from_slice(&front[..first]);
+            let second = count - first;
+            if second > 0 {
+                dst[first..count].copy_from_slice(&back[..second]);
+            }
+            guard.samples.drain(..count);
         }
         if count < dst.len() {
             guard.stats.underruns += 1;

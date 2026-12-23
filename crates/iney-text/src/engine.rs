@@ -2,6 +2,8 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher};
+use std::ops::Range;
 
 use iney_math::{Color, Corners, Point, Rect, Size};
 use iney_render::{
@@ -86,6 +88,74 @@ const _: () = {
     assert!(size_of::<Option<CachedGlyph>>() == 28);
 };
 
+/// Zero-dependency fast FxHash-style hasher for internal non-attacker-controlled `GlyphKey` lookups.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct FastHasher(u64);
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        let (chunks, remainder) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            let word = u64::from_ne_bytes(chunk);
+            h = (h.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        for &b in remainder {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.write_u64(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.write_u64(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.write_u64(u64::from(i));
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+pub(crate) struct FastBuildHasher;
+
+impl BuildHasher for FastBuildHasher {
+    type Hasher = FastHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastHasher(0)
+    }
+}
+
+/// Reusable scratch vectors for `paint_rich` & `for_each_span_rect` (zero per-frame heap allocs).
+#[derive(Default)]
+pub(crate) struct RichPaintScratch {
+    pub(crate) code_pill_indices: Vec<usize>,
+    pub(crate) bg_indices: Vec<usize>,
+    pub(crate) deco_indices: Vec<usize>,
+    pub(crate) unrevealed_spoilers: Vec<Range<usize>>,
+    pub(crate) hovered_link_ranges: Vec<Range<usize>>,
+    pub(crate) span_active: Vec<(usize, f32, f32)>,
+}
+
 /// Shared pure-Rust text engine owning font discovery, layout scratch space, swash scaler,
 /// and both R8 (grayscale glyph) and RGBA8 (color emoji) shelf atlases.
 pub struct TextEngine {
@@ -101,7 +171,8 @@ pub struct TextEngine {
     rgba_gen_offset: u64,
     /// Monotonic epoch bumped whenever either shelf atlas grows or clears (invalidating prior UVs).
     atlas_epoch: u64,
-    pub(crate) glyph_cache: HashMap<GlyphKey, Option<CachedGlyph>>,
+    pub(crate) glyph_cache: HashMap<GlyphKey, Option<CachedGlyph>, FastBuildHasher>,
+    pub(crate) rich_scratch: RichPaintScratch,
 }
 
 impl std::fmt::Debug for TextEngine {
@@ -132,7 +203,8 @@ impl TextEngine {
             rgba_uploaded_size: (0, 0),
             rgba_gen_offset: 0,
             atlas_epoch: 0,
-            glyph_cache: HashMap::with_capacity(512),
+            glyph_cache: HashMap::with_capacity_and_hasher(512, FastBuildHasher),
+            rich_scratch: RichPaintScratch::default(),
         }
     }
 
@@ -383,33 +455,54 @@ impl TextEngine {
                     layout = self.build_plain_layout("", style, scale, align);
                     layout.break_all_lines(None);
                 } else {
-                    let char_starts: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
-                    let mut lo = 0_usize;
-                    let mut hi = char_starts.len();
-                    let mut best = 0_usize;
-                    let mut candidate = String::with_capacity(text.len().min(128) + 4);
-                    while lo < hi {
-                        let mid = lo + (hi - lo) / 2;
-                        let cut = char_starts[mid];
+                    // Estimate exact cut point directly from the already-shaped layout clusters
+                    // (1 ellipsis measure + 1 final reshape instead of 8-12 HarfBuzz binary searches!).
+                    let mut ell_layout = self.build_plain_layout("…", style, scale, align);
+                    ell_layout.break_all_lines(None);
+                    let ell_w = ell_layout.width();
+                    let target_w = (limit - ell_w).max(0.0);
+
+                    let mut cut = 0_usize;
+                    if target_w > 0.0
+                        && let Some(line) = layout.lines().next()
+                    {
+                        let mut acc = 0.0_f32;
+                        for run in line.runs() {
+                            for cluster in run.visual_clusters() {
+                                let adv = cluster.advance();
+                                if acc + adv > target_w + 0.5 {
+                                    break;
+                                }
+                                acc += adv;
+                                cut = cut.max(cluster.text_range().end);
+                            }
+                            if acc > target_w + 0.5 {
+                                break;
+                            }
+                        }
+                    }
+                    cut = cut.min(text.len());
+                    while cut > 0 && !text.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+
+                    let mut candidate = String::with_capacity(cut + 4);
+                    loop {
                         candidate.clear();
                         candidate.push_str(text[..cut].trim_end_matches(' '));
                         candidate.push('…');
                         let mut trial = self.build_plain_layout(&candidate, style, scale, align);
                         trial.break_all_lines(None);
-                        if trial.width() <= limit + 0.5 {
-                            best = mid;
-                            lo = mid + 1;
-                        } else {
-                            hi = mid;
+                        if trial.width() <= limit + 0.5 || cut == 0 {
+                            layout = trial;
+                            break;
                         }
+                        // Rare kerning/ligature overshoot: step back one scalar value.
+                        cut = text[..cut]
+                            .char_indices()
+                            .next_back()
+                            .map_or(0, |(idx, _)| idx);
                     }
-                    candidate.clear();
-                    if let Some(&cut) = char_starts.get(best) {
-                        candidate.push_str(text[..cut].trim_end_matches(' '));
-                    }
-                    candidate.push('…');
-                    layout = self.build_plain_layout(&candidate, style, scale, align);
-                    layout.break_all_lines(None);
                 }
             }
         } else {

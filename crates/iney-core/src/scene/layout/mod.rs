@@ -34,14 +34,18 @@ impl Scene {
             };
             self.layout_dirty = false;
             let root_constraints = BoxConstraints::tight(self.viewport);
-            let mut overlays = Vec::new();
-            let size = self.layout_node(root, root_constraints, text_engine, &mut overlays);
+            let mut root_overlays = Vec::new();
+            let size = self.layout_node(root, root_constraints, text_engine, &mut root_overlays);
             self.position_node(root, Point::ZERO, size);
 
-            // Layout and position top-layer overlays (ModalDialog / Anchor-Positioned Popover) in viewport space.
-            for overlay_id in overlays {
-                self.layout_overlay(overlay_id, text_engine);
+            // Layout and position top-layer overlays (ModalDialog / Anchor-Positioned Popover)
+            // plus any nested overlays (e.g. context submenus) in exact paint order.
+            let mut displayed = std::mem::take(&mut self.displayed_overlays);
+            displayed.clear();
+            for overlay_id in root_overlays {
+                self.layout_overlay(overlay_id, text_engine, &mut displayed);
             }
+            self.displayed_overlays = displayed;
             if self.patches.is_empty() {
                 break;
             }
@@ -341,12 +345,21 @@ impl Scene {
             return Size::ZERO;
         };
 
-        let needs_reshape = data.cached.is_none()
-            || (data.cached_width - max_width).abs() > 0.5
-            || data
-                .cached
-                .as_ref()
-                .is_some_and(|c| (c.scale_factor - scale).abs() > 1e-3);
+        let needs_reshape = data.cached.as_ref().is_none_or(|c| {
+            if (c.scale_factor - scale).abs() > 1e-3 {
+                return true;
+            }
+            if (data.cached_width - max_width).abs() <= 0.5
+                || data.style.wrap == iney_text::TextWrap::NoWrap
+            {
+                return false;
+            }
+            !(data.style.align == iney_text::TextAlign::Start
+                && c.layout.len() <= 1
+                && c.logical_size.width + 0.5 <= max_width
+                && (data.style.wrap != iney_text::TextWrap::Ellipsis
+                    || c.logical_size.width + 0.5 <= data.cached_width))
+        });
         if needs_reshape {
             let mut effective = data.style.clone();
             effective.size *= text_scale;
@@ -380,12 +393,21 @@ impl Scene {
             return Size::ZERO;
         };
 
-        let needs_reshape = data.cached.is_none()
-            || (data.cached_width - max_width).abs() > 0.5
-            || data
-                .cached
-                .as_ref()
-                .is_some_and(|c| (c.scale_factor - scale).abs() > 1e-3);
+        let needs_reshape = data.cached.as_ref().is_none_or(|c| {
+            if (c.scale_factor - scale).abs() > 1e-3 {
+                return true;
+            }
+            if (data.cached_width - max_width).abs() <= 0.5
+                || data.style.wrap == iney_text::TextWrap::NoWrap
+            {
+                return false;
+            }
+            !(data.style.align == iney_text::TextAlign::Start
+                && c.layout.len() <= 1
+                && c.logical_size.width + 0.5 <= max_width
+                && (data.style.wrap != iney_text::TextWrap::Ellipsis
+                    || c.logical_size.width + 0.5 <= data.cached_width))
+        });
         if needs_reshape {
             let mut effective = data.style.clone();
             effective.size *= text_scale;
@@ -432,13 +454,13 @@ impl Scene {
                 .as_ref()
                 .is_some_and(|c| (c.scale_factor - scale).abs() > 1e-3);
         if needs_reshape {
-            let display = data.editor.display_text();
+            let display = data.editor.display_text_cow();
             let mut effective = data.style.clone();
             effective.size *= text_scale;
             let (content, color) = if display.is_empty() {
                 (data.placeholder.as_str(), data.placeholder_color)
             } else {
-                (display.as_str(), effective.color)
+                (display.as_ref(), effective.color)
             };
             effective.color = color;
             let opt_max = if max_width.is_finite() && data.editor.multiline {

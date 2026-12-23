@@ -1,9 +1,11 @@
 //! Pure-Rust sandboxed **Rhai** scripting host for user plugins (`0` C/C++ dependencies,
 //! pre-compiled AST, operation/depth/string limits, zero per-frame execution overhead).
 
+#[cfg(feature = "rhai-script")]
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 #[cfg(feature = "rhai-script")]
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, OnceLock};
 
 use crate::value::PluginValue;
 
@@ -48,15 +50,162 @@ pub struct ScriptContext {
     pub state: BTreeMap<String, PluginValue>,
 }
 
+#[cfg(feature = "rhai-script")]
+struct ActiveCall {
+    effects: ScriptEffects,
+    state: BTreeMap<String, PluginValue>,
+    settings: BTreeMap<String, PluginValue>,
+}
+
+#[cfg(feature = "rhai-script")]
+thread_local! {
+    static ACTIVE_CALL: RefCell<Option<ActiveCall>> = const { RefCell::new(None) };
+}
+
+#[cfg(feature = "rhai-script")]
+struct ActiveCallGuard {
+    prev: Option<ActiveCall>,
+}
+
+#[cfg(feature = "rhai-script")]
+impl ActiveCallGuard {
+    fn enter(ctx: &ScriptContext) -> Self {
+        let next = ActiveCall {
+            effects: ScriptEffects::default(),
+            state: ctx.state.clone(),
+            settings: ctx.settings.clone(),
+        };
+        let prev = ACTIVE_CALL.with(|cell| cell.borrow_mut().replace(next));
+        Self { prev }
+    }
+
+    fn finish(mut self) -> ScriptEffects {
+        let prev = self.prev.take();
+        let finished = ACTIVE_CALL.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), prev));
+        finished.map_or_else(ScriptEffects::default, |c| c.effects)
+    }
+}
+
+#[cfg(feature = "rhai-script")]
+impl Drop for ActiveCallGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        let _ = ACTIVE_CALL.try_with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
+    }
+}
+
+#[cfg(feature = "rhai-script")]
+fn shared_engine() -> &'static rhai::Engine {
+    static ENGINE: OnceLock<rhai::Engine> = OnceLock::new();
+    ENGINE.get_or_init(|| {
+        let mut engine = rhai::Engine::new();
+        // Sandbox limits: prevent infinite loops, stack overflows, or runaway allocations.
+        engine.set_max_operations(300_000);
+        engine.set_max_expr_depths(48, 32);
+        engine.set_max_call_levels(32);
+        engine.set_max_string_size(4 * 1024 * 1024);
+        engine.set_max_array_size(65_536);
+        engine.set_max_map_size(16_384);
+
+        // Host API registered ONCE process-wide; reads/writes the active thread-local call frame
+        // with zero Mutex contention and zero per-plugin Engine allocation.
+        engine.register_fn("state_set", |key: &str, val: rhai::Dynamic| {
+            let pv = PluginValue::from_rhai(val);
+            ACTIVE_CALL.with(|cell| {
+                if let Some(ref mut active) = *cell.borrow_mut() {
+                    active.state.insert(key.to_owned(), pv.clone());
+                    active.effects.state_updates.push((key.to_owned(), pv));
+                }
+            });
+        });
+        engine.register_fn("state_get", |key: &str| -> rhai::Dynamic {
+            ACTIVE_CALL.with(|cell| {
+                cell.borrow()
+                    .as_ref()
+                    .and_then(|a| a.state.get(key))
+                    .map_or(rhai::Dynamic::UNIT, PluginValue::to_rhai)
+            })
+        });
+        engine.register_fn("setting_get", |key: &str| -> rhai::Dynamic {
+            ACTIVE_CALL.with(|cell| {
+                cell.borrow()
+                    .as_ref()
+                    .and_then(|a| a.settings.get(key))
+                    .map_or(rhai::Dynamic::UNIT, PluginValue::to_rhai)
+            })
+        });
+        engine.register_fn("toast_info", |msg: &str| {
+            ACTIVE_CALL.with(|cell| {
+                if let Some(ref mut active) = *cell.borrow_mut() {
+                    active
+                        .effects
+                        .toasts
+                        .push(ScriptToast::Info(msg.to_owned()));
+                }
+            });
+        });
+        engine.register_fn("toast_warn", |msg: &str| {
+            ACTIVE_CALL.with(|cell| {
+                if let Some(ref mut active) = *cell.borrow_mut() {
+                    active
+                        .effects
+                        .toasts
+                        .push(ScriptToast::Warning(msg.to_owned()));
+                }
+            });
+        });
+        engine.register_fn("toast_error", |msg: &str| {
+            ACTIVE_CALL.with(|cell| {
+                if let Some(ref mut active) = *cell.borrow_mut() {
+                    active
+                        .effects
+                        .toasts
+                        .push(ScriptToast::Danger(msg.to_owned()));
+                }
+            });
+        });
+        engine.register_fn("log", |msg: &str| {
+            ACTIVE_CALL.with(|cell| {
+                if let Some(ref mut active) = *cell.borrow_mut() {
+                    active.effects.logs.push(msg.to_owned());
+                }
+            });
+        });
+        engine.register_fn("replace_editor_text", |text: &str| {
+            ACTIVE_CALL.with(|cell| {
+                if let Some(ref mut active) = *cell.borrow_mut() {
+                    active.effects.replace_editor_text = Some(text.to_owned());
+                }
+            });
+        });
+        engine.register_fn("insert_editor_text", |text: &str| {
+            ACTIVE_CALL.with(|cell| {
+                if let Some(ref mut active) = *cell.borrow_mut() {
+                    active.effects.insert_editor_text = Some(text.to_owned());
+                }
+            });
+        });
+        engine.register_fn("open_file", |path: &str, line: i64| {
+            ACTIVE_CALL.with(|cell| {
+                if let Some(ref mut active) = *cell.borrow_mut() {
+                    active.effects.open_path = Some((
+                        path.to_owned(),
+                        if line > 0 { Some(line as usize) } else { None },
+                    ));
+                }
+            });
+        });
+        engine
+    })
+}
+
 /// Pre-compiled, sandboxed Rhai script owned by a loaded plugin.
 #[cfg(feature = "rhai-script")]
 #[derive(Clone)]
 pub struct RhaiScript {
-    engine: Arc<rhai::Engine>,
     ast: Arc<rhai::AST>,
-    effects: Arc<Mutex<ScriptEffects>>,
-    state_cache: Arc<Mutex<BTreeMap<String, PluginValue>>>,
-    settings_cache: Arc<Mutex<BTreeMap<String, PluginValue>>>,
 }
 
 #[cfg(feature = "rhai-script")]
@@ -70,122 +219,10 @@ impl std::fmt::Debug for RhaiScript {
 impl RhaiScript {
     /// Compiles `source` into a sandboxed [`RhaiScript`] with strict CPU/depth/memory limits.
     pub fn compile(source: &str) -> Result<Self, String> {
-        let mut engine = rhai::Engine::new();
-        // Sandbox limits: prevent infinite loops, stack overflows, or runaway allocations.
-        engine.set_max_operations(300_000);
-        engine.set_max_expr_depths(48, 32);
-        engine.set_max_call_levels(32);
-        engine.set_max_string_size(4 * 1024 * 1024);
-        engine.set_max_array_size(65_536);
-        engine.set_max_map_size(16_384);
-
-        let effects = Arc::new(Mutex::new(ScriptEffects::default()));
-        let state_cache = Arc::new(Mutex::new(BTreeMap::<String, PluginValue>::new()));
-        let settings_cache = Arc::new(Mutex::new(BTreeMap::<String, PluginValue>::new()));
-
-        // Host API registered into Rhai scripts:
-        {
-            let eff = Arc::clone(&effects);
-            let st = Arc::clone(&state_cache);
-            engine.register_fn("state_set", move |key: &str, val: rhai::Dynamic| {
-                let pv = PluginValue::from_rhai(val);
-                if let Ok(mut map) = st.lock() {
-                    map.insert(key.to_owned(), pv.clone());
-                }
-                if let Ok(mut e) = eff.lock() {
-                    e.state_updates.push((key.to_owned(), pv));
-                }
-            });
-        }
-        {
-            let st = Arc::clone(&state_cache);
-            engine.register_fn("state_get", move |key: &str| -> rhai::Dynamic {
-                st.lock()
-                    .ok()
-                    .and_then(|m| m.get(key).cloned())
-                    .map_or(rhai::Dynamic::UNIT, |v| v.to_rhai())
-            });
-        }
-        {
-            let cfg = Arc::clone(&settings_cache);
-            engine.register_fn("setting_get", move |key: &str| -> rhai::Dynamic {
-                cfg.lock()
-                    .ok()
-                    .and_then(|m| m.get(key).cloned())
-                    .map_or(rhai::Dynamic::UNIT, |v| v.to_rhai())
-            });
-        }
-        {
-            let eff = Arc::clone(&effects);
-            engine.register_fn("toast_info", move |msg: &str| {
-                if let Ok(mut e) = eff.lock() {
-                    e.toasts.push(ScriptToast::Info(msg.to_owned()));
-                }
-            });
-        }
-        {
-            let eff = Arc::clone(&effects);
-            engine.register_fn("toast_warn", move |msg: &str| {
-                if let Ok(mut e) = eff.lock() {
-                    e.toasts.push(ScriptToast::Warning(msg.to_owned()));
-                }
-            });
-        }
-        {
-            let eff = Arc::clone(&effects);
-            engine.register_fn("toast_error", move |msg: &str| {
-                if let Ok(mut e) = eff.lock() {
-                    e.toasts.push(ScriptToast::Danger(msg.to_owned()));
-                }
-            });
-        }
-        {
-            let eff = Arc::clone(&effects);
-            engine.register_fn("log", move |msg: &str| {
-                if let Ok(mut e) = eff.lock() {
-                    e.logs.push(msg.to_owned());
-                }
-            });
-        }
-        {
-            let eff = Arc::clone(&effects);
-            engine.register_fn("replace_editor_text", move |text: &str| {
-                if let Ok(mut e) = eff.lock() {
-                    e.replace_editor_text = Some(text.to_owned());
-                }
-            });
-        }
-        {
-            let eff = Arc::clone(&effects);
-            engine.register_fn("insert_editor_text", move |text: &str| {
-                if let Ok(mut e) = eff.lock() {
-                    e.insert_editor_text = Some(text.to_owned());
-                }
-            });
-        }
-        {
-            let eff = Arc::clone(&effects);
-            engine.register_fn("open_file", move |path: &str, line: i64| {
-                if let Ok(mut e) = eff.lock() {
-                    e.open_path = Some((
-                        path.to_owned(),
-                        if line > 0 { Some(line as usize) } else { None },
-                    ));
-                }
-            });
-        }
-
-        let ast = engine
+        let ast = shared_engine()
             .compile(source)
             .map_err(|err| format!("Rhai compile error: {err}"))?;
-
-        Ok(Self {
-            engine: Arc::new(engine),
-            ast: Arc::new(ast),
-            effects,
-            state_cache,
-            settings_cache,
-        })
+        Ok(Self { ast: Arc::new(ast) })
     }
 
     /// Returns `true` if the compiled Rhai AST defines a function named `name`.
@@ -194,16 +231,7 @@ impl RhaiScript {
         self.ast.iter_functions().any(|f| f.name == name)
     }
 
-    fn prepare_call(&self, ctx: &ScriptContext) -> rhai::Map {
-        if let Ok(mut e) = self.effects.lock() {
-            *e = ScriptEffects::default();
-        }
-        if let Ok(mut st) = self.state_cache.lock() {
-            *st = ctx.state.clone();
-        }
-        if let Ok(mut cfg) = self.settings_cache.lock() {
-            *cfg = ctx.settings.clone();
-        }
+    fn build_ctx_map(ctx: &ScriptContext) -> rhai::Map {
         let mut map = rhai::Map::new();
         map.insert("plugin_id".into(), ctx.plugin_id.clone().into());
         if let Some(ref root) = ctx.workspace_root {
@@ -224,25 +252,18 @@ impl RhaiScript {
         map
     }
 
-    fn take_effects(&self) -> ScriptEffects {
-        self.effects
-            .lock()
-            .map(|mut e| std::mem::take(&mut *e))
-            .unwrap_or_default()
-    }
-
     /// Runs `on_load(ctx)` if defined by the script.
     pub fn call_on_load(&self, ctx: &ScriptContext) -> Result<ScriptEffects, String> {
         if !self.has_fn("on_load") {
             return Ok(ScriptEffects::default());
         }
-        let ctx_map = self.prepare_call(ctx);
+        let guard = ActiveCallGuard::enter(ctx);
+        let ctx_map = Self::build_ctx_map(ctx);
         let mut scope = rhai::Scope::new();
-        let _: rhai::Dynamic = self
-            .engine
+        let _: rhai::Dynamic = shared_engine()
             .call_fn(&mut scope, &self.ast, "on_load", (ctx_map,))
             .map_err(|e| format!("Rhai `on_load` error: {e}"))?;
-        Ok(self.take_effects())
+        Ok(guard.finish())
     }
 
     /// Runs `on_unload(ctx)` if defined by the script.
@@ -250,13 +271,13 @@ impl RhaiScript {
         if !self.has_fn("on_unload") {
             return Ok(ScriptEffects::default());
         }
-        let ctx_map = self.prepare_call(ctx);
+        let guard = ActiveCallGuard::enter(ctx);
+        let ctx_map = Self::build_ctx_map(ctx);
         let mut scope = rhai::Scope::new();
-        let _: rhai::Dynamic = self
-            .engine
+        let _: rhai::Dynamic = shared_engine()
             .call_fn(&mut scope, &self.ast, "on_unload", (ctx_map,))
             .map_err(|e| format!("Rhai `on_unload` error: {e}"))?;
-        Ok(self.take_effects())
+        Ok(guard.finish())
     }
 
     /// Runs `on_command(cmd_id, ctx)` (or a direct function named `cmd_id(ctx)`).
@@ -265,16 +286,20 @@ impl RhaiScript {
         handler: &str,
         ctx: &ScriptContext,
     ) -> Result<ScriptEffects, String> {
-        let ctx_map = self.prepare_call(ctx);
+        let has_direct = self.has_fn(handler);
+        let has_generic = !has_direct && self.has_fn("on_command");
+        if !has_direct && !has_generic {
+            return Ok(ScriptEffects::default());
+        }
+        let guard = ActiveCallGuard::enter(ctx);
+        let ctx_map = Self::build_ctx_map(ctx);
         let mut scope = rhai::Scope::new();
-        if self.has_fn(handler) {
-            let _: rhai::Dynamic = self
-                .engine
+        if has_direct {
+            let _: rhai::Dynamic = shared_engine()
                 .call_fn(&mut scope, &self.ast, handler, (ctx_map,))
                 .map_err(|e| format!("Rhai `{handler}` error: {e}"))?;
-        } else if self.has_fn("on_command") {
-            let _: rhai::Dynamic = self
-                .engine
+        } else {
+            let _: rhai::Dynamic = shared_engine()
                 .call_fn(
                     &mut scope,
                     &self.ast,
@@ -283,7 +308,7 @@ impl RhaiScript {
                 )
                 .map_err(|e| format!("Rhai `on_command({handler})` error: {e}"))?;
         }
-        Ok(self.take_effects())
+        Ok(guard.finish())
     }
 
     /// Runs `on_action(action, arg, ctx)` triggered by `@click = "action"` or `@click = "action(arg)"`
@@ -294,11 +319,16 @@ impl RhaiScript {
         arg: &str,
         ctx: &ScriptContext,
     ) -> Result<ScriptEffects, String> {
-        let ctx_map = self.prepare_call(ctx);
+        let has_generic = self.has_fn("on_action");
+        let has_direct = !has_generic && self.has_fn(action);
+        if !has_generic && !has_direct {
+            return Ok(ScriptEffects::default());
+        }
+        let guard = ActiveCallGuard::enter(ctx);
+        let ctx_map = Self::build_ctx_map(ctx);
         let mut scope = rhai::Scope::new();
-        if self.has_fn("on_action") {
-            let _: rhai::Dynamic = self
-                .engine
+        if has_generic {
+            let _: rhai::Dynamic = shared_engine()
                 .call_fn(
                     &mut scope,
                     &self.ast,
@@ -306,13 +336,12 @@ impl RhaiScript {
                     (action.to_owned(), arg.to_owned(), ctx_map),
                 )
                 .map_err(|e| format!("Rhai `on_action({action})` error: {e}"))?;
-        } else if self.has_fn(action) {
-            let _: rhai::Dynamic = self
-                .engine
+        } else {
+            let _: rhai::Dynamic = shared_engine()
                 .call_fn(&mut scope, &self.ast, action, (arg.to_owned(), ctx_map))
                 .map_err(|e| format!("Rhai `{action}` error: {e}"))?;
         }
-        Ok(self.take_effects())
+        Ok(guard.finish())
     }
 
     /// Runs `on_before_save(text, path, ctx) -> String` if defined, returning optional transformed text.
@@ -325,10 +354,10 @@ impl RhaiScript {
         if !self.has_fn("on_before_save") {
             return Ok((None, ScriptEffects::default()));
         }
-        let ctx_map = self.prepare_call(ctx);
+        let guard = ActiveCallGuard::enter(ctx);
+        let ctx_map = Self::build_ctx_map(ctx);
         let mut scope = rhai::Scope::new();
-        let ret: rhai::Dynamic = self
-            .engine
+        let ret: rhai::Dynamic = shared_engine()
             .call_fn(
                 &mut scope,
                 &self.ast,
@@ -336,7 +365,7 @@ impl RhaiScript {
                 (text.to_owned(), path.to_owned(), ctx_map),
             )
             .map_err(|e| format!("Rhai `on_before_save` error: {e}"))?;
-        let effects = self.take_effects();
+        let effects = guard.finish();
         let next_text = ret.into_immutable_string().ok().map(Into::into);
         Ok((next_text, effects))
     }
@@ -351,10 +380,10 @@ impl RhaiScript {
         if !self.has_fn("on_analyze") {
             return Ok(Vec::new());
         }
-        let ctx_map = self.prepare_call(ctx);
+        let guard = ActiveCallGuard::enter(ctx);
+        let ctx_map = Self::build_ctx_map(ctx);
         let mut scope = rhai::Scope::new();
-        let ret: rhai::Dynamic = self
-            .engine
+        let ret: rhai::Dynamic = shared_engine()
             .call_fn(
                 &mut scope,
                 &self.ast,
@@ -362,10 +391,11 @@ impl RhaiScript {
                 (text.to_owned(), lang.to_owned(), ctx_map),
             )
             .map_err(|e| format!("Rhai `on_analyze` error: {e}"))?;
+        let _ = guard.finish();
         let mut out = Vec::new();
         if let Some(arr) = ret.try_cast::<rhai::Array>() {
             for item in arr {
-                if let Some(m) = item.try_cast::<rhai::Map>() {
+                if let Some(mut m) = item.try_cast::<rhai::Map>() {
                     let line = m
                         .get("line")
                         .and_then(|v| v.as_int().ok())
@@ -377,12 +407,12 @@ impl RhaiScript {
                         .unwrap_or(0)
                         .max(0) as usize;
                     let is_error = m
-                        .get("severity")
-                        .and_then(|v| v.clone().into_immutable_string().ok())
+                        .remove("severity")
+                        .and_then(|v| v.into_immutable_string().ok())
                         .is_none_or(|s| s.eq_ignore_ascii_case("error"));
                     let message = m
-                        .get("message")
-                        .and_then(|v| v.clone().into_immutable_string().ok())
+                        .remove("message")
+                        .and_then(|v| v.into_immutable_string().ok())
                         .map_or_else(String::new, Into::into);
                     if !message.is_empty() {
                         out.push(ScriptDiagnostic {
@@ -407,10 +437,10 @@ impl RhaiScript {
         if !self.has_fn("on_lsp_init") {
             return Ok(None);
         }
-        let ctx_map = self.prepare_call(ctx);
+        let guard = ActiveCallGuard::enter(ctx);
+        let ctx_map = Self::build_ctx_map(ctx);
         let mut scope = rhai::Scope::new();
-        let ret: rhai::Dynamic = self
-            .engine
+        let ret: rhai::Dynamic = shared_engine()
             .call_fn(
                 &mut scope,
                 &self.ast,
@@ -418,6 +448,7 @@ impl RhaiScript {
                 (root_dir.to_owned(), ctx_map),
             )
             .map_err(|e| format!("Rhai `on_lsp_init` error: {e}"))?;
+        let _ = guard.finish();
         if ret.is_unit() {
             Ok(None)
         } else {

@@ -165,7 +165,7 @@ mod imp {
             let reader = thread::Builder::new()
                 .name(String::from("iney-pty-reader"))
                 .spawn(move || {
-                    let mut buf = [0_u8; 4096];
+                    let mut buf = vec![0_u8; 32_768];
                     let mut rev: u64 = 1;
                     let raw = reader_fd.as_raw_fd();
                     loop {

@@ -6,10 +6,12 @@
 //! plugin's `plugin.toml` and connected live without recompiling the IDE.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
@@ -51,7 +53,7 @@ pub struct LspCompletionItem {
 type PendingCallback = Box<dyn FnOnce(Result<JsonValue, String>) + Send + 'static>;
 
 struct SharedClientState {
-    stdin: Mutex<Option<ChildStdin>>,
+    writer_tx: Mutex<Option<mpsc::Sender<String>>>,
     pending: Mutex<HashMap<u64, PendingCallback>>,
     diagnostics: Mutex<HashMap<String, Vec<LspDiagnostic>>>,
     status: Mutex<LspStatus>,
@@ -69,19 +71,18 @@ impl SharedClientState {
 
     fn send_frame(&self, payload: &JsonValue) -> Result<(), String> {
         let json = payload.to_json_string();
-        let header = format!("Content-Length: {}\r\n\r\n", json.len());
-        let mut guard = self
-            .stdin
+        let mut frame = String::with_capacity(json.len() + 32);
+        let _ = write!(frame, "Content-Length: {}\r\n\r\n", json.len());
+        frame.push_str(&json);
+        let guard = self
+            .writer_tx
             .lock()
-            .map_err(|_| String::from("LSP stdin lock poisoned"))?;
-        let Some(stdin) = guard.as_mut() else {
+            .map_err(|_| String::from("LSP writer lock poisoned"))?;
+        let Some(tx) = guard.as_ref() else {
             return Err(String::from("LSP server process is not running"));
         };
-        stdin
-            .write_all(header.as_bytes())
-            .and_then(|()| stdin.write_all(json.as_bytes()))
-            .and_then(|()| stdin.flush())
-            .map_err(|e| format!("failed to write to LSP stdin: {e}"))
+        tx.send(frame)
+            .map_err(|_| String::from("LSP writer thread disconnected"))
     }
 }
 
@@ -91,6 +92,7 @@ pub struct LspClient {
     shared: Arc<SharedClientState>,
     child: Mutex<Option<Child>>,
     reader_thread: Mutex<Option<JoinHandle<()>>>,
+    writer_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl std::fmt::Debug for LspClient {
@@ -135,8 +137,14 @@ impl LspClient {
             .take()
             .ok_or_else(|| format!("LSP `{}` missing stdout pipe", spec.command))?;
 
+        let (writer_tx, writer_rx) = mpsc::channel::<String>();
+        let writer = thread::Builder::new()
+            .name(format!("iney-lsp-tx-{}", spec.id))
+            .spawn(move || writer_loop(stdin, &writer_rx))
+            .map_err(|e| format!("failed to spawn LSP writer thread: {e}"))?;
+
         let shared = Arc::new(SharedClientState {
-            stdin: Mutex::new(Some(stdin)),
+            writer_tx: Mutex::new(Some(writer_tx)),
             pending: Mutex::new(HashMap::new()),
             diagnostics: Mutex::new(HashMap::new()),
             status: Mutex::new(LspStatus::Starting),
@@ -156,6 +164,7 @@ impl LspClient {
             shared,
             child: Mutex::new(Some(child)),
             reader_thread: Mutex::new(Some(reader)),
+            writer_thread: Mutex::new(Some(writer)),
         });
 
         // Kick off LSP initialize handshake immediately.
@@ -461,8 +470,13 @@ impl LspClient {
         }
         let _ = self.request("shutdown", JsonValue::Null, |_| {});
         let _ = self.notify("exit", JsonValue::Null);
-        if let Ok(mut guard) = self.shared.stdin.lock() {
+        if let Ok(mut guard) = self.shared.writer_tx.lock() {
             let _ = guard.take();
+        }
+        if let Ok(mut guard) = self.writer_thread.lock()
+            && let Some(handle) = guard.take()
+        {
+            let _ = handle.join();
         }
         if let Ok(mut guard) = self.child.lock()
             && let Some(mut child) = guard.take()
@@ -488,9 +502,27 @@ impl Drop for LspClient {
     }
 }
 
+fn writer_loop(mut stdin: ChildStdin, rx: &mpsc::Receiver<String>) {
+    while let Ok(frame) = rx.recv() {
+        if stdin.write_all(frame.as_bytes()).is_err() {
+            break;
+        }
+        // Drain any back-to-back queued notifications before flushing once.
+        while let Ok(next_frame) = rx.try_recv() {
+            if stdin.write_all(next_frame.as_bytes()).is_err() {
+                return;
+            }
+        }
+        if stdin.flush().is_err() {
+            break;
+        }
+    }
+}
+
 fn reader_loop(stdout: std::process::ChildStdout, shared: &Arc<SharedClientState>) {
     let mut reader = BufReader::new(stdout);
     let mut header_line = String::new();
+    let mut body = Vec::new();
 
     while shared.alive.load(Ordering::Relaxed) {
         let mut content_length: Option<usize> = None;
@@ -527,16 +559,20 @@ fn reader_loop(stdout: std::process::ChildStdout, shared: &Arc<SharedClientState
         if len > 64 * 1024 * 1024 {
             continue;
         }
-        let mut body = vec![0_u8; len];
+        body.resize(len, 0);
         if reader.read_exact(&mut body).is_err() {
             break;
         }
         let Ok(text) = std::str::from_utf8(&body) else {
             continue;
         };
-        let Ok(msg) = parse_json(text) else {
+        let Ok(mut msg) = parse_json(text) else {
             continue;
         };
+        if body.capacity() > 262_144 {
+            body.clear();
+            body.shrink_to(65_536);
+        }
 
         // 1. Response to an outgoing client request (`id` without `method`)
         if msg.get("method").is_none()
@@ -556,7 +592,11 @@ fn reader_loop(stdout: std::process::ChildStdout, shared: &Arc<SharedClientState
                         .to_owned();
                     callback(Err(err_msg));
                 } else {
-                    let result = msg.get("result").cloned().unwrap_or(JsonValue::Null);
+                    let result = if let JsonValue::Object(ref mut obj) = msg {
+                        obj.remove("result").unwrap_or(JsonValue::Null)
+                    } else {
+                        JsonValue::Null
+                    };
                     callback(Ok(result));
                 }
             }

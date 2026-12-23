@@ -68,20 +68,23 @@ impl A11yTree {
     /// Computes a minimal incremental [`A11yDiff`] from `previous` to `self`.
     #[must_use]
     pub fn diff(&self, previous: &Self) -> A11yDiff {
-        let prev_map: HashMap<NodeId, &A11yNode> =
-            previous.nodes.iter().map(|n| (n.id, n)).collect();
-        let cur_map: HashMap<NodeId, &A11yNode> = self.nodes.iter().map(|n| (n.id, n)).collect();
+        let mut prev_map: HashMap<NodeId, &A11yNode> = HashMap::with_capacity(previous.nodes.len());
+        for node in &previous.nodes {
+            prev_map.insert(node.id, node);
+        }
 
         let mut added_or_updated = Vec::new();
         for node in &self.nodes {
-            if prev_map.get(&node.id).is_none_or(|old| *old != node) {
+            if prev_map.remove(&node.id).is_none_or(|old| old != node) {
                 added_or_updated.push(node.clone());
             }
         }
-        let mut removed = Vec::new();
-        for old in &previous.nodes {
-            if !cur_map.contains_key(&old.id) {
-                removed.push(old.id);
+        let mut removed = Vec::with_capacity(prev_map.len());
+        if !prev_map.is_empty() {
+            for old in &previous.nodes {
+                if prev_map.contains_key(&old.id) {
+                    removed.push(old.id);
+                }
             }
         }
         let focus_changed = (self.focus != previous.focus).then_some(self.focus);
@@ -113,10 +116,10 @@ impl Scene {
         let active_modal = self.active_modal();
         let focus = self.focused_node();
         let announcements = self.drain_announcements();
-        let mut nodes = Vec::new();
+        let mut nodes = Vec::with_capacity(self.live_node_count());
 
         if let Some(root) = self.root() {
-            collect_a11y_subtree(self, root, active_modal, false, focus, &mut nodes);
+            collect_a11y_subtree(self, root, active_modal, false, false, focus, &mut nodes);
         }
 
         A11yTree {
@@ -198,6 +201,7 @@ fn collect_a11y_subtree(
     id: NodeId,
     active_modal: Option<NodeId>,
     parent_inert: bool,
+    parent_inside_modal: bool,
     focused_node: Option<NodeId>,
     out: &mut Vec<A11yNode>,
 ) {
@@ -209,13 +213,9 @@ fn collect_a11y_subtree(
     }
 
     let is_modal_root = active_modal == Some(id);
-    let mut inert = parent_inert || node.semantics.inert();
-    if let Some(modal_id) = active_modal
-        && !is_modal_root
-        && !scene.is_node_inside_subtree(id, modal_id)
-    {
-        inert = true;
-    }
+    let inside_modal = parent_inside_modal || is_modal_root;
+    let explicit_inert = parent_inert || node.semantics.inert();
+    let inert = explicit_inert || (active_modal.is_some() && !inside_modal);
 
     let (derived_name, value) = match &node.content {
         NodeContent::Text(t) => (Some(t.text.clone()), None),
@@ -251,6 +251,8 @@ fn collect_a11y_subtree(
             .collect(),
     };
 
+    let out_idx = out.len();
+    let child_len = children.len();
     out.push(A11yNode {
         id,
         role: node.semantics.role,
@@ -258,7 +260,7 @@ fn collect_a11y_subtree(
         description,
         value,
         bounds: scene.node_rect(id),
-        children: children.clone(),
+        children,
         focusable: node.semantics.focusable() && !inert && !node.semantics.disabled(),
         focused: focused_node == Some(id),
         disabled: node.semantics.disabled(),
@@ -267,8 +269,17 @@ fn collect_a11y_subtree(
         live: node.semantics.live,
     });
 
-    for cid in children {
-        collect_a11y_subtree(scene, cid, active_modal, inert, focused_node, out);
+    for child_pos in 0..child_len {
+        let cid = out[out_idx].children[child_pos];
+        collect_a11y_subtree(
+            scene,
+            cid,
+            active_modal,
+            explicit_inert,
+            inside_modal,
+            focused_node,
+            out,
+        );
     }
 }
 

@@ -285,6 +285,8 @@ pub struct CodeDocument {
     version: u64,
     dirty_lines: DirtyLines,
     diagnostics: Vec<Diagnostic>,
+    /// Maximum byte length among `diagnostics` for O(log D + K) line overlap binary search.
+    max_diag_len: usize,
     /// Incremental per-line shaped text cache `(line_index -> (line_hash, width_q, ShapedText))`.
     line_cache: HashMap<usize, (u64, i32, ShapedText)>,
 }
@@ -324,6 +326,7 @@ impl CodeDocument {
             version: 1,
             dirty_lines: DirtyLines::range(0, line_count),
             diagnostics: Vec::new(),
+            max_diag_len: 0,
             line_cache: HashMap::new(),
         }
     }
@@ -482,7 +485,13 @@ impl CodeDocument {
     }
 
     /// Replaces the inline diagnostics layer (e.g. from `.iney` LSP or compiler output).
-    pub fn set_diagnostics(&mut self, diagnostics: Vec<Diagnostic>) {
+    pub fn set_diagnostics(&mut self, mut diagnostics: Vec<Diagnostic>) {
+        diagnostics.sort_unstable_by_key(|d| (d.range.start, d.range.end));
+        self.max_diag_len = diagnostics
+            .iter()
+            .map(|d| d.range.end.saturating_sub(d.range.start))
+            .max()
+            .unwrap_or(0);
         self.diagnostics = diagnostics;
     }
 
@@ -491,7 +500,7 @@ impl CodeDocument {
         &self.diagnostics
     }
 
-    /// Visits every diagnostic overlapping `line` without heap allocations (O(1) when empty).
+    /// Visits every diagnostic overlapping `line` in `O(log D + K)` without heap allocations.
     #[inline]
     pub fn for_each_diagnostic_on_line<'a>(
         &'a self,
@@ -504,7 +513,14 @@ impl CodeDocument {
         let Some(range) = self.line_range(line) else {
             return;
         };
-        for d in &self.diagnostics {
+        let min_start = range.start.saturating_sub(self.max_diag_len);
+        let first = self
+            .diagnostics
+            .partition_point(|d| d.range.start < min_start);
+        for d in &self.diagnostics[first..] {
+            if d.range.start > range.end {
+                break;
+            }
             let overlaps = if d.range.start == d.range.end {
                 d.range.start >= range.start && d.range.start <= range.end
             } else {
@@ -539,6 +555,8 @@ impl CodeDocument {
         scale_factor: f32,
         visible_lines: Range<usize>,
     ) -> usize {
+        const MAX_CACHED_LINES: usize = 512;
+        const KEEP_MARGIN: usize = 256;
         let width_q = max_width.map_or(-1, |w| (w * 4.0).round() as i32);
         let base_hash = style_cache_hash(style, scale_factor);
         let end = visible_lines.end.min(self.line_count());
@@ -558,9 +576,15 @@ impl CodeDocument {
                 shaped_count += 1;
             }
         }
-        // Evict stale entries well outside the document bounds.
+        // Keep `line_cache` bounded around the active viewport so scrolling through 100k-line
+        // files uses O(visible) memory and avoids scanning the HashMap on every scroll tick.
         let total = self.line_count();
-        self.line_cache.retain(|&idx, _| idx < total);
+        if self.line_cache.len() > MAX_CACHED_LINES {
+            let keep_start = start.saturating_sub(KEEP_MARGIN);
+            let keep_end = end.saturating_add(KEEP_MARGIN).min(total);
+            self.line_cache
+                .retain(|&idx, _| idx >= keep_start && idx < keep_end);
+        }
         shaped_count
     }
 
@@ -633,6 +657,7 @@ impl CodeDocument {
     /// after `self.text` was mutated by `edits` (`is_undo == false`: applied `removed -> inserted`;
     /// `is_undo == true`: applied `inserted -> removed`).
     pub(super) fn finish_edits(&mut self, edits: &[TextEdit], first_line: usize, is_undo: bool) {
+        let old_total = self.line_starts.len();
         let newlines_changed = edits.iter().any(|e| {
             e.removed.as_bytes().contains(&b'\n') || e.inserted.as_bytes().contains(&b'\n')
         });
@@ -659,7 +684,37 @@ impl CodeDocument {
         let start = first_line.min(total);
 
         let end = if newlines_changed {
-            self.line_cache.retain(|&idx, _| idx < start);
+            if edits.len() == 1 && !self.line_cache.is_empty() {
+                // Shift cached shaped lines strictly below the edited line span by `line_delta`
+                // instead of evicting the entire lower half of the viewport on every Enter/Backspace!
+                let line_delta = (total as isize) - (old_total as isize);
+                let removed_nl = if is_undo {
+                    edits[0]
+                        .inserted
+                        .bytes()
+                        .fold(0usize, |acc, b| acc + usize::from(b == b'\n'))
+                } else {
+                    edits[0]
+                        .removed
+                        .bytes()
+                        .fold(0usize, |acc, b| acc + usize::from(b == b'\n'))
+                };
+                let old_after = start.saturating_add(removed_nl).saturating_add(1);
+                let prev_cache = std::mem::take(&mut self.line_cache);
+                self.line_cache.reserve(prev_cache.len());
+                for (idx, val) in prev_cache {
+                    if idx < start {
+                        self.line_cache.insert(idx, val);
+                    } else if idx >= old_after {
+                        let shifted = (idx as isize) + line_delta;
+                        if shifted >= 0 && (shifted as usize) < total {
+                            self.line_cache.insert(shifted as usize, val);
+                        }
+                    }
+                }
+            } else {
+                self.line_cache.retain(|&idx, _| idx < start);
+            }
             total
         } else if edits.len() == 1 {
             self.line_cache.remove(&start);

@@ -8,7 +8,7 @@ use std::rc::Rc;
 use iney_core::{Align, Justify, Role, View, col, row, scroll_x, stack, text};
 use iney_math::{Color, Edges, Point};
 use iney_platform::CursorShape;
-use iney_reactive::Signal;
+use iney_reactive::{Signal, create_memo};
 use iney_text::TextWrap;
 
 use crate::icons::{Icon, icon_colored, icon_muted};
@@ -129,17 +129,15 @@ pub fn tab_bar_with_context(
                 items
                     .into_iter()
                     .map(|item| {
-                        let id_bg = item.id.clone();
-                        let id_hover = item.id.clone();
-                        let id_bar = item.id.clone();
-                        let id_bot = item.id.clone();
-                        let id_txt = item.id.clone();
-                        let id_ico = item.id.clone();
-                        let id_sel = item.id.clone();
-                        let id_mid = item.id.clone();
-                        let id_close = item.id.clone();
-                        let id_rc = item.id.clone();
-                        let id_pin = item.id.clone();
+                        let id: Rc<str> = Rc::from(item.id.as_str());
+                        let id_memo = Rc::clone(&id);
+                        let id_sel = Rc::clone(&id);
+                        let id_mid = Rc::clone(&id);
+                        let id_close = Rc::clone(&id);
+                        let id_rc = id;
+                        let is_active = create_memo(move || {
+                            active_id.with(|cur| cur.as_deref() == Some(id_memo.as_ref()))
+                        });
                         let select_cb = Rc::clone(&on_select);
                         let close_cb = Rc::clone(&on_close);
                         let close_mid_cb = Rc::clone(&on_close);
@@ -151,7 +149,7 @@ pub fn tab_bar_with_context(
                         if let Some(vico) = item.vector_icon {
                             inner = inner.child(icon_colored(vico, 13.5, move || {
                                 let t = theme.get();
-                                if active_id.get().as_deref() == Some(id_ico.as_str()) {
+                                if is_active.get() {
                                     t.accent
                                 } else {
                                     t.text_muted
@@ -174,7 +172,7 @@ pub fn tab_bar_with_context(
                                 .trim_text_box()
                                 .bind_text_color(move || {
                                     let t = theme.get();
-                                    if active_id.get().as_deref() == Some(id_txt.as_str()) {
+                                    if is_active.get() {
                                         t.text
                                     } else {
                                         t.text_muted
@@ -213,7 +211,7 @@ pub fn tab_bar_with_context(
                                 row().w(16.0).h(16.0).align_center().justify_center().child(
                                     icon_colored(Icon::Pin, 11.5, move || {
                                         let t = theme.get();
-                                        if active_id.get().as_deref() == Some(id_pin.as_str()) {
+                                        if is_active.get() {
                                             t.accent
                                         } else {
                                             t.text_muted
@@ -249,7 +247,7 @@ pub fn tab_bar_with_context(
                             .aria_label(item.title)
                             .bind_bg(move || {
                                 let t = theme.get();
-                                if active_id.get().as_deref() == Some(id_bg.as_str()) {
+                                if is_active.get() {
                                     t.bg
                                 } else {
                                     Color::TRANSPARENT
@@ -257,7 +255,7 @@ pub fn tab_bar_with_context(
                             })
                             .bind_hover_bg(move || {
                                 let t = theme.get();
-                                if active_id.get().as_deref() == Some(id_hover.as_str()) {
+                                if is_active.get() {
                                     t.bg
                                 } else {
                                     t.surface_hover
@@ -271,7 +269,7 @@ pub fn tab_bar_with_context(
                                     .align(Align::Stretch)
                                     .child(row().w_full().h(2.0).bind_bg(move || {
                                         let t = theme.get();
-                                        if active_id.get().as_deref() == Some(id_bar.as_str()) {
+                                        if is_active.get() {
                                             t.accent
                                         } else {
                                             Color::TRANSPARENT
@@ -280,7 +278,7 @@ pub fn tab_bar_with_context(
                                     .child(inner)
                                     .child(row().w_full().h(1.0).bind_bg(move || {
                                         let t = theme.get();
-                                        if active_id.get().as_deref() == Some(id_bot.as_str()) {
+                                        if is_active.get() {
                                             Color::TRANSPARENT
                                         } else {
                                             t.border_subtle
@@ -323,7 +321,7 @@ pub fn tab_bar_with_context(
                 .cursor(CursorShape::Pointer)
                 .role(Role::Button)
                 .aria_label("Detach active tab into a new window")
-                .visible_when(move || active_id.get().is_some())
+                .visible_when(move || active_id.with(Option::is_some))
                 .bind_hover_bg(move || theme.get().surface_hover)
                 .bind_active_bg(move || theme.get().surface_active)
                 .bind_focus_ring(move || theme.get().focus_ring)

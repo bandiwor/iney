@@ -203,7 +203,9 @@ impl ThemeTokens {
 #[derive(Debug, Clone, Copy)]
 pub struct Theme {
     tokens: Signal<ThemeTokens>,
+    effective: Signal<ThemeTokens>,
     skin: Signal<Option<Rc<UiSkin>>>,
+    surfaces: Signal<Rc<[Option<SurfaceRecipe>; SurfaceRole::COUNT]>>,
     icons: Signal<Rc<IconRegistry>>,
     widgets: Signal<Rc<WidgetRegistry>>,
 }
@@ -213,9 +215,32 @@ impl Theme {
     pub fn new(initial: ThemeTokens) -> Self {
         Self {
             tokens: create_signal(initial),
+            effective: create_signal(initial),
             skin: create_signal(None),
+            surfaces: create_signal(Rc::new([None; SurfaceRole::COUNT])),
             icons: create_signal(Rc::new(IconRegistry::new())),
             widgets: create_signal(Rc::new(WidgetRegistry::new())),
+        }
+    }
+
+    fn sync_derived(self) {
+        let base = self.tokens.get_untracked();
+        let (eff, surfs) = self.skin.with_untracked(|opt| {
+            let Some(skin) = opt.as_ref() else {
+                return (base, [None; SurfaceRole::COUNT]);
+            };
+            let eff = skin.tokens_for(base.scheme).apply(base);
+            let mut surfs = [None; SurfaceRole::COUNT];
+            for role in SurfaceRole::ALL {
+                surfs[role as usize] = skin.surface_for(base.scheme, role).copied();
+            }
+            (eff, surfs)
+        });
+        if self.effective.get_untracked() != eff {
+            self.effective.set(eff);
+        }
+        if self.surfaces.with_untracked(|cur| **cur != surfs) {
+            self.surfaces.set(Rc::new(surfs));
         }
     }
 
@@ -228,21 +253,13 @@ impl Theme {
     /// overrides atop the base OKLCH palette).
     #[inline]
     pub fn get(self) -> ThemeTokens {
-        let base = self.tokens.get();
-        self.skin.with(|opt| {
-            opt.as_ref()
-                .map_or(base, |skin| skin.tokens_for(base.scheme).apply(base))
-        })
+        self.effective.get()
     }
 
     /// Reads the effective `ThemeTokens` without tracking.
     #[inline]
     pub fn get_untracked(self) -> ThemeTokens {
-        let base = self.tokens.get_untracked();
-        self.skin.with_untracked(|opt| {
-            opt.as_ref()
-                .map_or(base, |skin| skin.tokens_for(base.scheme).apply(base))
-        })
+        self.effective.get_untracked()
     }
 
     /// Reads the raw base `ThemeTokens` ignoring skin overrides (untracked).
@@ -253,12 +270,18 @@ impl Theme {
 
     /// Replaces the active base theme tokens, triggering fine-grained updates on bound components.
     pub fn set(self, tokens: ThemeTokens) {
-        self.tokens.set(tokens);
+        iney_reactive::batch(|| {
+            self.tokens.set(tokens);
+            self.sync_derived();
+        });
     }
 
     /// Updates base theme tokens in place.
     pub fn update(self, f: impl FnOnce(&mut ThemeTokens)) {
-        self.tokens.update(f);
+        iney_reactive::batch(|| {
+            self.tokens.update(f);
+            self.sync_derived();
+        });
     }
 
     /// Returns the active plugin [`UiSkin`], if any (reactively tracked).
@@ -269,18 +292,17 @@ impl Theme {
 
     /// Installs or clears a live [`UiSkin`] (e.g. Liquid Glass) across all subscribed components.
     pub fn set_skin(self, skin: Option<UiSkin>) {
-        self.skin.set(skin.map(Rc::new));
+        iney_reactive::batch(|| {
+            self.skin.set(skin.map(Rc::new));
+            self.sync_derived();
+        });
     }
 
     /// Resolves the active [`SurfaceRecipe`] for `role` in the current color scheme (reactively tracked).
     #[must_use]
+    #[inline]
     pub fn surface_recipe(self, role: SurfaceRole) -> Option<SurfaceRecipe> {
-        let scheme = self.tokens.get().scheme;
-        self.skin.with(|opt| {
-            opt.as_ref()
-                .and_then(|s| s.surface_for(scheme, role))
-                .cloned()
-        })
+        self.surfaces.with(|arr| arr[role as usize])
     }
 
     /// Underlying reactive icon registry signal (for canvas invalidation hooks).

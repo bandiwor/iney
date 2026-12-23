@@ -608,11 +608,13 @@ impl TextEngine {
         // with zero pills, backgrounds, underlines, links, or spoilers -> zero heap allocations!
         let has_any_deco = rich.spans.iter().any(RichSpan::has_decorations);
 
-        let mut code_pill_indices: Vec<usize> = Vec::new();
-        let mut bg_indices: Vec<usize> = Vec::new();
-        let mut deco_indices: Vec<usize> = Vec::new();
-        let mut unrevealed_spoilers: Vec<Range<usize>> = Vec::new();
-        let mut hovered_link_ranges: Vec<Range<usize>> = Vec::new();
+        // Reuse `TextEngine::rich_scratch` buffers across calls (zero per-frame heap allocations).
+        let mut scratch = std::mem::take(&mut self.rich_scratch);
+        scratch.code_pill_indices.clear();
+        scratch.bg_indices.clear();
+        scratch.deco_indices.clear();
+        scratch.unrevealed_spoilers.clear();
+        scratch.hovered_link_ranges.clear();
 
         if has_any_deco {
             for (idx, span) in rich.spans.iter().enumerate() {
@@ -620,42 +622,43 @@ impl TextEngine {
                     continue;
                 }
                 if span.code_pill() {
-                    code_pill_indices.push(idx);
+                    scratch.code_pill_indices.push(idx);
                 }
                 if span.bg_color().is_some() {
-                    bg_indices.push(idx);
+                    scratch.bg_indices.push(idx);
                 }
                 let is_unrevealed_spoiler = span
                     .spoiler_id()
                     .is_some_and(|id| !revealed_spoilers.contains(&id));
                 if is_unrevealed_spoiler {
-                    unrevealed_spoilers.push(span.range.clone());
-                    deco_indices.push(idx);
+                    scratch.unrevealed_spoilers.push(span.range.clone());
+                    scratch.deco_indices.push(idx);
                 } else {
                     if span.underline()
                         || span.underline_color().is_some()
                         || span.link().is_some()
                         || span.strikethrough()
                     {
-                        deco_indices.push(idx);
+                        scratch.deco_indices.push(idx);
                     }
                     if let Some(hl) = hovered_link
                         && span.link() == Some(hl)
                     {
-                        hovered_link_ranges.push(span.range.clone());
+                        scratch.hovered_link_ranges.push(span.range.clone());
                     }
                 }
             }
         }
 
         // 1. Inline-code background pills & per-span highlight backgrounds (drawn beneath selection & glyphs).
-        if !code_pill_indices.is_empty() {
-            sort_span_indices_if_needed(&mut code_pill_indices, &rich.spans);
+        if !scratch.code_pill_indices.is_empty() {
+            sort_span_indices_if_needed(&mut scratch.code_pill_indices, &rich.spans);
             for_each_span_rect(
                 shaped,
                 rich,
-                &code_pill_indices,
+                &scratch.code_pill_indices,
                 fallback_line_h,
+                &mut scratch.span_active,
                 |_span_idx, r| {
                     display_list.push_solid_quad(
                         Rect::new(
@@ -672,19 +675,26 @@ impl TextEngine {
                 },
             );
         }
-        if !bg_indices.is_empty() {
-            sort_span_indices_if_needed(&mut bg_indices, &rich.spans);
-            for_each_span_rect(shaped, rich, &bg_indices, fallback_line_h, |span_idx, r| {
-                if let Some(bg) = rich.spans[span_idx].bg_color() {
-                    display_list.push_solid_quad(
-                        Rect::new(origin.x + r.x(), origin.y + r.y(), r.width(), r.height()),
-                        Corners::all(2.5),
-                        bg,
-                        Color::TRANSPARENT,
-                        0.0,
-                    );
-                }
-            });
+        if !scratch.bg_indices.is_empty() {
+            sort_span_indices_if_needed(&mut scratch.bg_indices, &rich.spans);
+            for_each_span_rect(
+                shaped,
+                rich,
+                &scratch.bg_indices,
+                fallback_line_h,
+                &mut scratch.span_active,
+                |span_idx, r| {
+                    if let Some(bg) = rich.spans[span_idx].bg_color() {
+                        display_list.push_solid_quad(
+                            Rect::new(origin.x + r.x(), origin.y + r.y(), r.width(), r.height()),
+                            Corners::all(2.5),
+                            bg,
+                            Color::TRANSPARENT,
+                            0.0,
+                        );
+                    }
+                },
+            );
         }
 
         // 2. Active text selection highlight rectangles.
@@ -709,8 +719,8 @@ impl TextEngine {
         let rgba_tex = self.rgba_texture_id();
         let origin_px_x = (origin.x * scale).round();
         let origin_px_y = ((origin.y - shaped.trim_top) * scale).round();
-        let has_spoilers = !unrevealed_spoilers.is_empty();
-        let has_hovered_links = !hovered_link_ranges.is_empty();
+        let has_spoilers = !scratch.unrevealed_spoilers.is_empty();
+        let has_hovered_links = !scratch.hovered_link_ranges.is_empty();
         let hinted = scale <= 1.5;
 
         for line in shaped.layout.lines() {
@@ -721,7 +731,8 @@ impl TextEngine {
                 let run = glyph_run.run();
                 if has_spoilers {
                     let run_range = run.text_range();
-                    if unrevealed_spoilers
+                    if scratch
+                        .unrevealed_spoilers
                         .iter()
                         .any(|r| run_range.start >= r.start && run_range.end <= r.end)
                     {
@@ -731,7 +742,8 @@ impl TextEngine {
 
                 let hovered_run_link = has_hovered_links && {
                     let run_range = run.text_range();
-                    hovered_link_ranges
+                    scratch
+                        .hovered_link_ranges
                         .iter()
                         .any(|r| run_range.start < r.end && run_range.end > r.start)
                 };
@@ -817,13 +829,14 @@ impl TextEngine {
         }
 
         // 4. Underlines, strikethroughs, and Telegram-style masked spoiler pills (single O(lines + runs + decos) pass).
-        if !deco_indices.is_empty() {
-            sort_span_indices_if_needed(&mut deco_indices, &rich.spans);
+        if !scratch.deco_indices.is_empty() {
+            sort_span_indices_if_needed(&mut scratch.deco_indices, &rich.spans);
             for_each_span_rect(
                 shaped,
                 rich,
-                &deco_indices,
+                &scratch.deco_indices,
                 fallback_line_h,
+                &mut scratch.span_active,
                 |span_idx, r| {
                     let span = &rich.spans[span_idx];
                     let is_unrevealed_spoiler = span
@@ -920,6 +933,7 @@ impl TextEngine {
                 },
             );
         }
+        self.rich_scratch = scratch;
     }
 }
 
@@ -940,11 +954,11 @@ fn for_each_span_rect(
     rich: &RichText,
     sorted_indices: &[usize],
     fallback_line_h: f32,
+    active: &mut Vec<(usize, f32, f32)>,
     mut emit: impl FnMut(usize, Rect),
 ) {
     let inv_scale = 1.0 / shaped.scale_factor;
     let mut cursor = 0_usize;
-    let mut active: Vec<(usize, f32, f32)> = Vec::with_capacity(16);
 
     for line in shaped.layout.lines() {
         let line_range = line.text_range();
@@ -1029,7 +1043,7 @@ fn for_each_span_rect(
             }
         }
 
-        for &(s_idx, min_x, max_x) in &active {
+        for &(s_idx, min_x, max_x) in active.iter() {
             if min_x.is_finite() && max_x.is_finite() {
                 emit(
                     s_idx,

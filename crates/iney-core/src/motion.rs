@@ -445,11 +445,16 @@ pub fn has_active_animations() -> bool {
     })
 }
 
+thread_local! {
+    static TICK_UPDATES_SCRATCH: RefCell<Vec<(Signal<f32>, f32)>> = const { RefCell::new(Vec::new()) };
+}
+
 /// Steps all active animations by `dt_secs` inside a single glitch-free reactive batch.
 /// Returns `true` if another frame should be scheduled, `false` once everything is settled.
 pub fn tick_animations(dt_secs: f32, global_reduced_motion: bool) -> bool {
     let dt = dt_secs.clamp(0.0, 0.05);
-    let mut updates: Vec<(Signal<f32>, f32)> = Vec::new();
+    let mut updates = TICK_UPDATES_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    updates.clear();
     let mut any_running = false;
 
     ANIMATOR.with(|a| {
@@ -486,11 +491,13 @@ pub fn tick_animations(dt_secs: f32, global_reduced_motion: bool) -> bool {
 
     if !updates.is_empty() {
         batch(|| {
-            for (sig, val) in updates {
+            for &(sig, val) in &updates {
                 sig.set_if_changed(val);
             }
         });
     }
+    updates.clear();
+    TICK_UPDATES_SCRATCH.with(|s| *s.borrow_mut() = updates);
     any_running
 }
 

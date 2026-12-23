@@ -16,6 +16,49 @@ pub(super) fn begin_dynamic_render(
     height: u32,
     clear: Option<[f32; 4]>,
 ) {
+    let load_op = if clear.is_some() {
+        VK_ATTACHMENT_LOAD_OP_CLEAR
+    } else {
+        VK_ATTACHMENT_LOAD_OP_LOAD
+    };
+    begin_dynamic_render_op(
+        fns,
+        cmd,
+        view,
+        width,
+        height,
+        load_op,
+        clear.unwrap_or([0.0; 4]),
+    );
+}
+
+pub(super) fn begin_dynamic_render_dont_care(
+    fns: &VkDeviceFns,
+    cmd: VkCommandBuffer,
+    view: VkImageView,
+    width: u32,
+    height: u32,
+) {
+    begin_dynamic_render_op(
+        fns,
+        cmd,
+        view,
+        width,
+        height,
+        VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+        [0.0; 4],
+    );
+}
+
+fn begin_dynamic_render_op(
+    fns: &VkDeviceFns,
+    cmd: VkCommandBuffer,
+    view: VkImageView,
+    width: u32,
+    height: u32,
+    load_op: u32,
+    clear_color: [f32; 4],
+) {
     let att = VkRenderingAttachmentInfo {
         s_type: VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
         p_next: ptr::null(),
@@ -24,14 +67,10 @@ pub(super) fn begin_dynamic_render(
         resolve_mode: 0,
         resolve_image_view: 0,
         resolve_image_layout: 0,
-        load_op: if clear.is_some() {
-            VK_ATTACHMENT_LOAD_OP_CLEAR
-        } else {
-            VK_ATTACHMENT_LOAD_OP_LOAD
-        },
+        load_op,
         store_op: VK_ATTACHMENT_STORE_OP_STORE,
         clear_value: VkClearValue {
-            color_f32: clear.unwrap_or([0.0; 4]),
+            color_f32: clear_color,
         },
     };
     let info = VkRenderingInfo {

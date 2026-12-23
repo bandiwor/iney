@@ -9,10 +9,16 @@ use crate::{BoxConstraints, NodeId};
 
 impl Scene {
     /// Top-layer overlay layout: `ModalDialog` (centered) & Popover (anchor-positioned + auto-flip).
-    pub(super) fn layout_overlay(&mut self, id: NodeId, text_engine: &mut TextEngine) {
+    pub(super) fn layout_overlay(
+        &mut self,
+        id: NodeId,
+        text_engine: &mut TextEngine,
+        displayed: &mut Vec<NodeId>,
+    ) {
         let Some(overlay_kind) = self.node(id).map(|n| n.style.overlay()) else {
             return;
         };
+        super::push_unique_overlay(displayed, id);
         // Temporarily clear overlay flag while measuring its internal box.
         if let Some(n) = self.node_mut(id) {
             n.style.set_overlay(OverlayKind::None);
@@ -65,7 +71,7 @@ impl Scene {
 
         self.position_node(id, origin, size);
         for nested_id in nested {
-            self.layout_overlay(nested_id, text_engine);
+            self.layout_overlay(nested_id, text_engine, displayed);
         }
     }
 }

@@ -186,6 +186,8 @@ pub struct Scene {
     dirty_node_count: u32,
     image_nodes: Vec<NodeId>,
     overlay_nodes: Vec<NodeId>,
+    /// Cached visible top-layer overlays in exact paint order (updated in `Scene::layout`).
+    displayed_overlays: Vec<NodeId>,
     announcements: Vec<LiveAnnouncement>,
     needs_redraw: bool,
     layout_dirty: bool,
@@ -236,6 +238,7 @@ impl Scene {
             dirty_node_count: 0,
             image_nodes: Vec::new(),
             overlay_nodes: Vec::new(),
+            displayed_overlays: Vec::new(),
             announcements: Vec::new(),
             needs_redraw: true,
             layout_dirty: true,
@@ -456,8 +459,9 @@ impl Scene {
             .map(|id| self.rects[id.index as usize])
     }
 
+    #[inline]
     pub fn live_node_count(&self) -> usize {
-        self.nodes.iter().filter(|n| n.is_alive()).count()
+        self.nodes.len().saturating_sub(self.free_list.len())
     }
 
     /// Iterates over all live `(NodeId, &SceneNode)` entries in the flat scene arena.
@@ -598,10 +602,12 @@ impl Scene {
 
     fn remove_subtree_detached(&mut self, id: NodeId) {
         self.layout_dirty = true;
-        let (children, virtual_slots, scope, dyn_scope) = {
+        let (children, virtual_slots, scope, dyn_scope, was_image, was_overlay) = {
             let Some(n) = self.node_mut(id) else {
                 return;
             };
+            let was_image = matches!(n.content, NodeContent::Image(_) | NodeContent::Canvas(_));
+            let was_overlay = !matches!(n.style.overlay(), crate::OverlayKind::None);
             n.set_alive(false);
             n.generation = next_generation(n.generation);
             let scope = n.rare.as_mut().and_then(|r| r.scope.take());
@@ -615,15 +621,30 @@ impl Scene {
             } else {
                 Vec::new()
             };
-            (ch, vslots, scope, dyn_scope)
+            (ch, vslots, scope, dyn_scope, was_image, was_overlay)
         };
         self.rects[id.index as usize] = Rect::ZERO;
         self.free_list.push(id.index);
-        self.image_nodes.retain(|&n| n != id);
-        self.overlay_nodes.retain(|&n| n != id);
-        self.hovered_chain.retain(|&n| n != id);
-        self.pressed_chain.retain(|&n| n != id);
-        self.focus_return_stack.retain(|&n| n != id);
+        if was_image && let Some(pos) = self.image_nodes.iter().position(|&n| n == id) {
+            self.image_nodes.swap_remove(pos);
+        }
+        if was_overlay {
+            if let Some(pos) = self.overlay_nodes.iter().position(|&n| n == id) {
+                self.overlay_nodes.swap_remove(pos);
+            }
+            if let Some(pos) = self.displayed_overlays.iter().position(|&n| n == id) {
+                self.displayed_overlays.remove(pos);
+            }
+        }
+        if !self.hovered_chain.is_empty() {
+            self.hovered_chain.retain(|&n| n != id);
+        }
+        if !self.pressed_chain.is_empty() {
+            self.pressed_chain.retain(|&n| n != id);
+        }
+        if !self.focus_return_stack.is_empty() {
+            self.focus_return_stack.retain(|&n| n != id);
+        }
         if self.pressed_node == Some(id) {
             self.pressed_node = None;
         }

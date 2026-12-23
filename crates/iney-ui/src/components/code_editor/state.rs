@@ -405,15 +405,9 @@ impl CodeEditorState {
     }
 
     /// Replaces inline diagnostics on this buffer and updates error/warning counters reactively.
-    /// No-ops cleanly when diagnostics are unchanged (avoids redundant line rebuilds while typing).
+    /// No-ops cleanly when diagnostics are unchanged, and selectively refreshes only affected lines
+    /// when few lines changed (avoiding full visible-row rebuilds during live editing).
     pub fn set_diagnostics(&self, diagnostics: Vec<Diagnostic>) {
-        let unchanged = {
-            let doc = self.doc.borrow();
-            doc.diagnostics() == diagnostics.as_slice()
-        };
-        if unchanged {
-            return;
-        }
         let mut errs = 0_usize;
         let mut warns = 0_usize;
         for d in &diagnostics {
@@ -423,12 +417,57 @@ impl CodeEditorState {
                 DiagnosticSeverity::Info | DiagnosticSeverity::Hint => {}
             }
         }
-        self.doc.borrow_mut().set_diagnostics(diagnostics);
+        let localized_lines = {
+            let mut doc = self.doc.borrow_mut();
+            if doc.diagnostics() == diagnostics.as_slice() {
+                return;
+            }
+            let mut affected: Option<Vec<usize>> = Some(Vec::new());
+            let mut collect = |list: &[Diagnostic]| {
+                for d in list {
+                    let Some(ref mut lines) = affected else {
+                        return;
+                    };
+                    let l0 = doc.byte_to_line_col(d.range.start).0;
+                    let l1 = doc.byte_to_line_col(d.range.end).0;
+                    if l1.saturating_sub(l0) > 16 {
+                        affected = None;
+                        return;
+                    }
+                    for line in l0..=l1 {
+                        if !lines.contains(&line) {
+                            if lines.len() >= 16 {
+                                affected = None;
+                                return;
+                            }
+                            lines.push(line);
+                        }
+                    }
+                }
+            };
+            collect(doc.diagnostics());
+            collect(&diagnostics);
+            doc.set_diagnostics(diagnostics);
+            affected
+        };
         batch(|| {
-            self.error_count.set(errs);
-            self.warning_count.set(warns);
+            if self.error_count.get_untracked() != errs {
+                self.error_count.set(errs);
+            }
+            if self.warning_count.get_untracked() != warns {
+                self.warning_count.set(warns);
+            }
             self.diagnostics_version.update(|v| *v = v.wrapping_add(1));
-            self.full_lines_version.update(|v| *v = v.wrapping_add(1));
+            if let Some(lines) = localized_lines
+                && !lines.is_empty()
+            {
+                self.dirty_line_indices.update(|(g, slots)| {
+                    *g = g.wrapping_add(1);
+                    *slots = lines;
+                });
+            } else {
+                self.full_lines_version.update(|v| *v = v.wrapping_add(1));
+            }
             self.version.update(|v| *v = v.wrapping_add(1));
         });
     }
@@ -900,18 +939,25 @@ impl CodeEditorState {
         mut call: impl FnMut(&dyn CodeEditorPlugin, &mut CodeDocument, SyntaxLanguage) -> PluginAction,
     ) -> PluginAction {
         let lang = self.language.get_untracked();
-        let custom: Vec<Rc<dyn CodeEditorPlugin>> = self.plugins.borrow().clone();
+        let has_custom = !self.plugins.borrow().is_empty();
+        let mut has_custom_auto_close = false;
         let mut doc = self.doc.borrow_mut();
-        for plugin in &custom {
-            let act = call(plugin.as_ref(), &mut doc, lang);
-            if act != PluginAction::Pass {
-                return act;
+        if has_custom {
+            let custom: Vec<Rc<dyn CodeEditorPlugin>> = self.plugins.borrow().clone();
+            for plugin in &custom {
+                if plugin.id() == "auto-close-pairs" {
+                    has_custom_auto_close = true;
+                }
+                let act = call(plugin.as_ref(), &mut doc, lang);
+                if act != PluginAction::Pass {
+                    return act;
+                }
             }
         }
         let auto_close_on = cfg
             .auto_close_signal
             .map_or(cfg.auto_close_pairs, Signal::get_untracked);
-        if auto_close_on && !custom.iter().any(|p| p.id() == "auto-close-pairs") {
+        if auto_close_on && !has_custom_auto_close {
             let builtin = AutoClosePairsPlugin::new();
             let act = call(&builtin, &mut doc, lang);
             if act != PluginAction::Pass {
@@ -947,9 +993,10 @@ impl CodeEditorState {
     }
 
     fn recompute_search(&self) {
-        let query = self.search_query.get_untracked();
         let cs = self.search_case_sensitive.get_untracked();
-        let matches = self.doc.borrow().find_all(&query, cs);
+        let matches = self
+            .search_query
+            .with_untracked(|query| self.doc.borrow().find_all(query, cs));
         let unchanged = self.search_matches.with_untracked(|old| *old == matches);
         if unchanged {
             return;

@@ -151,9 +151,9 @@ impl WebSocketClient {
             frame.extend_from_slice(&(len as u64).to_be_bytes());
         }
         frame.extend_from_slice(&mask);
-        for (i, &b) in payload.iter().enumerate() {
-            frame.push(b ^ mask[i & 3]);
-        }
+        let payload_start = frame.len();
+        frame.extend_from_slice(payload);
+        apply_ws_mask(&mut frame[payload_start..], mask);
         let writer = self.reader.get_mut();
         writer.write_all(&frame)?;
         writer.flush()
@@ -229,9 +229,7 @@ pub(crate) fn read_ws_frame<R: Read>(
     let mut payload = vec![0_u8; payload_len];
     reader.read_exact(&mut payload)?;
     if let Some(m) = mask {
-        for (i, b) in payload.iter_mut().enumerate() {
-            *b ^= m[i & 3];
-        }
+        apply_ws_mask(&mut payload, m);
     }
     match opcode {
         0x1 => String::from_utf8(payload)
@@ -245,6 +243,21 @@ pub(crate) fn read_ws_frame<R: Read>(
             io::ErrorKind::InvalidData,
             format!("unsupported WebSocket opcode: {other:#x}"),
         )),
+    }
+}
+
+/// Applies RFC 6455 4-byte cyclic XOR mask using 8-byte word chunks.
+#[inline]
+fn apply_ws_mask(buf: &mut [u8], mask: [u8; 4]) {
+    let mask64 = u64::from_ne_bytes([
+        mask[0], mask[1], mask[2], mask[3], mask[0], mask[1], mask[2], mask[3],
+    ]);
+    let (chunks, tail) = buf.as_chunks_mut::<8>();
+    for chunk in chunks {
+        *chunk = (u64::from_ne_bytes(*chunk) ^ mask64).to_ne_bytes();
+    }
+    for (i, b) in tail.iter_mut().enumerate() {
+        *b ^= mask[i & 3];
     }
 }
 

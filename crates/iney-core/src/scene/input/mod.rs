@@ -28,6 +28,17 @@ impl Scene {
         if !self.has_any_displayed_overlay() {
             return None;
         }
+        if !self.layout_dirty {
+            for &id in self.displayed_overlays.iter().rev() {
+                if let Some(n) = self.node(id)
+                    && n.is_displayed()
+                    && matches!(n.style.overlay(), OverlayKind::ModalDialog { .. })
+                {
+                    return Some(id);
+                }
+            }
+            return None;
+        }
         let root = self.root?;
         let mut found = None;
         self.find_overlays(root, &mut |id, overlay| {
@@ -42,6 +53,14 @@ impl Scene {
     pub(super) fn visible_overlays(&self) -> Vec<NodeId> {
         if !self.has_any_displayed_overlay() {
             return Vec::new();
+        }
+        if !self.layout_dirty {
+            return self
+                .displayed_overlays
+                .iter()
+                .copied()
+                .filter(|&id| self.node(id).is_some_and(super::SceneNode::is_displayed))
+                .collect();
         }
         let Some(root) = self.root else {
             return Vec::new();
@@ -183,20 +202,39 @@ impl Scene {
     /// Stops walking at top-layer overlay roots because overlays are painted and hit-tested
     /// directly in viewport coordinates, detached from outer ancestor transforms.
     pub(super) fn world_to_local(&self, id: NodeId, mut point: Point) -> Point {
-        let mut chain = Vec::new();
+        // Stack-allocated fast path: collect ONLY ancestors carrying a non-identity 2D transform
+        // (99%+ of nodes have zero transformed ancestors -> zero heap allocation!).
+        let mut stack_buf = [id; 32];
+        let mut stack_len = 0_usize;
+        let mut overflow: Option<Vec<NodeId>> = None;
         let mut cur = Some(id);
         while let Some(cid) = cur {
             let Some(n) = self.node(cid) else {
                 break;
             };
-            chain.push(cid);
+            if !n.style.transform().is_identity() {
+                if let Some(ref mut vec) = overflow {
+                    vec.push(cid);
+                } else if stack_len < stack_buf.len() {
+                    stack_buf[stack_len] = cid;
+                    stack_len += 1;
+                } else {
+                    let mut v = Vec::with_capacity(64);
+                    v.extend_from_slice(&stack_buf);
+                    v.push(cid);
+                    overflow = Some(v);
+                }
+            }
             if !matches!(n.style.overlay(), OverlayKind::None) {
                 break;
             }
             cur = n.parent;
         }
-        chain.reverse();
-        for cid in chain {
+        let slice: &[NodeId] = match &overflow {
+            Some(v) => v.as_slice(),
+            None => &stack_buf[..stack_len],
+        };
+        for &cid in slice.iter().rev() {
             if let Some(n) = self.node(cid) {
                 let eff = effective_node_transform(self.rect_unchecked(cid), n.style.transform());
                 if !eff.is_identity()

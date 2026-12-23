@@ -81,7 +81,7 @@ col(full, bg = $surface)
             ScopeCheckbox(label_key = "sidebar.search_open_buffers", aria = "Search open buffers", checked = ws.search_in_open_buffers)
             ScopeCheckbox(label_key = "sidebar.search_workspace", aria = "Search workspace files", checked = ws.search_in_project)
         scroll_y(w = 100%, grow, min_h = 0px, gap = 4px)
-            @for hit in ws.search_hits() when mode == SidebarMode::Search
+            @for hit in ws.search_hits() when ws.sidebar_open.get() && mode == SidebarMode::Search
                 let bid = hit.buffer_id
                 let hit_path = hit.path
                 let byte_off = hit.byte_offset
@@ -110,7 +110,7 @@ col(full, bg = $surface)
 
     // 3. Live Document Outline pane.
     scroll_y(w = 100%, grow, min_h = 0px, p = 8px, gap = 4px, visible = @mode == SidebarMode::Outline)
-        @for sym in ws.active_outline() when mode == SidebarMode::Outline
+        @for sym in ws.active_outline() when ws.sidebar_open.get() && mode == SidebarMode::Outline
             let ed = sym.editor
             let target_line = sym.line
             pressable(

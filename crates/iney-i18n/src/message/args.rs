@@ -232,7 +232,8 @@ macro_rules! i18n_args {
         $crate::Args::new()
     };
     ($($k:expr => $v:expr),+ $(,)?) => {{
-        let mut _args = $crate::Args::new();
+        let cap = 0_usize $(+ { let _ = $k; 1_usize })+;
+        let mut _args = $crate::Args::with_capacity(cap);
         $(
             _args.set($k, $v);
         )+

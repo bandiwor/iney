@@ -12,13 +12,18 @@ use crate::{DecorationMode, ImeEvent, MouseButton, PlatformEvent, TouchPhase};
 
 impl WaylandPlatform {
     pub(super) fn process_buffered_events(&mut self) -> io::Result<()> {
-        while let Some(ev) = self.conn.next_event() {
-            let Some(kind) = self.objects.get(&ev.object_id).copied() else {
-                continue;
-            };
-            self.handle_event(ev.object_id, kind, ev.opcode, &ev.payload)?;
-        }
-        Ok(())
+        let mut payload = std::mem::take(&mut self.event_payload_scratch);
+        let res = (|| {
+            while let Some((object_id, opcode)) = self.conn.next_event_into(&mut payload) {
+                let Some(kind) = self.objects.get(&object_id).copied() else {
+                    continue;
+                };
+                self.handle_event(object_id, kind, opcode, &payload)?;
+            }
+            Ok(())
+        })();
+        self.event_payload_scratch = payload;
+        res
     }
 
     fn handle_event(
@@ -94,13 +99,16 @@ impl WaylandPlatform {
             ObjectKind::Buffer => {
                 if opcode == 0 {
                     self.busy_buffers.remove(&obj_id);
-                    for win in self.windows.values_mut() {
-                        for slot in win.shm_slots.iter_mut().flatten() {
-                            if slot.buffer_id == obj_id {
-                                slot.busy = false;
-                            }
-                        }
-                    }
+                }
+            }
+            ObjectKind::ShmBuffer(window, slot_idx) => {
+                if opcode == 0
+                    && let Some(win) = self.windows.get_mut(&window)
+                    && let Some(slot) = win.shm_slots.get_mut(usize::from(slot_idx))
+                    && let Some(s) = slot.as_mut()
+                    && s.buffer_id == obj_id
+                {
+                    s.busy = false;
                 }
             }
             ObjectKind::XdgWmBase => {
@@ -536,8 +544,8 @@ impl WaylandPlatform {
                     let pressed = state == 1 || state == 2;
                     let repeat = state == 2;
                     let (key, text, modifiers) = if let Some(xkb) = &self.xkb {
-                        let (k, t) = xkb.translate_key(evdev_key);
-                        (k, if pressed { t } else { None }, xkb.modifiers())
+                        let (k, t) = xkb.translate_key(evdev_key, pressed);
+                        (k, t, xkb.modifiers())
                     } else {
                         (
                             crate::Key::Unknown(evdev_key),

@@ -108,6 +108,21 @@ impl WireConnection {
         }
     }
 
+    /// Starts writing a Wayland wire request directly into `out_bytes` (zero heap allocation).
+    #[inline]
+    pub fn write_msg(&mut self, object_id: u32, opcode: u16) -> WireMsgWriter<'_> {
+        let start = self.out_bytes.len();
+        self.out_bytes.extend_from_slice(&object_id.to_ne_bytes());
+        self.out_bytes
+            .extend_from_slice(&u32::from(opcode).to_ne_bytes());
+        WireMsgWriter {
+            conn: self,
+            start,
+            opcode,
+            finished: false,
+        }
+    }
+
     /// Queues a formatted Wayland request message onto the outgoing wire buffer.
     pub fn send_msg(&mut self, msg: &MsgBuilder) {
         let total_len = msg.bytes.len();
@@ -196,8 +211,9 @@ impl WireConnection {
         }
     }
 
-    /// Pops the next complete Wayland event message from the input buffer, if available.
-    pub fn next_event(&mut self) -> Option<RawEvent> {
+    /// Pops the next complete Wayland event message into `payload_buf` (reusing its heap capacity
+    /// across thousands of high-rate pointer/frame events per second).
+    pub fn next_event_into(&mut self, payload_buf: &mut Vec<u8>) -> Option<(u32, u16)> {
         let remaining = self.in_bytes.len() - self.in_offset;
         if remaining < 8 {
             return None;
@@ -212,12 +228,20 @@ impl WireConnection {
             return None;
         }
 
-        let payload = self.in_bytes[self.in_offset + 8..self.in_offset + size].to_vec();
+        payload_buf.clear();
+        payload_buf.extend_from_slice(&self.in_bytes[self.in_offset + 8..self.in_offset + size]);
         self.in_offset += size;
         if self.in_offset == self.in_bytes.len() {
             self.in_bytes.clear();
             self.in_offset = 0;
         }
+        Some((object_id, opcode))
+    }
+
+    /// Pops the next complete Wayland event message from the input buffer, if available.
+    pub fn next_event(&mut self) -> Option<RawEvent> {
+        let mut payload = Vec::new();
+        let (object_id, opcode) = self.next_event_into(&mut payload)?;
         Some(RawEvent {
             object_id,
             opcode,
@@ -256,6 +280,46 @@ impl RawEvent {
             data: &self.payload,
             pos: 0,
         }
+    }
+}
+
+/// Zero-allocation in-place Wayland wire request writer writing directly into `WireConnection`.
+#[derive(Debug)]
+pub struct WireMsgWriter<'a> {
+    conn: &'a mut WireConnection,
+    start: usize,
+    opcode: u16,
+    finished: bool,
+}
+
+impl WireMsgWriter<'_> {
+    #[inline]
+    pub fn u32(&mut self, v: u32) -> &mut Self {
+        self.conn.out_bytes.extend_from_slice(&v.to_ne_bytes());
+        self
+    }
+
+    #[inline]
+    pub fn i32(&mut self, v: i32) -> &mut Self {
+        self.conn.out_bytes.extend_from_slice(&v.to_ne_bytes());
+        self
+    }
+
+    #[inline]
+    pub fn finish(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        let size = (self.conn.out_bytes.len() - self.start) as u32;
+        let size_op = (size << 16) | u32::from(self.opcode);
+        self.conn.out_bytes[self.start + 4..self.start + 8].copy_from_slice(&size_op.to_ne_bytes());
+    }
+}
+
+impl Drop for WireMsgWriter<'_> {
+    fn drop(&mut self) {
+        self.finish();
     }
 }
 

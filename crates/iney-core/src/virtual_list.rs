@@ -29,6 +29,9 @@ pub struct VirtualListState {
     /// Cached sorted sparse delta prefix sums (rebuilt lazily when `prefix_dirty` is `true`).
     prefix_deltas: Vec<DeltaPrefix>,
     prefix_dirty: bool,
+    /// Incrementally maintained sum of `(measured_h - estimated_height)` across `measured_heights`
+    /// so `total_height_f64()` is always O(1) without scanning all cached heights.
+    total_delta_sum: f64,
     /// Index of the item anchored at the top edge of the viewport when not `pinned_to_bottom`.
     pub anchor_index: usize,
     /// Pixels of `anchor_index` scrolled above the top edge (`0.0 <= anchor_offset < item_stride`).
@@ -47,6 +50,7 @@ impl VirtualListState {
             measured_heights: HashMap::with_capacity(256),
             prefix_deltas: Vec::new(),
             prefix_dirty: false,
+            total_delta_sum: 0.0,
             anchor_index: 0,
             anchor_offset: 0.0,
             reverse_anchor,
@@ -108,30 +112,21 @@ impl VirtualListState {
                 running += entry.delta;
                 entry.prefix_incl = running;
             }
+            self.total_delta_sum = running;
+        } else {
+            self.total_delta_sum = 0.0;
         }
         self.prefix_dirty = false;
     }
 
-    /// Returns the total content height in `f64` logical pixels (in-bounds items only).
+    /// Returns the total content height in `f64` logical pixels (in-bounds items only, O(1)).
     fn total_height_f64(&self) -> f64 {
         if self.item_count == 0 {
             return 0.0;
         }
         let default_stride = self.default_stride_f64();
         let gap = f64::from(self.item_gap);
-        let delta_sum = if self.prefix_dirty {
-            let est = f64::from(self.estimated_height);
-            let mut sum = 0.0_f64;
-            for (&idx, &measured_h) in &self.measured_heights {
-                if idx < self.item_count {
-                    sum += f64::from(measured_h) - est;
-                }
-            }
-            sum
-        } else {
-            self.prefix_deltas.last().map_or(0.0, |e| e.prefix_incl)
-        };
-        ((self.item_count as f64) * default_stride - gap + delta_sum).max(0.0)
+        ((self.item_count as f64) * default_stride - gap + self.total_delta_sum).max(0.0)
     }
 
     /// Returns the estimated scroll offset in pixels from the top of the list (computed in `f64`).
@@ -178,7 +173,15 @@ impl VirtualListState {
         self.item_count = new_count;
         if new_count < old_count && !self.measured_heights.is_empty() {
             let before_len = self.measured_heights.len();
-            self.measured_heights.retain(|&idx, _| idx < new_count);
+            let est = f64::from(self.estimated_height);
+            self.measured_heights.retain(|&idx, &mut h| {
+                if idx < new_count {
+                    true
+                } else {
+                    self.total_delta_sum -= f64::from(h) - est;
+                    false
+                }
+            });
             if self.measured_heights.len() != before_len {
                 self.prefix_dirty = true;
             }
@@ -187,6 +190,7 @@ impl VirtualListState {
             self.measured_heights.clear();
             self.prefix_deltas.clear();
             self.prefix_dirty = false;
+            self.total_delta_sum = 0.0;
             self.anchor_index = 0;
             self.anchor_offset = 0.0;
             return;
@@ -205,12 +209,28 @@ impl VirtualListState {
             return;
         }
         let clamped = height.max(8.0);
-        if self.measured_heights.get(&index).copied() == Some(clamped) {
+        let est = f64::from(self.estimated_height);
+        if let Some(&prev) = self.measured_heights.get(&index) {
+            if prev.to_bits() == clamped.to_bits() {
+                return;
+            }
+            self.total_delta_sum += f64::from(clamped) - f64::from(prev);
+            self.measured_heights.insert(index, clamped);
+            self.prefix_dirty = true;
             return;
         }
-        if self.measured_heights.len() > 2048 && !self.measured_heights.contains_key(&index) {
-            self.measured_heights.clear();
+        if self.measured_heights.len() > 2048 {
+            // Keep items nearest to the active viewport anchor instead of wiping all 2,048 entries.
+            let anchor = self.anchor_index;
+            self.measured_heights
+                .retain(|&idx, _| idx.abs_diff(anchor) <= 512);
+            self.total_delta_sum = self
+                .measured_heights
+                .values()
+                .map(|&h| f64::from(h) - est)
+                .sum();
         }
+        self.total_delta_sum += f64::from(clamped) - est;
         self.measured_heights.insert(index, clamped);
         self.prefix_dirty = true;
     }
@@ -224,6 +244,7 @@ impl VirtualListState {
             self.measured_heights.clear();
             self.prefix_deltas.clear();
             self.prefix_dirty = false;
+            self.total_delta_sum = 0.0;
             let stride = self.estimated_height + self.item_gap;
             self.anchor_offset = self.anchor_offset.clamp(0.0, (stride - 0.01).max(0.0));
         }
@@ -403,6 +424,7 @@ impl VirtualListState {
         if self.item_count == 0 || delta_y.abs() < 1e-4 {
             return;
         }
+        self.ensure_prefix_deltas();
         let vh = viewport_height.max(1.0);
 
         if delta_y < 0.0 {
