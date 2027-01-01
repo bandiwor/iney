@@ -12,11 +12,15 @@
 
 mod minimap;
 mod plugin;
+mod popups;
+mod snippet;
 mod state;
+mod vim;
 
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use iney_core::{
     Align, Justify, PointerDownEvent, Role, View, WheelEvent, canvas, rich_text, row, scoped_view,
@@ -25,6 +29,7 @@ use iney_core::{
 use iney_math::{Corners, Edges, Point, Rect, Transform2D};
 use iney_platform::{ColorScheme, CursorShape, ImeEvent};
 use iney_reactive::{Signal, create_effect, create_signal};
+use iney_runtime::{TaskHandle, sleep, spawn_local};
 use iney_text::{
     CodeDocument, Cursor, DiagnosticSeverity, RichTextPalette, SyntaxPalette, TextAlign, TextWrap,
     line_to_rich_text,
@@ -32,9 +37,12 @@ use iney_text::{
 
 pub use plugin::{AutoClosePairsPlugin, CodeEditorPlugin, PluginAction};
 pub use state::{
-    CodeEditorConfig, CodeEditorState, DEFAULT_EDITOR_FONT_SIZE, EDITOR_FONT_ZOOM_STEP,
-    MAX_EDITOR_FONT_SIZE, MIN_EDITOR_FONT_SIZE, gutter_width_for_font, line_height_for_font,
+    CodeEditorConfig, CodeEditorState, CompletionEdit, CompletionItem, CompletionKind,
+    CompletionPopupState, CompletionTrigger, DEFAULT_EDITOR_FONT_SIZE, EDITOR_FONT_ZOOM_STEP,
+    HoverPopupState, MAX_EDITOR_FONT_SIZE, MIN_EDITOR_FONT_SIZE, gutter_width_for_font,
+    line_height_for_font,
 };
+pub use vim::{VimHostAction, VimMode, VimPaneDir};
 
 use crate::theme::Theme;
 
@@ -460,6 +468,49 @@ fn code_editor_inner(
 
             // Continuous full-height selection rectangles across visible lines,
             // or a subtle active-line tint band when all cursors are collapsed.
+            // Highlight active snippet tabstop placeholders (e.g. `foo(|arg1|, arg2)`) cleanly.
+            let snippet_stops: Vec<(std::ops::Range<usize>, bool)> = {
+                let stack = st_underlay_draw.snippet_stack.borrow();
+                if let Some(top) = stack.last() {
+                    top.highlight_ranges()
+                        .iter()
+                        .enumerate()
+                        .map(|(i, r)| (r.clone(), i == top.active_idx))
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            };
+            for (stop_range, is_active_stop) in snippet_stops {
+                let (s_line, s_col_b) = doc.byte_to_line_col(stop_range.start);
+                let (e_line, e_col_b) = doc.byte_to_line_col(stop_range.end);
+                if s_line != e_line || s_line < first_vis || s_line > last_vis {
+                    continue;
+                }
+                let txt = doc.line_str(s_line).unwrap_or("");
+                let c0 = line_char_col(txt, s_col_b);
+                let c1 = line_char_col(txt, e_col_b);
+                let raw_x0 = code_origin_x + (c0 as f32) * m.char_w - scroll_x;
+                let raw_w = ((c1.saturating_sub(c0)) as f32 * m.char_w).max(m.char_w * 0.65);
+                let x0 = raw_x0.max(gutter_total);
+                let x1 = (raw_x0 + raw_w).min(sz.width);
+                if x1 > x0 {
+                    let y = (s_line as f32) * m.line_h - scroll_y;
+                    let bg_alpha = if is_active_stop { 0.22 } else { 0.12 };
+                    ctx.fill_solid_rect(
+                        Rect::new(x0, y + 1.0, x1 - x0, (m.line_h - 2.0).max(4.0)),
+                        Corners::all(3.0),
+                        t.accent.with_alpha(bg_alpha),
+                    );
+                    ctx.fill_solid_rect(
+                        Rect::new(x0, y + m.line_h - 2.0, x1 - x0, 1.5),
+                        Corners::all(1.0),
+                        t.accent
+                            .with_alpha(if is_active_stop { 0.85 } else { 0.45 }),
+                    );
+                }
+            }
+
             if any_sel {
                 for c in doc.cursors() {
                     if c.is_collapsed() {
@@ -552,6 +603,7 @@ fn code_editor_inner(
     .inert(true)
     .invalidate_canvas_when(move || {
         let _ = st_underlay_track.cursor_version.get();
+        let _ = st_underlay_track.snippet_version.get();
         let _ = st_underlay_track.scroll_y.get();
         let _ = st_underlay_track.scroll_x.get();
         let _ = line_h_sig.get();
@@ -559,6 +611,12 @@ fn code_editor_inner(
     });
 
     // Layer 2 (Middle): O(visible) virtualized syntax-highlighted line rows.
+    // Restore prior scroll position if this `CodeEditorState` is being re-mounted (e.g. tab switch)
+    // so `VirtualListState` and `state.scroll_y` stay 100% aligned from frame 0.
+    let saved_scroll_y = state.scroll_y.get_untracked();
+    if saved_scroll_y > 0.5 {
+        state.scroll_to_offset.set(Some(saved_scroll_y));
+    }
     let wheel_zoom_accum = Rc::new(Cell::new(0.0_f32));
     let wheel_zoom_lines = Rc::clone(&wheel_zoom_accum);
     let lines_view = virtual_list(initial_lines, init_metrics.line_h, false, move |line_idx| {
@@ -623,6 +681,14 @@ fn code_editor_inner(
             let first_vis = ((scroll_y / m.line_h).floor() as usize).min(total_lines - 1);
             let last_vis =
                 (((scroll_y + sz.height) / m.line_h).ceil() as usize).min(total_lines - 1);
+            let vim_active = config.vim_mode_signal.map_or_else(
+                || st_caret_draw.vim_enabled.get_untracked(),
+                Signal::get_untracked,
+            );
+            let vim_mode = st_caret_draw.vim_mode.get_untracked();
+            let vim_pending = !st_caret_draw
+                .vim_pending_keys
+                .with_untracked(String::is_empty);
             for c in doc.cursors() {
                 let (head_line, col_b) = doc.byte_to_line_col(c.head);
                 if head_line < first_vis || head_line > last_vis {
@@ -633,11 +699,39 @@ fn code_editor_inner(
                 let caret_x = code_origin_x + (col_chars as f32) * m.char_w - scroll_x;
                 if caret_x >= gutter_total - 1.0 && caret_x <= sz.width {
                     let y = (head_line as f32) * m.line_h - scroll_y + caret_y_pad;
-                    ctx.fill_solid_rect(
-                        Rect::new(caret_x, y, 2.0, caret_h),
-                        Corners::all(1.0),
-                        t.accent,
-                    );
+                    if vim_active && vim_mode != VimMode::Insert {
+                        let block_w = m.char_w.max(7.0);
+                        if vim_pending {
+                            // Operator-pending half-height bottom block cursor (classic Vim).
+                            let half_h = (caret_h * 0.42).max(5.0);
+                            ctx.fill_solid_rect(
+                                Rect::new(caret_x, y + caret_h - half_h, block_w, half_h),
+                                Corners::all(1.5),
+                                t.warning.with_alpha(0.75),
+                            );
+                        } else {
+                            let tint = match vim_mode {
+                                VimMode::Visual | VimMode::VisualLine => t.warning,
+                                _ => t.accent,
+                            };
+                            ctx.fill_solid_rect(
+                                Rect::new(caret_x, y, block_w, caret_h),
+                                Corners::all(2.0),
+                                tint.with_alpha(0.45),
+                            );
+                            ctx.fill_solid_rect(
+                                Rect::new(caret_x, y, 2.0, caret_h),
+                                Corners::all(1.0),
+                                tint,
+                            );
+                        }
+                    } else {
+                        ctx.fill_solid_rect(
+                            Rect::new(caret_x, y, 2.0, caret_h),
+                            Corners::all(1.0),
+                            t.accent,
+                        );
+                    }
                 }
             }
         });
@@ -649,6 +743,12 @@ fn code_editor_inner(
         let _ = st_caret_track.cursor_version.get();
         let _ = st_caret_track.scroll_y.get();
         let _ = st_caret_track.scroll_x.get();
+        let _ = st_caret_track.vim_enabled.get();
+        let _ = st_caret_track.vim_mode.get();
+        let _ = st_caret_track.vim_pending_keys.get();
+        if let Some(vs) = config.vim_mode_signal {
+            let _ = vs.get();
+        }
         let _ = line_h_sig.get();
         let _ = theme.get();
     });
@@ -696,8 +796,20 @@ fn code_editor_inner(
             }
         })
         .on_pointer_event(move |ev: PointerDownEvent| {
+            st_down.dismiss_completion();
+            st_down.dismiss_hover();
+            st_down.clear_snippets();
+            if st_down.is_vim_enabled(config)
+                && matches!(
+                    st_down.vim_mode.get_untracked(),
+                    VimMode::Visual | VimMode::VisualLine
+                )
+            {
+                st_down.set_vim_mode(VimMode::Normal);
+            }
             let scroll_x = st_down.scroll_x.get_untracked();
             let scroll_y = st_down.scroll_y.get_untracked();
+            let mut ctrl_click_target: Option<(usize, usize)> = None;
             st_down.with_doc_mut(|doc| {
                 let (line_idx, byte, in_gutter, _) =
                     map_point(doc, scroll_x, scroll_y, ev.pos, ev.rect);
@@ -745,10 +857,23 @@ fn code_editor_inner(
                 } else {
                     doc.set_cursor(byte);
                     drag_mode_down.set(DragSelectMode::Char { anchor: byte });
+                    if ev.modifiers.ctrl && ev.click_count == 1 {
+                        let (_, col_b) = doc.byte_to_line_col(byte);
+                        let line_str = doc.line_str(line_idx).unwrap_or("");
+                        let mut valid = col_b.min(line_str.len());
+                        while valid > 0 && !line_str.is_char_boundary(valid) {
+                            valid -= 1;
+                        }
+                        let utf16 = line_str[..valid].encode_utf16().count();
+                        ctrl_click_target = Some((line_idx, utf16));
+                    }
                 }
             });
             st_down.sync_cursor_only(false);
             st_down.focus.focus();
+            if let Some((line_idx, utf16)) = ctrl_click_target {
+                st_down.emit_ctrl_click(line_idx, utf16);
+            }
         })
         .on_pointer_move(move |pos, rect| {
             let scroll_x = st_move.scroll_x.get_untracked();
@@ -823,7 +948,139 @@ fn code_editor_inner(
         })
         .child(underlay_canvas)
         .child(lines_view)
-        .child(caret_canvas);
+        .child(caret_canvas)
+        .child(popups::build_completion_popup(
+            theme,
+            state,
+            config,
+            font_size_sig,
+        ))
+        .child(popups::build_hover_popup(
+            theme,
+            state,
+            config,
+            font_size_sig,
+        ));
+
+    // Debounced pointer-dwell hover listener for LSP symbol documentation tooltips.
+    {
+        let hover_alive = Rc::new(Cell::new(true));
+        let hover_timer: Rc<std::cell::RefCell<Option<TaskHandle>>> =
+            Rc::new(std::cell::RefCell::new(None));
+        let last_word: Rc<Cell<Option<(usize, usize, usize)>>> = Rc::new(Cell::new(None));
+
+        let st_hm = state.clone();
+        let alive_hm = Rc::clone(&hover_alive);
+        let timer_hm = Rc::clone(&hover_timer);
+        let last_hm = Rc::clone(&last_word);
+
+        let st_leave = state.clone();
+        let timer_leave = Rc::clone(&hover_timer);
+        let last_leave = Rc::clone(&last_word);
+
+        let alive_unmount = hover_alive;
+        let timer_unmount = hover_timer;
+
+        editor_viewport = editor_viewport
+            .on_hover_move(move |pos, rect| {
+                if !alive_hm.get()
+                    || st_hm
+                        .completion
+                        .with_untracked(|c| c.open && !c.filtered.is_empty())
+                {
+                    return;
+                }
+                let scroll_x = st_hm.scroll_x.get_untracked();
+                let scroll_y = st_hm.scroll_y.get_untracked();
+                let target = st_hm.with_doc(|doc| {
+                    let m = metrics_for_font(font_size_sig.get_untracked(), config);
+                    let gutter_total = if m.show_line_numbers {
+                        m.gutter_w + 1.0
+                    } else {
+                        0.0
+                    };
+                    if m.show_line_numbers && pos.x < rect.left() + gutter_total {
+                        return None;
+                    }
+                    let total = doc.line_count();
+                    if total == 0 {
+                        return None;
+                    }
+                    let rel_y = (pos.y - rect.top()) + scroll_y;
+                    if rel_y < 0.0 {
+                        return None;
+                    }
+                    let line_idx = (rel_y / m.line_h).floor() as usize;
+                    if line_idx >= total {
+                        return None;
+                    }
+                    let rel_x = pos.x - (rect.left() + gutter_total + m.code_pad_x) + scroll_x;
+                    if rel_x < 0.0 {
+                        return None;
+                    }
+                    let col_chars = (rel_x / m.char_w).floor() as usize;
+                    let line_str = doc.line_str(line_idx)?;
+                    let ch = line_str.chars().nth(col_chars)?;
+                    if !(ch.is_alphanumeric() || ch == '_') {
+                        return None;
+                    }
+                    let byte = doc.line_col_chars_to_byte(line_idx, col_chars);
+                    let wr = doc.word_range_at(byte);
+                    let (_, col_b) = doc.byte_to_line_col(byte);
+                    let mut valid = col_b.min(line_str.len());
+                    while valid > 0 && !line_str.is_char_boundary(valid) {
+                        valid -= 1;
+                    }
+                    let col_utf16 = line_str[..valid].encode_utf16().count();
+                    Some((line_idx, wr.start, wr.end, col_utf16, col_chars))
+                });
+
+                let Some((line_idx, w_start, w_end, col_utf16, col_chars)) = target else {
+                    if last_hm.take().is_some() {
+                        if let Some(h) = timer_hm.borrow_mut().take() {
+                            h.cancel();
+                        }
+                        st_hm.dismiss_hover();
+                    }
+                    return;
+                };
+                let key = (line_idx, w_start, w_end);
+                if last_hm.get() == Some(key) {
+                    return;
+                }
+                last_hm.set(Some(key));
+                if let Some(h) = timer_hm.borrow_mut().take() {
+                    h.cancel();
+                }
+                st_hm.dismiss_hover();
+
+                let st_fire = st_hm.clone();
+                let alive_fire = Rc::clone(&alive_hm);
+                let last_fire = Rc::clone(&last_hm);
+                let handle = spawn_local(async move {
+                    sleep(Duration::from_millis(420)).await;
+                    if alive_fire.get() && last_fire.get() == Some(key) {
+                        st_fire.emit_hover_request(line_idx, col_utf16, col_chars);
+                    }
+                });
+                *timer_hm.borrow_mut() = Some(handle);
+            })
+            .on_hover(move |hovered| {
+                if !hovered {
+                    last_leave.set(None);
+                    if let Some(h) = timer_leave.borrow_mut().take() {
+                        h.cancel();
+                    }
+                    st_leave.dismiss_hover();
+                }
+            })
+            .on_unmount(move || {
+                alive_unmount.set(false);
+                if let Some(h) = timer_unmount.borrow_mut().take() {
+                    h.cancel();
+                }
+            });
+    }
 
     if let Some(ctx_cb) = on_context_menu {
         let st_rc = state.clone();
@@ -850,7 +1107,11 @@ fn code_editor_inner(
         .clip()
         .on_key_event(move |ev, kctx| st_key.handle_key_event(ev, kctx, config))
         .on_paste(move |txt| {
-            if config.read_only || txt.is_empty() {
+            if config.read_only
+                || txt.is_empty()
+                || (st_paste.is_vim_enabled(config)
+                    && st_paste.vim_mode.get_untracked() != VimMode::Insert)
+            {
                 return false;
             }
             st_paste.insert_text(txt);
@@ -858,6 +1119,8 @@ fn code_editor_inner(
         })
         .on_ime(move |ev| {
             if !config.read_only
+                && (!st_ime.is_vim_enabled(config)
+                    || st_ime.vim_mode.get_untracked() == VimMode::Insert)
                 && let ImeEvent::Commit(committed) = ev
                 && !committed.is_empty()
             {

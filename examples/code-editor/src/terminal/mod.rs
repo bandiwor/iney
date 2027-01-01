@@ -189,6 +189,9 @@ impl TerminalTab {
             match ev.key {
                 Key::Character('`') => return false,
                 Key::Character('j' | 'J' | '1'..='9') if !mods.shift => return false,
+                Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight if !mods.shift => {
+                    return false;
+                }
                 Key::Character('p' | 'P') if mods.shift => return false,
                 Key::Character('c' | 'C') if mods.shift => {
                     let clip = self.visible_plain_text();

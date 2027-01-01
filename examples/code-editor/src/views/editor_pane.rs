@@ -4,7 +4,7 @@
 use iney::prelude::*;
 
 use crate::views::bottom_panel::build_bottom_panel;
-use crate::workspace::Workspace;
+use crate::workspace::{Workspace, WorkspacePane};
 
 pub fn build_center_stack(theme: Theme, ws: &Workspace, ctx: &AppContext) -> View {
     let find_bar = build_find_replace_bar(ws);
@@ -24,8 +24,9 @@ pub fn build_center_stack(theme: Theme, ws: &Workspace, ctx: &AppContext) -> Vie
             };
             let ed_ctx = buf.editor.clone();
             let ws_ctx = ws_editor.clone();
+            let ws_foc = ws_editor.clone();
             let app_ctx = ctx_editor.clone();
-            ui! {
+            let view = ui! {
                 code_editor(
                     &buf.editor,
                     minimap = ws_editor.show_minimap,
@@ -34,7 +35,8 @@ pub fn build_center_stack(theme: Theme, ws: &Workspace, ctx: &AppContext) -> Vie
                     tab_spaces = ws_editor.tab_spaces,
                     @context_menu(pos) = crate::context_menus::open_editor_context_menu(&ws_ctx, &app_ctx, &ed_ctx, pos),
                 )
-            }
+            };
+            view.also_on_focus(move |_| ws_foc.active_pane.set(WorkspacePane::Editor))
         },
     )
     .w_full()

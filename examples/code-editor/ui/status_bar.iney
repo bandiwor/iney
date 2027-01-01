@@ -9,6 +9,56 @@ col(w = 100%, role = footer, bg = $surface)
     row(w = 100%, h = 25px, px = 12px, gap = 16px, align = center, justify = between)
         row(gap = 14px, align = center)
             pressable(
+                px = 7px, h = 19px, gap = 5px, rounded = 4px,
+                aria_label = "Toggle Vim mode",
+                tooltip = @t("actions.toggle_vim"), tooltip_shortcut = "Alt+V", tooltip_placement = top,
+                bg = @{
+                    if !ws.vim_mode.get() {
+                        return Color::TRANSPARENT;
+                    }
+                    let mode = ws.active_buffer().map_or(VimMode::Normal, |b| b.editor.vim_mode.get());
+                    match mode {
+                        VimMode::Normal => $accent.with_alpha(0.20),
+                        VimMode::Insert => $success.with_alpha(0.22),
+                        VimMode::Visual | VimMode::VisualLine => $warning.with_alpha(0.24),
+                    }
+                },
+                hover_bg = $surface_hover,
+                @click = {
+                    ws.vim_mode.toggle();
+                    ws.focus_editor();
+                },
+            )
+                text(
+                    @{
+                        if !ws.vim_mode.get() {
+                            return String::from("VIM");
+                        }
+                        let Some(buf) = ws.active_buffer() else {
+                            return String::from("NORMAL");
+                        };
+                        let mode = buf.editor.vim_mode.get();
+                        let pend = buf.editor.vim_pending_keys.get();
+                        if pend.is_empty() {
+                            String::from(mode.label())
+                        } else {
+                            format!("{} {}", mode.label(), pend)
+                        }
+                    },
+                    size = 10.5px, mono, weight = 700, trim,
+                    color = @{
+                        if !ws.vim_mode.get() {
+                            return $text_muted.with_alpha(0.65);
+                        }
+                        let mode = ws.active_buffer().map_or(VimMode::Normal, |b| b.editor.vim_mode.get());
+                        match mode {
+                            VimMode::Normal => $accent,
+                            VimMode::Insert => $success,
+                            VimMode::Visual | VimMode::VisualLine => $warning,
+                        }
+                    },
+                )
+            pressable(
                 px = 6px, h = 20px, gap = 8px, rounded = 5px,
                 aria_label = "Toggle problems panel",
                 tooltip = @t("status.problems_tip"), tooltip_shortcut = "Ctrl+J", tooltip_placement = top,

@@ -12,6 +12,7 @@ mod actions;
 mod components;
 mod context_menus;
 mod fs_io;
+mod lsp_bridge;
 mod plugins;
 mod terminal;
 #[cfg(test)]
@@ -127,6 +128,12 @@ fn hydrate_preferences(ws: &Workspace, ctx: &AppContext, store: &KvStore) {
     if let Some(ac) = store.get::<bool>("auto_close_pairs") {
         ws.auto_close_pairs.set(ac);
     }
+    if let Some(vm) = store.get::<bool>("vim_mode") {
+        ws.vim_mode.set(vm);
+    }
+    if let Some(fos) = store.get::<bool>("format_on_save") {
+        ws.format_on_save.set(fos);
+    }
     if let Some(ts) = store.get::<i64>("tab_spaces") {
         ws.tab_spaces.set((ts as usize).clamp(2, 8));
     }
@@ -169,6 +176,8 @@ fn persist_preferences(ws: &Workspace, ctx: &AppContext, store: &KvStore) {
     persist_f32("bottom_height", ws.bottom_height, store.clone());
     persist_bool("show_minimap", ws.show_minimap, store.clone());
     persist_bool("auto_close_pairs", ws.auto_close_pairs, store.clone());
+    persist_bool("vim_mode", ws.vim_mode, store.clone());
+    persist_bool("format_on_save", ws.format_on_save, store.clone());
     persist_f32("editor_font_size", ws.editor_font_size, store.clone());
     persist_f32("ui_scale", ctx.ui_scale(), store.clone());
     {

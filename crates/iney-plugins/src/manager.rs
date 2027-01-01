@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use iney_core::View;
 use iney_i18n::I18n;
-use iney_reactive::{Signal, batch, create_signal};
+use iney_reactive::{ScopeId, Signal, batch, create_signal, current_scope, with_scope};
 use iney_ui::{IconRegistry, Theme, UiSkin, WidgetRegistry};
 
 #[cfg(feature = "lsp")]
@@ -94,6 +94,7 @@ struct HostBindings {
 type WidgetActionHook = Rc<dyn Fn(&str, &str, &str)>;
 
 struct ManagerInner {
+    owner_scope: ScopeId,
     user_dir: Option<PathBuf>,
     bundled_dir: Option<PathBuf>,
     plugins: Vec<LoadedPlugin>,
@@ -125,10 +126,16 @@ impl std::fmt::Debug for PluginManager {
 
 impl PluginManager {
     /// Creates a new [`PluginManager`] scanning optional `bundled_dir` and writable `user_dir`.
+    ///
+    /// Captures the active reactive scope so all plugin `enabled`, `settings`, and
+    /// [`PluginStateStore`] signals created during later `reload_all()` / `uninstall()` /
+    /// `set_enabled()` calls remain alive even when triggered from transient UI scopes.
     #[must_use]
     pub fn new(user_dir: Option<PathBuf>, bundled_dir: Option<PathBuf>) -> Self {
+        let owner_scope = current_scope();
         Self {
             inner: Rc::new(RefCell::new(ManagerInner {
+                owner_scope,
                 user_dir,
                 bundled_dir,
                 plugins: Vec::new(),
@@ -190,7 +197,7 @@ impl PluginManager {
     /// icons, Rhai ASTs, and runtime `.iney` templates, runs `on_load` for enabled plugins, and
     /// syncs active contributions onto `Theme`, `I18n`, and [`LspManager`].
     pub fn reload_all(&self) {
-        let (bundled_dir, user_dir, mut prev_enabled, mut prev_settings) = {
+        let (owner_scope, bundled_dir, user_dir, mut prev_enabled, mut prev_settings) = {
             let inner = self.inner.borrow();
             let mut en = inner.saved_enabled.clone();
             let mut st = inner.saved_settings.clone();
@@ -200,7 +207,13 @@ impl PluginManager {
                     st.insert((p.manifest.id.clone(), k.clone()), sig.get_untracked());
                 }
             }
-            (inner.bundled_dir.clone(), inner.user_dir.clone(), en, st)
+            (
+                inner.owner_scope,
+                inner.bundled_dir.clone(),
+                inner.user_dir.clone(),
+                en,
+                st,
+            )
         };
 
         let mut by_id: BTreeMap<String, LoadedPlugin> = BTreeMap::new();
@@ -220,9 +233,15 @@ impl PluginManager {
             subdirs.sort();
 
             for subdir in subdirs {
-                if let Some(loaded) =
-                    load_plugin_dir(&subdir, source, &mut prev_enabled, &mut prev_settings)
-                {
+                if let Some(loaded) = with_scope(owner_scope, || {
+                    load_plugin_dir(
+                        &subdir,
+                        source,
+                        owner_scope,
+                        &mut prev_enabled,
+                        &mut prev_settings,
+                    )
+                }) {
                     by_id.insert(loaded.manifest.id.clone(), loaded);
                 }
             }
@@ -552,7 +571,11 @@ impl PluginManager {
                 root_dir.display()
             )
         })?;
-        self.inner.borrow_mut().saved_enabled.remove(id);
+        {
+            let mut inner = self.inner.borrow_mut();
+            inner.saved_enabled.remove(id);
+            inner.saved_settings.retain(|(pid, _), _| pid != id);
+        }
         self.reload_all();
         Ok(())
     }
@@ -909,6 +932,42 @@ impl PluginManager {
         (text, all_effects)
     }
 
+    /// Runs `on_after_save` hooks across all enabled Rhai plugins after a file is saved to disk.
+    #[must_use]
+    pub fn run_after_save_hooks(
+        &self,
+        saved_text: &str,
+        path: &str,
+        base_ctx: &ScriptContext,
+    ) -> Vec<ScriptEffects> {
+        let candidates: Vec<(String, RhaiScript, ScriptContext)> = {
+            let inner = self.inner.borrow();
+            inner
+                .plugins
+                .iter()
+                .filter(|p| p.enabled.get_untracked())
+                .filter_map(|p| {
+                    let sc = p.script.as_ref()?;
+                    sc.has_fn("on_after_save").then(|| {
+                        (
+                            p.manifest.id.clone(),
+                            sc.clone(),
+                            build_plugin_ctx(p, base_ctx.clone()),
+                        )
+                    })
+                })
+                .collect()
+        };
+        let mut all_effects = Vec::new();
+        for (pid, sc, ctx) in candidates {
+            if let Ok(eff) = sc.call_on_after_save(saved_text, path, &ctx) {
+                self.apply_state_updates(&pid, &eff.state_updates);
+                all_effects.push(eff);
+            }
+        }
+        all_effects
+    }
+
     /// Runs `on_analyze` hooks across all enabled Rhai plugins.
     #[must_use]
     pub fn run_analyze_hooks(
@@ -961,6 +1020,7 @@ fn build_plugin_ctx(p: &LoadedPlugin, mut base: ScriptContext) -> ScriptContext 
 fn load_plugin_dir(
     dir: &Path,
     source: PluginSource,
+    owner_scope: ScopeId,
     saved_enabled: &mut HashMap<String, bool>,
     saved_settings: &mut HashMap<(String, String), PluginValue>,
 ) -> Option<LoadedPlugin> {
@@ -1006,7 +1066,7 @@ fn load_plugin_dir(
                 panels: HashMap::new(),
                 widget_templates: Vec::new(),
                 locale_bundles: Vec::new(),
-                state: PluginStateStore::new(),
+                state: PluginStateStore::new_in_scope(owner_scope),
                 settings: HashMap::new(),
             });
         }
@@ -1114,7 +1174,7 @@ fn load_plugin_dir(
         panels,
         widget_templates,
         locale_bundles,
-        state: PluginStateStore::new(),
+        state: PluginStateStore::new_in_scope(owner_scope),
         settings,
     })
 }

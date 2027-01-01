@@ -458,7 +458,7 @@ impl VirtualListState {
             // Clamp at bottom if remaining items fit inside viewport.
             if self.distance_from_bottom(vh) <= 0.5 {
                 self.sync_anchor_from_bottom(vh);
-                self.pinned_to_bottom = true;
+                self.pinned_to_bottom = self.reverse_anchor;
             }
         }
     }

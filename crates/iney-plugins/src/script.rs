@@ -370,6 +370,41 @@ impl RhaiScript {
         Ok((next_text, effects))
     }
 
+    /// Runs `on_after_save(text, path, ctx)` (or 2-arg `on_after_save(text, path)`) if defined
+    /// after the file has been written to disk.
+    pub fn call_on_after_save(
+        &self,
+        text: &str,
+        path: &str,
+        ctx: &ScriptContext,
+    ) -> Result<ScriptEffects, String> {
+        if !self.has_fn("on_after_save") {
+            return Ok(ScriptEffects::default());
+        }
+        let guard = ActiveCallGuard::enter(ctx);
+        let ctx_map = Self::build_ctx_map(ctx);
+        let mut scope = rhai::Scope::new();
+        let res: Result<rhai::Dynamic, _> = shared_engine().call_fn(
+            &mut scope,
+            &self.ast,
+            "on_after_save",
+            (text.to_owned(), path.to_owned(), ctx_map),
+        );
+        if let Err(err) = res {
+            // Allow concise 2-argument plugin hooks `fn on_after_save(text, path)`.
+            let mut scope2 = rhai::Scope::new();
+            let _: rhai::Dynamic = shared_engine()
+                .call_fn(
+                    &mut scope2,
+                    &self.ast,
+                    "on_after_save",
+                    (text.to_owned(), path.to_owned()),
+                )
+                .map_err(|_| format!("Rhai `on_after_save` error: {err}"))?;
+        }
+        Ok(guard.finish())
+    }
+
     /// Runs `on_analyze(text, lang, ctx) -> Array<Map>` if defined, returning custom diagnostics.
     pub fn call_on_analyze(
         &self,
@@ -504,6 +539,15 @@ impl RhaiScript {
         _ctx: &ScriptContext,
     ) -> Result<(Option<String>, ScriptEffects), String> {
         Ok((None, ScriptEffects::default()))
+    }
+
+    pub fn call_on_after_save(
+        &self,
+        _text: &str,
+        _path: &str,
+        _ctx: &ScriptContext,
+    ) -> Result<ScriptEffects, String> {
+        Ok(ScriptEffects::default())
     }
 
     pub fn call_on_analyze(

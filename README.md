@@ -1,26 +1,27 @@
 # Iney
 
-**Iney** — самостоятельный native-first GUI-фреймворк на Rust для создания быстрых, легковесных и кроссплатформенных нативных приложений: от небольших утилит до сложных продуктов уровня IDE, мессенджеров и мультимедийных студий.
+**Iney** is a standalone, native-first GUI framework in Rust for building fast, lightweight, cross-platform native applications — from compact utilities to full-featured IDEs, code editors, messengers, and multimedia studios.
 
-Без WebView, без JavaScript-рантайма, без Virtual DOM и без налога за неиспользуемые подсистемы.
+No WebView, no JavaScript runtime, no Virtual DOM, and zero overhead for unused subsystems.
 
-- **Native First** — нативные API ОС, собственный GPU-рендеринг на Vulkan 1.3+ (DMA-BUF) с автоматическим CPU-fallback (`wl_shm`), нативный текст (Parley + Swash, BiDi, emoji, IME).
-- **Zero Work When Idle** — событийный цикл (`io_uring` / `epoll`) без polling и лишних перерисовок; **0.0% CPU в простое**, анимации автоматически засыпают после затухания пружин.
-- **Pay Only for What You Use** — гранулярные Cargo-фичи: стандартные приложения не компилируют `rustls` и `symphonia`, а кастомный UI без `iney-ui` не тянет ни байта встроенной библиотеки виджетов.
-- **Fine-Grained Reactivity** — сигналы, мемо, эффекты, асинхронные ресурсы/экшены и Scoped Context DI обновляют только затронутые свойства конкретных узлов (`NodePatch`) без перестроения дерева.
-- **Compile-Time First** — Sass-подобный DSL (`.iney` и инлайн `ui!`), статический `#[component]` и `include_locales!` (валидация JSON/KV, ICU-шаблонов, плейсхолдеров и полноты переводов на этапе `cargo check`) имеют **0 внешних зависимостей** и компилируются напрямую в статический Rust-код.
+- **Native First** — direct OS platform APIs (pure-Rust Wayland wire protocol, raw Win32 FFI, plus macOS and Android backend foundations), custom Vulkan 1.3+ GPU rendering (SDF primitives, Dual-Kawase backdrop blur, DMA-BUF) with deterministic CPU fallback (`wl_shm`), and native text shaping (Parley + Swash, BiDi, emoji, IME).
+- **Zero Work When Idle** — event-driven `io_uring` / `epoll` reactor (and Win32 `MsgWaitForMultipleObjectsEx`) with no polling loops or wasted redraws; **0.0% idle CPU**, and spring animations automatically sleep once settled.
+- **Pay Only for What You Use** — granular Cargo features ensure minimal apps never compile `rustls`, `rusqlite`, `rhai`, or `symphonia`, and custom UIs built without `iney-ui` pay zero bytes for built-in widgets.
+- **Fine-Grained Reactivity** — signals, memos, effects, async resources/actions, and Scoped Context DI mutate only affected properties of flat-arena scene nodes (`SceneNode` = 192 B, `NodePatch`) without rebuilding or diffing the UI tree.
+- **Compile-Time First & Native Tooling** — Sass-style indented `.iney` UI DSL (`ui!`, `include_ui!`, `#[component]`, `include_locales!`) validates templates, ICU plurals, and translations at `cargo check` time with **zero external dependencies**, backed by a standalone zero-dependency LSP server (`iney-lsp`) and `iney` CLI.
+- **Full Desktop Ecosystem** — opt-in bundled SQLite with WAL pooling and reactive live queries (`iney-db`), a pure-Rust runtime plugin system (`iney-plugins`) with sandboxed Rhai scripts, hot-swappable `UiSkin` themes (including Liquid Glass), SVG icon packs, dynamic locales, and a non-blocking stdio LSP client.
 
-Подробнее о принципах — в [PHILOSOPHY.md](PHILOSOPHY.md).
+Read more about the design principles in [PHILOSOPHY.md](PHILOSOPHY.md).
 
 ---
 
-## Четыре уровня абстракции — один движок
+## Four Progressive Layers — One Engine
 
-Все уровни компилируются в один и тот же плоский граф сцены (`Scene` + `NodePatch` + `DisplayList`). Переход между уровнями выполняется локально — для одного виджета, экрана или подсистемы — без переписывания приложения.
+Every layer compiles down to the exact same flat scene graph (`Scene` + `NodePatch` + `DisplayList`). You can drop down a layer locally — for a single widget, screen, or subsystem — without rewriting your application.
 
-### Уровень 1 · Быстрый старт (`.iney` + JSON i18n + роутер + `Shell::desktop()`)
+### Layer 1 · Quick Start (`.iney` + JSON i18n + Router + `Shell::desktop()`)
 
-Подключите `iney` с фичами по умолчанию, опишите экраны в `.iney`, а переводы — в обычных JSON-файлах:
+Add `iney` with default features, author screens in `.iney`, and keep translations in standard JSON files:
 
 ```toml
 [dependencies]
@@ -34,9 +35,9 @@ fn main() -> iney::Result<()> {
     App::new("dev.example.notes")
         .title("Notes")
         .size(960.0, 640.0)
-        .theme(ThemeMode::System) // авто-синхронизация Dark/Light, HighContrast, ReducedMotion ОС
-        .catalog(include_locales!("locales/", default = "en-US")) // валидация JSON/ICU на cargo check
-        .storage_auto() // XDG AppDirs + атомарный JSON KvStore + авто-flush на выходе
+        .theme(ThemeMode::System) // auto-syncs OS Dark/Light, HighContrast, ReducedMotion
+        .catalog(include_locales!("locales/", default = "en-US")) // JSON/ICU validated at cargo check
+        .storage_auto() // XDG AppDirs + atomic JSON KvStore + auto-flush on exit
         .routes(|r| {
             r.transition(TransitionKind::SlideFade)
                 .persist_history("nav.history")
@@ -44,7 +45,7 @@ fn main() -> iney::Result<()> {
                 .screen("settings", "/settings", || include_ui!("ui/settings.iney"))
                 .fallback("home")
         })
-        .shell(Shell::desktop()) // адаптивный CSD/SSD titlebar + фон темы + слой тостов
+        .shell(Shell::desktop()) // adaptive CSD/SSD titlebar + theme background + toast layer
         .run()
 }
 ```
@@ -59,26 +60,26 @@ col(w = 100%, padding = 16px, gap = 12px)
             button(@t("actions.notify"), variant = secondary, @click = toasts.success("Saved!"))
 ```
 
-### Уровень 2 · Гибкая прикладная архитектура
+### Layer 2 · Flexible Application Architecture
 
-Когда нужен собственный корневой layout, DI-сервисы, типизированные маршруты или свой async-executor (например, Tokio/Smol):
+When you need custom root layouts, DI services, typed routing, persistence, or an external async executor (such as Tokio or Smol):
 
-- `.provide(MyService::new())` / `.provide_with(|ctx| ...)` -> `use_context::<MyService>()` из любого экрана;
-- `.run_view(|ctx: &AppContext| ...)` + `ctx.take_outlet()` для встраивания анимированного роутера в кастомную раскладку;
-- `TypedRouter<AppRoute>`, синхронные и асинхронные route guards, `DeepLinkPolicy` allowlist;
-- `persisted_signal(&store, "key", default)`, миграции схемы `KvStore` (JSON или бинарный `INYS`), ограниченный LRU `DiskCache`;
-- `create_resource`, `create_async_action`, `.executor(...)`, хуки `.on_start(...)` и `.on_shutdown(...)`.
+- `.provide(MyService::new())` / `.provide_with(|ctx| ...)` -> `use_context::<MyService>()` from any view;
+- `.run_view(|ctx: &AppContext| ...)` + `ctx.take_outlet()` to embed an animated router inside any custom shell;
+- `TypedRouter<AppRoute>`, synchronous and asynchronous route guards, and `DeepLinkPolicy` allowlists;
+- `persisted_signal(&store, "key", default)`, `KvStore` schema migrations (JSON or binary `INYS`), bounded LRU `DiskCache`, and `iney-db` SQLite with WAL pooling & reactive queries;
+- `create_resource`, `create_async_action`, `.executor(...)`, `.on_start(...)`, and `.on_shutdown(...)` lifecycle hooks.
 
-### Уровень 3 · Собственный UI и дизайн-система (без `iney-ui`)
+### Layer 3 · Custom UI & Design System (Without `iney-ui`)
 
-Отключите фичи по умолчанию и оставьте только ядро (и при желании `dsl`):
+Disable default features and keep only the core engine (plus `dsl` if desired):
 
 ```toml
 [dependencies]
 iney = { version = "0.1", default-features = false, features = ["dsl"] }
 ```
 
-Опишите собственные токены дизайна через `provide_context`, собирайте статические компоненты через `#[component]` (с именованными пропсами, `#[prop(default)]`, именованными `slot <name>` и `children: Vec<View>`) поверх базовых примитивов `iney::core` и стиль-независимых headless-контроллеров (`FieldValidation` `:user-invalid`, `RovingNav`, `Disclosure`, `SelectionState`):
+Provide your own design tokens via `provide_context` and build static components with `#[component]` (named props, `#[prop(default)]`, named `slot <name>`, and `children: Vec<View>`) on top of `iney::core` primitives and style-agnostic headless controllers (`FieldValidation` `:user-invalid`, `RovingNav`, `Disclosure`, `SelectionState`):
 
 ```rust
 use iney::prelude::*;
@@ -102,39 +103,42 @@ pub fn SurfacePanel(
 }
 ```
 
-Полный рабочий пример — в [`examples/custom-ui`](examples/custom-ui).
+See [`examples/custom-ui`](examples/custom-ui) for a complete standalone example.
 
-### Уровень 4 · Engine / Pro / AAA
+### Layer 4 · Engine / Pro / AAA
 
-Прямой доступ без обёрток ко всем слоям движка — и их можно свободно комбинировать на одном экране с `.iney`-интерфейсом:
+Direct, unwrapped access to every low-level subsystem — freely composable on the same screen alongside `.iney` views:
 
-- `iney::core` (`Scene`, `NodePatch`, `PatchQueue`, `virtual_list` на 100 000+ элементов с O(visible) памятью, top-layer `modal_dialog` и anchor-positioned `popover`);
-- `iney::render` (`VulkanRenderer`, `CpuRenderer`, `DisplayList`, SDF-примитивы, blur, аппаратные timestamp-замеры GPU);
-- `iney::text` (`TextEngine`, `ShapedText`, `RichText`, Markdown с защитными лимитами);
-- `iney::runtime` (`Reactor` на `io_uring`/`epoll`, `LocalExecutor`, `CancelHandle`);
-- `iney::net` (HTTP/1.1 streaming, TLS 1.3 `rustls`, RFC 6455 WebSocket), `iney::audio` (`PipeWire`, DSP, `symphonia`), `iney::video` (BT.709 NV12 -> RGBA8, `AvSyncClock`).
+- `iney::core` (`Scene`, `NodePatch`, `PatchQueue`, `virtual_list` handling 100,000+ rows in O(visible) memory, top-layer `modal_dialog`, anchor-positioned `popover`);
+- `iney::render` (`VulkanRenderer`, `CpuRenderer`, `DisplayList`, SDF primitives, Dual-Kawase blur, batched glyph atlas upload, hardware GPU timestamp profiling);
+- `iney::text` (`TextEngine`, `ShapedText`, `RichText`, bounded Markdown parser, `CodeDocument` editing engine);
+- `iney::runtime` (`io_uring` / `epoll` `Reactor`, `LocalExecutor`, timers, `CancelHandle`);
+- `iney::db` (bundled SQLite WAL pool, FTS5, migrations), `iney::plugins` (Rhai scripts, `UiSkin`, SVG icon packs, stdio LSP client), `iney::net` (HTTP/1.1 streaming, TLS 1.3 `rustls`, RFC 6455 WebSocket), `iney::audio` (`PipeWire`, wait-free SPSC ringbuffer, DSP, `symphonia`), and `iney::video` (BT.709 NV12 -> RGBA8, `AvSyncClock`).
 
 ---
 
-## Cargo-фичи и размеры бинарников (*Pay Only for What You Use*)
+## Cargo Features & Binary Sizes (*Pay Only for What You Use*)
 
-| Фича | По умолчанию | Что подключает |
+| Feature | Default | Enables |
 |---|:---:|---|
-| *(ядро)* | всегда | `iney-core`, `iney-reactive`, `iney-runtime`, `iney-platform`, `iney-render`, `iney-text`, `iney-math` |
-| `ui` | да | `iney-ui` (OKLCH-темы WCAG AA, виджеты, titlebar, диалоги, `data_table`, `tree_view`, `file_dialog`) |
-| `dsl` | да | `iney-dsl` (`ui!`, `include_ui!`, `#[component]`, `include_locales!`) — 0 внешних зависимостей |
-| `router` | да | `iney-router` (маршруты `:id`/`*`, deep-link policy, sync/async guards, пружинные переходы) |
-| `i18n` | да | `iney-i18n` (JSON/KV каталоги, Unicode CLDR plurals, форматирование, RTL, аудит) |
-| `storage` | да | `iney-storage` (`AppDirs`, атомарный `KvStore`, LRU `DiskCache`, `persisted_signal`) |
-| `net` | нет | `iney-net` (HTTP streaming, TLS 1.3 `rustls`, WebSocket) |
-| `audio` | нет | `iney-audio` (`PipeWire`, wait-free SPSC ringbuffer, DSP, `symphonia`) |
-| `video` | нет | `iney-video` (NV12 -> RGBA8, `AvSyncClock`, аппаратные пробы VA-API/`dav1d`) |
-| `media` | нет | `["audio", "video"]` |
-| `full` | нет | Все подсистемы |
+| *(core)* | always | `iney-core`, `iney-reactive`, `iney-runtime`, `iney-platform`, `iney-render`, `iney-text`, `iney-math` |
+| `ui` | yes | `iney-ui` (WCAG AA OKLCH themes, `UiSkin`, widgets, titlebar, dialogs, `data_table`, `tree_view`, `resizable_split`, `command_palette`, `code_editor` with modal Vim & LSP popups, `file_dialog`) |
+| `dsl` | yes | `iney-dsl` (`ui!`, `include_ui!`, `#[component]`, `include_locales!`) — zero external dependencies |
+| `router` | yes | `iney-router` (`:id`/`*` route matching, deep-link policy, sync/async guards, spring transitions) |
+| `i18n` | yes | `iney-i18n` (JSON/KV catalogs, Unicode CLDR plurals, formatters, RTL, translation auditing) |
+| `storage` | yes | `iney-storage` (XDG `AppDirs`, atomic `KvStore`, LRU `DiskCache`, `persisted_signal`) |
+| `db` | no | `iney-db` (bundled SQLite with WAL reader/writer pooling, migrations, query builder, FTS5, async & reactive live queries) |
+| `plugins` | no | `iney-plugins` (sandboxed Rhai scripting, `UiSkin` themes, SVG `IconRegistry` packs, dynamic locale packs, runtime `.iney` overrides, native stdio LSP client, `PluginManager`) |
+| `net` | no | `iney-net` (HTTP/1.1 streaming, TLS 1.3 `rustls`, RFC 6455 WebSocket) |
+| `audio` | no | `iney-audio` (`PipeWire` via `dlopen`, wait-free SPSC ringbuffer, DSP, `symphonia`) |
+| `video` | no | `iney-video` (BT.709 NV12 -> RGBA8, `AvSyncClock`, VA-API / `dav1d` hardware probes) |
+| `media` | no | `["audio", "video"]` |
+| `devtools` | no | `iney-core/devtools` inspector hooks |
+| `full` | no | All optional subsystems |
 
-**Измеренные размеры stripped-бинарников (`cargo build --profile dist`, LTO fat, single CGU, Linux x86\_64):**
+**Measured stripped binary sizes (`cargo build --profile dist`, fat LTO, single CGU, Linux x86\_64):**
 
-| Пример / профиль | Фичи `iney` | Размер бинарника |
+| Example / Profile | `iney` Features | Binary Size |
 |---|---|---:|
 | [`iney-custom-ui`](examples/custom-ui) | `default-features = false, features = ["dsl"]` | **3.4 MB** |
 | [`iney-dsl-demo`](examples/dsl-demo) | `default` (`ui`, `dsl`, `router`, `i18n`, `storage`) | **4.4 MB** |
@@ -142,24 +146,38 @@ pub fn SurfacePanel(
 
 ---
 
-## Синтаксис `.iney` и `ui!`
+## `.iney` & `ui!` DSL Syntax
 
-| Конструкция | Пример | Во что компилируется |
+| Construct | Example | Compiles To |
 |---|---|---|
-| Иерархия отступами | `col` -> `row` -> `text(...)` | Прямые вызовы `View::child(...)` |
-| Размеры, цвета и флаги | `padding = (8px, 16px)`, `w = 100%`, `bg = #2563eb`, `center`, `mono`, `trim`, `muted` | Константные `f32`, `Length`, линейный `Color` на этапе компиляции |
-| Sass-токены темы | `bg = $surface`, `color = $text_muted`, `border = (1px, $border_subtle)`, `$is_dark` | Единый hoisted `use_context::<Theme>()` на файл/компонент (0 ссылок на `iney-ui`, если не используются) |
-| Состояние и вычисления | `state hovered = false`, `signal tab = ws.tab`, `computed active = open && mode == target`, `memo x = ...` | Zero-cost `Signal` / `Clone`-замыкание / `Memo`; прямое чтение и запись (`open = false`, `n += 1`) без `.get()` / `.get_untracked()` |
-| Двусторонний биндинг и события | `bind = ws.find_query`, `pressable(..., @click = open = false)`, `@hover(h) = hovered = h`, `@click_async = ...` | `.bind_text(...)` + `.on_text_change(...)`, `toggle()`, `.on_click(...)`, `.on_hover(...)` |
-| Локализация и роутинг | `@t("hero.title")`, `@t("tasks", n = count)`, `@nav = "/settings"`, `@nav = back` | Захват `I18n`/`Router` из контекста **один раз** вне замыканий |
-| Управление потоком | `when cond`, `@for x in iter when guard` + `empty`, `@if` / `@match`, `if` / `for`, `@view expr` | `.visible_when(...)`, `.bind_children_when(...)`, `dynamic_view_eq(...)`, нативные `if`/`for` |
-| Кастомные компоненты | `include_component!`, `SurfacePanel(title = "Hi")` + `slot header` + дети | `Component::render(...)` с авто-захватом клонов и авто-`Rc` для общих `impl Fn` пропов |
+| Indented hierarchy | `col` -> `row` -> `text(...)` | Direct `View::child(...)` calls |
+| Units, colors, flags | `padding = (8px, 16px)`, `w = 100%`, `bg = #2563eb`, `center`, `mono`, `trim`, `muted` | Compile-time constant `f32`, `Length`, and linear `Color` |
+| Sass-style theme tokens | `bg = $surface`, `color = $text_muted`, `border = (1px, $border_subtle)`, `$is_dark` | Single hoisted `use_context::<Theme>()` per file/component (zero `iney-ui` references when unused) |
+| Reactive state & memos | `state hovered = false`, `signal tab = ws.tab`, `computed active = open && mode == target`, `memo x = ...` | Zero-cost `Signal` / clone-captured closure / `Memo`; direct reads and writes (`open = false`, `n += 1`) without `.get()` boilerplate |
+| Two-way binding & events | `bind = ws.find_query`, `pressable(..., @click = open = false)`, `@hover(h) = hovered = h`, `@click_async = ...` | `.bind_text(...)` + `.on_text_change(...)`, `toggle()`, `.on_click(...)`, `.on_hover(...)` |
+| i18n & routing | `@t("hero.title")`, `@t("tasks", n = count)`, `@nav = "/settings"`, `@nav = back` | Captures `I18n` / `Router` from context **once** outside closures |
+| Control flow | `when cond`, `@for x in iter when guard` + `empty`, `@if` / `@match`, `if` / `for`, `@view expr` | `.visible_when(...)`, `.bind_children_when(...)`, `dynamic_view_eq(...)`, native Rust `if`/`for` |
+| Custom components | `include_component!`, `SurfacePanel(title = "Hi")` + `slot header` + children | `Component::render(...)` with compile-time auto-capture cloning and auto-`Rc` for shared `impl Fn` props |
 
 ---
 
-## Детерминированное тестирование (`iney::testing`)
+## Developer Tooling (`iney` CLI & `iney-lsp`)
 
-Любую конфигурацию `App` можно запустить без дисплея и GPU через `App::into_headless(w, h)` или `App::into_headless_view(w, h, ...)`:
+Iney includes first-party tooling with zero external LSP runtime dependencies:
+
+- **`iney` CLI** ([`crates/iney-cli`](crates/iney-cli)):
+  - `iney new <name> [--template minimal|desktop-dsl|custom-ui|media]` — project scaffolding;
+  - `iney i18n-audit <locales-dir> [--base en-US]` — translation completeness and placeholder checks;
+  - `iney dist` — stripped distribution builds;
+  - `iney lsp` — embedded `.iney` Language Server.
+- **Standalone `iney-lsp`** ([`crates/iney-lsp`](crates/iney-lsp)): semantic highlighting, context-aware completion (tags, props, `$theme` tokens, `Icon` variants, custom `#[component]` symbols, `locales/*.json` keys), live diagnostics & quick-fix code actions, Markdown hover with live translation previews, inlay hints, go-to-definition, references, rename, color swatches, and folding.
+- **Editor Grammar** ([`editors/iney`](editors/iney)): TextMate syntax grammar and language configuration for VS Code, Zed, Sublime Text, and JetBrains IDEs.
+
+---
+
+## Deterministic Headless Testing (`iney::testing`)
+
+Any `App` configuration runs headlessly without a display server or GPU via `App::into_headless(w, h)` or `App::into_headless_view(w, h, ...)`:
 
 ```rust
 let mut app = build_my_app().into_headless(960, 640)?;
@@ -175,76 +193,85 @@ app.save_png("snapshot.png")?;
 
 ---
 
-## Структура воркспейса
+## Workspace Structure
 
-| Крейт | Назначение |
+| Crate | Responsibility |
 |---|---|
-| [`crates/iney`](crates/iney) | Главный многоуровневый фасад: `App`, `AppContext`, `Shell`, `prelude`, `testing`, гигиеничные макросы |
-| [`crates/iney-core`](crates/iney-core) | Плоская arena-сцена (`SceneNode` = 192 B), layout (Flex/Grid/Stack/ContainerQuery), TopLayer/Anchor, `VirtualList`, headless-примитивы, `Component`, пружинные анимации |
-| [`crates/iney-reactive`](crates/iney-reactive) | `Signal`, `Memo`, `Effect`, `Scope`, `Resource`, `AsyncAction`, Scoped Context DI |
-| [`crates/iney-render`](crates/iney-render) | Vulkan 1.3+ (SDF, градиенты, тени, blur, GPU timestamps, batched atlas upload, DMA-BUF) + `CpuRenderer` |
-| [`crates/iney-text`](crates/iney-text) | Parley + Swash shaping, `O(log L)` BiDi hit-testing, emoji, `RichText`, Markdown с лимитами, редактирование |
-| [`crates/iney-ui`](crates/iney-ui) | OKLCH-темы с WCAG AA, CSD/SSD titlebar, формы, диалоги, `data_table`, `tree_view`, `resizable_split`, `file_dialog` |
-| [`crates/iney-dsl`](crates/iney-dsl) | Zero-dep proc-macro компилятор `.iney` / `ui!`, `#[component]` и compile-time `include_locales!` |
-| [`crates/iney-platform`](crates/iney-platform) | Нативный Wayland (wire protocol, IME, non-blocking clipboard, DnD, touch) и Win32-бэкенд |
-| [`crates/iney-runtime`](crates/iney-runtime) | `io_uring` / `epoll` реактор, `LocalExecutor`, таймеры, отмена задач, адаптер внешних `Executor` |
-| [`crates/iney-math`](crates/iney-math) | `Point`, `Size`, `Rect`, `Edges`, `Corners`, `Transform2D`, линейный sRGB / OKLCH `Color` |
-| [`crates/iney-router`](crates/iney-router) | Паттерны `:id`/`*`, `Router` и `TypedRouter`, sync/async guards, `DeepLinkPolicy`, `router_outlet` |
-| [`crates/iney-i18n`](crates/iney-i18n) | BCP 47, CLDR plurals, ICU/Fluent-шаблоны, локализованные форматтеры, RTL, аудит |
-| [`crates/iney-storage`](crates/iney-storage) | XDG `AppDirs`, атомарный `KvStore` (JSON / `INYS`), миграции, LRU `DiskCache`, `persisted_signal` |
-| [`crates/iney-net`](crates/iney-net) | HTTP/1.1 streaming, TLS 1.3 (`rustls`), RFC 6455 WebSocket, защитные лимиты заголовков и кадров |
-| [`crates/iney-audio`](crates/iney-audio) | `PipeWire` через `dlopen`, SPSC ringbuffer, DSP/resampler, потоковое декодирование `symphonia` |
-| [`crates/iney-video`](crates/iney-video) | BT.709 NV12 -> RGBA8, `AvSyncClock`, пробы аппаратного декодирования |
+| [`crates/iney`](crates/iney) | Multi-layer facade: `App`, `AppContext`, `Shell`, `prelude`, `testing`, hygienic re-exported macros |
+| [`crates/iney-core`](crates/iney-core) | Flat arena scene (`SceneNode` = 192 B), layout (Flex/Grid/Stack/ContainerQuery), TopLayer/Anchor, `VirtualList`, headless primitives, `Component`, spring animations |
+| [`crates/iney-reactive`](crates/iney-reactive) | `Signal`, `ReadSignal`, `Memo`, `Effect`, `Scope`, `Resource`, `AsyncAction`, Scoped Context DI |
+| [`crates/iney-render`](crates/iney-render) | Vulkan 1.3+ (SDF, gradients, shadows, Dual-Kawase blur, GPU timestamps, batched atlas upload, DMA-BUF) + `CpuRenderer` |
+| [`crates/iney-text`](crates/iney-text) | Parley + Swash shaping, `O(log L)` BiDi hit-testing, emoji, `RichText`, bounded Markdown, `CodeDocument` editing |
+| [`crates/iney-ui`](crates/iney-ui) | WCAG AA OKLCH themes, `UiSkin`, CSD/SSD titlebar, forms, dialogs, `data_table`, `tree_view`, `resizable_split`, `context_menu`, `command_palette`, `file_dialog`, `code_editor` (Vim mode, LSP snippets, autocomplete/hover popups) |
+| [`crates/iney-dsl`](crates/iney-dsl) | Zero-dependency proc-macro compiler for `.iney` / `ui!`, `#[component]`, and compile-time `include_locales!` |
+| [`crates/iney-platform`](crates/iney-platform) | Native Wayland (wire protocol, xkbcommon, IME, non-blocking clipboard, DnD, touch), Win32 raw FFI backend, OS integration (`tray`, `hotkeys`, `menu`, `associations`), plus macOS & Android foundations |
+| [`crates/iney-runtime`](crates/iney-runtime) | `io_uring` / `epoll` reactor, `LocalExecutor`, timers, cancellation, external `Executor` adapter |
+| [`crates/iney-math`](crates/iney-math) | `Point`, `Size`, `Rect`, `Edges`, `Corners`, `Transform2D`, linear sRGB / OKLCH `Color` |
+| [`crates/iney-router`](crates/iney-router) | `:id`/`*` route patterns, `Router` & `TypedRouter`, sync/async guards, `DeepLinkPolicy`, `router_outlet` |
+| [`crates/iney-i18n`](crates/iney-i18n) | BCP 47 locales, Unicode CLDR plurals, ICU/Fluent templates, localized formatters, RTL, translation audit |
+| [`crates/iney-storage`](crates/iney-storage) | XDG `AppDirs`, atomic `KvStore` (JSON / binary `INYS`), schema migrations, LRU `DiskCache`, `persisted_signal` |
+| [`crates/iney-db`](crates/iney-db) | Bundled SQLite with WAL reader/writer pooling, migrations, query builder, FTS5, async execution, reactive live queries |
+| [`crates/iney-plugins`](crates/iney-plugins) | Sandboxed Rhai scripting, `UiSkin` themes, SVG `IconRegistry` packs, dynamic locale packs, runtime `.iney` templates/overrides, native stdio LSP client, `PluginManager` |
+| [`crates/iney-net`](crates/iney-net) | HTTP/1.1 streaming, TLS 1.3 (`rustls`), RFC 6455 WebSocket, bounded header/frame guards |
+| [`crates/iney-audio`](crates/iney-audio) | `PipeWire` via `dlopen`, wait-free SPSC ringbuffer, DSP/resampler, `symphonia` streaming decode |
+| [`crates/iney-video`](crates/iney-video) | BT.709 NV12 -> RGBA8, `AvSyncClock`, hardware decoder capability probes |
+| [`crates/iney-lsp`](crates/iney-lsp) | Standalone zero-dependency Language Server Protocol (LSP) server for `.iney` files |
+| [`crates/iney-cli`](crates/iney-cli) | Developer CLI (`new`, `i18n-audit`, `dist`, `lsp`) |
 
 ---
 
-## Примеры и команды разработки
+## Examples & Development Commands
 
-Требования: Rust `1.96+` (Edition 2024).
+Requirements: Rust `1.96+` (Edition 2024).
 
-### Запуск живых примеров
+### Running Examples
 
 ```bash
-# Уровень 1–2: многоэкранное приложение (.iney + include_locales! + router + storage + file_dialog)
+# Flagship IDE showcase: multi-tab code editor, modal Vim editing, native stdio LSP bridge
+# (diagnostics, completion, hover, go-to-definition, code actions, rename, formatting),
+# integrated PTY terminal, Liquid Glass & Rhai Extensions Manager, and SQLite/KvStore state
+cargo run --release -p iney-code-editor
+
+# Layer 1-2: multi-screen app (.iney + include_locales! + router + storage + file_dialog)
 cargo run --release -p iney-dsl-demo
 
-# Уровень 3: полностью кастомная дизайн-система без iney-ui (3.4 MB dist)
+# Layer 3: fully custom design system without iney-ui (3.4 MB dist binary)
 cargo run --release -p iney-custom-ui
 
-# Уровень 4: виртуализированный чат на 100 000 сообщений + живой RAM/FPS HUD
+# Layer 4: virtualized 100,000-message chat + live RAM/FPS telemetry HUD
 cargo run --release -p iney-showcase
 
-# Галерея всех компонентов iney-ui, тем OKLCH, таблиц, деревьев, анимаций и i18n
+# Component gallery: iney-ui widgets, OKLCH themes, tables, trees, animations, and i18n
 cargo run --release -p iney-ui-gallery
 
-# Мультимедиа и сеть: NV12 видео, PipeWire аудио, TLS 1.3 + HTTP streaming
+# Media & networking: NV12 video, PipeWire audio, TLS 1.3 + HTTP streaming
 cargo run --release -p iney-media-demo
 ```
 
-Полезные переменные окружения при запуске:
+Useful runtime environment variables:
 
-- `INEY_BACKEND=cpu` — принудительный запуск через `CpuRenderer` (`wl_shm`) вместо Vulkan;
-- `INEY_MAX_FPS=60` — ограничение FPS поверх vsync;
-- `INEY_MAX_FRAMES=15` — отрендерить ровно N кадров и выйти со сводкой телеметрии.
+- `INEY_BACKEND=cpu` — force `CpuRenderer` (`wl_shm`) instead of Vulkan;
+- `INEY_MAX_FPS=60` — cap frame rate on top of vsync;
+- `INEY_MAX_FRAMES=15` — render exactly `N` frames and exit with a telemetry summary.
 
-### Проверка качества и CI
+### Verification & CI Gate
 
 ```bash
-# Форматирование + clippy::pedantic -D warnings + все тесты + feature-матрица
+# Formatting + clippy::pedantic -D warnings + workspace tests + partial-feature matrix
 ./scripts/ci-check.sh
 
-# То же самое + обязательный прогон живых Vulkan GPU-тестов (INEY_REQUIRE_VULKAN=1)
+# Same gate + mandatory live Vulkan GPU test suite (INEY_REQUIRE_VULKAN=1)
 ./scripts/ci-check.sh --gpu
 ```
 
 ---
 
-## Статус платформ
+## Platform Status
 
-- **Linux (Wayland + Vulkan 1.3+ DMA-BUF / CPU `wl_shm` + `io_uring` + `PipeWire`):** основной сквозной путь, работает полностью и покрыт тестами (включая живые Vulkan-тесты).
-- **Windows (Win32):** платформенный бэкенд, единый desktop-runner, `VK_KHR_win32_surface` и WASAPI реализованы; кросс-сборка `x86_64-pc-windows-gnu` проверяется на CI.
-- **macOS / Android:** платформенные бэкенды (`AppKit` / `Android` lifecycle + `SurfaceView`) и кросс-сборка `aarch64-linux-android` интегрированы в воркспейс.
+- **Linux (Wayland + Vulkan 1.3+ DMA-BUF / CPU `wl_shm` + `io_uring` + `PipeWire`)**: Primary end-to-end desktop path, fully implemented and covered by headless and live Vulkan test suites.
+- **Windows (Win32)**: Raw FFI `Win32Platform`, unified desktop runner, `VK_KHR_win32_surface`, GDI fallback, IMM32 IME, DWM chrome, and WASAPI audio are implemented, with `x86_64-pc-windows-gnu` cross-compilation support.
+- **macOS / Android**: Platform backend state machines and contracts (`AppKit`/`Metal` and `NativeActivity`/`ANativeWindow` + safe-area insets + IME) are integrated into the workspace with `aarch64-linux-android` cross-build support; native Objective-C / NDK surface bridges are in active development.
 
-## Лицензия
+## License
 
-Двойная лицензия: `MIT OR Apache-2.0`.
+Licensed under the [MIT License](LICENSE).

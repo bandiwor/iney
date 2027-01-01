@@ -11,9 +11,9 @@ mod titlebar;
 
 use iney::prelude::*;
 
-use crate::actions::{build_command_items, handle_global_shortcut};
+use crate::actions::{build_command_items, execute_vim_ex_command, handle_global_shortcut};
 use crate::components::ActivityBtn;
-use crate::workspace::{SidebarMode, Workspace};
+use crate::workspace::{SidebarMode, Workspace, WorkspacePane};
 
 pub use status_bar::build_status_bar;
 pub use titlebar::{build_titlebar_center, build_titlebar_right};
@@ -58,6 +58,37 @@ pub fn build_ide_workspace(ctx: &AppContext) -> View {
         });
     });
 
+    let ws_ex = ws.clone();
+    let ctx_ex = ctx.clone();
+    let palette_view = command_palette_with_query(
+        theme,
+        ws.palette_open,
+        commands_sig,
+        Some(palette_labels),
+        ws.palette_query,
+        move |q| execute_vim_ex_command(&ws_ex, &ctx_ex, q),
+    );
+
+    // Return focus smoothly to the active editor when closing the Command Palette via Escape.
+    {
+        let ws_ret = ws.clone();
+        let open_sig = ws.palette_open;
+        watch(
+            move || open_sig.get(),
+            move |is_open| {
+                if !is_open
+                    && !ws_ret.settings_open.get_untracked()
+                    && !ws_ret.dialog_open.get_untracked()
+                    && !ws_ret.prompt_open.get_untracked()
+                    && !ws_ret.find_open.get_untracked()
+                    && ws_ret.active_pane.get_untracked() == WorkspacePane::Editor
+                {
+                    ws_ret.focus_editor();
+                }
+            },
+        );
+    }
+
     ui! {
         let ws = ws.clone()
         let ctx = ctx.clone()
@@ -77,7 +108,7 @@ pub fn build_ide_workspace(ctx: &AppContext) -> View {
                 )
                     @view sidebar
                     @view editor_and_bottom
-            command_palette(open = ws.palette_open, items = commands_sig, labels = palette_labels)
+            @view palette_view
             file_dialog(
                 config = ws.dialog_config,
                 open = ws.dialog_open,

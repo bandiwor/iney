@@ -499,7 +499,10 @@ fn build_tree_view(
             .bind_border(1.0, move || theme.get().border_subtle);
     }
     container
-        .on_key(move |key, _| {
+        .on_key(move |key, mods| {
+            if mods.ctrl || mods.alt || mods.super_key {
+                return false;
+            }
             let rows = flat_rows.get_untracked();
             if rows.is_empty() {
                 return false;

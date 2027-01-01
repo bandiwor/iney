@@ -297,7 +297,44 @@ pub fn open_editor_context_menu(
     let ws_det = ws.clone();
     let ctx_det = ctx.clone();
 
+    let ws_goto_def = ws.clone();
+    let ws_hov = ws.clone();
+    let ws_ren = ws.clone();
+    let ws_ca = ws.clone();
+    let ws_fmt = ws.clone();
+    let ws_comp = ws.clone();
+    let ed_comp = editor.clone();
+
     let mut items = vec![
+        ContextMenuItem::action("Go to Definition", move || {
+            ws_goto_def.trigger_lsp_definition();
+        })
+        .icon(Icon::Code)
+        .shortcut("F12"),
+        ContextMenuItem::action("Show Hover", move || {
+            ws_hov.trigger_lsp_hover();
+        })
+        .shortcut("K"),
+        ContextMenuItem::action("Rename Symbol...", move || {
+            let _ = ws_ren.trigger_lsp_rename_prompt();
+        })
+        .icon(Icon::Edit)
+        .shortcut("F2"),
+        ContextMenuItem::action("Code Actions...", move || {
+            ws_ca.trigger_lsp_code_actions();
+        })
+        .icon(Icon::Sliders)
+        .shortcut("Ctrl+."),
+        ContextMenuItem::action("Format Document", move || {
+            ws_fmt.trigger_lsp_format(false);
+        })
+        .shortcut("Alt+Shift+F"),
+        ContextMenuItem::action("Trigger Suggestions", move || {
+            ed_comp.focus.focus();
+            ws_comp.trigger_lsp_completion();
+        })
+        .shortcut("Ctrl+Space"),
+        ContextMenuItem::separator(),
         ContextMenuItem::action(t("ctx.cut"), move || {
             if let Some(text) = ed_cut.cut_selection_or_line() {
                 ctx_cut.copy_to_clipboard(text);
@@ -469,7 +506,7 @@ pub fn open_tab_context_menu(ws: &Workspace, ctx: &AppContext, tab_id: &str, pos
         .shortcut("Ctrl+\\"),
         ContextMenuItem::separator(),
         ContextMenuItem::action(t("ctx.close_tab"), move || {
-            ws_close.close_tab(&id_close);
+            let _ = ws_close.request_close_tab(&id_close, false);
         })
         .icon(Icon::Close)
         .shortcut("Ctrl+W")

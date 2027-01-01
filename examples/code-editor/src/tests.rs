@@ -957,6 +957,8 @@ fn async_buffer_diagnostics_discard_stale_revisions_off_ui_thread() {
     app.render_frame().expect("frame 0");
 
     let ws = app.use_context::<Workspace>();
+    // Isolate local C23 DiagnosticsPlugin behavior from any system `clangd` defaulting to C17.
+    let _ = ws.ext_plugins.set_enabled("lsp-bridge", false);
     let buf = ws.active_buffer().expect("test.c active");
 
     // Rapidly introduce an error (rev N), then immediately fix it (rev N+1):
@@ -1464,4 +1466,1344 @@ fn ide_extensions_manager_liquid_glass_icons_locale_rhai_panel_and_hot_reload() 
     if let Some(udir) = ws.ext_plugins.user_dir() {
         let _ = fs::remove_dir_all(udir);
     }
+}
+
+#[test]
+fn ide_ui_click_uninstall_custom_plugin_and_toggle_liquid_glass_never_panics() {
+    use iney::core::tick_animations;
+    use iney::plugins::PluginSource;
+
+    let proj = TempProject::new("ui_plugin_uninstall_and_glass");
+    let mut app = build_app(
+        Some(proj.dir.clone()),
+        vec![proj.dir.join("src/main.rs")],
+        true,
+    )
+    .into_headless_view(1320, 820, build_ide_workspace)
+    .expect("boot IDE");
+    app.render_frame().expect("initial frame");
+
+    let ws = app.use_context::<Workspace>();
+    let theme = app.use_context::<Theme>();
+
+    // Open Extensions Manager so cards are mounted inside `list_view`'s transient `dynamic_view` scope.
+    ws.open_extensions();
+    app.render_frame().expect("extensions open");
+
+    // 1. Create a user starter plugin via UI button, filter to Installed so Uninstall button is visible,
+    //    and click the ACTUAL Uninstall button in the scene!
+    let new_btn_pt = app
+        .scene()
+        .iter_nodes()
+        .find(|(_, n)| n.is_visible() && n.semantics.label() == Some("Create starter plugin"))
+        .map(|(id, _)| app.scene().node_rect(id).center())
+        .expect("Create starter plugin button");
+    app.click(new_btn_pt);
+    app.render_frame().expect("after creating starter plugin");
+
+    let user_plugin_id = ws
+        .ext_plugins
+        .plugins()
+        .into_iter()
+        .find(|p| p.source == PluginSource::UserInstalled)
+        .map(|p| p.manifest.id)
+        .expect("user plugin exists");
+
+    // Filter to the newly created plugin so its Uninstall button is guaranteed inside viewport.
+    let uninstall_label = format!("Uninstall {user_plugin_id}");
+    // Scroll/filter via clicking the Uninstall button directly if visible, or locate it cleanly.
+    let find_node_center = |app: &iney::testing::HeadlessApp, role: Role, label: &str| {
+        app.scene()
+            .iter_nodes()
+            .find(|(_, n)| {
+                n.is_visible() && n.semantics.role == role && n.semantics.label() == Some(label)
+            })
+            .map(|(id, _)| app.scene().node_rect(id).center())
+    };
+
+    let uninstall_pt = find_node_center(&app, Role::Button, &uninstall_label)
+        .expect("visible Uninstall button for user plugin");
+    app.click(uninstall_pt);
+    let _ = tick_animations(0.016, false);
+    app.render_frame()
+        .expect("frame immediately after UI click Uninstall must not panic");
+    assert!(
+        !ws.ext_plugins
+            .plugins()
+            .iter()
+            .any(|p| p.manifest.id == user_plugin_id),
+        "custom plugin must be uninstalled"
+    );
+
+    // Click "Themes" filter pill so Liquid Glass is right at the top of the visible list.
+    let themes_pt =
+        find_node_center(&app, Role::Button, "ext.filter_themes").expect("Themes filter pill");
+    app.click(themes_pt);
+    app.render_frame().expect("filtered to themes");
+
+    // 2. Click the ACTUAL "Toggle Liquid Glass" switch ON, animate, render, then click OFF,
+    //    animate, render, then ON and OFF again — simulating the exact user toggle crash!
+    for round in 0..2 {
+        let sw_on_pt = find_node_center(&app, Role::Switch, "Toggle Liquid Glass UI")
+            .expect("Toggle Liquid Glass UI switch before enable");
+        app.click(sw_on_pt);
+        let _ = tick_animations(0.016, false);
+        app.render_frame()
+            .unwrap_or_else(|e| panic!("round {round} enable liquid-glass failed: {e}"));
+        assert!(theme.skin().is_some(), "Liquid Glass skin must activate");
+        assert!(app.has_text("Glass · Balanced"));
+
+        // Let switch spring tick across multiple frames while Liquid Glass is enabled.
+        for _ in 0..3 {
+            let _ = tick_animations(0.016, false);
+            app.render_frame().expect("mid-animation frame");
+        }
+
+        let sw_off_pt = find_node_center(&app, Role::Switch, "Toggle Liquid Glass UI")
+            .expect("Toggle Liquid Glass UI switch before disable");
+        app.click(sw_off_pt);
+        let _ = tick_animations(0.016, false);
+        app.render_frame()
+            .unwrap_or_else(|e| panic!("round {round} disable liquid-glass failed: {e}"));
+        assert!(theme.skin().is_none(), "Liquid Glass skin must deactivate");
+    }
+
+    if let Some(udir) = ws.ext_plugins.user_dir() {
+        let _ = fs::remove_dir_all(udir);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ide_live_lsp_completion_hover_diagnostics_and_definition_end_to_end() {
+    use std::time::{Duration, Instant};
+
+    let proj = TempProject::new("live_lsp_e2e");
+    let def_file = proj.dir.join("defs.xyz");
+    let main_file = proj.dir.join("sample.xyz");
+    fs::write(&def_file, "fn target_symbol() {}\n").expect("write defs.xyz");
+    fs::write(&main_file, "let x = tar\n").expect("write sample.xyz");
+
+    let mut app = build_app(Some(proj.dir.clone()), vec![], true)
+        .into_headless_view(1320, 820, build_ide_workspace)
+        .expect("boot IDE");
+    app.render_frame().expect("frame 0");
+
+    let ws = app.use_context::<Workspace>();
+    let user_dir = ws.ext_plugins.user_dir().expect("user plugin dir");
+    let lsp_plugin_dir = user_dir.join("mock-xyz-lsp");
+    fs::create_dir_all(&lsp_plugin_dir).expect("mkdir mock lsp plugin");
+
+    let def_uri = iney::plugins::path_to_file_uri(&def_file);
+    let mock_script = lsp_plugin_dir.join("server.py");
+    fs::write(
+        &mock_script,
+        format!(
+            r#"#!/usr/bin/env python3
+import sys, json
+
+DEF_URI = {def_uri:?}
+
+def read_msg():
+    headers = {{}}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        if line in (b'\r\n', b'\n'):
+            break
+        k, v = line.decode('utf-8').split(':', 1)
+        headers[k.strip().lower()] = v.strip()
+    n = int(headers.get('content-length', '0'))
+    return json.loads(sys.stdin.buffer.read(n).decode('utf-8'))
+
+def send_msg(obj):
+    data = json.dumps(obj).encode('utf-8')
+    sys.stdout.buffer.write(f"Content-Length: {{len(data)}}\r\n\r\n".encode('ascii') + data)
+    sys.stdout.buffer.flush()
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    m = msg.get('method')
+    if m == 'initialize':
+        # Test server-to-client request handling (`window/workDoneProgress/create`) too.
+        send_msg({{'jsonrpc': '2.0', 'id': 99, 'method': 'window/workDoneProgress/create', 'params': {{'token': 'init'}}}})
+        send_msg({{'jsonrpc': '2.0', 'id': msg['id'], 'result': {{
+            'capabilities': {{
+                'hoverProvider': True,
+                'definitionProvider': True,
+                'completionProvider': {{'triggerCharacters': ['.']}}
+            }},
+            'serverInfo': {{'name': 'mock-xyz-lsp'}}
+        }}}})
+    elif m == 'textDocument/didOpen':
+        uri = msg['params']['textDocument']['uri']
+        send_msg({{'jsonrpc': '2.0', 'method': 'textDocument/publishDiagnostics', 'params': {{
+            'uri': uri,
+            'diagnostics': [{{
+                'range': {{'start': {{'line': 0, 'character': 4}}, 'end': {{'line': 0, 'character': 5}}}},
+                'severity': 2,
+                'source': 'mock-xyz',
+                'message': 'unused variable x'
+            }}]
+        }}}})
+    elif m == 'textDocument/completion':
+        send_msg({{'jsonrpc': '2.0', 'id': msg['id'], 'result': {{
+            'isIncomplete': False,
+            'items': [
+                {{'label': 'target_alpha', 'kind': 6, 'detail': 'usize'}},
+                {{'label': 'target_symbol', 'kind': 3, 'detail': 'fn() -> ()', 'insertText': 'target_symbol()', 'documentation': 'Jumps to target symbol'}}
+            ]
+        }}}})
+    elif m == 'textDocument/hover':
+        send_msg({{'jsonrpc': '2.0', 'id': msg['id'], 'result': {{
+            'contents': {{'kind': 'markdown', 'value': '```rust\nfn target_symbol() -> ()\n```\nMock LSP hover docs.'}}
+        }}}})
+    elif m == 'textDocument/definition':
+        send_msg({{'jsonrpc': '2.0', 'id': msg['id'], 'result': [{{
+            'uri': DEF_URI,
+            'range': {{'start': {{'line': 0, 'character': 3}}, 'end': {{'line': 0, 'character': 16}}}}
+        }}]}})
+    elif m == 'shutdown':
+        send_msg({{'jsonrpc': '2.0', 'id': msg['id'], 'result': None}})
+    elif m == 'exit':
+        break
+"#
+        ),
+    )
+    .expect("write mock server.py");
+
+    fs::write(
+        lsp_plugin_dir.join("plugin.toml"),
+        format!(
+            r#"[plugin]
+id = "mock-xyz-lsp"
+name = "Mock XYZ LSP"
+version = "0.1.0"
+default_enabled = true
+
+[permissions]
+exec_lsp = true
+
+[[lsp]]
+id = "mock-xyz"
+command = "python3"
+args = [{:?}]
+language_ids = ["xyz"]
+extensions = ["xyz"]
+"#,
+            mock_script.to_string_lossy()
+        ),
+    )
+    .expect("write mock plugin.toml");
+
+    ws.ext_plugins.reload_all();
+    app.render_frame().expect("reloaded with mock lsp");
+
+    // 1. Open `sample.xyz`: must lazily spawn `mock-xyz-lsp`, flush queued `didOpen`, and
+    //    surface pushed LSP diagnostics in the editor buffer!
+    let sample_id = ws.open_path(&main_file).expect("open sample.xyz");
+    app.render_frame().expect("opened sample.xyz");
+    let buf = ws
+        .buffers
+        .borrow()
+        .get(&sample_id)
+        .cloned()
+        .expect("sample buf");
+
+    let wait_until = |cond: &dyn Fn() -> bool| -> bool {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            iney::reactive::drain_cross_thread_updates();
+            iney::runtime::tick_local();
+            if cond() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    };
+
+    assert!(
+        wait_until(&|| buf
+            .editor
+            .diagnostics()
+            .iter()
+            .any(|d| d.message.contains("unused variable x"))),
+        "LSP publishDiagnostics must automatically populate editor diagnostics"
+    );
+
+    // 2. Place cursor at end of `tar` (`let x = tar`), press Ctrl+Space -> completion popup opens!
+    buf.editor.jump_to_utf16(0, 11);
+    app.render_frame().expect("focused editor");
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Modifiers::default()
+    };
+    app.press_key(Key::Space, ctrl, None);
+    assert!(
+        wait_until(&|| buf
+            .editor
+            .completion
+            .with_untracked(|c| c.open && c.filtered.len() == 2)),
+        "Ctrl+Space must populate and open inline completion popup"
+    );
+    app.render_frame().expect("completion popup visible");
+    assert!(app.has_text("target_alpha"));
+    assert!(app.has_text("target_symbol"));
+
+    // Navigate down to `target_symbol` and press Enter -> replaces `tar` with `target_symbol()`!
+    app.press_key(Key::ArrowDown, Modifiers::default(), None);
+    app.press_key(Key::Enter, Modifiers::default(), None);
+    app.render_frame().expect("after accepting completion");
+    assert!(!buf.editor.completion.with_untracked(|c| c.open));
+    assert!(
+        buf.editor.text().starts_with("let x = target_symbol()"),
+        "accepting completion must replace identifier prefix, got: {:?}",
+        buf.editor.text()
+    );
+
+    // 3. Request Hover -> floating hover tooltip renders with LSP docs!
+    ws.trigger_lsp_hover();
+    assert!(
+        wait_until(&|| buf.editor.hover.with_untracked(Option::is_some)),
+        "LSP hover must display hover popup"
+    );
+    app.render_frame().expect("hover popup visible");
+    assert!(app.has_text("Mock LSP hover docs."));
+
+    // 4. Press F12 (Go to Definition) -> opens `defs.xyz` and jumps cursor to col 3 (`target_symbol`)!
+    app.press_key(Key::F(12), Modifiers::default(), None);
+    assert!(
+        wait_until(&|| ws
+            .active_id
+            .get_untracked()
+            .is_some_and(|id| id.ends_with("defs.xyz"))),
+        "F12 Go to Definition must open target file defs.xyz"
+    );
+    app.render_frame().expect("jumped to definition");
+    let def_buf = ws.active_buffer().expect("defs buf");
+    assert_eq!(def_buf.editor.primary_cursor_utf16(), (0, 3));
+
+    ws.ext_plugins.lsp.shutdown_all();
+    let _ = fs::remove_dir_all(&user_dir);
+}
+
+#[test]
+fn ide_bottom_panel_open_preserves_exact_editor_selection_alignment() {
+    use std::fmt::Write;
+
+    let proj = TempProject::new("bottom_panel_selection_align");
+    let big_file = proj.dir.join("lines.txt");
+    let mut body = String::new();
+    for i in 0..60 {
+        let _ = writeln!(body, "LINE_{i:02}_CONTENT_ALPHA_BETA");
+    }
+    fs::write(&big_file, &body).expect("write lines.txt");
+
+    let mut app = build_app(Some(proj.dir.clone()), vec![big_file.clone()], true)
+        .into_headless_view(1280, 760, build_ide_workspace)
+        .expect("boot IDE");
+    app.render_frame().expect("frame 0");
+
+    let ws = app.use_context::<Workspace>();
+    let buf = ws.active_buffer().expect("lines.txt active");
+
+    // Scroll down to the bottom of the file while bottom panel is CLOSED (previously latched
+    // `VirtualListState::pinned_to_bottom = true` and desynced `scroll_y` when opening bottom panel).
+    let editor_rect = app
+        .scene()
+        .iter_nodes()
+        .find(|(_, n)| {
+            n.is_visible()
+                && n.semantics.role == Role::TextInput
+                && n.semantics.label() == Some("Code editor")
+        })
+        .map(|(id, _)| app.scene().node_rect(id))
+        .expect("code editor rect");
+    for _ in 0..12 {
+        app.scroll(editor_rect.center(), 120.0);
+    }
+    app.render_frame().expect("scrolled near bottom");
+
+    // Open the bottom panel (shrinking editor height by ~210px) and resize it further.
+    ws.bottom_open.set(true);
+    app.render_frame().expect("bottom panel opened");
+    ws.bottom_height.set(270.0);
+    app.render_frame().expect("bottom panel resized");
+
+    // Find the actual rendered screen rect of the first materialized text line in the editor
+    // and drag-select directly across that line: `selected_text()` MUST match that exact line!
+    let (sample_line_idx, sample_rect) = app
+        .scene()
+        .iter_nodes()
+        .find_map(|(id, n)| {
+            if !n.is_visible() {
+                return None;
+            }
+            if let iney::core::scene::NodeContent::RichText(rt) = &n.content {
+                let txt = rt.rich.text.as_str();
+                if let Some(rest) = txt.strip_prefix("LINE_")
+                    && let Ok(idx) = rest[..2].parse::<usize>()
+                {
+                    let r = app.scene().node_rect(id);
+                    if r.height() > 4.0 && r.top() >= editor_rect.top() + 5.0 {
+                        return Some((idx, r));
+                    }
+                }
+            }
+            None
+        })
+        .expect("rendered LINE_XX row in editor");
+
+    let y = sample_rect.center().y;
+    let start_pt = Point::new(sample_rect.left() + 2.0, y);
+    let end_pt = Point::new(sample_rect.left() + 90.0, y);
+    app.scene_mut()
+        .handle_pointer_button(iney::platform::MouseButton::Left, true, start_pt);
+    app.scene_mut().handle_pointer_move(end_pt);
+    app.scene_mut()
+        .handle_pointer_button(iney::platform::MouseButton::Left, false, end_pt);
+    app.render_frame().expect("after drag selection");
+
+    let expected_prefix = format!("LINE_{sample_line_idx:02}");
+    let selected = buf.editor.selected_text();
+    assert!(
+        selected.starts_with(&expected_prefix),
+        "dragging over rendered `{expected_prefix}` with bottom panel open must select that exact line (no vertical shift!), got: {selected:?}"
+    );
+}
+
+#[test]
+fn ide_vim_mode_editing_ex_commands_and_ctrl_arrow_pane_switching() {
+    use crate::workspace::WorkspacePane;
+
+    let proj = TempProject::new("vim_mode_e2e");
+    let file_a = proj.dir.join("alpha.rs");
+    let file_b = proj.dir.join("beta.rs");
+    fs::write(
+        &file_a,
+        "fn alpha() {\n    let num = 1;\n    let two = 2;\n}\n",
+    )
+    .expect("write alpha.rs");
+    fs::write(&file_b, "fn beta() {}\n").expect("write beta.rs");
+
+    let mut app = build_app(
+        Some(proj.dir.clone()),
+        vec![file_a.clone(), file_b.clone()],
+        true,
+    )
+    .into_headless_view(1280, 780, build_ide_workspace)
+    .expect("boot IDE for vim test");
+    app.render_frame().expect("frame 0");
+
+    let ws = app.use_context::<Workspace>();
+    let _ = ws.open_path(&file_a).expect("focus alpha.rs");
+    ws.vim_mode.set(true);
+    ws.focus_editor();
+    app.render_frame().expect("vim enabled");
+
+    let buf_a = ws.active_buffer().expect("alpha buf");
+    assert_eq!(buf_a.editor.vim_mode.get_untracked(), VimMode::Normal);
+    assert!(app.has_text("NORMAL"));
+
+    let none = Modifiers::default();
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Modifiers::default()
+    };
+    let shift = Modifiers {
+        shift: true,
+        ..Modifiers::default()
+    };
+
+    // 1. Normal mode motions (`j`, `w`, `ciw`) -> Insert -> type -> Esc -> Normal!
+    app.press_key(Key::Character('j'), none, Some("j")); // line 1 (`    let num = 1;`)
+    app.press_key(Key::Character('^'), shift, Some("^")); // `let`
+    app.press_key(Key::Character('w'), none, Some("w")); // `num`
+    app.press_key(Key::Character('c'), none, Some("c"));
+    app.press_key(Key::Character('i'), none, Some("i"));
+    app.press_key(Key::Character('w'), none, Some("w"));
+    assert_eq!(buf_a.editor.vim_mode.get_untracked(), VimMode::Insert);
+    app.render_frame().expect("insert mode badge");
+    assert!(app.has_text("INSERT"));
+
+    app.press_key(Key::Character('v'), none, Some("val"));
+    app.press_key(Key::Escape, none, None);
+    assert_eq!(buf_a.editor.vim_mode.get_untracked(), VimMode::Normal);
+    assert!(
+        buf_a.editor.text().contains("let val = 1;"),
+        "ciw + insert must rename `num` to `val`, got:\n{}",
+        buf_a.editor.text()
+    );
+
+    // 2. `yy` + `p` duplicates line; `dd` deletes line; `u` undoes!
+    app.press_key(Key::Character('y'), none, Some("y"));
+    app.press_key(Key::Character('y'), none, Some("y"));
+    app.press_key(Key::Character('p'), none, Some("p"));
+    assert_eq!(buf_a.editor.text().matches("let val = 1;").count(), 2);
+    app.press_key(Key::Character('d'), none, Some("d"));
+    app.press_key(Key::Character('d'), none, Some("d"));
+    assert_eq!(buf_a.editor.text().matches("let val = 1;").count(), 1);
+
+    // 3. `:` opens Command Palette prefilled with `:` and executes `:w`!
+    app.press_key(Key::Character(':'), shift, Some(":"));
+    app.render_frame().expect("palette opened via :");
+    assert!(ws.palette_open.get_untracked());
+    assert_eq!(ws.palette_query.get_untracked(), ":");
+
+    app.press_key(Key::Character('w'), none, Some("w"));
+    app.press_key(Key::Enter, none, None);
+    app.render_frame().expect("after :w");
+    assert!(!ws.palette_open.get_untracked());
+    assert!(
+        !buf_a.editor.dirty.get_untracked(),
+        ":w must save active buffer"
+    );
+    assert!(
+        fs::read_to_string(&file_a)
+            .expect("read saved alpha.rs")
+            .contains("let val = 1;")
+    );
+
+    // 4. Test `:wa` saving multiple dirty files, `:bn` switching tabs, and `:3` line jump!
+    let buf_b = ws
+        .buffers
+        .borrow()
+        .values()
+        .find(|b| b.title == "beta.rs")
+        .cloned()
+        .expect("beta buf");
+    buf_a.editor.insert_text("// dirty_a\n");
+    buf_b.editor.insert_text("// dirty_b\n");
+    assert!(ws.has_dirty_buffers());
+    ws.open_vim_command_palette();
+    app.render_frame().expect("palette open for :wa");
+    app.press_key(Key::Character('w'), none, Some("wa"));
+    app.press_key(Key::Enter, none, None);
+    app.render_frame().expect("after :wa");
+    assert!(!ws.has_dirty_buffers(), ":wa must save all dirty buffers");
+    assert!(
+        fs::read_to_string(&file_b)
+            .expect("read saved beta.rs")
+            .contains("// dirty_b")
+    );
+
+    // `:3` jumps to 1-based line 3!
+    ws.open_vim_command_palette();
+    app.render_frame().expect("palette open for :3");
+    app.press_key(Key::Character('3'), none, Some("3"));
+    app.press_key(Key::Enter, none, None);
+    app.render_frame().expect("after :3");
+    assert_eq!(buf_a.editor.cursor_line_col.get_untracked().0, 3);
+
+    // `:bn` switches from alpha.rs to beta.rs!
+    ws.open_vim_command_palette();
+    app.render_frame().expect("palette open for :bn");
+    app.press_key(Key::Character('b'), none, Some("bn"));
+    app.press_key(Key::Enter, none, None);
+    app.render_frame().expect("after :bn");
+    assert_eq!(ws.active_buffer().expect("active").title, "beta.rs");
+
+    // 5. `Ctrl + Arrow` window/pane switching: Editor -> Sidebar -> Editor -> Bottom -> Editor!
+    assert_eq!(ws.active_pane.get_untracked(), WorkspacePane::Editor);
+    app.press_key(Key::ArrowLeft, ctrl, None);
+    app.render_frame().expect("Ctrl+Left -> Sidebar");
+    assert_eq!(ws.active_pane.get_untracked(), WorkspacePane::Sidebar);
+    assert_eq!(
+        app.scene()
+            .focused_node()
+            .and_then(|id| app.scene().node(id))
+            .map(|n| n.semantics.role),
+        Some(Role::Tree),
+        "Ctrl+Left from Editor must focus Explorer tree"
+    );
+
+    app.press_key(Key::ArrowRight, ctrl, None);
+    app.render_frame().expect("Ctrl+Right -> Editor");
+    assert_eq!(ws.active_pane.get_untracked(), WorkspacePane::Editor);
+
+    app.press_key(Key::ArrowDown, ctrl, None);
+    app.render_frame().expect("Ctrl+Down -> Bottom");
+    assert!(ws.bottom_open.get_untracked());
+    assert_eq!(ws.active_pane.get_untracked(), WorkspacePane::Bottom);
+
+    app.press_key(Key::ArrowUp, ctrl, None);
+    app.render_frame().expect("Ctrl+Up -> Editor");
+    assert_eq!(ws.active_pane.get_untracked(), WorkspacePane::Editor);
+
+    // 6. `:q` closes clean active tab (`beta.rs`), leaving `alpha.rs` open.
+    ws.open_vim_command_palette();
+    app.render_frame().expect("palette open for :q");
+    app.press_key(Key::Character('q'), none, Some("q"));
+    app.press_key(Key::Enter, none, None);
+    app.render_frame().expect("after :q");
+    assert_eq!(ws.tabs.get_untracked().len(), 1);
+    assert_eq!(ws.active_buffer().expect("remaining").title, "alpha.rs");
+}
+
+#[test]
+fn ide_lsp_completion_enter_only_auto_parens_chain_retrigger_and_auto_imports() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let proj = TempProject::new("lsp_ux_polish");
+    let rs_file = proj.dir.join("main.rs");
+    fs::write(&rs_file, "fn main() {\n    let v = vec![1];\n    v.le\n}\n").expect("write main.rs");
+
+    let mut app = build_app(Some(proj.dir.clone()), vec![rs_file.clone()], true)
+        .into_headless_view(1280, 760, build_ide_workspace)
+        .expect("boot IDE");
+    app.render_frame().expect("frame 0");
+
+    let ws = app.use_context::<Workspace>();
+    let _ = ws.ext_plugins.set_enabled("lsp-bridge", false);
+    let buf = ws.active_buffer().expect("main.rs active");
+    let ed = buf.editor.clone();
+
+    let retrigger_count = Rc::new(Cell::new(0_usize));
+    let rc_hook = Rc::clone(&retrigger_count);
+    ed.set_completion_trigger(move |trig| {
+        if trig == CompletionTrigger::PostAccept {
+            rc_hook.set(rc_hook.get() + 1);
+        }
+    });
+
+    // 1. Tab while completion popup is open MUST dismiss popup and indent normally (NOT accept!).
+    ed.jump_to_utf16(2, 8); // end of `    v.le`
+    let (ln, col_c, start_b, pref) = ed.identifier_prefix_at_cursor();
+    ed.show_completions(
+        vec![CompletionItem {
+            label: String::from("len"),
+            kind: CompletionKind::Method,
+            detail: Some(String::from("pub fn len(&self) -> usize")),
+            documentation: None,
+            insert_text: None,
+            is_snippet: false,
+            filter_text: None,
+            sort_text: None,
+            text_edit: None,
+            additional_text_edits: Vec::new(),
+        }],
+        ln,
+        col_c,
+        start_b,
+        pref,
+    );
+    app.render_frame().expect("popup shown before Tab");
+    app.press_key(Key::Tab, Modifiers::default(), None);
+    app.render_frame().expect("after Tab");
+    assert!(!ed.completion.with_untracked(|c| c.open));
+    assert!(
+        ed.text().contains("v.le    "),
+        "Tab must perform normal indentation instead of accepting completion, got:\n{}",
+        ed.text()
+    );
+
+    // 2. Enter on a ZERO-ARG method (`len(&self)`) inserts `len()|` with cursor AFTER `)`!
+    ed.set_text("fn main() {\n    v.le\n}\n", SyntaxLanguage::Rust);
+    ed.jump_to_utf16(1, 8);
+    let (ln, col_c, start_b, pref) = ed.identifier_prefix_at_cursor();
+    ed.show_completions(
+        vec![CompletionItem {
+            label: String::from("len"),
+            kind: CompletionKind::Method,
+            detail: Some(String::from("pub fn len(&self) -> usize")),
+            documentation: None,
+            insert_text: None,
+            is_snippet: false,
+            filter_text: None,
+            sort_text: None,
+            text_edit: None,
+            additional_text_edits: Vec::new(),
+        }],
+        ln,
+        col_c,
+        start_b,
+        pref,
+    );
+    app.press_key(Key::Enter, Modifiers::default(), None);
+    assert!(ed.text().contains("    v.len()\n"));
+    assert_eq!(
+        ed.primary_cursor_utf16(),
+        (1, 11),
+        "zero-arg method must place cursor AFTER `()` for easy `.` chaining"
+    );
+
+    // 3. Enter on a method WITH PARAMETERS (`push(&mut self, value: i32)`) inserts synthesized
+    //    placeholder `push(value)` with `value` selected, fires `CompletionTrigger::PostAccept`,
+    //    and typing + Tab exits cleanly after `)`!
+    retrigger_count.set(0);
+    ed.set_text("fn main() {\n    v.pu\n}\n", SyntaxLanguage::Rust);
+    ed.jump_to_utf16(1, 8);
+    let (ln, col_c, start_b, pref) = ed.identifier_prefix_at_cursor();
+    ed.show_completions(
+        vec![CompletionItem {
+            label: String::from("push"),
+            kind: CompletionKind::Method,
+            detail: Some(String::from("pub fn push(&mut self, value: i32)")),
+            documentation: None,
+            insert_text: None,
+            is_snippet: false,
+            filter_text: None,
+            sort_text: None,
+            text_edit: None,
+            additional_text_edits: Vec::new(),
+        }],
+        ln,
+        col_c,
+        start_b,
+        pref,
+    );
+    app.press_key(Key::Enter, Modifiers::default(), None);
+    assert!(
+        ed.text().contains("    v.push(value)\n"),
+        "method with parameters must synthesize argument placeholder, got:\n{}",
+        ed.text()
+    );
+    assert_eq!(ed.selected_text(), "value");
+    assert!(ed.has_active_snippet());
+    assert_eq!(
+        retrigger_count.get(),
+        1,
+        "accepting method with parameters must auto-retrigger completions inside `()`"
+    );
+    app.press_key(Key::Character('4'), Modifiers::default(), Some("42"));
+    app.press_key(Key::Tab, Modifiers::default(), None);
+    assert!(ed.text().contains("    v.push(42)\n"));
+    assert_eq!(
+        ed.primary_cursor_utf16(),
+        (1, 14),
+        "Tab after last placeholder must land cursor right after `)`"
+    );
+    assert!(!ed.has_active_snippet());
+
+    // 4. Enter on a Rust Module (`std`) appends `::` and auto-retriggers completions!
+    retrigger_count.set(0);
+    ed.set_text("fn main() {\n    st\n}\n", SyntaxLanguage::Rust);
+    ed.jump_to_utf16(1, 6);
+    let (ln, col_c, start_b, pref) = ed.identifier_prefix_at_cursor();
+    ed.show_completions(
+        vec![CompletionItem {
+            label: String::from("std"),
+            kind: CompletionKind::Module,
+            detail: None,
+            documentation: None,
+            insert_text: None,
+            is_snippet: false,
+            filter_text: None,
+            sort_text: None,
+            text_edit: None,
+            additional_text_edits: Vec::new(),
+        }],
+        ln,
+        col_c,
+        start_b,
+        pref,
+    );
+    app.press_key(Key::Enter, Modifiers::default(), None);
+    assert!(ed.text().contains("    std::\n"));
+    assert_eq!(retrigger_count.get(), 1);
+
+    // 5. Accepting a completion with `additional_text_edits` (auto-import) applies the import
+    //    at top of file AND keeps cursor position exact!
+    ed.set_text("fn main() {\n    let m = HashM\n}\n", SyntaxLanguage::Rust);
+    ed.jump_to_utf16(1, 17);
+    let (ln, col_c, start_b, pref) = ed.identifier_prefix_at_cursor();
+    ed.show_completions(
+        vec![CompletionItem {
+            label: String::from("HashMap"),
+            kind: CompletionKind::Struct,
+            detail: Some(String::from("std::collections::HashMap")),
+            documentation: None,
+            insert_text: None,
+            is_snippet: false,
+            filter_text: None,
+            sort_text: None,
+            text_edit: None,
+            additional_text_edits: vec![CompletionEdit {
+                start_line: 0,
+                start_col_utf16: 0,
+                end_line: 0,
+                end_col_utf16: 0,
+                new_text: String::from("use std::collections::HashMap;\n\n"),
+            }],
+        }],
+        ln,
+        col_c,
+        start_b,
+        pref,
+    );
+    app.press_key(Key::Enter, Modifiers::default(), None);
+    assert!(
+        ed.text()
+            .starts_with("use std::collections::HashMap;\n\nfn main() {\n    let m = HashMap\n"),
+        "additionalTextEdits auto-import must apply cleanly, got:\n{}",
+        ed.text()
+    );
+    assert_eq!(ed.primary_cursor_utf16(), (3, 19));
+}
+
+#[test]
+fn ide_lsp_snippet_placeholders_tabstop_navigation_and_nested_calls() {
+    let proj = TempProject::new("snippet_placeholders");
+    let rs_file = proj.dir.join("main.rs");
+    fs::write(&rs_file, "fn main() {\n    fo\n}\n").expect("write main.rs");
+
+    let mut app = build_app(Some(proj.dir.clone()), vec![rs_file.clone()], true)
+        .into_headless_view(1280, 760, build_ide_workspace)
+        .expect("boot IDE");
+    app.render_frame().expect("frame 0");
+
+    let ws = app.use_context::<Workspace>();
+    let _ = ws.ext_plugins.set_enabled("lsp-bridge", false);
+    let buf = ws.active_buffer().expect("main.rs active");
+    let ed = buf.editor.clone();
+    let none = Modifiers::default();
+    let shift = Modifiers {
+        shift: true,
+        ..Modifiers::default()
+    };
+
+    // 1. Multi-argument function synthesized from signature: `foo(1, 2)|` via Tab jumping!
+    ed.jump_to_utf16(1, 6);
+    let (ln, col_c, start_b, pref) = ed.identifier_prefix_at_cursor();
+    ed.show_completions(
+        vec![CompletionItem {
+            label: String::from("foo"),
+            kind: CompletionKind::Function,
+            detail: Some(String::from("fn foo(first: i32, second: i32) -> i32")),
+            documentation: None,
+            insert_text: None,
+            is_snippet: false,
+            filter_text: None,
+            sort_text: None,
+            text_edit: None,
+            additional_text_edits: Vec::new(),
+        }],
+        ln,
+        col_c,
+        start_b,
+        pref,
+    );
+    app.press_key(Key::Enter, none, None);
+    assert!(ed.text().contains("    foo(first, second)\n"));
+    assert_eq!(ed.selected_text(), "first");
+
+    app.press_key(Key::Character('1'), none, Some("1"));
+    app.press_key(Key::Tab, none, None);
+    assert_eq!(ed.selected_text(), "second");
+
+    // Shift+Tab jumps back to previous placeholder (`1`), then Tab returns to `second`.
+    app.press_key(Key::Tab, shift, None);
+    assert_eq!(ed.selected_text(), "1");
+    app.press_key(Key::Tab, none, None);
+    assert_eq!(ed.selected_text(), "second");
+
+    app.press_key(Key::Character('2'), none, Some("2"));
+    app.press_key(Key::Tab, none, None);
+    assert!(ed.text().contains("    foo(1, 2)\n"));
+    assert_eq!(
+        ed.primary_cursor_utf16(),
+        (1, 13),
+        "Tab after last argument must exit past `)` to `foo(1, 2)|`"
+    );
+    assert!(!ed.has_active_snippet());
+
+    // 2. Raw multi-line LSP snippet construct (`if ${1:cond} {\n    ${2:body}\n}$0`) across languages!
+    ed.set_text("fn main() {\n    if\n}\n", SyntaxLanguage::Rust);
+    ed.jump_to_utf16(1, 6);
+    let (ln, col_c, start_b, pref) = ed.identifier_prefix_at_cursor();
+    ed.show_completions(
+        vec![CompletionItem {
+            label: String::from("if"),
+            kind: CompletionKind::Snippet,
+            detail: Some(String::from("if expression")),
+            documentation: None,
+            insert_text: Some(String::from("if ${1:cond} {\n    ${2:body}\n}$0")),
+            is_snippet: true,
+            filter_text: None,
+            sort_text: None,
+            text_edit: None,
+            additional_text_edits: Vec::new(),
+        }],
+        ln,
+        col_c,
+        start_b,
+        pref,
+    );
+    app.press_key(Key::Enter, none, None);
+    assert_eq!(ed.selected_text(), "cond");
+    app.press_key(Key::Character('r'), none, Some("ready"));
+    app.press_key(Key::Tab, none, None);
+    assert_eq!(ed.selected_text(), "body");
+    app.press_key(Key::Character('g'), none, Some("go();"));
+    app.press_key(Key::Tab, none, None);
+    assert!(!ed.has_active_snippet());
+    assert!(
+        ed.text().contains("    if ready {\n        go();\n    }\n"),
+        "multiline LSP snippet must preserve line indentation and replace placeholders, got:\n{}",
+        ed.text()
+    );
+    assert_eq!(ed.primary_cursor_utf16(), (3, 5));
+
+    // 3. Nested snippets: `outer(inner(42), 99)|` via stacked snippet sessions!
+    ed.set_text("fn main() {\n    ou\n}\n", SyntaxLanguage::Rust);
+    ed.jump_to_utf16(1, 6);
+    let (ln, col_c, start_b, pref) = ed.identifier_prefix_at_cursor();
+    ed.show_completions(
+        vec![CompletionItem {
+            label: String::from("outer"),
+            kind: CompletionKind::Function,
+            detail: None,
+            documentation: None,
+            insert_text: Some(String::from("outer(${1:a}, ${2:b})$0")),
+            is_snippet: true,
+            filter_text: None,
+            sort_text: None,
+            text_edit: None,
+            additional_text_edits: Vec::new(),
+        }],
+        ln,
+        col_c,
+        start_b,
+        pref,
+    );
+    app.press_key(Key::Enter, none, None);
+    assert_eq!(ed.selected_text(), "a");
+
+    // Replace `a` by accepting nested snippet `inner(${1:x})$0`!
+    app.press_key(Key::Character('i'), none, Some("in"));
+    let (ln2, col_c2, start_b2, pref2) = ed.identifier_prefix_at_cursor();
+    ed.show_completions(
+        vec![CompletionItem {
+            label: String::from("inner"),
+            kind: CompletionKind::Function,
+            detail: None,
+            documentation: None,
+            insert_text: Some(String::from("inner(${1:x})$0")),
+            is_snippet: true,
+            filter_text: None,
+            sort_text: None,
+            text_edit: None,
+            additional_text_edits: Vec::new(),
+        }],
+        ln2,
+        col_c2,
+        start_b2,
+        pref2,
+    );
+    app.press_key(Key::Enter, none, None);
+    assert_eq!(ed.selected_text(), "x");
+    app.press_key(Key::Character('4'), none, Some("42"));
+    app.press_key(Key::Tab, none, None); // finishes inner -> lands after `inner(42)|`
+    app.press_key(Key::Tab, none, None); // resumes outer -> selects `b`!
+    assert_eq!(ed.selected_text(), "b");
+    app.press_key(Key::Character('9'), none, Some("99"));
+    app.press_key(Key::Tab, none, None); // finishes outer -> lands after `outer(inner(42), 99)|`
+    assert!(ed.text().contains("    outer(inner(42), 99)\n"));
+    assert_eq!(ed.primary_cursor_utf16(), (1, 24));
+    assert!(!ed.has_active_snippet());
+}
+
+#[test]
+fn ide_neovim_layout_independent_controls_tabs_discard_confirm_and_normal_only_ctrl_arrows() {
+    use crate::workspace::WorkspacePane;
+
+    let proj = TempProject::new("neovim_workflow");
+    let file_a = proj.dir.join("alpha.rs");
+    let file_b = proj.dir.join("beta.rs");
+    fs::write(&file_a, "fn alpha() {\n    let x = 1;\n}\n").expect("write alpha.rs");
+    fs::write(&file_b, "fn beta() {\n    let y = 2;\n}\n").expect("write beta.rs");
+
+    let mut app = build_app(
+        Some(proj.dir.clone()),
+        vec![file_a.clone(), file_b.clone()],
+        true,
+    )
+    .into_headless_view(1280, 780, build_ide_workspace)
+    .expect("boot IDE");
+    app.render_frame().expect("frame 0");
+
+    let ws = app.use_context::<Workspace>();
+    let _ = ws.ext_plugins.set_enabled("lsp-bridge", false);
+    let _ = ws.open_path(&file_a).expect("focus alpha");
+    ws.focus_editor();
+    app.render_frame().expect("alpha focused");
+
+    let none = Modifiers::default();
+    let alt = Modifiers {
+        alt: true,
+        ..Modifiers::default()
+    };
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Modifiers::default()
+    };
+    let shift = Modifiers {
+        shift: true,
+        ..Modifiers::default()
+    };
+
+    // 1. With Vim OFF, `Ctrl+ArrowLeft/Down` MUST NOT switch panes!
+    assert!(!ws.vim_mode.get_untracked());
+    app.press_key(Key::ArrowLeft, ctrl, None);
+    app.press_key(Key::ArrowDown, ctrl, None);
+    assert_eq!(ws.active_pane.get_untracked(), WorkspacePane::Editor);
+
+    // 2. Toggle Vim mode on Russian layout (`Alt+м`) -> enables Vim Normal mode!
+    app.press_key(Key::Character('м'), alt, None);
+    app.render_frame().expect("vim toggled via Alt+м");
+    assert!(ws.vim_mode.get_untracked());
+    let buf_a = ws.active_buffer().expect("alpha buf");
+    assert_eq!(buf_a.editor.vim_mode.get_untracked(), VimMode::Normal);
+
+    // 3. Russian layout Normal commands: `ш` (i) enters Insert mode, where `Ctrl+Arrow` MUST NOT
+    //    switch panes; `Esc` returns to Normal where `Ctrl+ArrowLeft` DOES switch to Sidebar!
+    app.press_key(Key::Character('ш'), none, Some("ш"));
+    assert_eq!(buf_a.editor.vim_mode.get_untracked(), VimMode::Insert);
+    app.press_key(Key::ArrowLeft, ctrl, None);
+    app.press_key(Key::ArrowDown, ctrl, None);
+    assert_eq!(
+        ws.active_pane.get_untracked(),
+        WorkspacePane::Editor,
+        "Ctrl+Arrows in Vim Insert mode must NOT switch panes"
+    );
+    app.press_key(Key::Escape, none, None);
+    assert_eq!(buf_a.editor.vim_mode.get_untracked(), VimMode::Normal);
+
+    app.press_key(Key::ArrowLeft, ctrl, None);
+    app.render_frame().expect("Ctrl+Left in Normal -> Sidebar");
+    assert_eq!(ws.active_pane.get_untracked(), WorkspacePane::Sidebar);
+    app.press_key(Key::ArrowRight, ctrl, None);
+    app.render_frame().expect("Ctrl+Right -> Editor");
+    assert_eq!(ws.active_pane.get_untracked(), WorkspacePane::Editor);
+
+    // 4. Normal mode `Tab` & `Shift+Tab` cycle open tabs (`alpha.rs` <-> `beta.rs`).
+    assert_eq!(ws.active_buffer().expect("cur").title, "alpha.rs");
+    app.press_key(Key::Tab, none, None);
+    app.render_frame().expect("Tab -> beta.rs");
+    assert_eq!(ws.active_buffer().expect("next").title, "beta.rs");
+    app.press_key(Key::Tab, shift, None);
+    app.render_frame().expect("Shift+Tab -> alpha.rs");
+    assert_eq!(ws.active_buffer().expect("prev").title, "alpha.rs");
+
+    // 5. Russian Normal mode `о` (`j`) moves cursor down; `л` (`k`) moves up; `Ж` (`:`) + `ц` (`w`) saves!
+    let start_line = buf_a.editor.cursor_line_col.get_untracked().0;
+    app.press_key(Key::Character('о'), none, Some("о"));
+    assert_eq!(
+        buf_a.editor.cursor_line_col.get_untracked().0,
+        start_line + 1
+    );
+    app.press_key(Key::Character('л'), none, Some("л"));
+    assert_eq!(buf_a.editor.cursor_line_col.get_untracked().0, start_line);
+
+    buf_a.editor.insert_text("// saved_via_ru_ex\n");
+    assert!(buf_a.editor.dirty.get_untracked());
+    app.press_key(Key::Character('Ж'), shift, Some("Ж"));
+    app.render_frame().expect("palette opened via Russian Ж");
+    assert!(ws.palette_open.get_untracked());
+    app.press_key(Key::Character('ц'), none, Some("ц"));
+    app.press_key(Key::Enter, none, None);
+    app.render_frame().expect("saved via Russian :ц");
+    assert!(
+        !buf_a.editor.dirty.get_untracked(),
+        ":ц on Russian layout must save like :w"
+    );
+
+    // Dirty the buffer, then test `<Space>x` (and Russian `<Space>ч`) discard confirmation modal
+    // with Yes/Discard focused by default!
+    buf_a.editor.insert_text("// unsaved_edit\n");
+    assert!(buf_a.editor.dirty.get_untracked());
+
+    // `<Space>` + `ч` (Russian `x`) opens the unsaved-changes confirmation modal.
+    app.press_key(Key::Space, none, Some(" "));
+    app.press_key(Key::Character('ч'), none, Some("ч"));
+    app.render_frame().expect("discard modal open");
+    assert!(ws.prompt_open.get_untracked());
+    assert!(app.has_text("Unsaved Changes"));
+    assert!(app.has_text("Yes, Discard"));
+
+    // Pressing `Escape` cancels and preserves the dirty buffer!
+    app.press_key(Key::Escape, none, None);
+    app.render_frame().expect("discard modal cancelled");
+    assert!(!ws.prompt_open.get_untracked());
+    assert_eq!(ws.tabs.get_untracked().len(), 2);
+    assert_eq!(ws.active_buffer().expect("still open").title, "alpha.rs");
+
+    // Trigger `<Space>x` again and press `Enter` immediately -> Yes is default, so it discards & closes!
+    app.press_key(Key::Space, none, Some(" "));
+    app.press_key(Key::Character('x'), none, Some("x"));
+    app.render_frame().expect("discard modal reopened");
+    assert!(ws.prompt_open.get_untracked());
+    app.press_key(Key::Enter, none, None);
+    app.render_frame().expect("discard confirmed via Enter");
+    assert!(!ws.prompt_open.get_untracked());
+    assert_eq!(ws.tabs.get_untracked().len(), 1);
+    assert_eq!(ws.active_buffer().expect("remaining").title, "beta.rs");
+
+    // Clean buffer `beta.rs` closes immediately on `<Space>x` without a prompt!
+    app.press_key(Key::Space, none, Some(" "));
+    app.press_key(Key::Character('x'), none, Some("x"));
+    app.render_frame().expect("clean tab closed immediately");
+    assert!(!ws.prompt_open.get_untracked());
+    assert_eq!(ws.tabs.get_untracked().len(), 0);
+}
+
+#[test]
+fn ide_lsp_rename_format_code_actions_hover_k_and_after_save_hooks() {
+    use std::time::{Duration, Instant};
+
+    let proj = TempProject::new("lsp_neovim_full");
+    let main_file = proj.dir.join("main.xyz");
+    let helper_file = proj.dir.join("helper.xyz");
+    fs::write(&main_file, "fn main() {\n    old_fn();\n}\n").expect("write main.xyz");
+    fs::write(&helper_file, "fn old_fn() {}\n").expect("write helper.xyz");
+
+    let mut app = build_app(Some(proj.dir.clone()), vec![], true)
+        .into_headless_view(1280, 760, build_ide_workspace)
+        .expect("boot IDE");
+    app.render_frame().expect("frame 0");
+
+    let ws = app.use_context::<Workspace>();
+    let user_dir = ws.ext_plugins.user_dir().expect("user plugins dir").clone();
+
+    // 1. Install mock LSP plugin supporting hover, rename (cross-file), formatting, codeAction!
+    let lsp_dir = user_dir.join("mock-nvim-lsp");
+    fs::create_dir_all(&lsp_dir).expect("mkdir mock-nvim-lsp");
+    let mock_py = lsp_dir.join("server.py");
+    let main_uri = format!("file://{}", main_file.to_string_lossy());
+    let helper_uri = format!("file://{}", helper_file.to_string_lossy());
+    fs::write(
+        &mock_py,
+        format!(
+            r#"#!/usr/bin/env python3
+import sys, json
+
+MAIN_URI = {main_uri:?}
+HELPER_URI = {helper_uri:?}
+
+def read_msg():
+    headers = {{}}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        if line in (b'\r\n', b'\n'):
+            break
+        k, v = line.decode('utf-8').split(':', 1)
+        headers[k.strip().lower()] = v.strip()
+    n = int(headers.get('content-length', '0'))
+    return json.loads(sys.stdin.buffer.read(n).decode('utf-8'))
+
+def send_msg(obj):
+    data = json.dumps(obj).encode('utf-8')
+    sys.stdout.buffer.write(f"Content-Length: {{len(data)}}\r\n\r\n".encode('ascii') + data)
+    sys.stdout.buffer.flush()
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    m = msg.get('method')
+    if m == 'initialize':
+        send_msg({{'jsonrpc': '2.0', 'id': msg['id'], 'result': {{
+            'capabilities': {{
+                'hoverProvider': True,
+                'renameProvider': True,
+                'documentFormattingProvider': True,
+                'codeActionProvider': True
+            }}
+        }}}})
+    elif m == 'textDocument/hover':
+        send_msg({{'jsonrpc': '2.0', 'id': msg['id'], 'result': {{
+            'contents': {{'kind': 'markdown', 'value': 'Hover via Shift+K works!'}}
+        }}}})
+    elif m == 'textDocument/rename':
+        new_name = msg['params']['newName']
+        send_msg({{'jsonrpc': '2.0', 'id': msg['id'], 'result': {{
+            'changes': {{
+                MAIN_URI: [{{'range': {{'start': {{'line': 1, 'character': 4}}, 'end': {{'line': 1, 'character': 10}}}}, 'newText': new_name}}],
+                HELPER_URI: [{{'range': {{'start': {{'line': 0, 'character': 3}}, 'end': {{'line': 0, 'character': 9}}}}, 'newText': new_name}}]
+            }}
+        }}}})
+    elif m == 'textDocument/formatting':
+        send_msg({{'jsonrpc': '2.0', 'id': msg['id'], 'result': [{{
+            'range': {{'start': {{'line': 0, 'character': 0}}, 'end': {{'line': 0, 'character': 0}}}},
+            'newText': '// formatted\n'
+        }}]}})
+    elif m == 'textDocument/codeAction':
+        send_msg({{'jsonrpc': '2.0', 'id': msg['id'], 'result': [{{
+            'title': 'Add doc comment',
+            'isPreferred': True,
+            'edit': {{
+                'changes': {{
+                    MAIN_URI: [{{'range': {{'start': {{'line': 0, 'character': 0}}, 'end': {{'line': 0, 'character': 0}}}}, 'newText': '/// main doc\n'}}]
+                }}
+            }}
+        }}]}})
+    elif m == 'shutdown':
+        send_msg({{'jsonrpc': '2.0', 'id': msg['id'], 'result': None}})
+    elif m == 'exit':
+        break
+"#
+        ),
+    )
+    .expect("write mock server.py");
+
+    fs::write(
+        lsp_dir.join("plugin.toml"),
+        format!(
+            r#"[plugin]
+id = "mock-nvim-lsp"
+name = "Mock Nvim LSP"
+version = "0.1.0"
+default_enabled = true
+
+[permissions]
+exec_lsp = true
+
+[[lsp]]
+id = "mock-nvim"
+command = "python3"
+args = [{:?}]
+language_ids = ["xyz"]
+extensions = ["xyz"]
+"#,
+            mock_py.to_string_lossy()
+        ),
+    )
+    .expect("write lsp plugin.toml");
+
+    // 2. Install a Rhai plugin implementing `on_after_save`!
+    let hook_dir = user_dir.join("after-save-hook");
+    fs::create_dir_all(&hook_dir).expect("mkdir after-save-hook");
+    fs::write(
+        hook_dir.join("plugin.toml"),
+        r#"[plugin]
+id = "after-save-hook"
+name = "After Save Hook"
+version = "0.1.0"
+default_enabled = true
+script = "main.rhai"
+
+[permissions]
+read_workspace = true
+"#,
+    )
+    .expect("write hook plugin.toml");
+    fs::write(
+        hook_dir.join("main.rhai"),
+        r#"
+fn on_after_save(text, path) {
+    log("AFTER_SAVE_FIRED:" + path);
+}
+"#,
+    )
+    .expect("write main.rhai");
+
+    ws.ext_plugins.reload_all();
+    let main_id = ws.open_path(&main_file).expect("open main.xyz");
+    ws.vim_mode.set(true);
+    ws.focus_editor();
+    app.render_frame().expect("opened main.xyz");
+    let buf = ws
+        .buffers
+        .borrow()
+        .get(&main_id)
+        .cloned()
+        .expect("main buf");
+
+    let wait_until = |cond: &dyn Fn() -> bool| -> bool {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            iney::reactive::drain_cross_thread_updates();
+            iney::runtime::tick_local();
+            if cond() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    };
+
+    let none = Modifiers::default();
+    let shift = Modifiers {
+        shift: true,
+        ..Modifiers::default()
+    };
+
+    // A. `Shift+K` (`K` AND Russian `Л`) in Vim Normal mode opens LSP Hover popup!
+    buf.editor.jump_to_utf16(1, 5);
+    app.press_key(Key::Character('Л'), shift, Some("Л"));
+    assert!(
+        wait_until(&|| buf.editor.hover.with_untracked(Option::is_some)),
+        "Shift+K (Russian Л) in Normal mode must trigger LSP hover"
+    );
+    app.render_frame().expect("hover rendered");
+    assert!(app.has_text("Hover via Shift+K works!"));
+
+    // B. `F2` opens Rename Symbol prompt prefilled with `old_fn`, submitting renames BOTH
+    //    open `main.xyz` AND closed `helper.xyz` on disk!
+    app.press_key(Key::F(2), none, None);
+    app.render_frame().expect("rename prompt open");
+    assert!(ws.prompt_open.get_untracked());
+    assert_eq!(ws.prompt_input.get_untracked(), "old_fn");
+    ws.prompt_input.set(String::from("new_fn"));
+    app.press_key(Key::Enter, none, None);
+    assert!(
+        wait_until(&|| buf.editor.text().contains("new_fn();")),
+        "LSP rename must update open buffer `main.xyz`"
+    );
+    assert!(
+        fs::read_to_string(&helper_file)
+            .expect("read helper.xyz")
+            .contains("fn new_fn() {}"),
+        "LSP rename must also update closed workspace file `helper.xyz` on disk"
+    );
+
+    // C. `<Space>ca` (`Ctrl+.`) fetches LSP Code Actions and populates the context menu!
+    ws.focus_editor();
+    app.render_frame().expect("focused for code actions");
+    app.press_key(Key::Space, none, Some(" "));
+    app.press_key(Key::Character('c'), none, Some("c"));
+    app.press_key(Key::Character('a'), none, Some("a"));
+    assert!(
+        wait_until(&|| ws.context_menu.open.get_untracked()),
+        "<Space>ca must open LSP Code Actions menu"
+    );
+    app.render_frame().expect("code action menu visible");
+    assert!(app.has_text("Add doc comment"));
+    ws.context_menu.close();
+
+    // D. Post-save actions: enable `format_on_save` and press `<Space>w` -> runs `on_after_save`
+    //    Rhai hook AND triggers LSP formatting + atomic disk persistence!
+    ws.format_on_save.set(true);
+    ws.focus_editor();
+    app.render_frame()
+        .expect("editor refocused after code action menu");
+    app.press_key(Key::Space, none, Some(" "));
+    app.press_key(Key::Character('w'), none, Some("w"));
+    assert!(
+        ws.output_log
+            .get_untracked()
+            .iter()
+            .any(|line| line.contains("AFTER_SAVE_FIRED:")),
+        "saving a file must invoke Rhai `on_after_save` post-save hooks"
+    );
+    assert!(
+        wait_until(&|| buf.editor.text().starts_with("// formatted\n")
+            && !buf.editor.dirty.get_untracked()),
+        "format_on_save must format via LSP and persist cleanly without dirty state"
+    );
+    assert!(
+        fs::read_to_string(&main_file)
+            .expect("read formatted main.xyz")
+            .starts_with("// formatted\n")
+    );
+
+    ws.ext_plugins.lsp.shutdown_all();
+    let _ = fs::remove_dir_all(&user_dir);
 }

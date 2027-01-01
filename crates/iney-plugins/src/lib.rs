@@ -35,7 +35,8 @@ mod tests;
 pub use json_lite::{JsonValue, parse_json};
 #[cfg(feature = "lsp")]
 pub use lsp_client::{
-    LspClient, LspCompletionItem, LspDiagnostic, LspManager, LspStatus, path_to_file_uri,
+    LspClient, LspCodeAction, LspCompletionItem, LspDiagnostic, LspLocation, LspManager, LspStatus,
+    LspTextEdit, LspWorkspaceEdit, file_uri_to_path, path_to_file_uri,
 };
 pub use manager::{PluginInfo, PluginManager, PluginSource, StarterTemplate};
 pub use manifest::{

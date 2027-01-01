@@ -502,3 +502,284 @@ while True:
     );
     client.shutdown();
 }
+
+#[test]
+fn uninstall_from_transient_child_scope_does_not_dispose_surviving_plugin_signals() {
+    use iney_reactive::{create_scope, dispose_scope, reset_runtime};
+
+    reset_runtime();
+    let bundled = TempDir::new("scope_uninstall_bundled");
+    let user = TempDir::new("scope_uninstall_user");
+
+    let bundled_dir = bundled.path.join("liquid-glass");
+    fs::create_dir_all(&bundled_dir).expect("mkdir bundled");
+    fs::write(
+        bundled_dir.join("plugin.toml"),
+        r#"[plugin]
+id = "liquid-glass"
+name = "Liquid Glass"
+version = "1.0.0"
+default_enabled = false
+script = "init.rhai"
+
+[[settings]]
+key = "blur_intensity"
+label = "Blur"
+kind = "choice"
+default = "Balanced"
+options = ["Subtle", "Balanced", "Strong"]
+"#,
+    )
+    .expect("write bundled toml");
+    fs::write(
+        bundled_dir.join("init.rhai"),
+        r#"fn on_load(ctx) { state_set("pill", "Glass · " + setting_get("blur_intensity")); }"#,
+    )
+    .expect("write bundled rhai");
+
+    let custom_dir = user.path.join("my-custom");
+    fs::create_dir_all(&custom_dir).expect("mkdir custom");
+    fs::write(
+        custom_dir.join("plugin.toml"),
+        "[plugin]\nid = \"my-custom\"\nname = \"My Custom\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("write custom toml");
+
+    let mgr = PluginManager::new(Some(user.path.clone()), Some(bundled.path.clone()));
+    mgr.reload_all();
+    assert_eq!(mgr.plugins().len(), 2);
+
+    // 1. Uninstall custom plugin from inside a transient UI scope (simulating Uninstall button click
+    //    inside `dynamic_view`), then immediately dispose that transient scope (simulating `ReplaceChildren`).
+    let (uninstall_scope, ()) = create_scope(|_| {
+        mgr.uninstall("my-custom").expect("uninstall custom");
+    });
+    dispose_scope(uninstall_scope);
+
+    // Surviving plugin signals (`enabled`, `settings`, `state`) MUST remain alive!
+    let list = mgr.plugins();
+    assert_eq!(list.len(), 1);
+    assert!(!list[0].enabled.get_untracked());
+    let blur_sig = mgr
+        .setting_signal("liquid-glass", "blur_intensity")
+        .expect("blur setting signal");
+    assert_eq!(blur_sig.get_untracked().as_str(), Some("Balanced"));
+
+    // 2. Enable `liquid-glass` (which lazily allocates state key "pill" in `on_load`) from a
+    //    transient UI scope, dispose that scope, then disable and re-enable from another transient scope.
+    let (enable_scope, ()) = create_scope(|_| {
+        mgr.set_enabled("liquid-glass", true)
+            .expect("enable glass from transient scope");
+    });
+    dispose_scope(enable_scope);
+
+    let (disable_scope, ()) = create_scope(|_| {
+        mgr.set_enabled("liquid-glass", false)
+            .expect("disable glass after scope disposal");
+    });
+    dispose_scope(disable_scope);
+
+    let (reenable_scope, ()) = create_scope(|_| {
+        mgr.set_enabled("liquid-glass", true)
+            .expect("re-enable glass");
+    });
+    dispose_scope(reenable_scope);
+
+    let plugin = mgr
+        .plugins()
+        .into_iter()
+        .find(|p| p.manifest.id == "liquid-glass")
+        .expect("liquid-glass present");
+    assert!(plugin.enabled.get_untracked());
+    #[cfg(feature = "rhai-script")]
+    assert_eq!(
+        plugin.state.get_untracked("pill").as_str(),
+        Some("Glass · Balanced")
+    );
+}
+
+#[cfg(all(feature = "lsp", target_os = "linux"))]
+#[test]
+#[ignore = "requires system rust-analyzer and iney-lsp binaries"]
+fn live_real_lsp_servers_completion_and_hover_smoke() {
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use crate::lsp_client::{LspClient, LspCompletionItem, LspStatus};
+    use crate::manifest::LspServerSpec;
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root")
+        .to_path_buf();
+
+    // 1. Test real `iney-lsp` on an actual `.iney` template!
+    let iney_file = repo_root.join("examples/code-editor/ui/status_bar.iney");
+    let iney_text = fs::read_to_string(&iney_file).expect("read status_bar.iney");
+    let iney_spec = LspServerSpec {
+        id: String::from("iney-lsp"),
+        command: String::from("iney-lsp"),
+        args: vec![],
+        language_ids: vec![String::from("iney")],
+        extensions: vec![String::from("iney")],
+        root_markers: vec![String::from("Cargo.toml")],
+    };
+    let iney_client =
+        LspClient::spawn(iney_spec, Some(&repo_root), None, None).expect("spawn iney-lsp");
+    // Send didOpen immediately while Starting (tests pre-init queue against real server!)
+    iney_client
+        .did_open(&iney_file, "iney", 1, &iney_text)
+        .expect("iney did_open");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !matches!(iney_client.status(), LspStatus::Ready { .. }) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    eprintln!("iney-lsp status: {:?}", iney_client.status());
+    assert!(matches!(iney_client.status(), LspStatus::Ready { .. }));
+
+    let iney_items: Arc<Mutex<Option<Vec<LspCompletionItem>>>> = Arc::new(Mutex::new(None));
+    let cb = Arc::clone(&iney_items);
+    iney_client
+        .request_completion(&iney_file, 1, 2, move |items| {
+            *cb.lock().expect("lock") = Some(items);
+        })
+        .expect("iney completion");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while iney_items.lock().expect("lock").is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let got_iney = iney_items
+        .lock()
+        .expect("lock")
+        .take()
+        .expect("iney-lsp completion response");
+    eprintln!(
+        "iney-lsp completions count = {}, sample = {:?}",
+        got_iney.len(),
+        got_iney
+            .iter()
+            .take(5)
+            .map(|i| &i.label)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        !got_iney.is_empty(),
+        "real iney-lsp must return non-empty completions"
+    );
+    iney_client.shutdown();
+
+    // 2. Test real `rust-analyzer` on `examples/code-editor/src/main.rs`!
+    let rs_file = repo_root.join("examples/code-editor/src/main.rs");
+    let rs_text = fs::read_to_string(&rs_file).expect("read main.rs");
+    let ra_spec = LspServerSpec {
+        id: String::from("rust-analyzer"),
+        command: String::from("rust-analyzer"),
+        args: vec![],
+        language_ids: vec![String::from("rust")],
+        extensions: vec![String::from("rs")],
+        root_markers: vec![String::from("Cargo.toml")],
+    };
+    let ra_client =
+        LspClient::spawn(ra_spec, Some(&repo_root), None, None).expect("spawn rust-analyzer");
+    ra_client
+        .did_open(&rs_file, "rust", 1, &rs_text)
+        .expect("ra did_open");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !matches!(ra_client.status(), LspStatus::Ready { .. }) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    eprintln!(
+        "rust-analyzer status: {:?}, triggers: {:?}",
+        ra_client.status(),
+        ra_client.trigger_characters()
+    );
+    assert!(matches!(ra_client.status(), LspStatus::Ready { .. }));
+
+    // Find `ws.attach_runtime_plugins` line and request completion right after `ws.`!
+    let (target_line, target_col) = rs_text
+        .lines()
+        .enumerate()
+        .find_map(|(ln, line)| line.find("ws.attach_runtime_plugins").map(|c| (ln, c + 3)))
+        .expect("find ws.attach_runtime_plugins");
+
+    // Wait briefly for rust-analyzer workspace indexing, retrying completion up to 15s.
+    let start = Instant::now();
+    let mut got_ra = Vec::new();
+    while start.elapsed() < Duration::from_secs(15) {
+        let slot: Arc<Mutex<Option<Vec<LspCompletionItem>>>> = Arc::new(Mutex::new(None));
+        let cb = Arc::clone(&slot);
+        ra_client
+            .request_completion(&rs_file, target_line, target_col, move |items| {
+                *cb.lock().expect("lock") = Some(items);
+            })
+            .expect("ra completion");
+        let w = Instant::now() + Duration::from_secs(5);
+        while slot.lock().expect("lock").is_none() && Instant::now() < w {
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        if let Some(items) = slot.lock().expect("lock").take()
+            && items
+                .iter()
+                .any(|i| i.label.contains("attach_runtime_plugins"))
+        {
+            got_ra = items;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    eprintln!(
+        "rust-analyzer completions count = {}, sample = {:?}",
+        got_ra.len(),
+        got_ra.iter().take(6).map(|i| &i.label).collect::<Vec<_>>()
+    );
+    assert!(
+        got_ra
+            .iter()
+            .any(|i| i.label.contains("attach_runtime_plugins")),
+        "real rust-analyzer must return `attach_runtime_plugins` completion for `ws.`"
+    );
+
+    // Also verify real hover & go-to-definition from rust-analyzer!
+    let hover_slot: Arc<Mutex<Option<Option<String>>>> = Arc::new(Mutex::new(None));
+    let hcb = Arc::clone(&hover_slot);
+    ra_client
+        .request_hover(&rs_file, target_line, target_col + 2, move |h| {
+            *hcb.lock().expect("lock") = Some(h);
+        })
+        .expect("ra hover");
+    let w = Instant::now() + Duration::from_secs(5);
+    while hover_slot.lock().expect("lock").is_none() && Instant::now() < w {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let hov = hover_slot.lock().expect("lock").take().flatten();
+    eprintln!("rust-analyzer hover = {hov:?}");
+    assert!(
+        hov.as_deref()
+            .is_some_and(|s| s.contains("attach_runtime_plugins")),
+        "real rust-analyzer hover must describe attach_runtime_plugins"
+    );
+
+    let def_slot: Arc<Mutex<Option<Vec<crate::lsp_client::LspLocation>>>> =
+        Arc::new(Mutex::new(None));
+    let dcb = Arc::clone(&def_slot);
+    ra_client
+        .request_definition(&rs_file, target_line, target_col + 2, move |locs| {
+            *dcb.lock().expect("lock") = Some(locs);
+        })
+        .expect("ra definition");
+    let w = Instant::now() + Duration::from_secs(5);
+    while def_slot.lock().expect("lock").is_none() && Instant::now() < w {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let defs = def_slot.lock().expect("lock").take().unwrap_or_default();
+    eprintln!("rust-analyzer definition = {defs:?}");
+    assert!(
+        defs.iter().any(|l| l.path.ends_with("workspace.rs")),
+        "real rust-analyzer definition must jump to workspace.rs"
+    );
+
+    ra_client.shutdown();
+}

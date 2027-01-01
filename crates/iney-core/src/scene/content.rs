@@ -123,6 +123,9 @@ pub struct VirtualListData {
     pub visible_slots: HashMap<usize, NodeId>,
     /// Exact `(item_index, y_in_viewport)` placements computed after lazy height measurement.
     pub last_positions: Vec<(usize, f32)>,
+    /// Last `estimated_scroll_y()` value delivered to `on_scroll_state` so layout-driven scroll
+    /// adjustments (e.g. viewport resize or clamping) keep external scroll overlays synchronized.
+    pub last_reported_scroll_y: f32,
     pub on_scroll_bottom_distance: Option<Rc<dyn Fn(f32)>>,
 }
 
@@ -286,6 +289,7 @@ pub struct NodeRare {
     pub on_pointer_down_mods: Option<PointerModsCallback>,
     pub on_pointer_down_event: Option<PointerDownEventCallback>,
     pub on_pointer_move: Option<PointerRectCallback>,
+    pub on_hover_move: Option<PointerRectCallback>,
     pub on_focus: Option<FocusCallback>,
     pub on_blur: Option<ClickCallback>,
     pub on_wheel: Option<WheelCallback>,

@@ -159,6 +159,26 @@ impl Scene {
                 }
             }
         }
+
+        // Dispatch idle hover-move listeners on hovered nodes (zero alloc when none registered).
+        let has_hover_move = self.hovered_chain.iter().any(|&id| {
+            self.node(id)
+                .and_then(|n| n.rare.as_deref())
+                .is_some_and(|r| r.on_hover_move.is_some())
+        });
+        if has_hover_move {
+            let listeners: Vec<(NodeId, crate::scene::PointerRectCallback, iney_math::Rect)> = self
+                .hovered_chain
+                .iter()
+                .filter_map(|&id| {
+                    let cb = self.node(id)?.rare.as_deref()?.on_hover_move.clone()?;
+                    Some((id, cb, self.rect_unchecked(id)))
+                })
+                .collect();
+            for (id, cb, rect) in listeners {
+                self.run_in_node_scope(id, || cb(pos, rect));
+            }
+        }
     }
 
     /// Clears hover state, rich-text hovered links, and idle cursor when the pointer leaves the
@@ -339,6 +359,7 @@ impl Scene {
                     vl.state.scroll_by(delta_y * 3.0, vh);
                     dist_val = vl.state.distance_from_bottom(vh);
                     scroll_y_val = vl.state.estimated_scroll_y();
+                    vl.last_reported_scroll_y = scroll_y_val;
                     dist_cb.clone_from(&vl.on_scroll_bottom_distance);
                     scroll_cb = n.rare.as_deref().and_then(|r| r.on_scroll_state.clone());
                     n.scroll_mut().last_dir = dir;

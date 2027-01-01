@@ -190,6 +190,12 @@ impl View {
         self
     }
 
+    /// Fires when the idle pointer (no drag capture) moves over this node, receiving `(pos, rect)`.
+    pub fn on_hover_move(mut self, f: impl Fn(Point, Rect) + 'static) -> Self {
+        self.rare_mut().on_hover_move = Some(Rc::new(f));
+        self
+    }
+
     pub fn on_middle_click(mut self, f: impl Fn() + 'static) -> Self {
         self.rare_mut().on_middle_click = Some(Rc::new(f));
         self

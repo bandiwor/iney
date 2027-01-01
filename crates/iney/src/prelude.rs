@@ -41,20 +41,22 @@ pub use crate::app::ToastController;
 #[cfg(feature = "ui")]
 pub use iney_ui::{
     ButtonSize, ButtonVariant, CodeEditorConfig, CodeEditorContextHandler, CodeEditorState,
-    CommandItem, CommandPaletteLabels, ContextMenuItem, ContextMenuState, FileDialogConfig,
-    FileDialogResult, FileFilter, FileSelectionMode, Icon, IconRegistry, SplitConfig,
-    SplitOrientation, SurfaceRecipe, SurfaceRole, SvgIcon, TabContextHandler, TabDetachHandler,
-    TabItem, Theme, ThemeMode, ThemeTokenOverrides, ThemeTokens, ToastItem, ToastTone,
-    TooltipConfig, TreeContextHandler, TreeNode, TreeViewState, UiSkin, WidgetRegistry,
-    WidgetSlotProps, badge, bind_skin_surface, breadcrumb, button, card, checkbox, chip,
-    code_editor, code_editor_with_context, command_palette, command_palette_dynamic,
-    command_palette_dynamic_localized, context_menu, divider, file_dialog, icon, icon_button,
-    icon_by_name, icon_colored, icon_for_file, icon_muted, icon_reactive, kbd, progress,
-    resizable_split, resizable_split_collapsible, search_input, slider, switch,
-    syntax_palette_for_theme, tab_bar, tab_bar_with_context, titlebar, tool_button,
-    tool_button_reactive, tool_button_toggle, tree_view, tree_view_flat,
-    tree_view_flat_with_context, tree_view_with_context, with_hover_card, with_tooltip,
-    with_tooltip_config, with_tooltip_reactive, with_tooltip_shortcut,
+    CommandItem, CommandPaletteLabels, CompletionEdit, CompletionItem, CompletionKind,
+    CompletionPopupState, CompletionTrigger, ContextMenuItem, ContextMenuState, FileDialogConfig,
+    FileDialogResult, FileFilter, FileSelectionMode, HoverPopupState, Icon, IconRegistry,
+    SplitConfig, SplitOrientation, SurfaceRecipe, SurfaceRole, SvgIcon, TabContextHandler,
+    TabDetachHandler, TabItem, Theme, ThemeMode, ThemeTokenOverrides, ThemeTokens, ToastItem,
+    ToastTone, TooltipConfig, TreeContextHandler, TreeNode, TreeViewState, UiSkin, VimHostAction,
+    VimMode, VimPaneDir, WidgetRegistry, WidgetSlotProps, badge, bind_skin_surface, breadcrumb,
+    button, card, checkbox, chip, code_editor, code_editor_with_context, command_palette,
+    command_palette_dynamic, command_palette_dynamic_localized, command_palette_with_query,
+    context_menu, divider, file_dialog, icon, icon_button, icon_by_name, icon_colored,
+    icon_for_file, icon_muted, icon_reactive, kbd, progress, resizable_split,
+    resizable_split_collapsible, search_input, slider, switch, syntax_palette_for_theme, tab_bar,
+    tab_bar_with_context, titlebar, tool_button, tool_button_reactive, tool_button_toggle,
+    tree_view, tree_view_flat, tree_view_flat_with_context, tree_view_with_context,
+    with_hover_card, with_tooltip, with_tooltip_config, with_tooltip_reactive,
+    with_tooltip_shortcut,
 };
 
 #[cfg(all(feature = "dsl", feature = "i18n"))]
@@ -87,9 +89,10 @@ pub use iney_db::{
 #[cfg(feature = "plugins")]
 pub use iney_plugins::{
     ActionDispatcher, CommandContribution, ContextMenuContribution, ContextMenuTarget,
-    LocaleContribution, LspClient, LspCompletionItem, LspDiagnostic, LspManager, LspServerSpec,
-    LspStatus, PluginCategory, PluginInfo, PluginManager, PluginManifest, PluginPermissions,
-    PluginSource, PluginStateStore, PluginValue, RhaiScript, RuntimeTemplate, ScriptContext,
-    ScriptDiagnostic, ScriptEffects, ScriptToast, SettingKind, SettingSchema,
-    SidebarPanelContribution, StarterTemplate, StatusItemContribution, WidgetOverrideContribution,
+    LocaleContribution, LspClient, LspCodeAction, LspCompletionItem, LspDiagnostic, LspManager,
+    LspServerSpec, LspStatus, LspWorkspaceEdit, PluginCategory, PluginInfo, PluginManager,
+    PluginManifest, PluginPermissions, PluginSource, PluginStateStore, PluginValue, RhaiScript,
+    RuntimeTemplate, ScriptContext, ScriptDiagnostic, ScriptEffects, ScriptToast, SettingKind,
+    SettingSchema, SidebarPanelContribution, StarterTemplate, StatusItemContribution,
+    WidgetOverrideContribution,
 };

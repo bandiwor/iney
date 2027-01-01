@@ -4,7 +4,7 @@ use iney::prelude::*;
 
 use crate::components::{PanelHeader, ScopeCheckbox};
 use crate::views::extensions::{build_active_plugin_panel, build_extensions_pane};
-use crate::workspace::{SidebarMode, Workspace};
+use crate::workspace::{SidebarMode, Workspace, WorkspacePane};
 
 pub fn build_sidebar(ws: &Workspace, ctx: &AppContext) -> View {
     let theme = ctx.theme();
@@ -22,7 +22,10 @@ pub fn build_sidebar(ws: &Workspace, ctx: &AppContext) -> View {
 
     let extensions_pane = build_extensions_pane(theme, ws, ctx);
     let plugin_panel_pane = build_active_plugin_panel(theme, ws, ctx);
-    let view = include_ui!("../../ui/sidebar.iney");
+    let ws_pane = ws.clone();
+    let view = include_ui!("../../ui/sidebar.iney")
+        .focus_handle(ws.sidebar_focus)
+        .also_on_focus(move |_| ws_pane.active_pane.set(WorkspacePane::Sidebar));
     bind_skin_surface(
         view,
         theme,

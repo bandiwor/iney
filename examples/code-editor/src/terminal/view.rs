@@ -189,11 +189,13 @@ fn build_terminal_tab_pill(
 
 #[cfg(target_os = "linux")]
 fn build_terminal_viewport(theme: Theme, mgr: &TerminalManager, tab: Rc<TerminalTab>) -> View {
+    let ws = use_context::<Workspace>();
     let rev_sig = tab.revision;
     let err_sig = tab.error;
     let focus_handle = tab.focus;
 
     ui! {
+        let ws = ws.clone()
         let mgr = mgr.clone()
         let tab = tab
         state focused = true
@@ -205,9 +207,15 @@ fn build_terminal_viewport(theme: Theme, mgr: &TerminalManager, tab: Rc<Terminal
             cursor = text, role = text_input, aria_label = "Integrated terminal",
             focus_handle = focus_handle,
             bg = $bg, focus_ring = $focus_ring,
-            @focus(_) = focused = true,
+            @focus(_) = {
+                focused = true;
+                ws.active_pane.set(crate::workspace::WorkspacePane::Bottom);
+            },
             @blur = focused = false,
-            @pointer_event(_) = tab.focus.focus(),
+            @pointer_event(_) = {
+                ws.active_pane.set(crate::workspace::WorkspacePane::Bottom);
+                tab.focus.focus();
+            },
             @key_event(ev, kctx) = tab.handle_key_event(ev, kctx),
             @paste(txt) = tab.handle_paste(txt),
             @ime(ev) = if let ImeEvent::Commit(committed) = ev && !committed.is_empty() {

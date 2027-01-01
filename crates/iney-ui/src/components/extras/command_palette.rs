@@ -153,8 +153,42 @@ pub fn command_palette_dynamic_localized(
     commands: Signal<Vec<CommandItem>>,
     labels: Option<Signal<CommandPaletteLabels>>,
 ) -> View {
+    command_palette_impl(theme, open, commands, labels, None, None)
+}
+
+/// Localized dynamic command palette with an externally controllable `query` signal (e.g.
+/// prefilling `":"` for Vim Ex command mode) and a custom query submit handler invoked on `Enter`
+/// before falling back to the selected [`CommandItem`].
+pub fn command_palette_with_query(
+    theme: Theme,
+    open: Signal<bool>,
+    commands: Signal<Vec<CommandItem>>,
+    labels: Option<Signal<CommandPaletteLabels>>,
+    external_query: Signal<String>,
+    on_submit_query: impl Fn(&str) -> bool + 'static,
+) -> View {
+    command_palette_impl(
+        theme,
+        open,
+        commands,
+        labels,
+        Some(external_query),
+        Some(Rc::new(on_submit_query)),
+    )
+}
+
+type QuerySubmitHandler = Rc<dyn Fn(&str) -> bool>;
+
+fn command_palette_impl(
+    theme: Theme,
+    open: Signal<bool>,
+    commands: Signal<Vec<CommandItem>>,
+    labels: Option<Signal<CommandPaletteLabels>>,
+    external_query: Option<Signal<String>>,
+    on_submit_query: Option<QuerySubmitHandler>,
+) -> View {
     scoped_view(move |_| {
-        let query = create_signal(String::new());
+        let query = external_query.unwrap_or_else(|| create_signal(String::new()));
         let selected = create_signal(0_usize);
         let scroll_target: Signal<Option<usize>> = create_signal(None);
         let search_focus = FocusHandle::new();
@@ -344,6 +378,16 @@ pub fn command_palette_dynamic_localized(
                         _ => false,
                     })
                     .on_submit(move |_| {
+                        let q = query.get_untracked();
+                        // Vim Ex command-line priority: any `:`-prefixed input executes directly
+                        // (e.g. `:w`, `:wa`, `:wq`, `:q`, `:qa`, `:42`, `:e path.rs`).
+                        if let Some(ref submit_fn) = on_submit_query
+                            && q.trim_start().starts_with(':')
+                            && submit_fn(&q)
+                        {
+                            open.set(false);
+                            return;
+                        }
                         let runner = filtered.with_untracked(|matches| {
                             let idx = selected
                                 .get_untracked()
@@ -356,6 +400,10 @@ pub fn command_palette_dynamic_localized(
                         if let Some(cb) = runner {
                             open.set(false);
                             cb();
+                        } else if let Some(ref submit_fn) = on_submit_query
+                            && submit_fn(&q)
+                        {
+                            open.set(false);
                         }
                     }),
             );

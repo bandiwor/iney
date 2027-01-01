@@ -583,6 +583,57 @@ impl CodeDocument {
         self.push_undo_entry(edits, before_cursors, after_cursors);
     }
 
+    /// Applies an arbitrary set of byte-range replacements in a single atomic O(N) undoable
+    /// transaction (used for LSP Rename, Formatting, and Code Actions). Overlapping ranges are
+    /// skipped after ascending sort; existing cursor offsets are preserved across the edit.
+    pub fn apply_byte_edits(&mut self, replacements: Vec<(Range<usize>, String)>) -> usize {
+        if replacements.is_empty() {
+            return 0;
+        }
+        let mut normalized: Vec<(Range<usize>, String)> = replacements
+            .into_iter()
+            .map(|(r, text)| {
+                let s = self.clamp_char_boundary(r.start);
+                let e = self.clamp_char_boundary(r.end).max(s);
+                (s..e, text)
+            })
+            .collect();
+        normalized.sort_by_key(|(r, _)| (r.start, r.end));
+
+        let mut edits: Vec<TextEdit> = Vec::with_capacity(normalized.len());
+        let mut prev_end = 0_usize;
+        for (r, inserted) in normalized {
+            if r.start < prev_end {
+                continue;
+            }
+            if &self.text[r.start..r.end] == inserted.as_str() {
+                continue;
+            }
+            prev_end = r.end;
+            edits.push(TextEdit {
+                start: r.start,
+                removed: self.text[r.start..r.end].to_owned(),
+                inserted,
+            });
+        }
+        if edits.is_empty() {
+            return 0;
+        }
+        let count = edits.len();
+        let first_line = self.byte_to_line_col(edits[0].start).0;
+        let before_cursors = self.cursors.clone();
+        self.apply_sorted_edits_forward(&edits);
+        for c in &mut self.cursors {
+            c.anchor = shift_offset_for_edits(c.anchor, &edits).min(self.text.len());
+            c.head = shift_offset_for_edits(c.head, &edits).min(self.text.len());
+        }
+        self.normalize_cursors();
+        self.finish_edits(&edits, first_line, false);
+        let after_cursors = self.cursors.clone();
+        self.push_undo_entry(edits, before_cursors, after_cursors);
+        count
+    }
+
     /// Applies sorted, non-overlapping edits in a single `O(N)` forward pass when `edits.len() > 1`
     /// (avoiding `O(M * N)` repeated `memmove`s in `replace_all` / multi-cursor `insert_all`).
     fn apply_sorted_edits_forward(&mut self, edits: &[TextEdit]) {
@@ -999,6 +1050,21 @@ impl CodeDocument {
         self.undo_stack.push_back(entry);
         true
     }
+}
+
+fn shift_offset_for_edits(pos: usize, edits: &[TextEdit]) -> usize {
+    let mut delta = 0_isize;
+    for e in edits {
+        let end = e.start + e.removed.len();
+        if end <= pos {
+            delta += (e.inserted.len() as isize) - (e.removed.len() as isize);
+        } else if e.start < pos {
+            return ((e.start as isize) + delta + (e.inserted.len() as isize)).max(0) as usize;
+        } else {
+            break;
+        }
+    }
+    ((pos as isize) + delta).max(0) as usize
 }
 
 fn shift_offset_for_insertions(pos: usize, insertions: &[(usize, usize)]) -> usize {

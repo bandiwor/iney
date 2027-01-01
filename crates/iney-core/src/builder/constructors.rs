@@ -145,6 +145,7 @@ pub fn virtual_list(
         builder: Rc::new(item_builder) as VirtualItemBuilder,
         visible_slots: HashMap::new(),
         last_positions: Vec::new(),
+        last_reported_scroll_y: 0.0,
         on_scroll_bottom_distance: None,
     }));
     v

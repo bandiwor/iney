@@ -1,9 +1,24 @@
-//! Modal prompt dialogs for Explorer filesystem actions (Rename, New File, New Folder, Delete).
+//! Modal prompt dialogs for Explorer filesystem actions, LSP Symbol Rename, and unsaved
+//! buffer close confirmation (Discard changes — Yes by default on Enter, Esc to cancel).
 
 use iney::core::{SpringConfig, use_entry_spring};
 use iney::prelude::*;
 
 use crate::workspace::{FilePromptKind, Workspace};
+
+fn is_confirm_only(kind: Option<&FilePromptKind>) -> bool {
+    matches!(
+        kind,
+        Some(FilePromptKind::Delete(_) | FilePromptKind::ConfirmDiscardChanges { .. })
+    )
+}
+
+fn is_danger_kind(kind: Option<&FilePromptKind>) -> bool {
+    matches!(
+        kind,
+        Some(FilePromptKind::Delete(_) | FilePromptKind::ConfirmDiscardChanges { .. })
+    )
+}
 
 pub fn build_file_prompt_modal(theme: Theme, ws: &Workspace, ctx: &AppContext) -> View {
     let open = ws.prompt_open;
@@ -11,6 +26,7 @@ pub fn build_file_prompt_modal(theme: Theme, ws: &Workspace, ctx: &AppContext) -
     let input_sig = ws.prompt_input;
     let err_sig = ws.prompt_error;
     let input_focus = ws.prompt_focus;
+    let confirm_focus = ws.prompt_confirm_focus;
 
     let entry = use_entry_spring(
         SpringConfig::POPOVER,
@@ -56,13 +72,17 @@ pub fn build_file_prompt_modal(theme: Theme, ws: &Workspace, ctx: &AppContext) -
                 Some(FilePromptKind::NewFile(_)) => t("prompt.new_file_title"),
                 Some(FilePromptKind::NewFolder(_)) => t("prompt.new_folder_title"),
                 Some(FilePromptKind::Delete(_)) => t("prompt.delete_title"),
+                Some(FilePromptKind::RenameSymbol { old_name, .. }) => {
+                    format!("{}: {old_name}", t("prompt.rename_symbol_title"))
+                }
+                Some(FilePromptKind::ConfirmDiscardChanges { .. }) => t("prompt.discard_title"),
                 None => String::new(),
             })
             .font_size(15.0)
             .font_weight(700)
             .bind_text_color(move || theme.get().text),
         )
-        // Input box for Rename / New File / New Folder
+        // Input box for Rename / New File / New Folder / Rename Symbol
         .child(
             row()
                 .w_full()
@@ -71,7 +91,8 @@ pub fn build_file_prompt_modal(theme: Theme, ws: &Workspace, ctx: &AppContext) -
                 .rounded(8.0)
                 .align_center()
                 .visible_when(move || {
-                    !matches!(kind_sig.get(), Some(FilePromptKind::Delete(_)) | None)
+                    let k = kind_sig.get();
+                    k.is_some() && !is_confirm_only(k.as_ref())
                 })
                 .bind_bg(move || theme.get().bg)
                 .bind_border(1.0, move || theme.get().border_subtle)
@@ -100,7 +121,7 @@ pub fn build_file_prompt_modal(theme: Theme, ws: &Workspace, ctx: &AppContext) -
                         }),
                 ),
         )
-        // Confirmation copy for Delete
+        // Confirmation copy for Delete / Unsaved Buffer Discard
         .child(
             text_reactive(move || match kind_sig.get() {
                 Some(FilePromptKind::Delete(path)) => {
@@ -110,10 +131,13 @@ pub fn build_file_prompt_modal(theme: Theme, ws: &Workspace, ctx: &AppContext) -
                         .map_or_else(|| path.display().to_string(), str::to_owned);
                     format!("{} \"{name}\"?", t("prompt.delete_confirm"))
                 }
+                Some(FilePromptKind::ConfirmDiscardChanges { title, .. }) => {
+                    format!("{} \"{title}\"?", t("prompt.discard_confirm"))
+                }
                 _ => String::new(),
             })
             .font_size(13.0)
-            .visible_when(move || matches!(kind_sig.get(), Some(FilePromptKind::Delete(_))))
+            .visible_when(move || is_confirm_only(kind_sig.get().as_ref()))
             .bind_text_color(move || theme.get().text_muted),
         )
         // Inline error message
@@ -155,6 +179,8 @@ pub fn build_file_prompt_modal(theme: Theme, ws: &Workspace, ctx: &AppContext) -
                 )
                 .child(
                     row()
+                        .focus_handle(confirm_focus)
+                        .autofocus(true)
                         .h(32.0)
                         .px(16.0)
                         .rounded(7.0)
@@ -165,7 +191,7 @@ pub fn build_file_prompt_modal(theme: Theme, ws: &Workspace, ctx: &AppContext) -
                         .aria_label("Confirm prompt")
                         .bind_bg(move || {
                             let t = theme.get();
-                            if matches!(kind_sig.get(), Some(FilePromptKind::Delete(_))) {
+                            if is_danger_kind(kind_sig.get().as_ref()) {
                                 t.danger
                             } else {
                                 t.accent
@@ -173,7 +199,7 @@ pub fn build_file_prompt_modal(theme: Theme, ws: &Workspace, ctx: &AppContext) -
                         })
                         .bind_hover_bg(move || {
                             let t = theme.get();
-                            if matches!(kind_sig.get(), Some(FilePromptKind::Delete(_))) {
+                            if is_danger_kind(kind_sig.get().as_ref()) {
                                 t.danger.mix_oklab(Color::WHITE, 0.10)
                             } else {
                                 t.accent_hover
@@ -184,19 +210,19 @@ pub fn build_file_prompt_modal(theme: Theme, ws: &Workspace, ctx: &AppContext) -
                             let _ = ws_submit_btn.submit_prompt(&ctx_submit_btn);
                         })
                         .child(
-                            text_reactive(move || {
-                                if matches!(kind_sig.get(), Some(FilePromptKind::Delete(_))) {
-                                    t("prompt.delete")
-                                } else {
-                                    t("prompt.confirm")
+                            text_reactive(move || match kind_sig.get() {
+                                Some(FilePromptKind::Delete(_)) => t("prompt.delete"),
+                                Some(FilePromptKind::ConfirmDiscardChanges { .. }) => {
+                                    t("prompt.discard_yes")
                                 }
+                                _ => t("prompt.confirm"),
                             })
                             .font_size(12.5)
                             .font_weight(600)
                             .trim_text_box()
                             .bind_text_color(move || {
                                 let t = theme.get();
-                                if matches!(kind_sig.get(), Some(FilePromptKind::Delete(_))) {
+                                if is_danger_kind(kind_sig.get().as_ref()) {
                                     t.danger_fg
                                 } else {
                                     t.accent_fg

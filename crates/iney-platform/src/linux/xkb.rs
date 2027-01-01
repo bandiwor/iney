@@ -300,6 +300,15 @@ impl XkbState {
 /// Maps physical Linux evdev keycodes to canonical Latin/symbol characters for layout-independent shortcuts.
 pub fn evdev_to_latin_shortcut(evdev_key: u32) -> Option<char> {
     match evdev_key {
+        2 => Some('1'),
+        3 => Some('2'),
+        4 => Some('3'),
+        5 => Some('4'),
+        6 => Some('5'),
+        7 => Some('6'),
+        8 => Some('7'),
+        9 => Some('8'),
+        10 => Some('9'),
         11 | 82 => Some('0'),
         12 | 74 => Some('-'),
         13 => Some('='),
@@ -314,6 +323,8 @@ pub fn evdev_to_latin_shortcut(evdev_key: u32) -> Option<char> {
         23 => Some('i'),
         24 => Some('o'),
         25 => Some('p'),
+        26 => Some('['),
+        27 => Some(']'),
         30 => Some('a'),
         31 => Some('s'),
         32 => Some('d'),
@@ -323,6 +334,10 @@ pub fn evdev_to_latin_shortcut(evdev_key: u32) -> Option<char> {
         36 => Some('j'),
         37 => Some('k'),
         38 => Some('l'),
+        39 => Some(';'),
+        40 => Some('\''),
+        41 => Some('`'),
+        43 => Some('\\'),
         44 => Some('z'),
         45 => Some('x'),
         46 => Some('c'),
@@ -330,6 +345,9 @@ pub fn evdev_to_latin_shortcut(evdev_key: u32) -> Option<char> {
         48 => Some('b'),
         49 => Some('n'),
         50 => Some('m'),
+        51 => Some(','),
+        52 => Some('.'),
+        53 => Some('/'),
         _ => None,
     }
 }

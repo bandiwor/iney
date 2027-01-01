@@ -84,7 +84,8 @@
     "command_palette": "Command Palette",
     "open_settings": "Settings...",
     "open_extensions": "Extensions Manager...",
-    "reload_plugins": "Reload User Plugins"
+    "reload_plugins": "Reload User Plugins",
+    "toggle_vim": "Toggle Vim Mode (Alt+V · Normal / Insert / Visual / :commands)"
   },
   "dialog": {
     "open_file_title": "Open File",
@@ -142,6 +143,10 @@
     "new_folder_placeholder": "e.g. components",
     "delete_title": "Delete Permanently",
     "delete_confirm": "Are you sure you want to permanently delete",
+    "rename_symbol_title": "Rename Symbol",
+    "discard_title": "Unsaved Changes",
+    "discard_confirm": "Discard all unsaved changes in",
+    "discard_yes": "Yes, Discard",
     "cancel": "Cancel",
     "confirm": "Confirm",
     "delete": "Delete"
@@ -188,6 +193,10 @@
     "minimap_desc": "Displays a GPU-cached syntax minimap along the right edge of the editor.",
     "auto_close_title": "Auto-Close Pairs",
     "auto_close_desc": "Automatically insert closing brackets and quotes while typing.",
+    "vim_mode_title": "Vim Mode",
+    "vim_mode_desc": "Neovim-style modal editing (Alt+V on any layout · Tab tabs · Space+x close · K hover · gd · F2 rename · Ctrl+Arrows in Normal mode).",
+    "format_on_save_title": "Format on Save (LSP)",
+    "format_on_save_desc": "Automatically format documents using the active LSP server after saving.",
     "search_open_title": "Search in Open Buffers",
     "search_open_desc": "Include unsaved and open editor buffers in Workspace Search.",
     "search_disk_title": "Search in Workspace Files",

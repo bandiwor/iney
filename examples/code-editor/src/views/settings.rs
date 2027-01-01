@@ -620,6 +620,8 @@ pub fn build_settings_modal(theme: Theme, ws: &Workspace, ctx: &AppContext) -> V
 
     let minimap_control = switch(theme, "", ws.show_minimap);
     let auto_close_control = switch(theme, "", ws.auto_close_pairs);
+    let vim_mode_control = switch(theme, "", ws.vim_mode);
+    let format_on_save_control = switch(theme, "", ws.format_on_save);
     let search_open_control = switch(theme, "", ws.search_in_open_buffers);
     let search_disk_control = switch(theme, "", ws.search_in_project);
 
@@ -728,6 +730,28 @@ pub fn build_settings_modal(theme: Theme, ws: &Workspace, ctx: &AppContext) -> V
             query,
             i18n_opt.clone(),
             auto_close_control,
+        ))
+        .child(setting_row(
+            theme,
+            "settings.vim_mode_title",
+            "settings.vim_mode_desc",
+            "vim nvim modal normal insert visual command alt+v вим режим",
+            SettingsCategory::Editor,
+            active_cat,
+            query,
+            i18n_opt.clone(),
+            vim_mode_control,
+        ))
+        .child(setting_row(
+            theme,
+            "settings.format_on_save_title",
+            "settings.format_on_save_desc",
+            "format save lsp rustfmt prettier post save форматирование сохранение",
+            SettingsCategory::Editor,
+            active_cat,
+            query,
+            i18n_opt.clone(),
+            format_on_save_control,
         ))
         .child(setting_row(
             theme,
@@ -995,6 +1019,16 @@ pub fn build_settings_modal(theme: Theme, ws: &Workspace, ctx: &AppContext) -> V
             "brackets quotes pairs auto close скобки кавычки",
         ),
         (
+            "settings.vim_mode_title",
+            "settings.vim_mode_desc",
+            "vim nvim modal normal insert visual command alt+v вим режим",
+        ),
+        (
+            "settings.format_on_save_title",
+            "settings.format_on_save_desc",
+            "format save lsp rustfmt prettier post save форматирование сохранение",
+        ),
+        (
             "settings.search_open_title",
             "settings.search_open_desc",
             "search open buffers tabs поиск вкладки",
@@ -1095,6 +1129,8 @@ pub fn build_settings_modal(theme: Theme, ws: &Workspace, ctx: &AppContext) -> V
                     ws_reset.tab_spaces.set(4);
                     ws_reset.show_minimap.set(true);
                     ws_reset.auto_close_pairs.set(true);
+                    ws_reset.vim_mode.set(false);
+                    ws_reset.format_on_save.set(false);
                     ws_reset.accent_hue.set(255.0);
                     reduced_sig.set(false);
                     for p in ws_reset.plugins.entries() {

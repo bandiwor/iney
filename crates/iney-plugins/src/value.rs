@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
-use iney_reactive::{Signal, create_signal};
+use iney_reactive::{ScopeId, Signal, create_signal, current_scope, with_scope};
 
 use crate::json_lite::JsonValue;
 use crate::toml_lite::TomlValue;
@@ -193,32 +193,52 @@ impl PluginValue {
 /// Every key is backed by an individual `iney_reactive::Signal<PluginValue>`, so updating
 /// `"count"` or `"items"` from a Rhai script only repaints the exact bound text/list nodes inside
 /// the plugin's runtime `.iney` panel — zero full-panel rebuilds and zero per-frame script calls.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct PluginStateStore {
+    owner_scope: ScopeId,
     slots: Rc<RefCell<HashMap<String, Signal<PluginValue>>>>,
+}
+
+impl Default for PluginStateStore {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl std::fmt::Debug for PluginStateStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PluginStateStore")
+            .field("owner_scope", &self.owner_scope)
             .field("keys", &self.slots.borrow().len())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
 impl PluginStateStore {
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self::new_in_scope(current_scope())
     }
 
-    /// Returns (or lazily allocates) the reactive `Signal<PluginValue>` for `key`.
+    /// Creates a store whose lazily allocated reactive state signals live in `owner_scope`
+    /// rather than whatever transient UI scope happens to read or write a key first.
+    #[must_use]
+    pub fn new_in_scope(owner_scope: ScopeId) -> Self {
+        Self {
+            owner_scope,
+            slots: Rc::new(RefCell::new(HashMap::new())),
+        }
+    }
+
+    /// Returns (or lazily allocates in `owner_scope`) the reactive `Signal<PluginValue>` for `key`.
     pub fn signal(&self, key: &str) -> Signal<PluginValue> {
         let mut map = self.slots.borrow_mut();
-        if let Some(&sig) = map.get(key) {
+        if let Some(&sig) = map.get(key)
+            && sig.is_alive()
+        {
             return sig;
         }
-        let sig = create_signal(PluginValue::Null);
+        let sig = with_scope(self.owner_scope, || create_signal(PluginValue::Null));
         map.insert(key.to_owned(), sig);
         sig
     }
@@ -236,7 +256,8 @@ impl PluginStateStore {
             .borrow()
             .get(key)
             .copied()
-            .map_or(PluginValue::Null, Signal::get_untracked)
+            .and_then(Signal::try_get_untracked)
+            .unwrap_or(PluginValue::Null)
     }
 
     /// Updates `key` with `value`, notifying only nodes subscribed to that key.
@@ -254,7 +275,7 @@ impl PluginStateStore {
         self.slots
             .borrow()
             .iter()
-            .map(|(k, s)| (k.clone(), s.get_untracked()))
+            .filter_map(|(k, s)| s.try_get_untracked().map(|v| (k.clone(), v)))
             .collect()
     }
 }

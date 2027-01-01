@@ -197,6 +197,15 @@ pub(super) struct TextEdit {
     pub(super) inserted: String,
 }
 
+/// Sequential UTF-8 byte edit delta emitted by [`CodeDocument::take_byte_edits`] so overlays
+/// (such as live snippet tabstops) can adjust byte ranges in O(1) per edit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ByteEdit {
+    pub start: usize,
+    pub old_len: usize,
+    pub new_len: usize,
+}
+
 /// Compact delta-compressed undo/redo entry (stores only changed bytes instead of cloning the
 /// entire file on every keystroke — 100x-10,000x smaller memory footprint).
 #[derive(Debug, Clone)]
@@ -284,6 +293,7 @@ pub struct CodeDocument {
     last_edit_at: Option<Instant>,
     version: u64,
     dirty_lines: DirtyLines,
+    pending_byte_edits: Vec<ByteEdit>,
     diagnostics: Vec<Diagnostic>,
     /// Maximum byte length among `diagnostics` for O(log D + K) line overlap binary search.
     max_diag_len: usize,
@@ -325,6 +335,7 @@ impl CodeDocument {
             last_edit_at: None,
             version: 1,
             dirty_lines: DirtyLines::range(0, line_count),
+            pending_byte_edits: Vec::new(),
             diagnostics: Vec::new(),
             max_diag_len: 0,
             line_cache: HashMap::new(),
@@ -545,6 +556,11 @@ impl CodeDocument {
         self.dirty_lines.take()
     }
 
+    /// Returns and clears sequential byte edit deltas accumulated since the last drain.
+    pub fn take_byte_edits(&mut self) -> Vec<ByteEdit> {
+        std::mem::take(&mut self.pending_byte_edits)
+    }
+
     /// Incrementally shapes ONLY the requested `visible_lines`, reusing cached [`ShapedText`] for
     /// unchanged lines. Returns the number of lines actually re-shaped.
     pub fn shape_visible_lines(
@@ -657,6 +673,29 @@ impl CodeDocument {
     /// after `self.text` was mutated by `edits` (`is_undo == false`: applied `removed -> inserted`;
     /// `is_undo == true`: applied `inserted -> removed`).
     pub(super) fn finish_edits(&mut self, edits: &[TextEdit], first_line: usize, is_undo: bool) {
+        if is_undo {
+            for e in edits {
+                self.pending_byte_edits.push(ByteEdit {
+                    start: e.start,
+                    old_len: e.inserted.len(),
+                    new_len: e.removed.len(),
+                });
+            }
+        } else {
+            let mut shift: isize = 0;
+            for e in edits {
+                let start = (e.start as isize + shift).max(0) as usize;
+                let old_len = e.removed.len();
+                let new_len = e.inserted.len();
+                self.pending_byte_edits.push(ByteEdit {
+                    start,
+                    old_len,
+                    new_len,
+                });
+                shift += (new_len as isize) - (old_len as isize);
+            }
+        }
+
         let old_total = self.line_starts.len();
         let newlines_changed = edits.iter().any(|e| {
             e.removed.as_bytes().contains(&b'\n') || e.inserted.as_bytes().contains(&b'\n')

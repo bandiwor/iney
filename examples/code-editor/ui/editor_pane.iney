@@ -15,7 +15,7 @@ split(
             tabs = ws.tabs,
             active = ws.active_id,
             @select(id) = { let _ = ws.open_buffer(id); },
-            @close(id) = ws.close_tab(id),
+            @close(id) = { let _ = ws.request_close_tab(id, false); },
             @detach(id) = {
                 if ws.detach_tab_to_window(id, &ctx).is_some()
                     && let Some(toasts) = ctx.toasts()

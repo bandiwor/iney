@@ -104,23 +104,66 @@ impl<T: 'static> Signal<T> {
         self.with_impl(false, f)
     }
 
+    /// Returns `true` if this signal's owning reactive scope is still alive.
+    #[inline]
+    #[must_use]
+    pub fn is_alive(self) -> bool {
+        STORE.with(|s| s.borrow_mut().signal_slot_mut(self.id).is_some())
+    }
+
+    /// Reads and clones the value while subscribing the active effect (if any), returning `None`
+    /// if the signal has been disposed.
+    #[inline]
+    pub fn try_get(self) -> Option<T>
+    where
+        T: Clone,
+    {
+        self.try_with(Clone::clone)
+    }
+
+    /// Reads and clones without subscribing, returning `None` if the signal has been disposed.
+    #[inline]
+    pub fn try_get_untracked(self) -> Option<T>
+    where
+        T: Clone,
+    {
+        self.try_with_untracked(Clone::clone)
+    }
+
+    /// Borrows the value via `f`, tracking the read in the active effect (if any), returning `None`
+    /// if the signal has been disposed.
+    #[inline]
+    pub fn try_with<R>(self, f: impl FnOnce(&T) -> R) -> Option<R> {
+        self.try_with_impl(true, f)
+    }
+
+    /// Borrows the value without subscribing, returning `None` if the signal has been disposed.
+    #[inline]
+    pub fn try_with_untracked<R>(self, f: impl FnOnce(&T) -> R) -> Option<R> {
+        self.try_with_impl(false, f)
+    }
+
     #[inline]
     fn with_impl<R>(self, track: bool, f: impl FnOnce(&T) -> R) -> R {
+        self.try_with_impl(track, f)
+            .expect("attempted to read a disposed Signal")
+    }
+
+    #[inline]
+    fn try_with_impl<R>(self, track: bool, f: impl FnOnce(&T) -> R) -> Option<R> {
         // Temporarily take the boxed value inside a single `STORE` borrow so re-entrant borrows
         // never hit RefCell conflicts, while bumping `batch_depth` so effects never observe the
         // transiently empty slot.
         let boxed = STORE.with(|s| {
             let mut store = s.borrow_mut();
+            let slot = store.signal_slot_mut(self.id)?;
+            let val = slot.value.take().expect("re-entrant read of same Signal");
             if track && !store.tracking_stack.is_empty() {
                 store.record_read(self.id);
             }
-            let slot = store
-                .signal_slot_mut(self.id)
-                .expect("attempted to read a disposed Signal");
-            let val = slot.value.take().expect("re-entrant read of same Signal");
             store.batch_depth += 1;
-            val
-        });
+            Some(val)
+        })?;
         let guard = SignalLoanGuard {
             id: self.id,
             boxed: Some(boxed),
@@ -131,7 +174,7 @@ impl<T: 'static> Signal<T> {
             .as_deref()
             .and_then(<dyn Any>::downcast_ref::<T>)
             .expect("Signal type mismatch in arena");
-        f(val_ref)
+        Some(f(val_ref))
     }
 
     /// Replaces the signal's value and schedules dependent memos/effects.
@@ -163,12 +206,15 @@ impl<T: 'static> Signal<T> {
         }
     }
 
-    /// Replaces the value only if `new_value != current_value`. Returns `true` if updated.
+    /// Replaces the value only if `new_value != current_value`. Returns `true` if updated, or
+    /// `false` if unchanged or already disposed.
     pub fn set_if_changed(self, value: T) -> bool
     where
         T: PartialEq,
     {
-        let changed = self.with_untracked(|cur| cur != &value);
+        let Some(changed) = self.try_with_untracked(|cur| cur != &value) else {
+            return false;
+        };
         if changed {
             self.set(value);
         }
@@ -262,6 +308,58 @@ impl<T: 'static> ReadSignal<T> {
             _marker: PhantomData,
         }
         .with(f)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_alive(self) -> bool {
+        Signal::<T> {
+            id: self.id,
+            _marker: PhantomData,
+        }
+        .is_alive()
+    }
+
+    #[inline]
+    pub fn try_get(self) -> Option<T>
+    where
+        T: Clone,
+    {
+        Signal {
+            id: self.id,
+            _marker: PhantomData,
+        }
+        .try_get()
+    }
+
+    #[inline]
+    pub fn try_get_untracked(self) -> Option<T>
+    where
+        T: Clone,
+    {
+        Signal {
+            id: self.id,
+            _marker: PhantomData,
+        }
+        .try_get_untracked()
+    }
+
+    #[inline]
+    pub fn try_with<R>(self, f: impl FnOnce(&T) -> R) -> Option<R> {
+        Signal {
+            id: self.id,
+            _marker: PhantomData,
+        }
+        .try_with(f)
+    }
+
+    #[inline]
+    pub fn try_with_untracked<R>(self, f: impl FnOnce(&T) -> R) -> Option<R> {
+        Signal {
+            id: self.id,
+            _marker: PhantomData,
+        }
+        .try_with_untracked(f)
     }
 
     #[inline]

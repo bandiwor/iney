@@ -797,6 +797,9 @@ fn build_tooltip_view(
         let open_ref = Rc::clone(&open_now);
         let hide_ref = Rc::clone(&schedule_hide);
         move |hovered: bool| {
+            if !alive.get() {
+                return;
+            }
             trig_h.set(hovered);
             if hovered {
                 if let Some(h) = ht.borrow_mut().take() {

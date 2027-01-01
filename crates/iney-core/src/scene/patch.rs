@@ -462,6 +462,7 @@ impl Scene {
                     if let NodeContent::VirtualList(vl) = &mut n.content {
                         vl.state.scroll_to_bottom(vh);
                         scroll_y_val = vl.state.estimated_scroll_y();
+                        vl.last_reported_scroll_y = scroll_y_val;
                         scroll_cb = n.rare.as_deref().and_then(|r| r.on_scroll_state.clone());
                         dist_cb.clone_from(&vl.on_scroll_bottom_distance);
                     }
@@ -492,6 +493,7 @@ impl Scene {
                             || (vl.state.anchor_offset - prev_offset).abs() > 0.01;
                         if moved {
                             scroll_y_val = vl.state.estimated_scroll_y();
+                            vl.last_reported_scroll_y = scroll_y_val;
                             scroll_cb = n.rare.as_deref().and_then(|r| r.on_scroll_state.clone());
                             if vl.on_scroll_bottom_distance.is_some() {
                                 dist_val = vl.state.distance_from_bottom(vh);
@@ -528,6 +530,7 @@ impl Scene {
                             || (vl.state.anchor_offset - prev_offset).abs() > 0.01;
                         if moved {
                             scroll_y_val = vl.state.estimated_scroll_y();
+                            vl.last_reported_scroll_y = scroll_y_val;
                             scroll_cb = n.rare.as_deref().and_then(|r| r.on_scroll_state.clone());
                             if vl.on_scroll_bottom_distance.is_some() {
                                 dist_val = vl.state.distance_from_bottom(vh);
@@ -555,6 +558,7 @@ impl Scene {
                 {
                     vl.state.set_estimated_height(item_h);
                     scroll_y_val = vl.state.estimated_scroll_y();
+                    vl.last_reported_scroll_y = scroll_y_val;
                     scroll_cb = n.rare.as_deref().and_then(|r| r.on_scroll_state.clone());
                     vl.visible_slots.drain().map(|(_, cid)| cid).collect()
                 } else {

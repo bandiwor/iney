@@ -15,6 +15,7 @@ use crate::fs_io::{
     duplicate_file, normalize_path, read_text_file, rename_entry, scan_workspace_tree,
     vector_icon_for_lang, walk_workspace_files,
 };
+use crate::lsp_bridge::{LspBridgeState, merge_local_and_lsp_diagnostics};
 use crate::plugins::PluginRegistry;
 use crate::terminal::TerminalManager;
 
@@ -32,6 +33,7 @@ pub struct BufferEntry {
     pub language: SyntaxLanguage,
     pub editor: CodeEditorState,
     pub scope: ScopeId,
+    pub(crate) lsp_key: Rc<RefCell<(String, Option<PathBuf>)>>,
 }
 
 impl std::fmt::Debug for BufferEntry {
@@ -72,13 +74,32 @@ pub enum FileDialogPurpose {
     InstallPlugin,
 }
 
-/// Active filesystem prompt modal kind triggered from Explorer context menus.
+/// Toast severity emitted by workspace-level LSP and Vim actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastLevel {
+    Info,
+    Success,
+    Danger,
+}
+
+/// Active modal prompt kind triggered from Explorer, LSP Rename, or unsaved buffer close.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FilePromptKind {
     Rename(PathBuf),
     NewFile(PathBuf),
     NewFolder(PathBuf),
     Delete(PathBuf),
+    RenameSymbol {
+        path: PathBuf,
+        line: usize,
+        col_utf16: usize,
+        old_name: String,
+    },
+    ConfirmDiscardChanges {
+        buffer_id: String,
+        title: String,
+        close_window_if_empty: bool,
+    },
 }
 
 /// One cross-buffer or disk workspace search match.
@@ -137,6 +158,17 @@ pub enum BottomTab {
     Metrics,
 }
 
+/// Focused top-level IDE region tracked for `Ctrl+Arrow` / `Ctrl+w h/j/k/l` window switching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorkspacePane {
+    Sidebar,
+    #[default]
+    Editor,
+    Bottom,
+}
+
+pub(crate) type ToastHook = Rc<dyn Fn(ToastLevel, String)>;
+
 /// Shared inner state owned behind a single 8-byte `Rc` in [`Workspace`].
 pub struct WorkspaceInner {
     /// Root reactive scope captured at workspace creation so dynamically opened buffers
@@ -154,6 +186,9 @@ pub struct WorkspaceInner {
     pub tree_roots: Signal<Vec<TreeNode>>,
     pub tree_state: TreeViewState,
     pub tree_focus: FocusHandle,
+    pub sidebar_focus: FocusHandle,
+    pub bottom_focus: FocusHandle,
+    pub active_pane: Signal<WorkspacePane>,
     pub sidebar_mode: Signal<SidebarMode>,
     pub active_plugin_panel: Signal<Option<(String, String)>>,
     pub sidebar_open: Signal<bool>,
@@ -164,11 +199,14 @@ pub struct WorkspaceInner {
     pub terminal: TerminalManager,
     pub show_minimap: Signal<bool>,
     pub auto_close_pairs: Signal<bool>,
+    pub vim_mode: Signal<bool>,
+    pub format_on_save: Signal<bool>,
     pub tab_spaces: Signal<usize>,
     pub accent_hue: Signal<f32>,
     pub editor_font_size: Signal<f32>,
     pub plugins: PluginRegistry,
     pub ext_plugins: PluginManager,
+    pub lsp: LspBridgeState,
     pub context_menu: ContextMenuState,
     pub settings_open: Signal<bool>,
     pub settings_query: Signal<String>,
@@ -178,6 +216,8 @@ pub struct WorkspaceInner {
     pub prompt_input: Signal<String>,
     pub prompt_error: Signal<Option<String>>,
     pub prompt_focus: FocusHandle,
+    pub prompt_confirm_focus: FocusHandle,
+    pub(crate) toast_hook: RefCell<Option<ToastHook>>,
     pub db: RefCell<Option<Database>>,
     pub db_revision: Signal<u64>,
     pub find_open: Signal<bool>,
@@ -190,6 +230,7 @@ pub struct WorkspaceInner {
     pub search_in_open_buffers: Signal<bool>,
     pub search_in_project: Signal<bool>,
     pub palette_open: Signal<bool>,
+    pub palette_query: Signal<String>,
     pub dialog_open: Signal<bool>,
     pub dialog_config: Signal<FileDialogConfig>,
     pub dialog_purpose: RefCell<FileDialogPurpose>,
@@ -198,6 +239,12 @@ pub struct WorkspaceInner {
     pub detached_count: Signal<usize>,
     /// Bumps whenever any buffer's dirty/diagnostic/open state changes so tab badges refresh cleanly.
     pub tabs_revision: Signal<u64>,
+}
+
+impl Drop for WorkspaceInner {
+    fn drop(&mut self) {
+        self.ext_plugins.lsp.shutdown_all();
+    }
 }
 
 /// Central reactive IDE workspace handle shared across primary and detached windows
@@ -276,6 +323,9 @@ impl Workspace {
             tree_roots: create_signal(Vec::new()),
             tree_state: TreeViewState::new(),
             tree_focus: FocusHandle::new(),
+            sidebar_focus: FocusHandle::new(),
+            bottom_focus: FocusHandle::new(),
+            active_pane: create_signal(WorkspacePane::Editor),
             sidebar_mode: create_signal(SidebarMode::Explorer),
             active_plugin_panel: create_signal(None),
             sidebar_open: create_signal(true),
@@ -286,11 +336,14 @@ impl Workspace {
             terminal: TerminalManager::new(owner_scope),
             show_minimap: create_signal(true),
             auto_close_pairs,
+            vim_mode: create_signal(false),
+            format_on_save: create_signal(false),
             tab_spaces: create_signal(4_usize),
             accent_hue: create_signal(255.0_f32),
             editor_font_size: create_signal(DEFAULT_FONT_SIZE),
             plugins,
             ext_plugins,
+            lsp: LspBridgeState::new(),
             context_menu: ContextMenuState::new(),
             settings_open: create_signal(false),
             settings_query: create_signal(String::new()),
@@ -300,6 +353,8 @@ impl Workspace {
             prompt_input: create_signal(String::new()),
             prompt_error: create_signal(None),
             prompt_focus: FocusHandle::new(),
+            prompt_confirm_focus: FocusHandle::new(),
+            toast_hook: RefCell::new(None),
             db: RefCell::new(None),
             db_revision: create_signal(0_u64),
             find_open: create_signal(false),
@@ -312,6 +367,7 @@ impl Workspace {
             search_in_open_buffers: create_signal(true),
             search_in_project: create_signal(true),
             palette_open: create_signal(false),
+            palette_query: create_signal(String::new()),
             dialog_open: create_signal(false),
             dialog_config: create_signal(initial_dialog_cfg),
             dialog_purpose: RefCell::new(FileDialogPurpose::OpenFiles),
@@ -321,6 +377,7 @@ impl Workspace {
             tabs_revision: create_signal(1),
         }));
 
+        ws.install_lsp_watchers();
         ws.refresh_folder();
 
         for path in initial_files {
@@ -378,6 +435,7 @@ impl Workspace {
         }
         let normalized = normalize_path(dir);
         self.root_dir.set(Some(normalized.clone()));
+        self.lsp_on_workspace_root_changed(Some(normalized.clone()));
         self.record_recent_project(&normalized);
         self.refresh_folder();
         self.focus_explorer_if_idle();
@@ -456,9 +514,19 @@ impl Workspace {
         self.sidebar_open.set(true);
     }
 
-    /// Attaches live `Theme`, `I18n`, and widget action dispatching to [`Self::ext_plugins`],
-    /// then scans and activates enabled runtime plugins.
+    /// Attaches live `Theme`, `I18n`, toast feedback, and widget action dispatching to
+    /// [`Self::ext_plugins`], then scans and activates enabled runtime plugins.
     pub fn attach_runtime_plugins(&self, ctx: &AppContext) {
+        let ctx_toast = ctx.clone();
+        *self.toast_hook.borrow_mut() = Some(Rc::new(move |level, msg| {
+            if let Some(toasts) = ctx_toast.toasts() {
+                match level {
+                    ToastLevel::Info => toasts.info(msg),
+                    ToastLevel::Success => toasts.success(msg),
+                    ToastLevel::Danger => toasts.danger(msg),
+                }
+            }
+        }));
         self.ext_plugins
             .attach_host(ctx.theme(), ctx.i18n().cloned());
         let ws_act = self.clone();
@@ -468,6 +536,15 @@ impl Workspace {
                 ws_act.invoke_plugin_action(plugin_id, action, arg, &ctx_act);
             });
         self.ext_plugins.reload_all();
+        self.lsp_sync_all_open_buffers();
+    }
+
+    /// Emits a UI toast notification if an [`AppContext`] toast host is attached.
+    pub(crate) fn notify_toast(&self, level: ToastLevel, msg: impl Into<String>) {
+        let cb = self.toast_hook.borrow().clone();
+        if let Some(cb) = cb {
+            cb(level, msg.into());
+        }
     }
 
     /// Builds a read-only [`ScriptContext`] snapshot for sandboxed Rhai plugin hooks.
@@ -492,6 +569,43 @@ impl Workspace {
             target_path: target_path.map(|p| p.display().to_string()),
             settings: std::collections::BTreeMap::new(),
             state: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// Applies side-effects (`toasts`, `logs`, editor edits, jump-to-file) emitted by a Rhai hook
+    /// without requiring an explicit [`AppContext`] (routing toasts through [`Self::notify_toast`]).
+    pub fn apply_script_effects_headless(&self, effects: ScriptEffects) {
+        for msg in effects.logs {
+            self.log(format!("[plugin] {msg}"));
+        }
+        for toast in effects.toasts {
+            match toast {
+                ScriptToast::Info(m) | ScriptToast::Warning(m) => {
+                    self.notify_toast(ToastLevel::Info, m);
+                }
+                ScriptToast::Danger(m) => self.notify_toast(ToastLevel::Danger, m),
+            }
+        }
+        if let Some(new_text) = effects.replace_editor_text
+            && let Some(buf) = self.active_buffer()
+        {
+            let lang = buf.editor.language.get_untracked();
+            buf.editor.set_text(new_text, lang);
+        }
+        if let Some(insert) = effects.insert_editor_text
+            && let Some(buf) = self.active_buffer()
+        {
+            buf.editor.insert_text(&insert);
+        }
+        if let Some((path_str, line_opt)) = effects.open_path {
+            let p = PathBuf::from(&path_str);
+            if p.is_file()
+                && self.open_path(&p).is_ok()
+                && let Some(line1) = line_opt
+                && let Some(buf) = self.active_buffer()
+            {
+                buf.editor.jump_to_line(line1.saturating_sub(1));
+            }
         }
     }
 
@@ -566,28 +680,40 @@ impl Workspace {
         }
     }
 
-    /// Opens the inline filesystem prompt modal (Rename / New File / New Folder / Delete).
+    /// Opens the inline modal prompt (Explorer actions, LSP Symbol Rename, or Unsaved Discard).
     pub fn open_prompt(&self, kind: FilePromptKind, initial_value: &str) {
         self.context_menu.close();
+        let is_confirm_only = matches!(
+            kind,
+            FilePromptKind::Delete(_) | FilePromptKind::ConfirmDiscardChanges { .. }
+        );
         batch(|| {
             self.prompt_kind.set(Some(kind));
             self.prompt_input.set(initial_value.to_owned());
             self.prompt_error.set(None);
             self.prompt_open.set(true);
         });
-        self.prompt_focus.focus();
+        if is_confirm_only {
+            self.prompt_confirm_focus.focus();
+        } else {
+            self.prompt_focus.focus();
+        }
     }
 
-    /// Closes the active filesystem prompt modal without applying changes.
+    /// Closes the active modal prompt without applying changes and restores editor focus.
     pub fn close_prompt(&self) {
         batch(|| {
             self.prompt_open.set(false);
             self.prompt_kind.set(None);
             self.prompt_error.set(None);
         });
+        if self.active_pane.get_untracked() == WorkspacePane::Editor {
+            self.focus_editor();
+        }
     }
 
-    /// Executes the active filesystem prompt modal (`Rename`, `NewFile`, `NewFolder`, `Delete`).
+    /// Executes the active modal prompt (`Rename`, `NewFile`, `NewFolder`, `Delete`,
+    /// `RenameSymbol`, `ConfirmDiscardChanges`).
     pub fn submit_prompt(&self, ctx: &AppContext) -> bool {
         let Some(kind) = self.prompt_kind.get_untracked() else {
             self.close_prompt();
@@ -627,11 +753,32 @@ impl Workspace {
                 self.delete_disk_entry(&path)
                     .map(|()| format!("{}: {name}", t("toast.deleted")))
             }
+            FilePromptKind::RenameSymbol {
+                path,
+                line,
+                col_utf16,
+                ..
+            } => self
+                .execute_lsp_rename(&path, line, col_utf16, &input)
+                .map(|()| String::new()),
+            FilePromptKind::ConfirmDiscardChanges {
+                buffer_id,
+                close_window_if_empty,
+                ..
+            } => {
+                self.close_tab(&buffer_id);
+                if close_window_if_empty && self.active_id.get_untracked().is_none() {
+                    ctx.close_self();
+                }
+                Ok(String::new())
+            }
         };
         match res {
             Ok(msg) => {
                 self.close_prompt();
-                if let Some(toasts) = ctx.toasts() {
+                if !msg.is_empty()
+                    && let Some(toasts) = ctx.toasts()
+                {
                     toasts.success(msg);
                 }
                 true
@@ -641,6 +788,30 @@ impl Workspace {
                 false
             }
         }
+    }
+
+    /// Requests closing tab `id`: closes immediately when unmodified, or opens the
+    /// `ConfirmDiscardChanges` modal (with Discard / Yes focused by default) when dirty.
+    pub fn request_close_tab(&self, id: &str, close_window_if_empty: bool) -> bool {
+        let dirty_title = self
+            .buffers
+            .borrow()
+            .get(id)
+            .filter(|b| b.editor.dirty.get_untracked())
+            .map(|b| b.title.clone());
+        if let Some(title) = dirty_title {
+            self.open_prompt(
+                FilePromptKind::ConfirmDiscardChanges {
+                    buffer_id: id.to_owned(),
+                    title,
+                    close_window_if_empty,
+                },
+                "",
+            );
+            return false;
+        }
+        self.close_tab(id);
+        true
     }
 
     /// Toggles pinned status of tab `id` (pinned tabs move to the left and cannot be closed by
@@ -1034,14 +1205,83 @@ impl Workspace {
             iney::reactive::create_scope(|buf_scope| {
                 let lang = SyntaxLanguage::from_path(title);
                 let editor = CodeEditorState::new(content, lang);
+                editor.vim_enabled.set(self.vim_mode.get_untracked());
+
+                {
+                    let ws_vim_sync = self.vim_mode;
+                    let ed_vim_sync = editor.clone();
+                    watch(
+                        move || ws_vim_sync.get(),
+                        move |enabled| {
+                            ed_vim_sync.vim_enabled.set(enabled);
+                            if enabled {
+                                ed_vim_sync.set_vim_mode(VimMode::Normal);
+                            }
+                        },
+                    );
+                }
+                {
+                    let ws_vim_act = self.clone();
+                    let ed_vim_act = editor.clone();
+                    editor.set_vim_action_handler(move |action| match action {
+                        VimHostAction::OpenCommandLine => ws_vim_act.open_vim_command_palette(),
+                        VimHostAction::OpenPalette => {
+                            ws_vim_act.palette_query.set(String::new());
+                            ws_vim_act.palette_open.set(true);
+                        }
+                        VimHostAction::OpenSearch => ws_vim_act.open_find(false),
+                        VimHostAction::OpenWorkspaceSearch => {
+                            ws_vim_act.sidebar_mode.set(SidebarMode::Search);
+                            ws_vim_act.focus_sidebar();
+                        }
+                        VimHostAction::SearchNext(fwd) => {
+                            if fwd {
+                                ed_vim_act.next_match();
+                            } else {
+                                ed_vim_act.prev_match();
+                            }
+                        }
+                        VimHostAction::FocusDirection(dir) => ws_vim_act.focus_pane_direction(dir),
+                        VimHostAction::NextTab => ws_vim_act.switch_tab_relative(1),
+                        VimHostAction::PrevTab => ws_vim_act.switch_tab_relative(-1),
+                        VimHostAction::CloseBuffer => {
+                            if let Some(id) = ws_vim_act.active_id.get_untracked() {
+                                let _ = ws_vim_act.request_close_tab(&id, false);
+                            }
+                        }
+                        VimHostAction::SaveBuffer => ws_vim_act.save_active_with_feedback(),
+                        VimHostAction::FocusExplorer => {
+                            ws_vim_act.sidebar_mode.set(SidebarMode::Explorer);
+                            ws_vim_act.focus_sidebar();
+                        }
+                        VimHostAction::ShowDiagnostics => {
+                            ws_vim_act.bottom_tab.set(BottomTab::Problems);
+                            ws_vim_act.focus_bottom();
+                        }
+                        VimHostAction::Hover => ws_vim_act.trigger_lsp_hover(),
+                        VimHostAction::GotoDefinition => ws_vim_act.trigger_lsp_definition(),
+                        VimHostAction::RenameSymbol => {
+                            let _ = ws_vim_act.trigger_lsp_rename_prompt();
+                        }
+                        VimHostAction::CodeActions => ws_vim_act.trigger_lsp_code_actions(),
+                        VimHostAction::FormatDocument => ws_vim_act.trigger_lsp_format(false),
+                        VimHostAction::NextDiagnostic => {
+                            let _ = ws_vim_act.jump_diagnostic(true);
+                        }
+                        VimHostAction::PrevDiagnostic => {
+                            let _ = ws_vim_act.jump_diagnostic(false);
+                        }
+                    });
+                }
 
                 let entry = BufferEntry {
                     id: id.to_owned(),
                     title: title.to_owned(),
-                    path,
+                    path: path.clone(),
                     language: lang,
                     editor: editor.clone(),
                     scope: buf_scope,
+                    lsp_key: Rc::new(RefCell::new((id.to_owned(), path))),
                 };
                 self.buffers
                     .borrow_mut()
@@ -1049,13 +1289,16 @@ impl Workspace {
 
                 let latest_rev = Rc::new(std::cell::Cell::new(0_u64));
                 let active_job: Rc<RefCell<Option<CancelHandle>>> = Rc::new(RefCell::new(None));
+                let last_local_diags: Rc<RefCell<Vec<Diagnostic>>> =
+                    Rc::new(RefCell::new(Vec::new()));
 
                 let schedule_diagnostics = {
                     let ws_sched = self.clone();
                     let ed_sched = editor.clone();
-                    let buf_id = id.to_owned();
+                    let key_sched = Rc::clone(&entry.lsp_key);
                     let rev_cell = Rc::clone(&latest_rev);
                     let job_slot = Rc::clone(&active_job);
+                    let local_slot = Rc::clone(&last_local_diags);
                     move || {
                         let rev = rev_cell.get().wrapping_add(1);
                         rev_cell.set(rev);
@@ -1069,9 +1312,10 @@ impl Workspace {
 
                         let ws_apply = ws_sched.clone();
                         let ed_apply = ed_sched.clone();
-                        let buf_id_apply = buf_id.clone();
+                        let key_apply = Rc::clone(&key_sched);
                         let rev_check = Rc::clone(&rev_cell);
                         let job_clear = Rc::clone(&job_slot);
+                        let local_apply = Rc::clone(&local_slot);
 
                         let handle = spawn_local(async move {
                             let bg = spawn_blocking(move || {
@@ -1082,10 +1326,11 @@ impl Workspace {
                                 diags
                             });
                             let bg_cancel = bg.cancel_handle().cancel_on_drop();
-                            let Ok(next_diags) = bg.await else {
+                            let Ok(local_diags) = bg.await else {
                                 return;
                             };
                             bg_cancel.detach();
+                            let (buf_id_apply, path_opt) = key_apply.borrow().clone();
                             // Discard stale results if the buffer was closed or superseded by a newer edit.
                             if rev_check.get() != rev
                                 || ed_apply.content_version.get_untracked() != content_ver
@@ -1093,6 +1338,17 @@ impl Workspace {
                             {
                                 return;
                             }
+                            (*local_apply.borrow_mut()).clone_from(&local_diags);
+                            let next_diags = if let Some(ref p) = path_opt {
+                                merge_local_and_lsp_diagnostics(
+                                    &ws_apply,
+                                    p,
+                                    &ed_apply,
+                                    &local_diags,
+                                )
+                            } else {
+                                local_diags
+                            };
                             let changed =
                                 ed_apply.with_doc(|doc| doc.diagnostics() != next_diags.as_slice());
                             if changed {
@@ -1113,6 +1369,10 @@ impl Workspace {
                         prev.cancel();
                     }
                 });
+
+                // Wire live LSP document sync, autocompletion, hover tooltips, Ctrl+Click
+                // Go to Definition, and pushed LSP diagnostics for this buffer.
+                self.attach_buffer_lsp_hooks(&entry.lsp_key, &editor, &last_local_diags);
 
                 // Run initial diagnostics off the UI thread immediately upon buffer registration.
                 schedule_diagnostics();
@@ -1341,14 +1601,17 @@ impl Workspace {
                 .any(|p| dock.tabs_in(p).iter().any(|t| t.id == id));
             in_dock || self.detached_ids.borrow().contains(id)
         };
-        let removed_scope = if is_still_open {
+        let removed_entry = if is_still_open {
             None
         } else {
-            self.buffers
-                .borrow_mut()
-                .remove(id)
-                .map(|entry| entry.scope)
+            self.buffers.borrow_mut().remove(id)
         };
+        if let Some(ref entry) = removed_entry
+            && let Some(ref p) = entry.path
+        {
+            self.lsp_did_close(p);
+        }
+        let removed_scope = removed_entry.map(|entry| entry.scope);
         batch(|| {
             self.active_id.set(next_active.clone());
             self.tree_state.selected.set(next_active.clone());
@@ -1378,6 +1641,31 @@ impl Workspace {
         }
     }
 
+    /// Atomically saves the active buffer to disk and displays toast feedback (or opens Save As).
+    pub fn save_active_with_feedback(&self) {
+        match self.save_active() {
+            SaveOutcome::NoActiveBuffer => {}
+            SaveOutcome::NeedsSaveAs {
+                buffer_id,
+                suggested_name,
+            } => {
+                self.open_save_as_picker(buffer_id, suggested_name);
+            }
+            SaveOutcome::SavedDisk { title, .. } => {
+                self.notify_toast(
+                    ToastLevel::Success,
+                    format!("{}: {title}", t("toast.saved_disk")),
+                );
+            }
+            SaveOutcome::Error { error, .. } => {
+                self.notify_toast(
+                    ToastLevel::Danger,
+                    format!("{}: {error}", t("toast.save_failed")),
+                );
+            }
+        }
+    }
+
     /// Atomically saves the active buffer to disk, or signals `NeedsSaveAs` if it has no path yet.
     pub fn save_active(&self) -> SaveOutcome {
         let Some(buf) = self.active_buffer() else {
@@ -1392,6 +1680,114 @@ impl Workspace {
         self.write_buffer_to_path(&buf, &path)
     }
 
+    /// Saves every dirty disk-backed open buffer, returning `(saved_count, error_count, untitled_dirty)`.
+    pub fn save_all(&self) -> (usize, usize, usize) {
+        let entries: Vec<BufferEntry> = self.buffers.borrow().values().cloned().collect();
+        let mut saved = 0_usize;
+        let mut errors = 0_usize;
+        let mut untitled = 0_usize;
+        for buf in entries {
+            if !buf.editor.dirty.get_untracked() {
+                continue;
+            }
+            if let Some(ref path) = buf.path {
+                match self.write_buffer_to_path(&buf, path) {
+                    SaveOutcome::SavedDisk { .. } => saved += 1,
+                    SaveOutcome::Error { .. } => errors += 1,
+                    _ => {}
+                }
+            } else {
+                untitled += 1;
+            }
+        }
+        (saved, errors, untitled)
+    }
+
+    /// Returns `true` if any open buffer currently has unsaved changes.
+    #[must_use]
+    pub fn has_dirty_buffers(&self) -> bool {
+        self.buffers
+            .borrow()
+            .values()
+            .any(|b| b.editor.dirty.get_untracked())
+    }
+
+    /// Cycles the active editor tab by `delta` (`+1` for `:bn`, `-1` for `:bp`).
+    pub fn switch_tab_relative(&self, delta: isize) {
+        let ids: Vec<String> = self
+            .tabs
+            .with_untracked(|tabs| tabs.iter().map(|t| t.id.clone()).collect());
+        if ids.len() <= 1 {
+            return;
+        }
+        let cur = self.active_id.get_untracked();
+        let cur_idx = cur
+            .as_deref()
+            .and_then(|c| ids.iter().position(|id| id == c))
+            .unwrap_or(0);
+        let next_idx = (cur_idx as isize + delta).rem_euclid(ids.len() as isize) as usize;
+        let _ = self.open_buffer(&ids[next_idx]);
+    }
+
+    /// Opens the Command Palette prefilled with `:` for Vim Ex commands (`:w`, `:wa`, `:q`, `:qa`, etc.).
+    pub fn open_vim_command_palette(&self) {
+        batch(|| {
+            self.palette_query.set(String::from(":"));
+            self.palette_open.set(true);
+        });
+    }
+
+    /// Focuses the left sidebar (opening it if collapsed).
+    pub fn focus_sidebar(&self) {
+        if !self.sidebar_open.get_untracked() {
+            self.sidebar_open.set(true);
+        }
+        self.active_pane.set(WorkspacePane::Sidebar);
+        if self.sidebar_mode.get_untracked() == SidebarMode::Explorer
+            && (self.root_dir.get_untracked().is_some()
+                || !self.tree_roots.with_untracked(Vec::is_empty))
+        {
+            self.tree_focus.focus();
+        } else {
+            self.sidebar_focus.focus();
+        }
+    }
+
+    /// Focuses the active center code editor buffer (if any).
+    pub fn focus_editor(&self) {
+        self.active_pane.set(WorkspacePane::Editor);
+        if let Some(buf) = self.active_buffer() {
+            buf.editor.focus.focus();
+        }
+    }
+
+    /// Focuses the bottom panel (opening it if collapsed; focuses active Terminal when on Terminal tab).
+    pub fn focus_bottom(&self) {
+        if !self.bottom_open.get_untracked() {
+            self.bottom_open.set(true);
+        }
+        self.active_pane.set(WorkspacePane::Bottom);
+        if self.bottom_tab.get_untracked() == BottomTab::Terminal {
+            if self.terminal.tabs_snapshot().is_empty() {
+                let cwd = self.root_dir.get_untracked();
+                self.terminal.new_tab(cwd.as_deref());
+            }
+            self.terminal.focus_active();
+        } else {
+            self.bottom_focus.focus();
+        }
+    }
+
+    /// Moves focus between IDE windows/panes (`Sidebar` <-> `Editor` <-> `Bottom`) on `Ctrl+Arrows`
+    /// or Vim `Ctrl+w h/j/k/l`.
+    pub fn focus_pane_direction(&self, dir: VimPaneDir) {
+        match dir {
+            VimPaneDir::Left => self.focus_sidebar(),
+            VimPaneDir::Right | VimPaneDir::Up => self.focus_editor(),
+            VimPaneDir::Down => self.focus_bottom(),
+        }
+    }
+
     /// Atomically saves `buffer_id` to `target_path` (Save As), updating path, title, syntax
     /// language, tabs, and Explorer tree.
     pub fn save_buffer_as(&self, buffer_id: &str, target_path: &Path) -> Result<PathBuf, String> {
@@ -1402,13 +1798,16 @@ impl Workspace {
         let mut content = old_entry.editor.text();
         let target_str = target_path.display().to_string();
         let sctx = self.build_script_context(Some(target_path));
-        let (transformed, _) = self
-            .ext_plugins
-            .run_before_save_hooks(&content, &target_str, &sctx);
+        let (transformed, before_eff) =
+            self.ext_plugins
+                .run_before_save_hooks(&content, &target_str, &sctx);
         if transformed != content {
             let lang = old_entry.editor.language.get_untracked();
             old_entry.editor.set_text(transformed.clone(), lang);
             content = transformed;
+        }
+        for eff in before_eff {
+            self.apply_script_effects_headless(eff);
         }
         atomic_write_file(target_path, &content)
             .map_err(|e| format!("{}: {e}", target_path.display()))?;
@@ -1428,14 +1827,25 @@ impl Workspace {
             .editor
             .set_diagnostics(self.plugins.run_diagnostics(&content, new_lang));
 
+        let old_path = old_entry.path.clone();
+        *old_entry.lsp_key.borrow_mut() = (new_id.clone(), Some(normalized.clone()));
         let updated = BufferEntry {
             id: new_id.clone(),
             title: new_title.clone(),
             path: Some(normalized.clone()),
             language: new_lang,
-            editor: old_entry.editor,
+            editor: old_entry.editor.clone(),
             scope: old_entry.scope,
+            lsp_key: old_entry.lsp_key,
         };
+
+        if let Some(ref prev) = old_path
+            && prev != &normalized
+        {
+            self.lsp_did_close(prev);
+        }
+        let _ = self.ensure_lsp_open(&normalized, &updated.editor);
+        self.lsp_did_save(&normalized, &content);
 
         {
             let mut map = self.buffers.borrow_mut();
@@ -1469,8 +1879,41 @@ impl Workspace {
             self.sync_open_files_tree();
         }
         self.sync_tabs();
+        self.run_after_save_actions(&normalized, &content);
         self.log(format!("Saved {}", normalized.display()));
         Ok(normalized)
+    }
+
+    /// Writes `buf` directly to `path` after an asynchronous `format_on_save` pass without
+    /// re-triggering formatting (preventing recursive save loops).
+    pub(crate) fn write_buffer_direct_no_format(
+        &self,
+        buf: &BufferEntry,
+        path: &Path,
+    ) -> Result<(), String> {
+        let text = buf.editor.text();
+        atomic_write_file(path, &text).map_err(|e| format!("{}: {e}", path.display()))?;
+        buf.editor.mark_saved();
+        let _ = self.lsp_sync_change(path, &buf.editor);
+        self.lsp_did_save(path, &text);
+        self.sync_tabs();
+        Ok(())
+    }
+
+    fn run_after_save_actions(&self, path: &Path, text: &str) {
+        let path_str = path.display().to_string();
+        let sctx = self.build_script_context(Some(path));
+        let after_eff = self
+            .ext_plugins
+            .run_after_save_hooks(text, &path_str, &sctx);
+        for eff in after_eff {
+            self.apply_script_effects_headless(eff);
+        }
+        if self.format_on_save.get_untracked()
+            && self.ext_plugins.lsp.active_client_for_path(path).is_some()
+        {
+            self.trigger_lsp_format(true);
+        }
     }
 
     fn write_buffer_to_path(&self, buf: &BufferEntry, path: &Path) -> SaveOutcome {
@@ -1478,7 +1921,7 @@ impl Workspace {
         let mut text = buf.editor.text();
         let path_str = path.display().to_string();
         let sctx = self.build_script_context(Some(path));
-        let (transformed, _) = self
+        let (transformed, before_eff) = self
             .ext_plugins
             .run_before_save_hooks(&text, &path_str, &sctx);
         if transformed != text {
@@ -1486,10 +1929,18 @@ impl Workspace {
             buf.editor.set_text(transformed.clone(), lang);
             text = transformed;
         }
+        for eff in before_eff {
+            self.apply_script_effects_headless(eff);
+        }
         match atomic_write_file(path, &text) {
             Ok(()) => {
                 buf.editor.mark_saved();
+                buf.editor.dismiss_completion();
+                buf.editor.dismiss_hover();
+                let _ = self.lsp_sync_change(path, &buf.editor);
+                self.lsp_did_save(path, &text);
                 self.sync_tabs();
+                self.run_after_save_actions(path, &text);
                 self.log(format!("Saved {}", path.display()));
                 SaveOutcome::SavedDisk {
                     title: buf.title.clone(),

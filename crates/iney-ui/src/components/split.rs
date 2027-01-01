@@ -174,7 +174,7 @@ pub fn resizable_split_collapsible(
             .align_center()
             .justify_center()
             .cursor(CursorShape::NsResize)
-            .hit_slop(Edges::vertical(5.0)),
+            .hit_slop(Edges::vertical(3.0)),
     };
 
     handle = handle

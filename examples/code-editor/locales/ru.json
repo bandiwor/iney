@@ -84,7 +84,8 @@
     "command_palette": "Палитра команд",
     "open_settings": "Настройки...",
     "open_extensions": "Менеджер плагинов...",
-    "reload_plugins": "Перезагрузить плагины"
+    "reload_plugins": "Перезагрузить плагины",
+    "toggle_vim": "Переключить Vim-режим (Alt+V · Normal / Insert / Visual / команды :)"
   },
   "dialog": {
     "open_file_title": "Открыть файл",
@@ -142,6 +143,10 @@
     "new_folder_placeholder": "например, components",
     "delete_title": "Удалить безвозвратно",
     "delete_confirm": "Вы уверены, что хотите удалить",
+    "rename_symbol_title": "Переименовать символ",
+    "discard_title": "Несохранённые изменения",
+    "discard_confirm": "Потерять все несохранённые изменения в",
+    "discard_yes": "Да, потерять",
     "cancel": "Отмена",
     "confirm": "Подтвердить",
     "delete": "Удалить"
@@ -188,6 +193,10 @@
     "minimap_desc": "Отображает кэшированную миникарту синтаксиса справа от редактора.",
     "auto_close_title": "Автозакрытие пар",
     "auto_close_desc": "Автоматически вставлять закрывающие скобки и кавычки при вводе.",
+    "vim_mode_title": "Vim-режим",
+    "vim_mode_desc": "Режим в стиле Neovim (Alt+V на любой раскладке · Tab вкладки · Space+x закрыть · K ховер · gd · F2 переименование · Ctrl+стрелки в Normal).",
+    "format_on_save_title": "Форматировать при сохранении (LSP)",
+    "format_on_save_desc": "Автоматически форматировать документ через активный LSP-сервер после сохранения.",
     "search_open_title": "Поиск в открытых буферах",
     "search_open_desc": "Включать открытые и несохранённые вкладки в поиск по проекту.",
     "search_disk_title": "Поиск в файлах проекта",

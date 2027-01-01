@@ -147,10 +147,24 @@ impl Scene {
         }
         self.layout_dirty = was_layout_dirty;
 
-        if let Some(n) = self.node_mut(id)
-            && let NodeContent::VirtualList(vl) = &mut n.content
-        {
-            vl.last_positions = settled_positions;
+        let scroll_notify = self.node_mut(id).and_then(|n| {
+            let cur_y = if let NodeContent::VirtualList(vl) = &mut n.content {
+                vl.last_positions = settled_positions;
+                let y = vl.state.estimated_scroll_y();
+                if (vl.last_reported_scroll_y - y).abs() > 0.05 {
+                    vl.last_reported_scroll_y = y;
+                    Some(y)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }?;
+            let cb = n.rare.as_deref().and_then(|r| r.on_scroll_state.clone())?;
+            Some((cb, cur_y))
+        });
+        if let Some((cb, y)) = scroll_notify {
+            self.run_in_node_scope(id, || cb(crate::ScrollDirection::Idle, y));
         }
     }
 
